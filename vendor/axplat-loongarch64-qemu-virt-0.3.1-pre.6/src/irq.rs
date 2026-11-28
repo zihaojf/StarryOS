@@ -164,19 +164,22 @@ impl IrqIf for IrqIfImpl {
                 }
             }
         } else {
+            if matches!(irq, IrqType::Timer) {
+                // Acknowledge the level-triggered timer interrupt *before* running the
+                // handler (which arms the next one-shot countdown via `TCFG`).
+                // Otherwise, if the newly armed countdown expires before `TICLR`
+                // executes (e.g. under host CPU contention or a short delta),
+                // `TICLR` would swallow the fresh interrupt and leave `TCFG.En=0`
+                // with `ESTAT.IS[11]=0` forever.
+                ticlr::clear_timer_interrupt();
+            }
             if !IRQ_HANDLER_TABLE.handle(irq.as_usize()) {
                 debug!("Unhandled IRQ {irq:?}");
             }
         }
 
-        match irq {
-            IrqType::Timer => {
-                ticlr::clear_timer_interrupt();
-            }
-            IrqType::Ex(irq) => {
-                eiointc::complete_irq(irq);
-            }
-            _ => {}
+        if let IrqType::Ex(irq) = irq {
+            eiointc::complete_irq(irq);
         }
 
         Some(irq.as_usize())

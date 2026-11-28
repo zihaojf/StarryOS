@@ -1,5 +1,6 @@
 use axhal::uspace::{ExceptionKind, ReturnReason, UserContext};
 use axtask::TaskInner;
+use kernel_guard::NoPreempt;
 use starry_process::Pid;
 use starry_signal::{SignalInfo, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
@@ -39,7 +40,12 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                                 .expect("Failed to send SIGSEGV");
                         }
                     }
-                    ReturnReason::Interrupt => {}
+                    ReturnReason::Interrupt => {
+                        // `scheduler_tick()` / `unblock_task()` only sets `need_resched`.
+                        // Drop a transient `NoPreempt` guard so `enable_preempt()` runs
+                        // `current_check_preempt_pending()` before returning to user mode.
+                        drop(NoPreempt::new());
+                    }
                     #[allow(unused_labels)]
                     ReturnReason::Exception(exc_info) => 'exc: {
                         // TODO: detailed handling

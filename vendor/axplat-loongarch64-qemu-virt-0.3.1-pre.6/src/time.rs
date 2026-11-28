@@ -123,8 +123,6 @@ impl TimeIf for TimeIfImpl {
     /// LoongArch64 TCFG CSR: <https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html#timer-configuration>
     #[cfg(feature = "irq")]
     fn set_oneshot_timer(deadline_ns: u64) {
-        use loongArch64::register::tcfg;
-
         // `TCFG.InitVal` is only 30 bits wide (bits [31:2], four-tick
         // granularity) and the countdown is relative, so:
         //  - a deadline that has already passed underflows `u64` and arms a
@@ -136,13 +134,18 @@ impl TimeIf for TimeIfImpl {
         // Guard the underflow and arm in chunks: the timer interrupt handler
         // re-arms with the remaining time until the real deadline is reached.
         const MAX_INIT_TICKS: u64 = (1 << 30) - 4;
+        const LA_CSR_TCFG: u16 = 0x41;
 
         let ticks_now = Self::current_ticks();
         let ticks_deadline = Self::nanos_to_ticks(deadline_ns);
         let delta = ticks_deadline
             .saturating_sub(ticks_now)
             .clamp(4, MAX_INIT_TICKS);
-        tcfg::set_init_val(delta as _);
-        tcfg::set_en(true);
+        // Program `InitVal` (bits [31:2]), `Periodic=0` (bit 1), and `En=1`
+        // (bit 0) in a single `csrwr` so there is no intermediate RMW window.
+        let tcfg_val = ((delta as usize) & !0x3) | 0x1;
+        unsafe {
+            core::arch::asm!("csrwr {}, {}", inout(reg) tcfg_val => _, const LA_CSR_TCFG);
+        }
     }
 }
