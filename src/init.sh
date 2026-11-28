@@ -6,14 +6,12 @@
 # `/glibc` test suites) it prepares a minimal runtime environment, runs the
 # `*_testcode.sh` test points serially and finally powers the machine off.
 #
-# Test points that are known to be too slow or unsupported in the current
-# implementation (lmbench) are skipped.  LTP is enabled and runs last, because
-# it is 2800+ independent cases.  Everything is best-effort: a failing test
-# point does not stop the remaining ones.
+# Test suites run with per-script timeouts. Everything is best-effort: a
+# failing suite does not stop the remaining ones. LTP（白名单）与 lmbench 默认
+# 开启；unixbench 与 iozone 默认关闭。
 
-# 目前关闭了ltp
-# 提交时注意该脚本打开了哪些测试点
-# 执行某个特定测试点可以编辑下方的Test_Only
+# 提交时注意该脚本打开了哪些测试点（默认 LTP 白名单 + lmbench 全开）。
+# 执行某个特定测试点可以编辑下方的 TEST_ONLY / TEST_SKIP。
 
 export HOME=/root
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin:/glibc:/musl
@@ -151,6 +149,42 @@ GROUP
     fi
 }
 
+# Reuse measured calibration exactly as lmbench's upstream config-run does.
+calibrate_lmbench() {
+    # In this lmbench version, enough returns 1,000,000 on failed linearity
+    # checks; that is SHORT's fallback, not a measured minimum interval.
+    # Retry transient TCG/host jitter, using the largest successfully measured
+    # interval (conservative), or the original fallback if every attempt fails.
+    _measured=0
+    _estimates=""
+    _deadline=$(( $($BB date +%s) + 120 ))
+    for _attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        _remaining=$(( _deadline - $($BB date +%s) ))
+        [ "$_remaining" -gt 0 ] || break
+        _estimate=$($BB timeout -s KILL "$_remaining" ./lmbench_all enough) || break
+        case "$_estimate" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$_estimate" -gt 0 ] || return 1
+        _estimates="$_estimates $_estimate"
+        if [ "$_estimate" -lt 1000000 ] && [ "$_estimate" -gt "$_measured" ]; then
+            _measured=$_estimate
+        fi
+        # Keep the original three-sample window. Spend extra attempts only
+        # when every estimate so far is the upstream failure sentinel.
+        if [ "$_attempt" -ge 3 ] && [ "$_measured" -gt 0 ]; then break; fi
+    done
+    ENOUGH=1000000
+    [ "$_measured" -gt 0 ] && ENOUGH=$_measured
+    echo "#### StarryOS: lmbench interval estimates$_estimates ####"
+    export ENOUGH
+    TIMING_O=$($BB timeout -s KILL 120 ./lmbench_all timing_o) || return 1
+    case "$TIMING_O" in ''|*[!0-9.]*) return 1 ;; esac
+    export TIMING_O
+    LOOP_O=$($BB timeout -s KILL 120 ./lmbench_all loop_o) || return 1
+    case "$LOOP_O" in ''|*[!0-9.]*) return 1 ;; esac
+    export LOOP_O
+    echo "#### StarryOS: lmbench calibration ENOUGH=$ENOUGH TIMING_O=$TIMING_O LOOP_O=$LOOP_O ####"
+}
+
 # Run a test point.  The working directory must be the directory containing
 # the script, because the scripts reference their tools with relative paths.
 run_testcode() {
@@ -170,8 +204,40 @@ run_testcode() {
         PATH="$dir/ltp/testcases/bin:$dir/ltp/bin:$PATH"
     fi
     export PATH
+    if [ "$script" = "lmbench_testcode.sh" ] && [ -n "$BB" ]; then
+        $BB mkdir -p /tmp /var/tmp
+        # Some images ship hello as a shell wrapper with a build-machine path.
+        # Restore the native helper so lat_proc measures one executable, rather
+        # than an extra shell followed by the entire lmbench multicall binary.
+        if [ -f "$dir/hello" ] && $BB grep -q -F '/code/lmbench_src/bin/build/lmbench_all hello' "$dir/hello"; then
+            _libc=${dir##*/}
+            if [ -x "/starry-lmbench-hello-$_libc" ]; then
+                $BB cp "/starry-lmbench-hello-$_libc" "$dir/hello"
+            else
+                {
+                    echo '#!/bin/sh'
+                    printf 'LD_LIBRARY_PATH=%s/lib exec %s/lmbench_all hello "$@"\n' "$dir" "$dir"
+                } > /tmp/lmbench-hello
+                $BB cp /tmp/lmbench-hello "$dir/hello"
+            fi
+            $BB chmod 755 "$dir/hello"
+        fi
+        # lat_proc exec runs before the test script's own `cp hello /tmp`.
+        [ -f "$dir/hello" ] && $BB cp "$dir/hello" /tmp/hello
+    fi
     echo "#### StarryOS: running $dir/$script ####"
-    if [ -n "$BB" ]; then
+    if [ "$script" = "lmbench_testcode.sh" ] && [ -n "$BB" ]; then
+        (
+            # Match upstream config-run: calibrate once per libc, then share
+            # the measured values. Keep official commands and repetitions.
+            unset ENOUGH TIMING_O LOOP_O
+            if ! calibrate_lmbench; then
+                echo "#### StarryOS: lmbench calibration unavailable, using automatic calibration ####"
+                unset ENOUGH TIMING_O LOOP_O
+            fi
+            $BB timeout -s KILL "$limit" /bin/sh "./$script"
+        )
+    elif [ -n "$BB" ]; then
         $BB timeout -s KILL "$limit" /bin/sh "./$script"
     else
         /bin/sh "./$script"
@@ -190,10 +256,11 @@ echo "#### StarryOS: arch $ARCH ####"
 #   musl / glibc           libc 变体
 #   basic-musl             套件 + 变体
 # 例：TEST_ONLY="basic busybox" TEST_SKIP="iozone"
-# TEST_ONLY="basic"
-# 不评分的套件显式关闭：unixbench / lmbench 不在评分表里，ltp 已从在线评测移除。
-# 它们本来也不在下面的 run_pass 清单里，这里是第二道保险。
-TEST_SKIP="unixbench lmbench iozone"
+# TEST_ONLY="${TEST_ONLY-}"
+# 不评分或已知过慢的套件显式关闭：unixbench 不在评分表里，iozone 易拖超时。
+# ltp 与 lmbench 均已开启，默认全量运行。
+TEST_ONLY="${TEST_ONLY-}"
+TEST_SKIP="${TEST_SKIP-unixbench iozone}"
 
 # $1 是否命中 $2 里某个 token（token 可为通配）
 match() {
@@ -220,7 +287,7 @@ script_wanted() {
     return 1
 }
 
-# <dir>：LTP 这一轮要不要跑 (保留函数定义供调试用，但在线评测不再调用)
+# <dir>：LTP 这一轮要不要跑（由 run_ltp() 调用）
 ltp_wanted() {
     _v=${1##*/}
     for _t in ltp "ltp-$_v" "$_v"; do
@@ -773,8 +840,7 @@ writev07
 LTP_ALLOW_EOF
 
 # Suites are ordered by "value per second, most fragile last".
-# lmbench scores 0 on all environments and is very slow → omitted.
-# LTP is no longer part of the online judge → not called.
+# LTP（白名单）紧跟快套件执行；lmbench 放最后，单独放宽超时。
 #
 #   1. fast, reliable              basic / busybox / lua / libcbench
 #   2. expensive but high value    libctest (600 s), cyclictest
@@ -795,15 +861,16 @@ run_pass() {
 # Watchdog on both architectures.  The online judge enforces a hard 2-hour
 # (7200 s) wall-clock limit across BOTH architectures run sequentially.
 # Budget per architecture:
-# 实测：RV（16 组 + LTP 白名单）≈575 s，LA（16 组）≈700–1000 s。
-# watchdog 取 LA 1800 s / RV 1500 s：真卡住时最多消耗这么多，
+# 实测：RV（16 组 + LTP 白名单）≈575 s，LA（16 组）≈700–1000 s；lmbench 两个 libc
+# 变体各限 1200 s，所以 watchdog 取 RV 2700 s / LA 3300 s（合计 6000 s，
+# 仍在平台 7200 s 上限之内）：真卡住时最多消耗这么多，
 # 之前已经打印出来的组仍会被判分，不会拖到平台 7200 s 上限。
 WATCHDOG_PID=""
 if [ -n "$BB" ]; then
     if [ "$ARCH" = "loongarch64" ]; then
-        WATCHDOG_SECS=1800
+        WATCHDOG_SECS=3300
     else
-        WATCHDOG_SECS=1500
+        WATCHDOG_SECS=2700
     fi
     (
         $BB sleep "$WATCHDOG_SECS"
@@ -864,10 +931,9 @@ if [ "$ARCH" != "loongarch64" ]; then
 fi
 # iozone timeout cut to 600 s (was 900 s) to reliably fit within the 2-hour
 # judge limit when running 4 environments (2 arches × 2 libc variants).
-# lmbench currently scores 0 everywhere and is very slow, so it is omitted.
+run_pass 1200 lmbench_testcode.sh
 
-# LTP 已从在线评测评分中移除，不再调用。
-# run_ltp() 函数和 for d in $TESTDIRS loop 已删除。
+# LTP 白名单已在上面的 for d in $TESTDIRS 循环里执行完毕。
 
 echo "#### StarryOS: all test points finished ####"
 

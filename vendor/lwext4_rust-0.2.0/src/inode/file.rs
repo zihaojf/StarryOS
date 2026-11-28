@@ -260,13 +260,14 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                 self.write_bytes(off, target)?;
             }
             ext4_inode_set_size(self.inner.inode, target.len() as u64);
+            self.mark_dirty();
         }
 
         Ok(())
     }
 
     pub fn set_len(&mut self, len: u64) -> Ext4Result<()> {
-        static EMPTY: [u8; 4096] = [0; 4096];
+        static EMPTY: [u8; 65536] = [0; 65536]; // Maximum ext4 block size.
 
         let cur_len = self.size();
         if len < cur_len {
@@ -276,22 +277,52 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             let block_size = get_block_size(self.superblock());
             let old_blocks = cur_len.div_ceil(block_size as u64) as u32;
             let new_blocks = len.div_ceil(block_size as u64) as u32;
-            for block in old_blocks..new_blocks {
-                let (fblock, new_block) = self.append_inode_fblock()?;
-                assert_eq!(block, new_block);
-                self.write_bytes(fblock * block_size as u64, &EMPTY[..block_size as usize])?;
+            // Newly allocated blocks are already zero. Only an old partial
+            // block may contain bytes hidden by a previous truncation.
+            let offset = cur_len % u64::from(block_size);
+            if offset != 0 {
+                let old_block = (cur_len / u64::from(block_size)) as u32;
+                let fblock = self.get_inode_fblock(old_block)?;
+                if fblock != 0 {
+                    let length = (u64::from(block_size) - offset).min(len - cur_len);
+                    self.write_bytes(
+                        fblock * u64::from(block_size) + offset,
+                        &EMPTY[..length as usize],
+                    )?;
+                }
             }
 
-            // Clear the last block extended part
-            let old_last_block = (cur_len / block_size as u64) as u32;
-            let old_block_start = (cur_len - (old_last_block as u64 * block_size as u64)) as usize;
-            let fblock = self.init_inode_fblock(old_last_block)?;
-            assert!(fblock != 0, "fblock should not be zero");
-            let length = block_size as usize - old_block_start;
-            self.write_bytes(
-                fblock * block_size as u64 + old_block_start as u64,
-                &EMPTY[..length],
-            )?;
+            // Adjacent allocations can be initialized with one device request.
+            // Roll back the new extent if either allocation or zeroing fails.
+            let grow = (|| {
+                let mut run_start = 0;
+                let mut run_bytes = 0;
+                for block in old_blocks..new_blocks {
+                    let (fblock, new_block) = self.append_inode_fblock()?;
+                    assert_eq!(block, new_block);
+                    let offset = fblock * u64::from(block_size);
+                    if run_bytes != 0 && offset != run_start + run_bytes as u64 {
+                        self.write_bytes(run_start, &EMPTY[..run_bytes])?;
+                        run_bytes = 0;
+                    }
+                    if run_bytes == 0 {
+                        run_start = offset;
+                    }
+                    run_bytes += block_size as usize;
+                    if run_bytes == EMPTY.len() {
+                        self.write_bytes(run_start, &EMPTY)?;
+                        run_bytes = 0;
+                    }
+                }
+                if run_bytes != 0 {
+                    self.write_bytes(run_start, &EMPTY[..run_bytes])?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = grow {
+                self.truncate(cur_len)?;
+                return Err(err);
+            }
 
             unsafe {
                 ext4_inode_set_size(self.inner.inode, len);

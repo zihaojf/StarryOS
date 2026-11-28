@@ -9,9 +9,18 @@ use linux_raw_sys::general::{
 use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
-    file::{File, FileLike, resolve_at},
+    file::{File, FileLike, get_file_like, resolve_at},
     mm::vm_load_string,
 };
+
+fn load_stat_path(path: *const c_char, flags: u32) -> AxResult<Option<alloc::string::String>> {
+    let Some(ptr) = path.nullable() else { return Ok(None) };
+    // libc implements fstat with an empty pathname on some ABIs.
+    if flags & AT_EMPTY_PATH != 0 && ptr.vm_read()? == 0 {
+        return Ok(None);
+    }
+    vm_load_string(ptr).map(Some)
+}
 
 /// Get the file metadata by `path` and write into `statbuf`.
 ///
@@ -27,7 +36,10 @@ pub fn sys_stat(path: *const c_char, statbuf: *mut stat) -> AxResult<isize> {
 ///
 /// Return 0 if success.
 pub fn sys_fstat(fd: i32, statbuf: *mut stat) -> AxResult<isize> {
-    sys_fstatat(fd, core::ptr::null(), statbuf, AT_EMPTY_PATH)
+    // Metadata is available for every descriptor, including O_PATH handles.
+    // Avoid converting it back into a pathname/backend and cloning it twice.
+    statbuf.vm_write(get_file_like(fd)?.stat()?.into())?;
+    Ok(0)
 }
 
 /// Get the metadata of the symbolic link and write into `buf`.
@@ -46,12 +58,15 @@ pub fn sys_fstatat(
     statbuf: *mut stat,
     flags: u32,
 ) -> AxResult<isize> {
-    let path = path.nullable().map(vm_load_string).transpose()?;
+    let path = load_stat_path(path, flags)?;
 
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?;
-    statbuf.vm_write(loc.stat()?.into())?;
+    if flags & AT_EMPTY_PATH != 0 && path.as_deref().is_none_or(str::is_empty) {
+        statbuf.vm_write(get_file_like(dirfd)?.stat()?.into())?;
+    } else {
+        statbuf.vm_write(resolve_at(dirfd, path.as_deref(), flags)?.stat()?.into())?;
+    }
 
     Ok(0)
 }
@@ -90,10 +105,15 @@ pub fn sys_statx(
     //        below), then the target file is the one referred to by the
     //        file descriptor dirfd.
 
-    let path = path.nullable().map(vm_load_string).transpose()?;
+    let path = load_stat_path(path, flags)?;
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    statxbuf.vm_write(resolve_at(dirfd, path.as_deref(), flags)?.stat()?.into())?;
+    let metadata = if flags & AT_EMPTY_PATH != 0 && path.as_deref().is_none_or(str::is_empty) {
+        get_file_like(dirfd)?.stat()?
+    } else {
+        resolve_at(dirfd, path.as_deref(), flags)?.stat()?
+    };
+    statxbuf.vm_write(metadata.into())?;
 
     Ok(0)
 }

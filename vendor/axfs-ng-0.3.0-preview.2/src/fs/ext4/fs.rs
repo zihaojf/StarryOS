@@ -1,9 +1,13 @@
 use alloc::sync::Arc;
-use core::cell::OnceCell;
+use core::{
+    cell::OnceCell,
+    num::NonZeroUsize,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use axdriver::AxBlockDevice;
 use axfs_ng_vfs::{
-    DirEntry, DirNode, Filesystem, FilesystemOps, Reference, StatFs, VfsResult, path::MAX_NAME_LEN,
+    DirEntry, DirNode, Filesystem, FilesystemOps, Reference, StatFs, VfsResult, Metadata, path::MAX_NAME_LEN,
 };
 use kspin::{SpinNoPreempt as Mutex, SpinNoPreemptGuard as MutexGuard};
 use lwext4_rust::{FsConfig, ffi::EXT4_ROOT_INO};
@@ -18,6 +22,8 @@ const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 256 };
 pub struct Ext4Filesystem {
     inner: Mutex<LwExt4Filesystem>,
     root_dir: OnceCell<DirEntry>,
+    revision: AtomicUsize,
+    metadata_cache: spin::Mutex<lru::LruCache<u32, (usize, Metadata)>>,
 }
 
 impl Ext4Filesystem {
@@ -28,6 +34,8 @@ impl Ext4Filesystem {
         let fs = Arc::new(Self {
             inner: Mutex::new(ext4),
             root_dir: OnceCell::new(),
+            revision: AtomicUsize::new(0),
+            metadata_cache: spin::Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
         });
         let _ = fs.root_dir.set(DirEntry::new_dir(
             |this| DirNode::new(Inode::new(fs.clone(), EXT4_ROOT_INO, Some(this))),
@@ -38,6 +46,33 @@ impl Ext4Filesystem {
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, LwExt4Filesystem> {
         self.inner.lock()
+    }
+
+    /// Invalidate inode metadata while holding the filesystem mutation lock.
+    pub(crate) fn lock_for_update(&self) -> MutexGuard<'_, LwExt4Filesystem> {
+        let guard = self.inner.lock();
+        self.revision.fetch_add(1, Ordering::Release);
+        guard
+    }
+
+    fn revision(&self) -> usize {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Cached by inode number so metadata survives transient pathname lookups.
+    /// Cache hits can bypass the filesystem lock. A contended cache is a miss.
+    pub(crate) fn cached_metadata(&self, ino: u32) -> Option<Metadata> {
+        self.metadata_cache.try_lock()?.get(&ino)
+            .filter(|(revision, _)| *revision == self.revision())
+            .map(|(_, metadata)| metadata.clone())
+    }
+
+    pub(crate) fn cache_metadata(&self, ino: u32, metadata: &Metadata) {
+        // The caller still holds the filesystem lock. Never wait on a cache
+        // reader that may have been preempted on this CPU.
+        if let Some(mut cache) = self.metadata_cache.try_lock() {
+            cache.put(ino, (self.revision(), metadata.clone()));
+        }
     }
 }
 
