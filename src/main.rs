@@ -19,18 +19,17 @@ fn rootfs_contains(path: &str) -> bool {
     axfs::FS_CONTEXT.lock().resolve(path).is_ok()
 }
 
-/// Install native hello helpers for test images that only provide shell wrappers.
-fn install_lmbench_helper(libc: &str, bytes: &[u8]) {
-    if bytes.is_empty() || !rootfs_contains(&alloc::format!("/{libc}/lmbench_testcode.sh")) {
+/// Install a kernel-built helper binary or shared object onto rootfs.
+fn install_rootfs_blob(path: &str, bytes: &[u8]) {
+    if bytes.is_empty() {
         return;
     }
-    let path = alloc::format!("/starry-lmbench-hello-{libc}");
     let Ok(opened) = axfs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o755)
-        .open(&axfs::FS_CONTEXT.lock(), path.as_str())
+        .open(&axfs::FS_CONTEXT.lock(), path)
     else {
         return;
     };
@@ -46,6 +45,14 @@ fn install_lmbench_helper(libc: &str, bytes: &[u8]) {
     }
 }
 
+/// Install native hello helpers for test images that only provide shell wrappers.
+fn install_lmbench_helper(libc: &str, bytes: &[u8]) {
+    if bytes.is_empty() || !rootfs_contains(&alloc::format!("/{libc}/lmbench_testcode.sh")) {
+        return;
+    }
+    install_rootfs_blob(&alloc::format!("/starry-lmbench-hello-{libc}"), bytes);
+}
+
 #[unsafe(no_mangle)]
 fn main() {
     install_lmbench_helper(
@@ -56,6 +63,12 @@ fn main() {
         "musl",
         include_bytes!(concat!(env!("OUT_DIR"), "/lmbench-hello-musl")),
     );
+    if rootfs_contains("/musl/cyclictest_testcode.sh") {
+        install_rootfs_blob(
+            "/starry-musl-sched-preload.so",
+            include_bytes!(concat!(env!("OUT_DIR"), "/musl-sched-preload.so")),
+        );
+    }
     let shell = SHELL_CANDIDATES
         .iter()
         .copied()

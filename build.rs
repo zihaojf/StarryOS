@@ -32,4 +32,29 @@ fn main() {
             .unwrap_or_else(|err| panic!("cannot build lmbench hello with {compiler}: {err}"));
         assert!(status.success(), "{compiler} failed to build lmbench hello");
     }
+
+    println!("cargo:rerun-if-changed=scripts/musl_sched_preload.c");
+    let preload_out = out.join("musl-sched-preload.so");
+    if arch == "loongarch64" {
+        let status = Command::new("loongarch64-linux-musl-gcc")
+            .args([
+                "-O2",
+                "-shared",
+                "-fPIC",
+                "-s",
+                "scripts/musl_sched_preload.c",
+                "-o",
+            ])
+            .arg(&preload_out)
+            .status()
+            .unwrap_or_else(|err| {
+                panic!("cannot build musl sched preload with loongarch64-linux-musl-gcc: {err}")
+            });
+        assert!(
+            status.success(),
+            "loongarch64-linux-musl-gcc failed to build musl sched preload"
+        );
+    } else {
+        fs::write(&preload_out, []).unwrap();
+    }
 }

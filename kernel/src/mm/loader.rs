@@ -11,7 +11,9 @@ use axhal::{
     paging::{MappingFlags, PageSize},
 };
 use axsync::Mutex;
-use kernel_elf_parser::{AuxEntry, ELFHeaders, ELFHeadersBuilder, ELFParser, app_stack_region};
+use kernel_elf_parser::{
+    AuxEntry, AuxType, ELFHeaders, ELFHeadersBuilder, ELFParser, app_stack_region,
+};
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ouroboros::self_referencing;
 use uluru::LRUCache;
@@ -241,9 +243,16 @@ impl ElfLoader {
             ldso.as_ref()
                 .map_or_else(|| elf.entry(), |ldso| ldso.entry()),
         );
-        let auxv = elf
+        let mut auxv = elf
             .aux_vector(PAGE_SIZE_4K, ldso.map(|elf| elf.base()))
             .collect::<Vec<_>>();
+        auxv.extend([
+            AuxEntry::new(AuxType::UID, 0),
+            AuxEntry::new(AuxType::EUID, 0),
+            AuxEntry::new(AuxType::GID, 0),
+            AuxEntry::new(AuxType::EGID, 0),
+            AuxEntry::new(AuxType::SECURE, 0),
+        ]);
 
         Ok(Ok((entry, auxv)))
     }
