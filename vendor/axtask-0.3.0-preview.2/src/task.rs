@@ -72,6 +72,8 @@ pub struct TaskInner {
     sched_policy: AtomicU8,
     /// Real-time priority in `1..=99`; zero for normal tasks.
     rt_priority: AtomicU8,
+    /// Whether `SCHED_RESET_ON_FORK` is active (reset to `SCHED_OTHER` across fork).
+    sched_reset_on_fork: AtomicBool,
 
     entry: Cell<Option<Box<dyn FnOnce()>>>,
     state: AtomicU8,
@@ -290,6 +292,7 @@ impl TaskInner {
             // Tasks are normal time-sharing tasks unless they ask for more.
             sched_policy: AtomicU8::new(SCHED_OTHER),
             rt_priority: AtomicU8::new(0),
+            sched_reset_on_fork: AtomicBool::new(false),
             // By default, the task is allowed to run on all CPUs.
             cpumask: SpinNoIrq::new(crate::api::cpu_mask_full()),
             cpu_id: AtomicU32::new(0),
@@ -406,6 +409,18 @@ impl TaskInner {
         self.sched_policy.store(policy, Ordering::Release);
         let prio = if policy == SCHED_OTHER { 0 } else { prio };
         self.rt_priority.store(prio, Ordering::Release);
+    }
+
+    /// Returns whether `SCHED_RESET_ON_FORK` is set for this task.
+    #[inline]
+    pub fn sched_reset_on_fork(&self) -> bool {
+        self.sched_reset_on_fork.load(Ordering::Acquire)
+    }
+
+    /// Sets whether `SCHED_RESET_ON_FORK` is set for this task.
+    #[inline]
+    pub fn set_sched_reset_on_fork(&self, reset: bool) {
+        self.sched_reset_on_fork.store(reset, Ordering::Release);
     }
 
     /// Returns whether this task should preempt the running task as soon as it

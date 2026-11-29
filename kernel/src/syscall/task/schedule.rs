@@ -2,7 +2,7 @@ use axerrno::{AxError, AxResult};
 use axhal::time::TimeValue;
 use axtask::{
     AxCpuMask, AxTaskRef, current,
-    future::{block_on, interruptible, sleep},
+    future::{block_on, interruptible, sleep, sleep_until},
 };
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS, PRIO_USER,
@@ -69,15 +69,23 @@ pub fn sys_clock_nanosleep(
     let req = unsafe { req.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
     debug!("sys_clock_nanosleep <= clock_id: {clock_id}, flags: {flags}, req: {req:?}");
 
-    let dur = if flags & TIMER_ABSTIME != 0 {
-        req.saturating_sub(clock())
-    } else {
-        req
-    };
+    if flags & TIMER_ABSTIME != 0 {
+        let wall_deadline = if clock_id as u32 == CLOCK_REALTIME {
+            req
+        } else {
+            req.saturating_add(TimeValue::from_nanos(axhal::time::epochoffset_nanos()))
+        };
+        let _ = block_on(interruptible(sleep_until(wall_deadline)));
+        return if clock() < req {
+            Err(AxError::Interrupted)
+        } else {
+            Ok(0)
+        };
+    }
 
-    let actual = sleep_impl(clock, dur);
+    let actual = sleep_impl(clock, req);
 
-    if let Some(diff) = dur.checked_sub(actual) {
+    if let Some(diff) = req.checked_sub(actual) {
         debug!("sys_clock_nanosleep => rem: {diff:?}");
         if let Some(rem) = rem.nullable() {
             rem.vm_write(timespec::from_time_value(diff))?;
@@ -141,15 +149,19 @@ fn task_for_sched_call(pid: i32) -> AxResult<AxTaskRef> {
 
 pub fn sys_sched_getscheduler(pid: i32) -> AxResult<isize> {
     let task = task_for_sched_call(pid)?;
-    let policy = match task.sched_policy() {
+    let mut policy = match task.sched_policy() {
         axtask::SCHED_FIFO => SCHED_FIFO,
         axtask::SCHED_RR => SCHED_RR,
         _ => SCHED_OTHER,
-    };
+    } as i32;
+    if task.sched_reset_on_fork() {
+        policy |= SCHED_RESET_ON_FORK;
+    }
     Ok(policy as isize)
 }
 
 pub fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -> AxResult<isize> {
+    let reset_on_fork = (policy & SCHED_RESET_ON_FORK) != 0;
     let policy = policy & !SCHED_RESET_ON_FORK;
     let prio = match param.nullable() {
         Some(p) => p.vm_read()?,
@@ -178,7 +190,8 @@ pub fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -> AxRes
         _ => return Err(AxError::InvalidInput),
     };
 
-    task_for_sched_call(pid)?.set_sched_param(kernel_policy, kernel_prio);
+    let task = task_for_sched_call(pid)?;
+    axtask::set_task_sched_param(&task, kernel_policy, kernel_prio, reset_on_fork);
     Ok(0)
 }
 

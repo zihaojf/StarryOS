@@ -179,6 +179,13 @@ impl CloneArgs {
         let old_proc_data = &curr.as_thread().proc_data;
 
         let mut new_task = new_user_task(&curr.name(), new_uctx, set_child_tid);
+        if curr.sched_reset_on_fork() && !flags.contains(CloneFlags::THREAD) {
+            new_task.set_sched_param(axtask::SCHED_OTHER, 0);
+            new_task.set_sched_reset_on_fork(false);
+        } else {
+            new_task.set_sched_param(curr.sched_policy(), curr.rt_priority());
+            new_task.set_sched_reset_on_fork(curr.sched_reset_on_fork());
+        }
 
         let tid = new_task.id().as_u64() as Pid;
         if flags.contains(CloneFlags::PARENT_SETTID) && parent_tid != 0 {

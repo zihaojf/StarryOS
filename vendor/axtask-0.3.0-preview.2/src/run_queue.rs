@@ -245,10 +245,65 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
             self.inner.cpu_id
         );
         assert!(task.is_ready());
+        let should_preempt = task.should_preempt_current() && self.inner.cpu_id == this_cpu_id();
         if task.is_realtime() {
             self.inner.rt_push(task);
         } else {
             self.inner.scheduler.lock().add_task(task);
+        }
+        if should_preempt {
+            #[cfg(feature = "preempt")]
+            crate::current().set_preempt_pending(true);
+        }
+    }
+
+    /// Updates a task's scheduling policy/priority, relocating it between the
+    /// normal scheduler and real-time priority buckets if it is currently `Ready`.
+    pub fn set_sched_param(
+        &mut self,
+        task: &AxTaskRef,
+        policy: u8,
+        prio: u8,
+        reset_on_fork: bool,
+    ) {
+        let was_ready = task.is_ready();
+        let removed = if was_ready {
+            if task.is_realtime() {
+                let bucket = (task.rt_priority() as usize).min(RT_PRIO_LEVELS - 1);
+                let before = self.inner.rt[bucket].len();
+                self.inner.rt[bucket].retain(|t| !Arc::ptr_eq(t, task));
+                self.inner.rt[bucket].len() < before
+            } else {
+                self.inner.scheduler.lock().remove_task(task).is_some()
+            }
+        } else {
+            false
+        };
+
+        task.set_sched_param(policy, prio);
+        task.set_sched_reset_on_fork(reset_on_fork);
+
+        if was_ready && removed && !task.is_idle() {
+            if task.is_realtime() {
+                self.inner.rt_push(task.clone());
+            } else {
+                self.inner.scheduler.lock().add_task(task.clone());
+            }
+            if task.should_preempt_current() && self.inner.cpu_id == this_cpu_id() {
+                #[cfg(feature = "preempt")]
+                crate::current().set_preempt_pending(true);
+            }
+        } else if task.is_running()
+            && self.inner.cpu_id == this_cpu_id()
+            && Arc::ptr_eq(task, &crate::current())
+        {
+            let higher_rt_ready = self.inner.rt.iter().enumerate().rev().any(|(p, b)| {
+                !b.is_empty() && (!task.is_realtime() || p > task.rt_priority() as usize)
+            });
+            if higher_rt_ready {
+                #[cfg(feature = "preempt")]
+                crate::current().set_preempt_pending(true);
+            }
         }
     }
 

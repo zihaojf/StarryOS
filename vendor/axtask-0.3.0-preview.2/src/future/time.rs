@@ -41,13 +41,11 @@ impl TimerRuntime {
     /// degrade to the tick period.
     #[cfg(feature = "irq")]
     fn arm_earliest(&mut self, mono_ns: u64) {
-        // `armed` only mirrors what was programmed into the hardware; when the
-        // deadline it refers to has already passed, the timer has fired and the
-        // bookkeeping is stale. Treating that as "armed" would suppress every
-        // later arming and strand all sleepers in `run_idle`, so a passed
-        // deadline counts as unarmed.
-        let now = axhal::time::monotonic_time_nanos();
-        if self.armed > now && mono_ns >= self.armed {
+        // Never overwrite an earlier or already-due hardware timer with a later
+        // deadline: if `self.armed <= now`, its IRQ is already pending or due
+        // immediately, so overwriting it would cancel that wakeup (and any
+        // periodic tick) and strand earlier sleepers until the new deadline.
+        if self.armed != 0 && mono_ns >= self.armed {
             return;
         }
         self.armed = mono_ns;
@@ -73,11 +71,10 @@ impl TimerRuntime {
         {
             let mono_ns = (deadline.as_nanos() as u64)
                 .saturating_sub(axhal::time::epochoffset_nanos())
-                // Keep a margin of 100 us: the deadline may be in the past (then
-                // the timer must fire immediately, but not at "now"), and on
-                // LoongArch64 `nanos_to_ticks()` truncation can turn a 1 us
-                // margin into a zero-length timer, which storms the CPU.
-                .max(axhal::time::monotonic_time_nanos() + 100_000);
+                // Keep a 10 us floor so an expired deadline fires promptly
+                // without zero-length timer storms from `nanos_to_ticks()`
+                // truncation.
+                .max(axhal::time::monotonic_time_nanos() + 10_000);
             self.arm_earliest(mono_ns);
         }
 

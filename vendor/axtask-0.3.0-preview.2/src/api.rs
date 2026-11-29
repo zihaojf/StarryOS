@@ -193,6 +193,12 @@ pub fn set_priority(prio: isize) -> bool {
     current_run_queue::<NoPreemptIrqSave>().set_current_priority(prio)
 }
 
+/// Sets the scheduling policy, real-time priority, and reset-on-fork flag for
+/// `task`, migrating it between run-queue buckets if it is already `Ready`.
+pub fn set_task_sched_param(task: &AxTaskRef, policy: u8, prio: u8, reset_on_fork: bool) {
+    select_run_queue::<NoPreemptIrqSave>(task).set_sched_param(task, policy, prio, reset_on_fork);
+}
+
 /// Set the affinity for the current task.
 /// [`AxCpuMask`] is used to specify the CPU affinity.
 /// Returns `true` if the affinity is set successfully.

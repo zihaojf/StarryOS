@@ -39,12 +39,7 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                             raise_signal_fatal(thr, SignalInfo::new_kernel(Signo::SIGSEGV));
                         }
                     }
-                    ReturnReason::Interrupt => {
-                        // `scheduler_tick()` / `unblock_task()` only sets `need_resched`.
-                        // Drop a transient `NoPreempt` guard so `enable_preempt()` runs
-                        // `current_check_preempt_pending()` before returning to user mode.
-                        drop(NoPreempt::new());
-                    }
+                    ReturnReason::Interrupt => {}
                     #[allow(unused_labels)]
                     ReturnReason::Exception(exc_info) => 'exc: {
                         // TODO: detailed handling
@@ -71,6 +66,12 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                 if !unblock_next_signal() {
                     while check_signals(thr, &mut uctx, None) {}
                 }
+
+                // Any trap (syscall, page fault, IRQ, etc.) may have triggered a wakeup
+                // or tick that set `need_resched` while returning through kernel mode.
+                // Drop a transient `NoPreempt` guard so `enable_preempt()` checks
+                // `current_check_preempt_pending()` uniformly before re-entering user space.
+                drop(NoPreempt::new());
 
                 set_timer_state(&curr, thr, TimerState::User);
                 curr.clear_interrupt();

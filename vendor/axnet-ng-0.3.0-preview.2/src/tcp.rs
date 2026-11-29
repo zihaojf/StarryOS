@@ -41,6 +41,7 @@ pub struct TcpSocket {
 
     general: GeneralOptions,
     rx_closed: AtomicBool,
+    was_connected: AtomicBool,
     poll_rx_closed: PollSet,
 }
 
@@ -55,6 +56,7 @@ impl TcpSocket {
 
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
+            was_connected: AtomicBool::new(false),
             poll_rx_closed: PollSet::new(),
         }
     }
@@ -67,6 +69,7 @@ impl TcpSocket {
 
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
+            was_connected: AtomicBool::new(true),
             poll_rx_closed: PollSet::new(),
         };
         result.with_smol_socket(|socket| {
@@ -111,12 +114,13 @@ impl TcpSocket {
         let mut events = IoEvents::empty();
         let writable = self.with_smol_socket(|socket| match socket.state() {
             smol::State::SynSent => false, // wait for connection
-            smol::State::Established => {
+            smol::State::Established | smol::State::CloseWait => {
+                self.was_connected.store(true, Ordering::Release);
                 self.state.set(State::Connected); // connected
                 debug!(
-                    "TCP socket {}: connected to {}",
+                    "TCP socket {}: connected to {:?}",
                     self.handle,
-                    socket.remote_endpoint().unwrap(),
+                    socket.remote_endpoint(),
                 );
                 true
             }
@@ -381,26 +385,32 @@ impl SocketOps for TcpSocket {
         self.general.recv_poller(self, || {
             poll_interfaces();
             self.with_smol_socket(|socket| {
-                if !socket.is_active() {
-                    Err(AxError::NotConnected)
+                if socket.recv_queue() > 0 {
+                    if options.flags.contains(RecvFlags::PEEK) {
+                        dst.write(
+                            socket
+                                .peek(dst.remaining_mut())
+                                .map_err(|_| ax_err_type!(NotConnected, "not connected?"))?,
+                        )
+                    } else {
+                        socket
+                            .recv(|buf| {
+                                let result = dst.write(buf);
+                                let len = result.unwrap_or(0);
+                                (len, result)
+                            })
+                            .map_err(|_| ax_err_type!(NotConnected, "not connected?"))?
+                    }
+                } else if !socket.is_active() {
+                    if self.was_connected.load(Ordering::Acquire) {
+                        Ok(0)
+                    } else {
+                        Err(AxError::NotConnected)
+                    }
                 } else if !socket.may_recv() {
                     Ok(0)
-                } else if socket.recv_queue() == 0 {
-                    Err(AxError::WouldBlock)
-                } else if options.flags.contains(RecvFlags::PEEK) {
-                    dst.write(
-                        socket
-                            .peek(dst.remaining_mut())
-                            .map_err(|_| ax_err_type!(NotConnected, "not connected?"))?,
-                    )
                 } else {
-                    socket
-                        .recv(|buf| {
-                            let result = dst.write(buf);
-                            let len = result.unwrap_or(0);
-                            (len, result)
-                        })
-                        .map_err(|_| ax_err_type!(NotConnected, "not connected?"))?
+                    Err(AxError::WouldBlock)
                 }
             })
         })
