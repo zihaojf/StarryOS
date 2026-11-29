@@ -197,6 +197,11 @@ run_testcode() {
         /musl) export LD_LIBRARY_PATH=/musl/lib ;;
         *)     export LD_LIBRARY_PATH=/glibc/lib ;;
     esac
+    if [ "$dir" = "/musl" ] && [ "$script" = "cyclictest_testcode.sh" ] && [ -f /starry-musl-sched-preload.so ]; then
+        export LD_PRELOAD=/starry-musl-sched-preload.so
+    else
+        unset LD_PRELOAD
+    fi
     # LTP shell cases source their helpers as bare names (`tst_net.sh`,
     # `cgroup_lib.sh`, ...), so the directory holding those helpers must be on
     # PATH -- otherwise every .sh case dies with "not found".
@@ -925,9 +930,7 @@ done
 
 run_pass 240 iperf_testcode.sh netperf_testcode.sh
 run_pass 600 libctest_testcode.sh
-if [ "$ARCH" != "loongarch64" ]; then
-    run_pass 240 cyclictest_testcode.sh
-fi
+run_pass 240 cyclictest_testcode.sh
 # iozone timeout cut to 600 s (was 900 s) to reliably fit within the 2-hour
 # judge limit when running 4 environments (2 arches × 2 libc variants).
 run_pass 1200 lmbench_testcode.sh
