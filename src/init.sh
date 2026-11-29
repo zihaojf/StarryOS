@@ -7,10 +7,10 @@
 # `*_testcode.sh` test points serially and finally powers the machine off.
 #
 # Test suites run with per-script timeouts. Everything is best-effort: a
-# failing suite does not stop the remaining ones. LTP（白名单）与 lmbench 默认
-# 开启；unixbench 与 iozone 默认关闭。
+# failing suite does not stop the remaining ones. LTP（白名单）、lmbench 与
+# iozone 默认开启；unixbench 默认关闭。
 
-# 提交时注意该脚本打开了哪些测试点（默认 LTP 白名单 + lmbench 全开）。
+# 提交时注意该脚本打开了哪些测试点（默认 LTP 白名单 + lmbench + iozone 全开）。
 # 执行某个特定测试点可以编辑下方的 TEST_ONLY / TEST_SKIP。
 
 export HOME=/root
@@ -256,11 +256,10 @@ echo "#### StarryOS: arch $ARCH ####"
 #   musl / glibc           libc 变体
 #   basic-musl             套件 + 变体
 # 例：TEST_ONLY="basic busybox" TEST_SKIP="iozone"
-# TEST_ONLY="${TEST_ONLY-}"
-# 不评分或已知过慢的套件显式关闭：unixbench 不在评分表里，iozone 易拖超时。
-# ltp 与 lmbench 均已开启，默认全量运行。
 TEST_ONLY="${TEST_ONLY-}"
-TEST_SKIP="${TEST_SKIP-unixbench iozone}"
+# 不评分的套件显式关闭：unixbench 不在评分表里。
+# ltp、lmbench 与 iozone 均已开启，默认全量运行。
+TEST_SKIP="${TEST_SKIP-unixbench}"
 
 # $1 是否命中 $2 里某个 token（token 可为通配）
 match() {
@@ -845,7 +844,7 @@ LTP_ALLOW_EOF
 #   1. fast, reliable              basic / busybox / lua / libcbench
 #   2. expensive but high value    libctest (600 s), cyclictest
 #   3. cheap network suites        iperf / netperf
-#   4. (iozone 已停用：只值 40 分，且是唯一把 LA 拖到 2 小时的套件)
+#   4. iozone（600 s 上限）紧跟 lmbench 执行
 #
 # `run_pass <per-script timeout> <scripts...>` keeps the passes uniform.
 run_pass() {
@@ -932,6 +931,7 @@ fi
 # iozone timeout cut to 600 s (was 900 s) to reliably fit within the 2-hour
 # judge limit when running 4 environments (2 arches × 2 libc variants).
 run_pass 1200 lmbench_testcode.sh
+run_pass 600 iozone_testcode.sh
 
 # LTP 白名单已在上面的 for d in $TESTDIRS 循环里执行完毕。
 
