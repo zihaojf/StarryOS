@@ -4,18 +4,20 @@ use core::{
     task::Context,
 };
 
-use axerrno::{AxError, AxResult};
-use axfs::{FS_CONTEXT, FileFlags, OpenOptions};
+use axerrno::{AxError, AxResult, LinuxError};
+use axfs::{FileFlags, OpenOptions};
 use axio::{Seek, SeekFrom};
 use axpoll::{IoEvents, Pollable};
 use axtask::current;
-use linux_raw_sys::general::__kernel_off_t;
+use linux_raw_sys::general::{__kernel_off_t, AT_FDCWD, RWF_HIPRI, W_OK};
 use starry_vm::{VmMutPtr, VmPtr};
 use syscalls::Sysno;
 
+use super::permission::AccessIdentity;
 use crate::{
-    file::{File, FileLike, Pipe, get_file_like},
-    mm::{IoVec, IoVectorBuf, UserConstPtr, VmBytes, VmBytesMut},
+    file::{Directory, File, FileLike, Pipe, Socket, get_file_like},
+    mm::{IoVec, IoVectorBuf, VmBytes, VmBytesMut},
+    task::AsThread,
 };
 
 struct DummyFd;
@@ -80,20 +82,24 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> AxResult<i
         2 => SeekFrom::End(offset as _),
         _ => return Err(AxError::InvalidInput),
     };
-    let off = File::from_fd(fd)?.inner().seek(pos)?;
+    let off = positional_file(fd)?.inner().seek(pos)?;
     Ok(off as _)
 }
 
-pub fn sys_truncate(path: UserConstPtr<c_char>, length: __kernel_off_t) -> AxResult<isize> {
-    let path = path.get_as_str()?;
+pub fn sys_truncate(path: *const c_char, length: __kernel_off_t) -> AxResult<isize> {
+    let path = crate::mm::vm_load_string(path)?;
     debug!("sys_truncate <= {path:?} {length}");
     if length < 0 {
         return Err(AxError::InvalidInput);
     }
-    let file = OpenOptions::new()
-        .write(true)
-        .open(&FS_CONTEXT.lock(), path)?
-        .into_file()?;
+    let cred = current().as_thread().credentials.read().clone();
+    let who = AccessIdentity::new(&cred, true);
+    let loc = who.lookup_at(AT_FDCWD, path, true)?;
+    if loc.is_dir() {
+        return Err(AxError::IsADirectory);
+    }
+    who.check_location(&loc, W_OK)?;
+    let file = OpenOptions::new().write(true).open_loc(loc)?.into_file()?;
     file.access(FileFlags::WRITE)?.set_len(length as _)?;
     Ok(0)
 }
@@ -152,8 +158,32 @@ pub fn sys_fadvise64(
     Ok(0)
 }
 
+// A stream may be readable or writable while having no seek position.
+fn positional_file(fd: c_int) -> AxResult<Arc<File>> {
+    File::from_fd(fd).map_err(|e| {
+        if e == AxError::BrokenPipe {
+            LinuxError::ESPIPE.into()
+        } else {
+            e
+        }
+    })
+}
+
+fn positioned_write(
+    file: &File,
+    src: impl axio::Read + axio::IoBuf,
+    offset: i64,
+) -> AxResult<usize> {
+    let inner = file.inner();
+    if inner.flags().contains(FileFlags::APPEND) {
+        inner.access(FileFlags::WRITE)?.append(src).map(|(n, _)| n)
+    } else {
+        inner.write_at(src, offset as u64)
+    }
+}
+
 pub fn sys_pread64(fd: c_int, buf: *mut u8, len: usize, offset: __kernel_off_t) -> AxResult<isize> {
-    let f = File::from_fd(fd)?;
+    let f = positional_file(fd)?;
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
@@ -167,11 +197,11 @@ pub fn sys_pwrite64(
     len: usize,
     offset: __kernel_off_t,
 ) -> AxResult<isize> {
-    if len == 0 {
-        return Ok(0);
+    if offset < 0 {
+        return Err(AxError::InvalidInput);
     }
-    let f = File::from_fd(fd)?;
-    let write = f.inner().write_at(VmBytes::new(buf, len), offset as _)?;
+    let file = positional_file(fd)?;
+    let write = positioned_write(&file, VmBytes::new(buf, len), offset)?;
     Ok(write as _)
 }
 
@@ -181,7 +211,13 @@ pub fn sys_preadv(
     iovcnt: usize,
     offset: __kernel_off_t,
 ) -> AxResult<isize> {
-    sys_preadv2(fd, iov, iovcnt, offset, 0)
+    if offset < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let file = positional_file(fd)?;
+    file.inner()
+        .read_at(IoVectorBuf::new(iov, iovcnt)?.into_io(), offset as u64)
+        .map(|n| n as _)
 }
 
 pub fn sys_pwritev(
@@ -190,7 +226,11 @@ pub fn sys_pwritev(
     iovcnt: usize,
     offset: __kernel_off_t,
 ) -> AxResult<isize> {
-    sys_pwritev2(fd, iov, iovcnt, offset, 0)
+    if offset < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let file = positional_file(fd)?;
+    positioned_write(&file, IoVectorBuf::new(iov, iovcnt)?.into_io(), offset).map(|n| n as _)
 }
 
 pub fn sys_preadv2(
@@ -198,13 +238,16 @@ pub fn sys_preadv2(
     iov: *const IoVec,
     iovcnt: usize,
     offset: __kernel_off_t,
-    _flags: u32,
+    flags: u32,
 ) -> AxResult<isize> {
-    debug!("sys_preadv2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {_flags}");
-    let f = File::from_fd(fd)?;
-    f.inner()
-        .read_at(IoVectorBuf::new(iov, iovcnt)?.into_io(), offset as _)
-        .map(|n| n as _)
+    if flags & !RWF_HIPRI != 0 {
+        return Err(LinuxError::EOPNOTSUPP.into());
+    }
+    if offset == -1 {
+        sys_readv(fd, iov, iovcnt)
+    } else {
+        sys_preadv(fd, iov, iovcnt, offset)
+    }
 }
 
 pub fn sys_pwritev2(
@@ -212,13 +255,16 @@ pub fn sys_pwritev2(
     iov: *const IoVec,
     iovcnt: usize,
     offset: __kernel_off_t,
-    _flags: u32,
+    flags: u32,
 ) -> AxResult<isize> {
-    debug!("sys_pwritev2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {_flags}");
-    let f = File::from_fd(fd)?;
-    f.inner()
-        .read_at(IoVectorBuf::new(iov, iovcnt)?.into_io(), offset as _)
-        .map(|n| n as _)
+    if flags & !RWF_HIPRI != 0 {
+        return Err(LinuxError::EOPNOTSUPP.into());
+    }
+    if offset == -1 {
+        sys_writev(fd, iov, iovcnt)
+    } else {
+        sys_pwritev(fd, iov, iovcnt, offset)
+    }
 }
 
 enum SendFile {
@@ -376,6 +422,9 @@ pub fn sys_splice(
     }
 
     let src = if !off_in.is_null() {
+        if Pipe::from_fd(fd_in).is_ok() {
+            return Err(LinuxError::ESPIPE.into());
+        }
         if off_in.vm_read()? < 0 {
             return Err(AxError::InvalidInput);
         }
@@ -396,6 +445,9 @@ pub fn sys_splice(
     };
 
     let dst = if !off_out.is_null() {
+        if Pipe::from_fd(fd_out).is_ok() {
+            return Err(LinuxError::ESPIPE.into());
+        }
         if off_out.vm_read()? < 0 {
             return Err(AxError::InvalidInput);
         }
@@ -412,14 +464,30 @@ pub fn sys_splice(
         {
             return Err(AxError::InvalidInput);
         }
-        let f = get_file_like(fd_out)?;
-        f.write(&mut b"".as_slice())?;
-        SendFile::Direct(f)
+        let dst = get_file_like(fd_out)?;
+        if let Some(file) = dst.downcast_ref::<File>() {
+            file.inner().access(FileFlags::WRITE)?;
+        } else if dst.is::<Directory>() {
+            return Err(AxError::BadFileDescriptor);
+        } else if !dst.is::<Pipe>() && !dst.is::<Socket>() {
+            return Err(AxError::InvalidInput);
+        }
+        SendFile::Direct(dst)
     };
 
     if !has_pipe {
         return Err(AxError::InvalidInput);
     }
+    // Directories have no splice read operation.
+    if matches!(&src, SendFile::Direct(fd) if fd.is::<Directory>()) {
+        return Err(AxError::InvalidInput);
+    }
 
-    do_send(src, dst, len).map(|n| n as _)
+    // Linux's AF_UNIX stream splice reader reports EINVAL before connection.
+    let unix_source = matches!(&src, SendFile::Direct(fd) if fd.downcast_ref::<Socket>()
+        .is_some_and(|socket| matches!(&socket.0, axnet::Socket::Unix(_))));
+    match do_send(src, dst, len) {
+        Err(AxError::NotConnected) if unix_source => Err(AxError::InvalidInput),
+        result => result.map(|n| n as _),
+    }
 }

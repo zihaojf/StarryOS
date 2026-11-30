@@ -4,50 +4,132 @@ use core::ffi::c_char;
 use axconfig::ARCH;
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
+use axtask::current;
 use linux_raw_sys::{
     general::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
     system::{new_utsname, sysinfo},
 };
-use starry_vm::{VmMutPtr, vm_write_slice};
+use starry_vm::{VmMutPtr, VmPtr, vm_write_slice};
 
-use crate::task::processes;
+use crate::task::{AsThread, Ids, processes};
 
 pub fn sys_getuid() -> AxResult<isize> {
-    Ok(0)
+    Ok(current().as_thread().credentials.read().uid.real as isize)
 }
 
 pub fn sys_geteuid() -> AxResult<isize> {
+    Ok(current().as_thread().credentials.read().uid.effective as isize)
+}
+
+pub fn sys_setuid(id: u32) -> AxResult<isize> {
+    let curr = current();
+    let mut cred = curr.as_thread().credentials.write();
+    let privileged = cred.uid.effective == 0;
+    cred.uid.set(id, privileged)?;
+    Ok(0)
+}
+
+pub fn sys_setreuid(real: u32, effective: u32) -> AxResult<isize> {
+    let curr = current();
+    let mut cred = curr.as_thread().credentials.write();
+    let privileged = cred.uid.effective == 0;
+    cred.uid.set_re(real, effective, privileged)?;
+    Ok(0)
+}
+
+pub fn sys_setresuid(real: u32, effective: u32, saved: u32) -> AxResult<isize> {
+    let curr = current();
+    let mut cred = curr.as_thread().credentials.write();
+    let privileged = cred.uid.effective == 0;
+    cred.uid.set_res(real, effective, saved, privileged)?;
+    Ok(0)
+}
+
+pub fn sys_getresuid(real: *mut u32, effective: *mut u32, saved: *mut u32) -> AxResult<isize> {
+    let Ids {
+        real: r,
+        effective: e,
+        saved: s,
+    } = current().as_thread().credentials.read().uid;
+    real.vm_write(r)?;
+    effective.vm_write(e)?;
+    saved.vm_write(s)?;
     Ok(0)
 }
 
 pub fn sys_getgid() -> AxResult<isize> {
-    Ok(0)
+    Ok(current().as_thread().credentials.read().gid.real as isize)
 }
 
 pub fn sys_getegid() -> AxResult<isize> {
+    Ok(current().as_thread().credentials.read().gid.effective as isize)
+}
+
+pub fn sys_setgid(id: u32) -> AxResult<isize> {
+    let curr = current();
+    let mut cred = curr.as_thread().credentials.write();
+    let privileged = cred.uid.effective == 0;
+    cred.gid.set(id, privileged)?;
     Ok(0)
 }
 
-pub fn sys_setuid(_uid: u32) -> AxResult<isize> {
-    debug!("sys_setuid <= uid: {_uid}");
+pub fn sys_setregid(real: u32, effective: u32) -> AxResult<isize> {
+    let curr = current();
+    let mut cred = curr.as_thread().credentials.write();
+    let privileged = cred.uid.effective == 0;
+    cred.gid.set_re(real, effective, privileged)?;
     Ok(0)
 }
 
-pub fn sys_setgid(_gid: u32) -> AxResult<isize> {
-    debug!("sys_setgid <= gid: {_gid}");
+pub fn sys_setresgid(real: u32, effective: u32, saved: u32) -> AxResult<isize> {
+    let curr = current();
+    let mut cred = curr.as_thread().credentials.write();
+    let privileged = cred.uid.effective == 0;
+    cred.gid.set_res(real, effective, saved, privileged)?;
+    Ok(0)
+}
+
+pub fn sys_getresgid(real: *mut u32, effective: *mut u32, saved: *mut u32) -> AxResult<isize> {
+    let Ids {
+        real: r,
+        effective: e,
+        saved: s,
+    } = current().as_thread().credentials.read().gid;
+    real.vm_write(r)?;
+    effective.vm_write(e)?;
+    saved.vm_write(s)?;
     Ok(0)
 }
 
 pub fn sys_getgroups(size: usize, list: *mut u32) -> AxResult<isize> {
-    debug!("sys_getgroups <= size: {size}");
-    if size < 1 {
+    let groups = current().as_thread().credentials.read().groups.clone();
+    if size > i32::MAX as usize || (size != 0 && size < groups.len()) {
         return Err(AxError::InvalidInput);
     }
-    vm_write_slice(list, &[0])?;
-    Ok(1)
+    if size != 0 && !groups.is_empty() {
+        vm_write_slice(list, &groups)?;
+    }
+    Ok(groups.len() as isize)
 }
 
-pub fn sys_setgroups(_size: usize, _list: *const u32) -> AxResult<isize> {
+pub fn sys_setgroups(size: usize, list: *const u32) -> AxResult<isize> {
+    let curr = current();
+    if curr.as_thread().credentials.read().uid.effective != 0 {
+        return Err(AxError::OperationNotPermitted);
+    }
+    if size > 65536 {
+        return Err(AxError::InvalidInput);
+    }
+    let mut groups = alloc::vec::Vec::with_capacity(size);
+    for i in 0..size {
+        let gid = list.wrapping_add(i).vm_read()?;
+        if gid == u32::MAX {
+            return Err(AxError::InvalidInput);
+        }
+        groups.push(gid);
+    }
+    groups.sort_unstable();
+    curr.as_thread().credentials.write().groups = groups.into();
     Ok(0)
 }
 
@@ -98,10 +180,13 @@ bitflags::bitflags! {
 }
 
 pub fn sys_getrandom(buf: *mut u8, len: usize, flags: u32) -> AxResult<isize> {
+    let flags = GetRandomFlags::from_bits(flags).ok_or(AxError::InvalidInput)?;
+    if flags.contains(GetRandomFlags::RANDOM | GetRandomFlags::INSECURE) {
+        return Err(AxError::InvalidInput);
+    }
     if len == 0 {
         return Ok(0);
     }
-    let flags = GetRandomFlags::from_bits_retain(flags);
 
     debug!("sys_getrandom <= buf: {buf:p}, len: {len}, flags: {flags:?}");
 

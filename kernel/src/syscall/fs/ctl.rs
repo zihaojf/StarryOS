@@ -90,16 +90,35 @@ pub fn sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> AxResult<isize
     let path = vm_load_string(path)?;
     debug!("sys_mkdirat <= dirfd: {dirfd}, path: {path}, mode: {mode}");
 
-    let mode = mode & !current().as_thread().proc_data.umask();
+    let curr = current();
+    let thread = curr.as_thread();
+    let mode = mode & !thread.proc_data.umask() & 0o1777;
     let mode = NodePermission::from_bits_truncate(mode as u16);
+    let cred = thread.credentials.read().clone();
 
-    with_fs(dirfd, |fs| {
+    let base = if path.starts_with('/') {
+        AT_FDCWD
+    } else {
+        dirfd
+    };
+    with_fs(base, |fs| {
         // Linux returns EEXIST when the target already exists (including "/"),
         // which `mkdir -p` relies on.
         if fs.resolve(&path).is_ok() {
             return Err(AxError::AlreadyExists);
         }
-        fs.create_dir(path, mode)?;
+        let (parent, name) = fs.resolve_nonexistent(Path::new(&path))?;
+        parent.open_file(
+            name,
+            &axfs_ng_vfs::OpenOptions {
+                create: true,
+                create_new: true,
+                node_type: NodeType::Directory,
+                permission: mode,
+                user: Some((cred.uid.effective, cred.gid.effective)),
+                supplementary_groups: &cred.groups,
+            },
+        )?;
         Ok(0)
     })
 }
@@ -231,6 +250,9 @@ pub fn sys_link(old_path: *const c_char, new_path: *const c_char) -> AxResult<is
 pub fn sys_unlinkat(dirfd: i32, path: *const c_char, flags: usize) -> AxResult<isize> {
     let path = vm_load_string(path)?;
 
+    if path.is_empty() {
+        return Err(AxError::NotFound);
+    }
     debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
     with_fs(dirfd, |fs| {
@@ -255,9 +277,6 @@ pub fn sys_unlink(path: *const c_char) -> AxResult<isize> {
 
 pub fn sys_getcwd(buf: *mut u8, size: isize) -> AxResult<isize> {
     let size: usize = size.try_into().map_err(|_| AxError::BadAddress)?;
-    if buf.is_null() {
-        return Ok(0);
-    }
 
     let cwd = FS_CONTEXT.lock().current_dir().absolute_path()?;
     debug!("sys_getcwd => cwd: {cwd}");
@@ -267,8 +286,7 @@ pub fn sys_getcwd(buf: *mut u8, size: isize) -> AxResult<isize> {
 
     if cwd.len() <= size {
         vm_write_slice(buf, cwd)?;
-        // FIXME: it is said that this should return 0
-        Ok(buf.as_ptr() as _)
+        Ok(cwd.len() as _)
     } else {
         Err(AxError::OutOfRange)
     }
@@ -309,13 +327,29 @@ pub fn sys_readlinkat(
 
     debug!("sys_readlinkat <= dirfd: {dirfd}, path: {path:?}");
 
-    with_fs(dirfd, |fs| {
-        let entry = fs.resolve_no_follow(path)?;
-        let link = entry.read_link()?;
-        let read = size.min(link.len());
-        vm_write_slice(buf, &link.as_bytes()[..read])?;
-        Ok(read as isize)
-    })
+    if size == 0 || size > i32::MAX as usize {
+        return Err(AxError::InvalidInput);
+    }
+    let entry = if path.is_empty() {
+        if dirfd == AT_FDCWD {
+            return Err(AxError::NotFound);
+        }
+        let file = get_file_like(dirfd)?;
+        let file = file
+            .downcast_ref::<crate::file::File>()
+            .ok_or(AxError::NotFound)?;
+        if file.inner().location().node_type() != NodeType::Symlink {
+            return Err(AxError::NotFound);
+        }
+        file.inner().location().clone()
+    } else {
+        let cred = current().as_thread().credentials.read().clone();
+        super::permission::AccessIdentity::new(&cred, true).lookup_at(dirfd, path, false)?
+    };
+    let link = entry.read_link()?;
+    let read = size.min(link.len());
+    vm_write_slice(buf, &link.as_bytes()[..read])?;
+    Ok(read as isize)
 }
 
 #[cfg(target_arch = "x86_64")]

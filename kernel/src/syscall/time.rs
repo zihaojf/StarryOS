@@ -15,32 +15,56 @@ use crate::{
 
 pub fn sys_clock_gettime(clock_id: __kernel_clockid_t, ts: *mut timespec) -> AxResult<isize> {
     let now = match clock_id as u32 {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => wall_time(),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
-            monotonic_time()
-        }
+        CLOCK_REALTIME
+        | CLOCK_REALTIME_COARSE
+        | linux_raw_sys::general::CLOCK_REALTIME_ALARM
+        | linux_raw_sys::general::CLOCK_TAI => wall_time(),
+        CLOCK_MONOTONIC
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_MONOTONIC_COARSE
+        | CLOCK_BOOTTIME
+        | linux_raw_sys::general::CLOCK_BOOTTIME_ALARM => monotonic_time(),
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
             let (utime, stime) = current().as_thread().time.borrow().output();
             utime + stime
         }
-        _ => {
-            warn!("Called sys_clock_gettime for unsupported clock {clock_id}");
-            wall_time()
-            // return Err(AxError::EINVAL);
-        }
+        _ => return Err(AxError::InvalidInput),
     };
     ts.vm_write(timespec::from_time_value(now))?;
     Ok(0)
 }
 
-pub fn sys_gettimeofday(ts: *mut timeval) -> AxResult<isize> {
-    ts.vm_write(timeval::from_time_value(wall_time()))?;
+pub fn sys_gettimeofday(
+    ts: *mut timeval,
+    tz: *mut linux_raw_sys::general::timezone,
+) -> AxResult<isize> {
+    if let Some(ts) = ts.nullable() {
+        ts.vm_write(timeval::from_time_value(wall_time()))?;
+    }
+    if let Some(tz) = tz.nullable() {
+        tz.vm_write(linux_raw_sys::general::timezone {
+            tz_minuteswest: 0,
+            tz_dsttime: 0,
+        })?;
+    }
     Ok(0)
 }
 
 pub fn sys_clock_getres(clock_id: __kernel_clockid_t, res: *mut timespec) -> AxResult<isize> {
-    if clock_id as u32 != CLOCK_MONOTONIC && clock_id as u32 != CLOCK_REALTIME {
-        warn!("Called sys_clock_getres for unsupported clock {clock_id}");
+    use linux_raw_sys::general::{CLOCK_BOOTTIME_ALARM, CLOCK_REALTIME_ALARM, CLOCK_TAI};
+    match clock_id as u32 {
+        CLOCK_REALTIME
+        | CLOCK_REALTIME_COARSE
+        | CLOCK_MONOTONIC
+        | CLOCK_MONOTONIC_COARSE
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_BOOTTIME
+        | CLOCK_PROCESS_CPUTIME_ID
+        | CLOCK_THREAD_CPUTIME_ID
+        | CLOCK_REALTIME_ALARM
+        | CLOCK_BOOTTIME_ALARM
+        | CLOCK_TAI => {}
+        _ => return Err(AxError::InvalidInput),
     }
     if let Some(res) = res.nullable() {
         res.vm_write(timespec::from_time_value(TimeValue::from_micros(1)))?;

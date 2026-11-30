@@ -8,6 +8,7 @@ use axtask::current;
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 
+use super::permission::AccessIdentity;
 use crate::{
     file::{
         Directory, File, FileLike, Pipe, add_file_like, close_file_like, current_files,
@@ -15,34 +16,22 @@ use crate::{
     },
     mm::{UserPtr, vm_load_string},
     pseudofs::{Device, dev::tty},
-    syscall::sys::{sys_getegid, sys_geteuid},
     task::AsThread,
 };
 
 /// Convert open flags to [`OpenOptions`].
-fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32)) -> OpenOptions {
-    let flags = flags as u32;
+fn flags_to_options(flags: u32) -> OpenOptions {
     let mut options = OpenOptions::new();
-    options.mode(mode).user(uid, gid);
     match flags & 0b11 {
         O_RDONLY => options.read(true),
         O_WRONLY => options.write(true),
         _ => options.read(true).write(true),
     };
-    if flags & O_APPEND != 0 {
+    if flags & O_APPEND != 0 && flags & O_ACCMODE != O_RDONLY {
         options.append(true);
-    }
-    if flags & O_TRUNC != 0 {
-        options.truncate(true);
-    }
-    if flags & O_CREAT != 0 {
-        options.create(true);
     }
     if flags & O_PATH != 0 {
         options.path(true);
-    }
-    if flags & O_EXCL != 0 {
-        options.create_new(true);
     }
     if flags & O_DIRECTORY != 0 {
         options.directory(true);
@@ -119,12 +108,94 @@ pub fn sys_openat(
     let path = vm_load_string(path)?;
     debug!("sys_openat <= {dirfd} {path:?} {flags:#o} {mode:#o}");
 
-    let mode = mode & !current().as_thread().proc_data.umask();
-
-    let options = flags_to_options(flags, mode, (sys_geteuid()? as _, sys_getegid()? as _));
-    with_fs(dirfd, |fs| options.open(fs, path))
-        .and_then(|it| add_to_fd(it, flags as _))
-        .map(|fd| fd as isize)
+    let curr = current();
+    let thread = curr.as_thread();
+    let cred = thread.credentials.read().clone();
+    let who = AccessIdentity::new(&cred, true);
+    let mut flags = flags as u32;
+    if flags & O_PATH != 0 {
+        flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    }
+    let create = flags & O_CREAT != 0;
+    let exclusive = create && flags & O_EXCL != 0;
+    if create && flags & O_DIRECTORY != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let mut created = false;
+    let base = if path.starts_with('/') {
+        AT_FDCWD
+    } else {
+        dirfd
+    };
+    let loc = with_fs(base, |fs| {
+        who.lookup(
+            fs,
+            path,
+            !exclusive && flags & O_NOFOLLOW == 0,
+            |dir, name| {
+                loop {
+                    match dir.lookup_no_follow(name) {
+                        Ok(loc) => return Ok(loc),
+                        Err(e) if e.canonicalize() == AxError::NotFound && create => {}
+                        Err(e) => return Err(e),
+                    }
+                    who.check_location(dir, W_OK | X_OK)?;
+                    let opts = axfs_ng_vfs::OpenOptions {
+                        create: true,
+                        create_new: true,
+                        node_type: NodeType::RegularFile,
+                        permission: NodePermission::from_bits_truncate(
+                            (mode & !thread.proc_data.umask()) as u16,
+                        ),
+                        user: Some((cred.uid.effective, cred.gid.effective)),
+                        supplementary_groups: &cred.groups,
+                    };
+                    match dir.open_file(name, &opts) {
+                        Ok(loc) => {
+                            created = true;
+                            return Ok(loc);
+                        }
+                        // Another creator won. Resolve the actual winner, including symlinks.
+                        Err(e) if !exclusive && e.canonicalize() == AxError::AlreadyExists => {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            },
+        )
+    })?;
+    if !created && exclusive {
+        return Err(AxError::AlreadyExists);
+    }
+    if flags & O_DIRECTORY != 0 {
+        loc.check_is_dir()?;
+    }
+    if flags & O_PATH == 0 {
+        if loc.node_type() == NodeType::Symlink {
+            return Err(AxError::FilesystemLoop);
+        }
+        let mut required = match flags & O_ACCMODE {
+            O_RDONLY => R_OK,
+            O_WRONLY => W_OK,
+            _ => R_OK | W_OK,
+        };
+        if flags & O_TRUNC != 0 {
+            required |= W_OK;
+        }
+        if loc.is_dir() && (create || required & W_OK != 0) {
+            return Err(AxError::IsADirectory);
+        }
+        // The creating open already obtained write permission on the parent.
+        // The new inode's mode governs subsequent opens.
+        if !created {
+            who.check_location(&loc, required)?;
+            if flags & O_TRUNC != 0 && loc.node_type() == NodeType::RegularFile {
+                loc.entry().as_file()?.set_len(0)?;
+            }
+        }
+    }
+    add_to_fd(flags_to_options(flags).open_loc(loc)?, flags).map(|fd| fd as isize)
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.
@@ -177,15 +248,27 @@ pub fn sys_close_range(first: i32, last: i32, flags: u32) -> AxResult<isize> {
     Ok(0)
 }
 
-fn dup_fd(old_fd: c_int, cloexec: bool) -> AxResult<isize> {
-    let f = get_file_like(old_fd)?;
-    let new_fd = add_file_like(f, cloexec)?;
-    Ok(new_fd as _)
+fn dup_fd(old_fd: c_int, min_fd: usize, cloexec: bool) -> AxResult<isize> {
+    let limit = current().as_thread().proc_data.rlim.read()[RLIMIT_NOFILE].current;
+    let files = current_files();
+    let mut table = files.write();
+    let mut entry = table
+        .get(old_fd as usize)
+        .cloned()
+        .ok_or(AxError::BadFileDescriptor)?;
+    if min_fd as u64 >= limit || min_fd > c_int::MAX as usize {
+        return Err(AxError::InvalidInput);
+    }
+    entry.cloexec = cloexec;
+    table
+        .add_in_range(entry, min_fd, limit as usize)
+        .map(|fd| fd as isize)
 }
 
 pub fn sys_dup(old_fd: c_int) -> AxResult<isize> {
     debug!("sys_dup <= {old_fd}");
-    dup_fd(old_fd, false)
+    let file = get_file_like(old_fd)?;
+    add_file_like(file, false).map(|fd| fd as isize)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -232,8 +315,8 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> AxResult<isize> {
     debug!("sys_fcntl <= fd: {fd} cmd: {cmd} arg: {arg}");
 
     match cmd as u32 {
-        F_DUPFD => dup_fd(fd, false),
-        F_DUPFD_CLOEXEC => dup_fd(fd, true),
+        F_DUPFD => dup_fd(fd, arg, false),
+        F_DUPFD_CLOEXEC => dup_fd(fd, arg, true),
         F_SETLK | F_SETLKW => Ok(0),
         F_OFD_SETLK | F_OFD_SETLKW => Ok(0),
         F_GETLK | F_OFD_GETLK => {

@@ -1,5 +1,6 @@
 //! User task management.
 
+mod credentials;
 mod futex;
 mod ops;
 mod resources;
@@ -18,6 +19,7 @@ use core::{
 use axpoll::PollSet;
 use axsync::{Mutex, spin::SpinNoIrq};
 use axtask::{TaskExt, TaskInner};
+pub(crate) use credentials::{Credentials, Ids};
 use extern_trait::extern_trait;
 use scope_local::{ActiveScope, Scope};
 use spin::RwLock;
@@ -48,6 +50,8 @@ impl<T> Deref for AssumeSync<T> {
 pub struct Thread {
     /// The process data shared by all threads in the process.
     pub proc_data: Arc<ProcessData>,
+
+    pub(crate) credentials: RwLock<Credentials>,
 
     /// CLONE_FILES shares the table. Unsharing replaces only this thread's handle.
     pub file_table: RwLock<SharedFileTable>,
@@ -87,11 +91,17 @@ pub struct Thread {
 
 impl Thread {
     /// Create a new [`Thread`].
-    pub fn new(tid: u32, proc_data: Arc<ProcessData>, files: SharedFileTable) -> Box<Self> {
+    pub(crate) fn new(
+        tid: u32,
+        proc_data: Arc<ProcessData>,
+        files: SharedFileTable,
+        credentials: Credentials,
+    ) -> Box<Self> {
         Box::new(Thread {
             signal: ThreadSignalManager::new(tid, proc_data.signal.clone()),
             proc_data,
             file_table: RwLock::new(files),
+            credentials: RwLock::new(credentials),
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
             time: AssumeSync(RefCell::new(TimeManager::new())),

@@ -40,10 +40,24 @@ impl FileTable {
     }
 
     pub fn add(&mut self, entry: FileDescriptor) -> AxResult<usize> {
-        let fd = self
-            .occupied
-            .first_false_index()
-            .ok_or(AxError::TooManyOpenFiles)?;
+        self.add_in_range(entry, 0, AX_FILE_LIMIT)
+    }
+
+    pub fn add_in_range(
+        &mut self,
+        entry: FileDescriptor,
+        min: usize,
+        limit: usize,
+    ) -> AxResult<usize> {
+        if min >= limit || min >= AX_FILE_LIMIT {
+            return Err(AxError::TooManyOpenFiles);
+        }
+        let fd = match min.checked_sub(1) {
+            None => self.occupied.first_false_index(),
+            Some(prev) => self.occupied.next_false_index(prev),
+        }
+        .filter(|&fd| fd < limit)
+        .ok_or(AxError::TooManyOpenFiles)?;
         self.add_at(fd, entry)
     }
 
