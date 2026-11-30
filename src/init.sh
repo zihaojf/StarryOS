@@ -1356,7 +1356,7 @@ writev06
 LTP_ALLOW_EOF
 
 # Suites are ordered by "value per second, most fragile last".
-# LTP（白名单）紧跟快套件执行；lmbench 放最后，单独放宽超时。
+# RISC-V runs LTP after the quick suites. LoongArch runs it after iozone.
 #
 #   1. fast, reliable              basic / busybox / lua / libcbench
 #   2. expensive but high value    libctest (600 s), cyclictest
@@ -1398,9 +1398,7 @@ fi
 
 run_pass 240 basic_testcode.sh busybox_testcode.sh lua_testcode.sh libcbench_testcode.sh
 
-# LTP：只跑白名单里的用例。单例 60 s，紧跟快套件之后执行——实测放在 libctest
-# 之后跑会卡在 abort01 的 core-dump 路径上。同时开启 riscv64 / loongarch64 与
-# glibc / musl 共 4 个 LTP 测试点。
+# Run each selected LTP case under its own timeout.
 run_ltp() {
     dir="$1"
     variant="${dir##*/}"
@@ -1434,11 +1432,17 @@ run_ltp() {
     echo "#### StarryOS: finished $dir/ltp (allowlist) ####"
 }
 
-for d in $TESTDIRS; do
-    case "$d" in
-        /glibc|/musl) run_ltp "$d" ;;
-    esac
-done
+run_ltp_groups() {
+    for d in $TESTDIRS; do
+        case "$d" in
+            /glibc|/musl) run_ltp "$d" ;;
+        esac
+    done
+}
+
+if [ "$ARCH" != "loongarch64" ]; then
+    run_ltp_groups
+fi
 
 run_pass 240 iperf_testcode.sh netperf_testcode.sh
 run_pass 600 libctest_testcode.sh
@@ -1448,7 +1452,12 @@ run_pass 240 cyclictest_testcode.sh
 run_pass 1200 lmbench_testcode.sh
 run_pass 600 iozone_testcode.sh
 
-# LTP 白名单已在上面的 for d in $TESTDIRS 循环里执行完毕。
+# Record the other suite results before starting LoongArch LTP.
+if [ "$ARCH" = "loongarch64" ]; then
+    # A filtered run can leave the musl cyclictest preload in the environment.
+    unset LD_PRELOAD
+    run_ltp_groups
+fi
 
 echo "#### StarryOS: all test points finished ####"
 
