@@ -260,7 +260,12 @@ impl CloneArgs {
             Arc::new(spin::RwLock::new(parent_files.read().clone()))
         };
         drop(parent_files);
-        let thr = Thread::new(tid, new_proc_data.clone(), files);
+        let thr = Thread::new(
+            tid,
+            new_proc_data.clone(),
+            files,
+            curr.as_thread().credentials.read().clone(),
+        );
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }

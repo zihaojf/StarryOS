@@ -94,15 +94,16 @@ pub trait DirNodeOps: NodeOps {
 ///
 /// See [`DirNode::open_file`] for more details.
 #[derive(Debug, Clone)]
-pub struct OpenOptions {
+pub struct OpenOptions<'a> {
     pub create: bool,
     pub create_new: bool,
     pub node_type: NodeType,
     pub permission: NodePermission,
     pub user: Option<(u32, u32)>, // (uid, gid)
+    pub supplementary_groups: &'a [u32],
 }
 
-impl Default for OpenOptions {
+impl Default for OpenOptions<'_> {
     fn default() -> Self {
         Self {
             create: false,
@@ -110,6 +111,7 @@ impl Default for OpenOptions {
             node_type: NodeType::RegularFile,
             permission: NodePermission::default(),
             user: None,
+            supplementary_groups: &[],
         }
     }
 }
@@ -257,9 +259,19 @@ impl DirNode {
         name: &str,
         node_type: NodeType,
         permission: NodePermission,
+        owner: Option<(u32, u32)>,
         children: &mut DirChildren,
     ) -> VfsResult<DirEntry> {
         let entry = self.ops.create(name, node_type, permission)?;
+        if owner.is_some()
+            && let Err(err) = entry.update_metadata(MetadataUpdate {
+                owner,
+                ..Default::default()
+            })
+        {
+            self.ops.unlink(name)?;
+            return Err(err);
+        }
         children.insert(name.to_owned(), entry.clone());
         Ok(entry)
     }
@@ -272,7 +284,7 @@ impl DirNode {
         permission: NodePermission,
     ) -> VfsResult<DirEntry> {
         verify_entry_name(name)?;
-        self.create_locked(name, node_type, permission, &mut self.cache.lock())
+        self.create_locked(name, node_type, permission, None, &mut self.cache.lock())
     }
 
     fn lock_both_cache<'a>(
@@ -345,15 +357,24 @@ impl DirNode {
             Err(err) if err.canonicalize() == VfsError::NotFound && options.create => {}
             Err(err) => return Err(err),
         }
-        let entry =
-            self.create_locked(name, options.node_type, options.permission, &mut children)?;
-        if options.user.is_some() {
-            entry.update_metadata(MetadataUpdate {
-                owner: options.user,
-                ..Default::default()
-            })?;
+        let mut permission = options.permission;
+        let mut owner = options.user;
+        if let Some((uid, gid)) = owner {
+            let parent = self.ops.metadata()?;
+            if parent.mode.contains(NodePermission::SET_GID) {
+                owner = Some((uid, parent.gid));
+                if options.node_type == NodeType::Directory {
+                    permission.insert(NodePermission::SET_GID);
+                } else if uid != 0
+                    && permission.contains(NodePermission::GROUP_EXEC)
+                    && gid != parent.gid
+                    && !options.supplementary_groups.contains(&parent.gid)
+                {
+                    permission.remove(NodePermission::SET_GID);
+                }
+            }
         }
-        Ok(entry)
+        self.create_locked(name, options.node_type, permission, owner, &mut children)
     }
 
     pub fn mountpoint(&self) -> Option<Arc<Mountpoint>> {

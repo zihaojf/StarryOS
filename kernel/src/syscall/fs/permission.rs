@@ -1,0 +1,149 @@
+use axerrno::{AxError, AxResult};
+use axfs_ng_vfs::{Location, NodeType};
+use linux_raw_sys::general::X_OK;
+
+use crate::task::Credentials;
+
+pub(super) struct AccessIdentity<'a> {
+    uid: u32,
+    gid: u32,
+    groups: &'a [u32],
+}
+
+impl<'a> AccessIdentity<'a> {
+    pub(super) fn new(cred: &'a Credentials, effective: bool) -> Self {
+        Self {
+            uid: if effective {
+                cred.uid.effective
+            } else {
+                cred.uid.real
+            },
+            gid: if effective {
+                cred.gid.effective
+            } else {
+                cred.gid.real
+            },
+            groups: &cred.groups,
+        }
+    }
+
+    pub(super) fn check(
+        &self,
+        owner: u32,
+        group: u32,
+        perms: u32,
+        dir: bool,
+        mode: u32,
+    ) -> AxResult<()> {
+        let allowed = if self.uid == 0 {
+            dir || mode & X_OK == 0 || perms & 0o111 != 0
+        } else {
+            let shift = if self.uid == owner {
+                6
+            } else if self.gid == group || self.groups.contains(&group) {
+                3
+            } else {
+                0
+            };
+            (perms >> shift) & mode == mode
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(AxError::PermissionDenied)
+        }
+    }
+
+    pub(super) fn check_location(&self, loc: &Location, mode: u32) -> AxResult<()> {
+        if mode == 0 || (self.uid == 0 && (mode & X_OK == 0 || loc.is_dir())) {
+            return Ok(());
+        }
+        let meta = loc.metadata()?;
+        self.check(
+            meta.uid,
+            meta.gid,
+            meta.mode.bits() as u32,
+            meta.node_type == NodeType::Directory,
+            mode,
+        )
+    }
+
+    pub(super) fn lookup_at(
+        &self,
+        dirfd: i32,
+        path: alloc::string::String,
+        follow: bool,
+    ) -> AxResult<Location> {
+        let base = if path.starts_with('/') {
+            linux_raw_sys::general::AT_FDCWD
+        } else {
+            dirfd
+        };
+        crate::file::with_fs(base, |fs| {
+            self.lookup(fs, path, follow, Location::lookup_no_follow)
+        })
+    }
+
+    // Check search permission before traversing each directory, including those
+    // reached through a symlink or followed by "." or "..".
+    pub(super) fn lookup(
+        &self,
+        fs: &axfs::FsContext,
+        mut path: alloc::string::String,
+        follow: bool,
+        mut lookup_leaf: impl FnMut(&Location, &str) -> AxResult<Location>,
+    ) -> AxResult<Location> {
+        if path.is_empty() {
+            return Err(AxError::NotFound);
+        }
+        let mut dir = fs.current_dir().clone();
+        let mut links = 0;
+        'resolve: loop {
+            if path.starts_with('/') {
+                dir = fs.root_dir().clone();
+            }
+            let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+            while let Some(name) = parts.next() {
+                dir.check_is_dir()?;
+                self.check_location(&dir, X_OK)?;
+                if name == ".." && dir.ptr_eq(fs.root_dir()) {
+                    continue;
+                }
+                let last = parts.peek().is_none();
+                let loc = if last && !path.ends_with('/') {
+                    lookup_leaf(&dir, name)?
+                } else {
+                    dir.lookup_no_follow(name)?
+                };
+                if loc.node_type() == NodeType::Symlink && (follow || !last || path.ends_with('/'))
+                {
+                    links += 1;
+                    if links > axfs::SYMLINKS_MAX {
+                        return Err(AxError::FilesystemLoop);
+                    }
+                    let mut next = loc.read_link()?;
+                    if next.is_empty() {
+                        return Err(AxError::NotFound);
+                    }
+                    for rest in parts {
+                        next.push('/');
+                        next.push_str(rest);
+                    }
+                    if path.ends_with('/') {
+                        next.push('/');
+                    }
+                    if next.len() >= linux_raw_sys::general::PATH_MAX as usize {
+                        return Err(AxError::NameTooLong);
+                    }
+                    path = next;
+                    continue 'resolve;
+                }
+                dir = loc;
+            }
+            if path.ends_with('/') {
+                dir.check_is_dir()?;
+            }
+            return Ok(dir);
+        }
+    }
+}

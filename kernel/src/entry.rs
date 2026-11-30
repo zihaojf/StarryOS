@@ -66,7 +66,7 @@ pub fn init(args: &[String], envs: &[String]) {
 
     let files = SharedFileTable::default();
     crate::file::add_stdio(&mut files.write()).expect("Failed to add stdio");
-    let thr = Thread::new(pid, proc, files);
+    let thr = Thread::new(pid, proc, files, Default::default());
     *task.task_ext_mut() = Some(AxTaskExt::from_impl(thr));
 
     let task = spawn_task(task);

@@ -157,12 +157,18 @@ pub fn sys_kill(pid: i32, signo: u32) -> AxResult<isize> {
 }
 
 pub fn sys_tkill(tid: Pid, signo: u32) -> AxResult<isize> {
+    if tid as i32 <= 0 {
+        return Err(AxError::InvalidInput);
+    }
     let sig = make_siginfo(signo, SI_TKILL)?;
     send_signal_to_thread(None, tid, sig)?;
     Ok(0)
 }
 
 pub fn sys_tgkill(tgid: Pid, tid: Pid, signo: u32) -> AxResult<isize> {
+    if tgid as i32 <= 0 || tid as i32 <= 0 {
+        return Err(AxError::InvalidInput);
+    }
     let sig = make_siginfo(signo, SI_TKILL)?;
     send_signal_to_thread(Some(tgid), tid, sig)?;
     Ok(0)

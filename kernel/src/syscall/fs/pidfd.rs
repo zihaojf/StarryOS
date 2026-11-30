@@ -17,6 +17,9 @@ bitflags! {
 }
 
 pub fn sys_pidfd_open(pid: u32, flags: u32) -> AxResult<isize> {
+    if pid as i32 <= 0 {
+        return Err(AxError::InvalidInput);
+    }
     debug!("sys_pidfd_open <= pid: {pid}, flags: {flags}");
 
     let flags = PidFdFlags::from_bits(flags).ok_or(AxError::InvalidInput)?;

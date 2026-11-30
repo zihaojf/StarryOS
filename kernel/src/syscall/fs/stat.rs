@@ -2,24 +2,52 @@ use core::ffi::{c_char, c_int};
 
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
-use axfs_ng_vfs::{Location, NodePermission};
+use axfs_ng_vfs::Location;
+use axtask::current;
 use linux_raw_sys::general::{
     __kernel_fsid_t, AT_EMPTY_PATH, R_OK, W_OK, X_OK, stat, statfs, statx,
 };
 use starry_vm::{VmMutPtr, VmPtr};
 
+use super::permission::AccessIdentity;
 use crate::{
-    file::{File, FileLike, get_file_like, resolve_at},
+    file::{File, FileLike, Kstat, get_file_like, metadata_to_kstat},
     mm::vm_load_string,
+    task::AsThread,
 };
 
 fn load_stat_path(path: *const c_char, flags: u32) -> AxResult<Option<alloc::string::String>> {
-    let Some(ptr) = path.nullable() else { return Ok(None) };
+    let Some(ptr) = path.nullable() else {
+        return if flags & AT_EMPTY_PATH != 0 {
+            Ok(None)
+        } else {
+            Err(AxError::BadAddress)
+        };
+    };
     // libc implements fstat with an empty pathname on some ABIs.
     if flags & AT_EMPTY_PATH != 0 && ptr.vm_read()? == 0 {
         return Ok(None);
     }
     vm_load_string(ptr).map(Some)
+}
+
+fn stat_at(dirfd: i32, path: Option<alloc::string::String>, flags: u32) -> AxResult<Kstat> {
+    use linux_raw_sys::general::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+    if let Some(path) = path {
+        let cred = current().as_thread().credentials.read().clone();
+        let loc = AccessIdentity::new(&cred, true).lookup_at(
+            dirfd,
+            path,
+            flags & AT_SYMLINK_NOFOLLOW == 0,
+        )?;
+        Ok(metadata_to_kstat(&loc.metadata()?))
+    } else if dirfd == AT_FDCWD {
+        Ok(metadata_to_kstat(
+            &FS_CONTEXT.lock().current_dir().metadata()?,
+        ))
+    } else {
+        get_file_like(dirfd)?.stat()
+    }
 }
 
 /// Get the file metadata by `path` and write into `statbuf`.
@@ -58,16 +86,15 @@ pub fn sys_fstatat(
     statbuf: *mut stat,
     flags: u32,
 ) -> AxResult<isize> {
+    use linux_raw_sys::general::{AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW};
+    if flags & !(AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW) != 0 {
+        return Err(AxError::InvalidInput);
+    }
     let path = load_stat_path(path, flags)?;
 
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    if flags & AT_EMPTY_PATH != 0 && path.as_deref().is_none_or(str::is_empty) {
-        statbuf.vm_write(get_file_like(dirfd)?.stat()?.into())?;
-    } else {
-        statbuf.vm_write(resolve_at(dirfd, path.as_deref(), flags)?.stat()?.into())?;
-    }
-
+    statbuf.vm_write(stat_at(dirfd, path, flags)?.into())?;
     Ok(0)
 }
 
@@ -75,7 +102,7 @@ pub fn sys_statx(
     dirfd: c_int,
     path: *const c_char,
     flags: u32,
-    _mask: u32,
+    mask: u32,
     statxbuf: *mut statx,
 ) -> AxResult<isize> {
     // `statx()` uses pathname, dirfd, and flags to identify the target
@@ -105,14 +132,19 @@ pub fn sys_statx(
     //        below), then the target file is the one referred to by the
     //        file descriptor dirfd.
 
+    use linux_raw_sys::general::{
+        AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE, AT_SYMLINK_NOFOLLOW, STATX__RESERVED,
+    };
+    if flags & !(AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE | AT_SYMLINK_NOFOLLOW) != 0
+        || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
+        || mask & STATX__RESERVED != 0
+    {
+        return Err(AxError::InvalidInput);
+    }
     let path = load_stat_path(path, flags)?;
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let metadata = if flags & AT_EMPTY_PATH != 0 && path.as_deref().is_none_or(str::is_empty) {
-        get_file_like(dirfd)?.stat()?
-    } else {
-        resolve_at(dirfd, path.as_deref(), flags)?.stat()?
-    };
+    let metadata = stat_at(dirfd, path, flags)?;
     statxbuf.vm_write(metadata.into())?;
 
     Ok(0)
@@ -126,29 +158,47 @@ pub fn sys_access(path: *const c_char, mode: u32) -> AxResult<isize> {
 }
 
 pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) -> AxResult<isize> {
-    let path = path.nullable().map(vm_load_string).transpose()?;
-    debug!("sys_faccessat2 <= dirfd: {dirfd}, path: {path:?}, mode: {mode}, flags: {flags}");
-
-    let file = resolve_at(dirfd, path.as_deref(), flags)?;
-
-    if mode == 0 {
-        return Ok(0);
+    use linux_raw_sys::general::{AT_EACCESS, AT_FDCWD, AT_SYMLINK_NOFOLLOW, S_IFDIR, S_IFMT};
+    if mode & !(R_OK | W_OK | X_OK) != 0
+        || flags & !(AT_EMPTY_PATH | AT_EACCESS | AT_SYMLINK_NOFOLLOW) != 0
+    {
+        return Err(AxError::InvalidInput);
     }
-    let mut required_mode = NodePermission::empty();
-    if mode & R_OK != 0 {
-        required_mode |= NodePermission::OWNER_READ;
+    let cred = current().as_thread().credentials.read().clone();
+    let who = AccessIdentity::new(&cred, flags & AT_EACCESS != 0);
+    let path = vm_load_string(path)?;
+    if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return Err(AxError::NotFound);
+        }
+        if dirfd == AT_FDCWD {
+            who.check_location(FS_CONTEXT.lock().current_dir(), mode)?;
+        } else {
+            let stat = get_file_like(dirfd)?.stat()?;
+            who.check(
+                stat.uid,
+                stat.gid,
+                stat.mode,
+                stat.mode & S_IFMT == S_IFDIR,
+                mode,
+            )?;
+        }
+    } else {
+        let base = if path.starts_with('/') {
+            AT_FDCWD
+        } else {
+            dirfd
+        };
+        let loc = crate::file::with_fs(base, |fs| {
+            who.lookup(
+                fs,
+                path,
+                flags & AT_SYMLINK_NOFOLLOW == 0,
+                Location::lookup_no_follow,
+            )
+        })?;
+        who.check_location(&loc, mode)?;
     }
-    if mode & W_OK != 0 {
-        required_mode |= NodePermission::OWNER_WRITE;
-    }
-    if mode & X_OK != 0 {
-        required_mode |= NodePermission::OWNER_EXEC;
-    }
-    let required_mode = required_mode.bits();
-    if (file.stat()?.mode as u16 & required_mode) != required_mode {
-        return Err(AxError::PermissionDenied);
-    }
-
     Ok(0)
 }
 

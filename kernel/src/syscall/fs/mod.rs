@@ -4,6 +4,7 @@ mod fd_ops;
 mod io;
 mod memfd;
 mod mount;
+mod permission;
 mod pidfd;
 mod pipe;
 mod signalfd;
