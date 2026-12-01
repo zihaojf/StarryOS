@@ -8,8 +8,7 @@ use hashbrown::HashMap;
 
 use super::DirEntry;
 use crate::{
-    MetadataUpdate, Mountpoint, Mutex, MutexGuard, NodeOps, NodePermission, NodeType, VfsError,
-    VfsResult,
+    MetadataUpdate, Mutex, MutexGuard, NodeOps, NodePermission, NodeType, VfsError, VfsResult,
     path::{DOT, DOTDOT, MAX_NAME_LEN, verify_entry_name},
 };
 
@@ -119,7 +118,6 @@ impl Default for OpenOptions<'_> {
 pub struct DirNode {
     ops: Arc<dyn DirNodeOps>,
     cache: Mutex<DirChildren>,
-    pub(crate) mountpoint: Mutex<Option<Arc<Mountpoint>>>,
 }
 
 impl Deref for DirNode {
@@ -141,7 +139,6 @@ impl DirNode {
         Self {
             ops,
             cache: Mutex::default(),
-            mountpoint: Mutex::default(),
         }
     }
 
@@ -229,6 +226,9 @@ impl DirNode {
 
         let mut children = self.cache.lock();
         let entry = self.lookup_locked(name, &mut children)?;
+        if entry.covered() {
+            return Err(VfsError::ResourceBusy);
+        }
         match (entry.is_dir(), is_dir) {
             (true, false) => return Err(VfsError::IsADirectory),
             (false, true) => return Err(VfsError::NotADirectory),
@@ -311,12 +311,18 @@ impl DirNode {
         let (mut src_children, mut dst_children) = self.lock_both_cache(dst_dir);
 
         let src = self.lookup_locked(src_name, &mut src_children)?;
+        if src.covered() {
+            return Err(VfsError::ResourceBusy);
+        }
         if let Ok(dst) = dst_dir.lookup_locked(
             dst_name,
             dst_children
                 .as_mut()
                 .map_or_else(|| src_children.deref_mut(), DerefMut::deref_mut),
         ) {
+            if dst.covered() {
+                return Err(VfsError::ResourceBusy);
+            }
             if src.node_type() == NodeType::Directory {
                 if let Ok(dir) = dst.as_dir()
                     && dir.has_children()?
@@ -375,14 +381,6 @@ impl DirNode {
             }
         }
         self.create_locked(name, options.node_type, permission, owner, &mut children)
-    }
-
-    pub fn mountpoint(&self) -> Option<Arc<Mountpoint>> {
-        self.mountpoint.lock().clone()
-    }
-
-    pub fn is_mountpoint(&self) -> bool {
-        self.mountpoint.lock().is_some()
     }
 
     /// Clears the cache of directory entries & user data, allowing them to be

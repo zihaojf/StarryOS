@@ -8,19 +8,20 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use bitflags::bitflags;
 use core::{
     any::{Any, TypeId},
     fmt, iter,
     ops::Deref,
+    sync::atomic::{AtomicUsize, Ordering},
     task::Context,
 };
-use smallvec::SmallVec;
 
 use axpoll::{IoEvents, Pollable};
+use bitflags::bitflags;
 pub use dir::*;
 pub use file::*;
 use inherit_methods_macro::inherit_methods;
+use smallvec::SmallVec;
 
 use crate::{
     FilesystemOps, Metadata, MetadataUpdate, Mutex, MutexGuard, NodeType, VfsError, VfsResult,
@@ -191,6 +192,7 @@ struct Inner {
     node: Node,
     node_type: NodeType,
     reference: Reference,
+    coverings: AtomicUsize,
     user_data: Mutex<TypeMap>,
 }
 
@@ -242,11 +244,28 @@ impl DirEntry {
 }
 
 impl DirEntry {
+    pub(crate) fn mount_key(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    pub(crate) fn covered(&self) -> bool {
+        self.0.coverings.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn add_covering(&self) {
+        self.0.coverings.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn remove_covering(&self) {
+        self.0.coverings.fetch_sub(1, Ordering::Release);
+    }
+
     pub fn new_file(node: FileNode, node_type: NodeType, reference: Reference) -> Self {
         Self(Arc::new(Inner {
             node: Node::File(node),
             node_type,
             reference,
+            coverings: AtomicUsize::new(0),
             user_data: Mutex::default(),
         }))
     }
@@ -256,6 +275,7 @@ impl DirEntry {
             node: Node::Dir(node_fn(WeakDirEntry(this.clone()))),
             node_type: NodeType::Directory,
             reference,
+            coverings: AtomicUsize::new(0),
             user_data: Mutex::default(),
         }))
     }
