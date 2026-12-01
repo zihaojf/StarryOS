@@ -2,6 +2,7 @@ use core::ffi::{c_char, c_void};
 
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
+use axfs_ng_vfs::PropagationType;
 use axsync::Mutex;
 use linux_raw_sys::general::{
     MS_BIND, MS_MOVE, MS_PRIVATE, MS_REC, MS_REMOUNT, MS_SHARED, MS_SILENT, MS_SLAVE, MS_UNBINDABLE,
@@ -40,15 +41,14 @@ pub fn sys_mount(
             return Err(AxError::InvalidInput);
         }
         let target = FS_CONTEXT.lock().resolve(target)?;
-        if !target.is_root_of_mount() {
-            return Err(AxError::InvalidInput);
-        }
-        match propagation {
-            MS_PRIVATE | MS_UNBINDABLE => {
-                target.set_unbindable(propagation == MS_UNBINDABLE, flags & MS_REC != 0)?;
-            }
-            _ => return Err(AxError::Unsupported),
-        }
+        let kind = match propagation {
+            MS_PRIVATE => PropagationType::Private,
+            MS_UNBINDABLE => PropagationType::Unbindable,
+            MS_SHARED => PropagationType::Shared,
+            MS_SLAVE => PropagationType::Slave,
+            _ => return Err(AxError::InvalidInput),
+        };
+        target.set_propagation(kind, flags & MS_REC != 0)?;
         return Ok(0);
     }
     if flags & MS_MOVE != 0 {
@@ -64,8 +64,13 @@ pub fn sys_mount(
         _ => return Err(AxError::NoSuchDevice),
     };
 
+    let source = if source.is_null() {
+        None
+    } else {
+        Some(vm_load_string(source)?)
+    };
     let target = FS_CONTEXT.lock().resolve(target)?;
-    target.mount(&fs)?;
+    target.mount_from(&fs, source.as_deref().unwrap_or(fs.name()))?;
 
     Ok(0)
 }

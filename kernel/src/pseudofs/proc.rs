@@ -13,7 +13,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use axfs_ng_vfs::{Filesystem, NodeType, VfsError, VfsResult};
+use axfs::FS_CONTEXT;
+use axfs_ng_vfs::{Filesystem, Location, NodeType, VfsError, VfsResult};
 use axtask::{AxTaskRef, WeakAxTaskRef, current};
 use indoc::indoc;
 use starry_process::Process;
@@ -190,6 +191,43 @@ impl SimpleDirOps for ThreadFdDir {
     }
 }
 
+// mntent readers split records on whitespace and decode octal escapes.
+fn mount_field(field: &str) -> String {
+    field
+        .replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012")
+}
+
+fn mount_table(root: Location) -> VfsResult<String> {
+    let mut text = String::new();
+    let base = root.absolute_path()?;
+    let base = base.as_str().trim_end_matches('/');
+    for mount in root.mountpoint().subtree() {
+        let loc = mount.root_location();
+        let path = loc.absolute_path()?;
+        let target = if Arc::ptr_eq(&mount, root.mountpoint()) {
+            "/"
+        } else {
+            let Some(relative) = path.as_str().strip_prefix(base) else {
+                continue;
+            };
+            if !relative.starts_with('/') {
+                continue;
+            }
+            relative
+        };
+        text.push_str(&format!(
+            "{} {} {} rw 0 0\n",
+            mount_field(mount.source()),
+            mount_field(target),
+            mount_field(loc.filesystem().name())
+        ));
+    }
+    Ok(text)
+}
+
 /// The /proc/[pid] directory
 struct ThreadDir {
     fs: Arc<SimpleFs>,
@@ -262,7 +300,14 @@ impl SimpleDirOps for ThreadDir {
             })
             .into(),
             "mounts" => SimpleFile::new_regular(fs, move || {
-                Ok("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
+                let scope = task.as_thread().proc_data.scope.read();
+                let cx = FS_CONTEXT.scope(&scope);
+                let root = cx
+                    .try_lock()
+                    .ok_or(VfsError::WouldBlock)?
+                    .root_dir()
+                    .clone();
+                mount_table(root)
             })
             .into(),
             "cmdline" => SimpleFile::new_regular(fs, move || {
@@ -364,7 +409,12 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     root.add(
         "mounts",
         SimpleFile::new_regular(fs.clone(), || {
-            Ok("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
+            let root = FS_CONTEXT
+                .try_lock()
+                .ok_or(VfsError::WouldBlock)?
+                .root_dir()
+                .clone();
+            mount_table(root)
         }),
     );
     root.add(
