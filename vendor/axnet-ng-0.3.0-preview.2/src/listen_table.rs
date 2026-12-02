@@ -1,17 +1,18 @@
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
 use core::ops::DerefMut;
 
 use axerrno::{AxError, AxResult};
 use axsync::Mutex;
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
-    socket::tcp::{self, SocketBuffer, State},
+    socket::tcp::{self, State},
     wire::{IpEndpoint, IpListenEndpoint},
 };
 
 use crate::{
     SOCKET_SET,
-    consts::{LISTEN_QUEUE_SIZE, TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
+    consts::LISTEN_QUEUE_SIZE,
+    tcp::{new_tcp_socket, remove_tcp_socket},
 };
 
 const PORT_NUM: usize = 65536;
@@ -33,7 +34,7 @@ impl ListenTableEntryInner {
 impl Drop for ListenTableEntryInner {
     fn drop(&mut self) {
         for &handle in &self.syn_queue {
-            SOCKET_SET.remove(handle);
+            remove_tcp_socket(handle);
         }
     }
 }
@@ -75,7 +76,9 @@ impl ListenTable {
 
     pub fn unlisten(&self, port: u16) {
         debug!("TCP socket unlisten on {}", port);
-        *self.tcp[port as usize].lock() = None;
+        // Queued sockets are removed from the socket set as the entry drops.
+        let entry = self.tcp[port as usize].lock().take();
+        drop(entry);
     }
 
     fn listen_entry(&self, port: u16) -> Arc<Mutex<Option<Box<ListenTableEntryInner>>>> {
@@ -113,9 +116,12 @@ impl ListenTable {
             );
         }
         let handle = syn_queue.swap_remove_front(idx).unwrap();
+        // This handle now belongs exclusively to accept, including on reset.
+        drop(table);
         // If the connection is reset, return ConnectionReset error
         // Otherwise, return the handle and the address tuple
         if is_closed(handle) {
+            remove_tcp_socket(handle);
             warn!("accept failed: connection reset");
             Err(AxError::ConnectionReset)
         } else {
@@ -137,10 +143,7 @@ impl ListenTable {
                 return;
             }
 
-            let mut socket = smoltcp::socket::tcp::Socket::new(
-                SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
-                SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
-            );
+            let mut socket = new_tcp_socket();
             if let Err(err) = socket.listen(IpListenEndpoint {
                 addr: None,
                 port: dst.port,
