@@ -51,6 +51,24 @@ pub struct CowBackend {
 }
 
 impl CowBackend {
+    fn visit_allocated(
+        &self,
+        range: VirtAddrRange,
+        pt: &mut PageTableCursor,
+        mut visit: impl FnMut(VirtAddr, &mut PageTableCursor) -> AxResult,
+    ) -> AxResult {
+        // Demand-paged regions can cover far more space than their resident pages.
+        let mut next = range.start;
+        let _ = pages_in(range, self.size)?;
+        while let Some((first, end)) = pt.next_occupied_run(next, range.end) {
+            for addr in pages_in(VirtAddrRange::new(first, end), self.size)? {
+                visit(addr, pt)?;
+            }
+            next = end;
+        }
+        Ok(())
+    }
+
     fn alloc_new_at(
         &self,
         vaddr: VirtAddr,
@@ -156,15 +174,13 @@ impl BackendOps for CowBackend {
 
     fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
         debug!("Cow::unmap: {range:?}");
-        for addr in pages_in(range, self.size)? {
+        self.visit_allocated(range, pt, |addr, pt| {
             if let Ok((frame, _flags, page_size)) = pt.unmap(addr) {
                 assert_eq!(page_size, self.size);
                 release_frame(frame, self.size);
-            } else {
-                // Deallocation is needn't if the page is not allocated.
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn protect(
@@ -235,14 +251,15 @@ impl BackendOps for CowBackend {
         _new_aspace: &Arc<Mutex<AddrSpace>>,
     ) -> AxResult<Backend> {
         let child_flags = flags - MappingFlags::WRITE;
-        for addr in pages_in(range, self.size)? {
+        self.visit_allocated(range, old_pt, |addr, old_pt| {
             if let Err(e) = self.share_page(addr, child_flags, old_pt, new_pt) {
                 // The child has not yet published this memory area. Undo
                 // the pages installed so far before the fork is abandoned.
                 self.unmap(VirtAddrRange::new(range.start, addr), new_pt)?;
                 return Err(e);
             }
-        }
+            Ok(())
+        })?;
 
         Ok(Backend::Cow(self.clone()))
     }

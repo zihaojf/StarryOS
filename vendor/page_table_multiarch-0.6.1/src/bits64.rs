@@ -73,6 +73,51 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         Ok((entry.paddr().add(off), entry.flags(), size))
     }
 
+    /// Find the next run of nonempty leaf entries in the page-aligned range
+    /// `[start, end)`. Runs stop at the edge of a leaf table or a huge page.
+    /// Entries with disabled permissions are included until explicitly cleared.
+    pub fn next_occupied_run(
+        &self,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
+    ) -> Option<(M::VirtAddr, M::VirtAddr)> {
+        let mut addr = start.into();
+        let end = end.into();
+        assert!(addr.is_multiple_of(PAGE_SIZE_4K) && end.is_multiple_of(PAGE_SIZE_4K));
+
+        'search: while addr < end {
+            let mut table = self.table_of(self.root_paddr);
+            for level in (1..M::LEVELS).rev() {
+                let shift = 12 + 9 * level;
+                let index = (addr >> shift) & (ENTRY_COUNT - 1);
+                let entry = &table[index];
+                if entry.is_huge() || entry.paddr().as_usize() == 0 {
+                    let boundary = (addr | ((1 << shift) - 1)).saturating_add(1).min(end);
+                    if entry.is_huge() {
+                        return Some((addr.into(), boundary.into()));
+                    }
+                    addr = boundary;
+                    continue 'search;
+                }
+                table = self.table_of(entry.paddr());
+            }
+
+            let index = p1_index(addr);
+            let count = ((end - addr) / PAGE_SIZE_4K).min(ENTRY_COUNT - index);
+            let leaves = &table[index..index + count];
+            if let Some(first) = leaves.iter().position(|entry| !entry.is_unused()) {
+                let run = leaves[first..]
+                    .iter()
+                    .take_while(|entry| !entry.is_unused())
+                    .count();
+                let first = addr + first * PAGE_SIZE_4K;
+                return Some((first.into(), (first + run * PAGE_SIZE_4K).into()));
+            }
+            addr += count * PAGE_SIZE_4K;
+        }
+        None
+    }
+
     /// Walk the page table recursively.
     ///
     /// When reaching a page table entry, call `pre_func` and `post_func` on the
