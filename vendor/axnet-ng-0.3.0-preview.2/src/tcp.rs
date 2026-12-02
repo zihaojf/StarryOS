@@ -27,11 +27,34 @@ use crate::{
     state::*,
 };
 
+type TcpBuffers = (smol::SocketBuffer<'static>, smol::SocketBuffer<'static>);
+
+// Retain at most two send/receive pairs (256 KiB). Closed sockets give up
+// their storage only; protocol state and wakers always belong to one socket.
+static SPARE_BUFFERS: Mutex<[Option<TcpBuffers>; 2]> = Mutex::new([None, None]);
+
 pub(crate) fn new_tcp_socket() -> smol::Socket<'static> {
-    smol::Socket::new(
-        smol::SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
-        smol::SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
-    )
+    let cached = SPARE_BUFFERS.lock().iter_mut().find_map(Option::take);
+    let (rx, tx) = cached.unwrap_or_else(|| {
+        (
+            smol::SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
+            smol::SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
+        )
+    });
+    smol::Socket::new(rx, tx)
+}
+
+pub(crate) fn remove_tcp_socket(handle: SocketHandle) {
+    let socket = SOCKET_SET.inner.lock().remove(handle);
+    let smoltcp::socket::Socket::Tcp(socket) = socket else {
+        unreachable!("TCP handle referred to a different socket type");
+    };
+    let buffers = socket.into_empty_buffers();
+    let mut spares = SPARE_BUFFERS.lock();
+    if let Some(slot) = spares.iter_mut().find(|slot| slot.is_none()) {
+        *slot = Some(buffers);
+    }
+    debug!("socket {}: destroyed", handle);
 }
 
 /// A TCP socket that provides POSIX-like APIs.
@@ -512,7 +535,7 @@ impl Drop for TcpSocket {
         if let Err(err) = self.shutdown(Shutdown::Both) {
             warn!("TCP socket {}: shutdown failed: {}", self.handle, err);
         }
-        SOCKET_SET.remove(self.handle);
+        remove_tcp_socket(self.handle);
         // This is crucial for the close messages to be sent.
         poll_interfaces();
     }

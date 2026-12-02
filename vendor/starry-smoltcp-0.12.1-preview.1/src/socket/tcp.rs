@@ -550,6 +550,15 @@ pub struct Socket<'a> {
 const DEFAULT_MSS: usize = 536;
 
 impl<'a> Socket<'a> {
+    /// Consume the socket and return its backing buffers, with no queued bytes.
+    /// The returned buffers can be used to construct a fresh connection.
+    pub fn into_empty_buffers(self) -> (SocketBuffer<'a>, SocketBuffer<'a>) {
+        let (mut rx, mut tx) = (self.rx_buffer, self.tx_buffer);
+        rx.clear();
+        tx.clear();
+        (rx, tx)
+    }
+
     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
     pub fn new<T>(rx_buffer: T, tx_buffer: T) -> Socket<'a>
