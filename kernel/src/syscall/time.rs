@@ -1,5 +1,7 @@
 use axerrno::{AxError, AxResult};
-use axhal::time::{TimeValue, monotonic_time, monotonic_time_nanos, nanos_to_ticks, wall_time};
+use axhal::time::{
+    TimeValue, monotonic_time, monotonic_time_nanos, nanos_to_ticks, ticks_to_nanos, wall_time,
+};
 use axtask::current;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
@@ -67,7 +69,10 @@ pub fn sys_clock_getres(clock_id: __kernel_clockid_t, res: *mut timespec) -> AxR
         _ => return Err(AxError::InvalidInput),
     }
     if let Some(res) = res.nullable() {
-        res.vm_write(timespec::from_time_value(TimeValue::from_micros(1)))?;
+        // The supported clocks derive their timestamps from the platform
+        // counter. Report its quantum, independently of task wake-up latency.
+        let resolution = TimeValue::from_nanos(ticks_to_nanos(1).max(1));
+        res.vm_write(timespec::from_time_value(resolution))?;
     }
     Ok(0)
 }

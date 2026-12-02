@@ -2,11 +2,11 @@ use axerrno::{AxError, AxResult};
 use axhal::time::TimeValue;
 use axtask::{
     AxCpuMask, AxTaskRef, current,
-    future::{block_on, interruptible, sleep, sleep_until},
+    future::{block_on, interruptible, sleep_until},
 };
 use linux_raw_sys::general::{
-    __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS, PRIO_USER,
-    SCHED_FIFO, SCHED_RR, TIMER_ABSTIME, timespec,
+    __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS,
+    PRIO_USER, SCHED_FIFO, SCHED_RR, TIMER_ABSTIME, timespec,
 };
 use starry_vm::{VmMutPtr, VmPtr, vm_load, vm_write_slice};
 
@@ -20,35 +20,36 @@ pub fn sys_sched_yield() -> AxResult<isize> {
     Ok(0)
 }
 
-fn sleep_impl(clock: impl Fn() -> TimeValue, dur: TimeValue) -> TimeValue {
-    debug!("sleep_impl <= {dur:?}");
-
-    let start = clock();
-
-    // TODO: currently ignoring concrete clock type
-    // We detect EINTR manually if the slept time is not enough.
-    let _ = block_on(interruptible(sleep(dur)));
-
-    clock() - start
+// The timer runtime programs hardware using nanoseconds. Limit the absolute
+// deadline to the signed nanosecond range used for Linux timers.
+fn timer_deadline(end: TimeValue) -> TimeValue {
+    end.min(TimeValue::from_nanos(i64::MAX as u64))
 }
 
-/// Sleep some nanoseconds
+/// Wait for a relative interval. Compute the deadline before registering the
+/// task, so setup time is included and a signal reports the correct remainder.
+fn sleep_relative(req: TimeValue, rem: *mut timespec) -> AxResult<isize> {
+    if req.is_zero() {
+        return Ok(0);
+    }
+    let deadline = timer_deadline(axhal::time::wall_time().saturating_add(req));
+    if block_on(interruptible(sleep_until(deadline))).is_err() {
+        let remaining = deadline.saturating_sub(axhal::time::wall_time());
+        if !remaining.is_zero() {
+            if let Some(rem) = rem.nullable() {
+                rem.vm_write(timespec::from_time_value(remaining))?;
+            }
+            return Err(AxError::Interrupted);
+        }
+    }
+    Ok(0)
+}
+
+/// Sleep some nanoseconds.
 pub fn sys_nanosleep(req: *const timespec, rem: *mut timespec) -> AxResult<isize> {
     // FIXME: AnyBitPattern
     let req = unsafe { req.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
-    debug!("sys_nanosleep <= req: {req:?}");
-
-    let actual = sleep_impl(axhal::time::monotonic_time, req);
-
-    if let Some(diff) = req.checked_sub(actual) {
-        debug!("sys_nanosleep => rem: {diff:?}");
-        if let Some(rem) = rem.nullable() {
-            rem.vm_write(timespec::from_time_value(diff))?;
-        }
-        Err(AxError::Interrupted)
-    } else {
-        Ok(0)
-    }
+    sleep_relative(req, rem)
 }
 
 pub fn sys_clock_nanosleep(
@@ -57,43 +58,31 @@ pub fn sys_clock_nanosleep(
     req: *const timespec,
     rem: *mut timespec,
 ) -> AxResult<isize> {
-    let clock = match clock_id as u32 {
-        CLOCK_REALTIME => axhal::time::wall_time,
-        CLOCK_MONOTONIC => axhal::time::monotonic_time,
-        _ => {
-            warn!("Unsupported clock_id: {clock_id}");
-            return Err(AxError::InvalidInput);
-        }
+    let realtime = match clock_id as u32 {
+        CLOCK_REALTIME => true,
+        // With no suspend support these clocks share the same time base.
+        CLOCK_MONOTONIC | CLOCK_BOOTTIME => false,
+        _ => return Err(AxError::InvalidInput),
     };
-
+    // FIXME: AnyBitPattern
     let req = unsafe { req.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
-    debug!("sys_clock_nanosleep <= clock_id: {clock_id}, flags: {flags}, req: {req:?}");
-
-    if flags & TIMER_ABSTIME != 0 {
-        let wall_deadline = if clock_id as u32 == CLOCK_REALTIME {
-            req
-        } else {
-            req.saturating_add(TimeValue::from_nanos(axhal::time::epochoffset_nanos()))
-        };
-        let _ = block_on(interruptible(sleep_until(wall_deadline)));
-        return if clock() < req {
-            Err(AxError::Interrupted)
-        } else {
-            Ok(0)
-        };
+    if flags & TIMER_ABSTIME == 0 {
+        return sleep_relative(req, rem);
     }
 
-    let actual = sleep_impl(clock, req);
-
-    if let Some(diff) = req.checked_sub(actual) {
-        debug!("sys_clock_nanosleep => rem: {diff:?}");
-        if let Some(rem) = rem.nullable() {
-            rem.vm_write(timespec::from_time_value(diff))?;
-        }
-        Err(AxError::Interrupted)
+    let deadline = timer_deadline(if realtime {
+        req
     } else {
-        Ok(0)
+        req.saturating_add(TimeValue::from_nanos(axhal::time::epochoffset_nanos()))
+    });
+    // An already-reached absolute deadline requires no waiter or hardware IRQ.
+    if deadline > axhal::time::wall_time()
+        && block_on(interruptible(sleep_until(deadline))).is_err()
+        && deadline > axhal::time::wall_time()
+    {
+        return Err(AxError::Interrupted);
     }
+    Ok(0)
 }
 
 pub fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, user_mask: *mut u8) -> AxResult<isize> {
