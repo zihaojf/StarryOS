@@ -160,7 +160,8 @@ macro_rules! read_csr_loong {
 }
 macro_rules! write_csr_loong {
     ($csr_number:literal,$value:expr) => {
-      unsafe {core::arch::asm!("csrwr {},{}", in(reg) $value, const $csr_number);}
+        // CSRWR returns the old CSR in the same general register.
+        unsafe { core::arch::asm!("csrwr {}, {}", inout(reg) $value => _, const $csr_number) }
     };
 }
 
