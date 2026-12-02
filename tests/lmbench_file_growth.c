@@ -26,6 +26,32 @@ static void verify_growth(const char *path, size_t keep, size_t grown) {
     assert(close(fd) == 0);
 }
 
+static void verify_partial_writes(const char *path) {
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    assert(fd >= 0);
+    // Start within a fresh page, grow within it, then skip into a new page.
+    assert(pwrite(fd, "a", 1, 19) == 1);
+    assert(pwrite(fd, "b", 1, 511) == 1);
+    assert(pwrite(fd, "c", 1, 2 * block + 1023) == 1);
+    assert(fsync(fd) == 0 && close(fd) == 0);
+    fd = open(path, O_RDWR);
+    assert(fd >= 0);
+    // The old prefix of a partial on-disk page must survive a cache miss.
+    assert(pwrite(fd, "d", 1, 2 * block + 2047) == 1);
+    assert(fsync(fd) == 0 && close(fd) == 0);
+    fd = open(path, O_RDONLY);
+    assert(fd >= 0 && read(fd, data, sizeof(data)) == 2 * block + 2048);
+    for (size_t i = 0; i < 2 * block + 2048; ++i) {
+        int expected = 0;
+        if (i == 19) expected = 'a';
+        if (i == 511) expected = 'b';
+        if (i == 2 * block + 1023) expected = 'c';
+        if (i == 2 * block + 2047) expected = 'd';
+        assert(data[i] == expected);
+    }
+    assert(close(fd) == 0);
+}
+
 static void verify_writeback(const char *path) {
     // A run longer than the page cache, an untouched gap, and a partial tail.
     enum { pages = 270, tail = 37 };
@@ -65,6 +91,7 @@ int main(void) {
     verify_growth(path, block, block * 2 + 19);
     verify_growth(path, block + 13, block + 27);
     verify_growth(path, block - 7, block * 2 + 15);
+    verify_partial_writes(path);
     verify_writeback(path);
     assert(unlink(path) == 0);
     puts("PASS file growth preserves prefix and clears new bytes");

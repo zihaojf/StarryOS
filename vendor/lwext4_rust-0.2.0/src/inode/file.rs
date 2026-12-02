@@ -285,10 +285,18 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                 let fblock = self.get_inode_fblock(old_block)?;
                 if fblock != 0 {
                     let length = (u64::from(block_size) - offset).min(len - cur_len);
-                    self.write_bytes(
-                        fblock * u64::from(block_size) + offset,
-                        &EMPTY[..length as usize],
-                    )?;
+                    let start = fblock * u64::from(block_size) + offset;
+                    let len = length as usize;
+                    // Newly allocated blocks are zeroed as a whole. Small
+                    // appends often expose bytes that are still zero in the
+                    // device cache. Fall back to clearing on any read error.
+                    let mut existing = [0; 1024];
+                    if len > existing.len()
+                        || self.read_bytes(start, &mut existing[..len]).is_err()
+                        || existing[..len] != EMPTY[..len]
+                    {
+                        self.write_bytes(start, &EMPTY[..len])?;
+                    }
                 }
             }
 
