@@ -113,6 +113,18 @@ handle_tlb_refill:
     csrwr   $t0, LA_CSR_TLBRELO1
 
 .Ltlb_refill:
+    // PGDH contains the kernel mappings shared by all address spaces.
+    // Keep PGDL translations tagged with the current user ASID. Set G in
+    // both hardware halves without changing any permission or valid bits.
+    csrrd   $t0, LA_CSR_TLBRBADV
+    bgez    $t0, .Ltlb_fill_pair
+    csrrd   $t0, LA_CSR_TLBRELO0
+    ori     $t0, $t0, 0x40
+    csrwr   $t0, LA_CSR_TLBRELO0
+    csrrd   $t0, LA_CSR_TLBRELO1
+    ori     $t0, $t0, 0x40
+    csrwr   $t0, LA_CSR_TLBRELO1
+.Ltlb_fill_pair:
     tlbfill
     csrrd   $t0, LA_CSR_TLBRSAVE
     ertn
