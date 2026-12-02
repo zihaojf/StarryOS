@@ -142,5 +142,14 @@ pub fn init_vsock(mut vsock_devs: AxDeviceContainer<AxVsockDevice>) {
 
 /// Poll all network interfaces for new events.
 pub fn poll_interfaces() {
-    while get_service().poll(&mut SOCKET_SET.inner.lock()) {}
+    poll_interfaces_inner(false);
+}
+
+fn poll_interfaces_inner(check_local_udp: bool) -> bool {
+    loop {
+        let mut service = get_service();
+        if !service.poll(&mut SOCKET_SET.inner.lock()) {
+            return check_local_udp && service.iface.take_local_udp_rx_pressure();
+        }
+    }
 }

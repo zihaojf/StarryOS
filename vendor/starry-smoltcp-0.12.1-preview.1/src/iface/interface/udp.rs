@@ -33,7 +33,16 @@ impl InterfaceInner {
             {
                 if udp_socket.accepts(self, &ip_repr, &udp_repr) {
                     received_any = true;
+                    let before = udp_socket.recv_queue();
                     udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
+                    let high_water = udp_socket.payload_recv_capacity() / 2;
+                    if before < high_water
+                        && udp_socket.recv_queue() >= high_water
+                        && core::net::IpAddr::from(src_addr).is_loopback()
+                        && core::net::IpAddr::from(dst_addr).is_loopback()
+                    {
+                        self.local_udp_rx_pressure = true;
+                    }
                 }
             }
             if received_any {

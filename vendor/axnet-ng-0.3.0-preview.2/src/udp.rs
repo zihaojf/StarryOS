@@ -185,8 +185,13 @@ impl SocketOps for UdpSocket {
                 0,
             )))?;
         }
+        let local = IpAddr::from(remote_addr.addr).is_loopback();
         self.general.send_poller(self, || {
-            poll_interfaces();
+            if crate::poll_interfaces_inner(local) {
+                // Give local readers a turn before their packet queues overflow.
+                // All network locks have been released before switching tasks.
+                axtask::yield_now();
+            }
             self.with_smol_socket(|socket| {
                 if !socket.is_open() {
                     // not connected

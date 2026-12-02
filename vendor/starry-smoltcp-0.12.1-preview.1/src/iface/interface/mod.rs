@@ -124,6 +124,8 @@ pub struct Interface {
 pub struct InterfaceInner {
     caps: DeviceCapabilities,
     now: Instant,
+    #[cfg(feature = "socket-udp")]
+    local_udp_rx_pressure: bool,
     rand: Rand,
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
@@ -243,6 +245,8 @@ impl Interface {
             fragmenter: Fragmenter::new(),
             inner: InterfaceInner {
                 now,
+                #[cfg(feature = "socket-udp")]
+                local_udp_rx_pressure: false,
                 caps,
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
@@ -265,6 +269,12 @@ impl Interface {
                 rand,
             },
         }
+    }
+
+    /// Reports once when a local UDP receiver crosses its queue high-water mark.
+    #[cfg(feature = "socket-udp")]
+    pub fn take_local_udp_rx_pressure(&mut self) -> bool {
+        core::mem::take(&mut self.inner.local_udp_rx_pressure)
     }
 
     /// Get the socket context.
