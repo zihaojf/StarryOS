@@ -1,10 +1,11 @@
 use core::sync::atomic::Ordering;
 
 use axerrno::{AxError, AxResult, LinuxError};
+use axhal::time::{TimeValue, epochoffset_nanos, wall_time};
 use axtask::current;
 use linux_raw_sys::general::{
-    FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
-    FUTEX_WAKE_BITSET, robust_list_head, timespec,
+    FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE,
+    FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, robust_list_head, timespec,
 };
 use starry_vm::{VmMutPtr, VmPtr};
 
@@ -43,34 +44,43 @@ pub fn sys_futex(
     };
 
     let command = futex_op & (FUTEX_CMD_MASK as u32);
+    if futex_op & FUTEX_CLOCK_REALTIME != 0 && command != FUTEX_WAIT_BITSET {
+        // WAIT_BITSET is the only implemented operation with a clock selector.
+        return Err(AxError::from(LinuxError::ENOSYS));
+    }
+    let bitset = match command {
+        FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET if value3 == 0 => return Err(AxError::InvalidInput),
+        FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET => value3,
+        _ => u32::MAX,
+    };
     match command {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
-            // Fast path
-            if uaddr.vm_read()? != value {
-                return Err(AxError::WouldBlock);
-            }
-
-            let timeout = if let Some(ts) = timeout.nullable() {
-                // FIXME: AnyBitPattern
+            let deadline = if let Some(ts) = timeout.nullable() {
                 let ts = unsafe { ts.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
-                Some(ts)
+                // The timer queue uses absolute wall time. WAIT takes an interval;
+                // WAIT_BITSET takes an absolute time on the selected clock.
+                let end = if command == FUTEX_WAIT {
+                    wall_time().saturating_add(ts)
+                } else if futex_op & FUTEX_CLOCK_REALTIME != 0 {
+                    ts
+                } else {
+                    ts.saturating_add(TimeValue::from_nanos(epochoffset_nanos()))
+                };
+                Some(end.min(TimeValue::from_nanos(i64::MAX as u64)))
             } else {
                 None
             };
+            if uaddr.vm_read()? != value {
+                return Err(AxError::WouldBlock);
+            }
 
             let key = key_for(uaddr.addr());
             let futex_table = futex_table_for(&key);
             let futex = futex_table.get_or_insert(&key);
 
-            let bitset = if command == FUTEX_WAIT_BITSET {
-                value3
-            } else {
-                u32::MAX
-            };
-
             if !futex
                 .wq
-                .wait_if(bitset, timeout, || uaddr.vm_read() == Ok(value))?
+                .wait_if(bitset, deadline, || uaddr.vm_read() == Ok(value))?
             {
                 return Err(AxError::WouldBlock);
             }
@@ -87,11 +97,6 @@ pub fn sys_futex(
             let futex = futex_table.get(&key);
             let mut count = 0;
             if let Some(futex) = futex {
-                let bitset = if command == FUTEX_WAKE_BITSET {
-                    value3
-                } else {
-                    u32::MAX
-                };
                 count = futex.wq.wake(value as _, bitset);
             }
             // Only a successful wake has a peer to hand the CPU to.
