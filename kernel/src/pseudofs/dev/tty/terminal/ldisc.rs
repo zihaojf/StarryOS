@@ -58,6 +58,11 @@ pub trait TtyRead: Send + Sync + 'static {
 }
 pub trait TtyWrite: Send + Sync + 'static {
     fn write(&self, buf: &[u8]);
+
+    /// Writes a staged buffer from a task's TTY write operation.
+    fn write_from_task(&self, buf: &[u8]) {
+        self.write(buf);
+    }
 }
 
 struct InputReader<R, W> {

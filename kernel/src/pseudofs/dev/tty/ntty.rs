@@ -21,6 +21,14 @@ impl TtyWrite for Console {
     fn write(&self, buf: &[u8]) {
         axhal::console::write_bytes(buf);
     }
+
+    fn write_from_task(&self, buf: &[u8]) {
+        // User writes can sleep while another task owns the console.
+        // Input echo and IRQ paths do not acquire this lock.
+        static OUTPUT: axsync::Mutex<()> = axsync::Mutex::new(());
+        let _writer = OUTPUT.lock();
+        self.write(buf);
+    }
 }
 
 lazy_static! {

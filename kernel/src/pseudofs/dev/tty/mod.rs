@@ -101,7 +101,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> AxResult<usize> {
-        self.writer.write(buf);
+        self.writer.write_from_task(buf);
         Ok(buf.len())
     }
 
