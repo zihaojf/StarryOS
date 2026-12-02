@@ -14,18 +14,21 @@
 ```text
 key_for(addr) = PRIVATE_FLAG 已设置 ? Private { address: addr } : FutexKey::new_current(addr)
 cmd = futex_op & FUTEX_CMD_MASK
+若 CLOCK_REALTIME 用在已实现的 WAIT_BITSET 以外的命令上 → ENOSYS
+bitset = WAIT_BITSET 或 WAKE_BITSET 用 val3，掩码为零 → EINVAL。其余命令用 u32::MAX
 match cmd:
   WAIT | WAIT_BITSET:
-    若 *uaddr != val → WouldBlock            // 快路径
-    timeout = nullable → try_into_time_value
+    timeout 为空 → 无限等待
+    WAIT → 当前墙钟 + 相对间隔
+    WAIT_BITSET → 绝对期限。CLOCK_REALTIME 直接取值，CLOCK_MONOTONIC 加启动时的 epoch 偏移
+    若 *uaddr != val → WouldBlock
     key = key_for(uaddr.addr()); futex = futex_table_for(&key).get_or_insert(&key)
-    bitset = (cmd==WAIT_BITSET) ? val3 : u32::MAX
-    if !futex.wq.wait_if(bitset, timeout, || *uaddr == val) → WouldBlock
+    if !futex.wq.wait_if(bitset, deadline, || *uaddr == val) → WouldBlock
     if futex.owner_dead.swap(false) → EOWNERDEAD
     else Ok(0)
   WAKE | WAKE_BITSET:
     key = key_for(uaddr.addr()); futex = futex_table_for(&key).get(&key)（可能 None）
-    bitset = ...; count = futex.wq.wake(val, bitset)
+    count = futex.wq.wake(val, bitset)
     若 count > 0 则 yield_now()，返回 Ok(count)
   REQUEUE | CMP_REQUEUE:
     value 必须非负
@@ -47,6 +50,8 @@ match cmd:
 - **C6**：`uaddr` 用 `vm_read` 读值（`starry_vm::VmPtr`）；`timeout` 是 `*const timespec`（nullable）。
 - **C24**：`value` 用于 `WAKE` 时必须是合法数量？当前直接 `as usize`（负数会变成巨大值；`assert_unsigned` 只用于 REQUEUE）。
 - `FUTEX_CMP_REQUEUE` 的 `value3` 是期望值；`timeout` 指针被复用为 `value2`（Linux 的丑陋 ABI：`val2` 通过指针传递）——`timeout.addr() as u32` 取低 32 位。
+有限期限饱和到有符号 64 位纳秒上限，传入计时器时不会回绕。值仍匹配且期限已过时返回 `ETIMEDOUT`。[Linux FUTEX_WAIT_BITSET](https://man7.org/linux/man-pages/man2/FUTEX_WAIT_BITSET.2const.html)
+
 - `wait_if` 返回 `Ok(false)` → `WouldBlock`（值已变，无需等待）。
 - `owner_dead` 只在 `WAIT` 返回后检查一次；robust list 置位由 `task/ops.rs` 完成。
 - `FUTEX_PRIVATE_FLAG` 直接以虚拟地址查当前地址空间的私有表，`REQUEUE` 的源和目标遵循同一标志。未设置该标志时按地址映射推导键。

@@ -1,8 +1,168 @@
 # Frontier 修改记录
 
-[本轮逐文件记录](#current-round) · [四环境得分](#round-scores) · [上轮逐文件记录](#previous-round) · [早期提交索引](#earlier-rounds)
+[本轮逐文件记录](#current-round) · [四环境得分](#round-scores) · [上一轮记录](#previous-round) · [早期提交索引](#earlier-rounds)
 
 <a id="current-round"></a>
+
+## 2026-12-02　内核清零、定时等待和 TCP 状态
+
+对比上一版 Frontier（`cea4b70e`），可用本轮数据直接折算的小计从 **1458.83 到 1460.77（+1.94）**。按约定加上 LTP 的 1000 分，并对四项缺基准测试沿用历史线上分 177.78，本轮估计 **2638.55**。上次 netperf 的 glibc-la 未取得完整样本，这次补齐后多引用 5.46 分历史值。双架构各跑完 22 组，LoongArch 用时 23 分 54 秒，RISC-V 用时 24 分 06 秒。
+
+### 进程创建为什么变快
+
+在 LoongArch glibc 上对 100 次进程创建采样，发现内核最终链接的 `memset` 来自 lwext4 自带的 C 库。内核创建进程时需要清除内存，这个公共函数每次只写一个字节。在 QEMU 客体执行块的加权指令计数里，清零占 40.6%。改为对齐后按机器字写入，同样采样一共从 37,273,780 条指令降到 23,099,725 条，清零占比降到 4.3%。这些比例的分母是采样区间的客体内核指令。
+
+比赛盘原版 `lat_proc` 使用和正式启动流程相同的原生 hello 程序。对照按旧、新、新、旧的顺序，各版本每格测六次。下表是旧版 → 仅修改清零后的中位耗时，单位为微秒。
+
+| 环境 | fork 后退出 | fork 后 exec | fork 后运行 shell 命令 |
+|---|---:|---:|---:|
+| LoongArch glibc | 5,049 → 2,357 | 34,344 → 12,345 | 107,184 → 37,173 |
+| RISC-V glibc | 2,878 → 1,598 | 32,433 → 13,901 | 87,432 → 30,502 |
+| LoongArch musl | 2,697 → 1,232 | 2,455 → 2,261 | 76,698 → 28,182 |
+| RISC-V musl | 1,746 → 948 | 2,861 → 2,924 | 48,505 → 19,403 |
+
+四组 fork 后退出耗时下降 44%–54%。RISC-V musl 的 fork 后 exec 耗时上升 2.2%。两种目标架构分别用旧、新实现各做 43,392 次边界检查，核对写入内容、哨兵字节和返回指针。反汇编确认主体使用 RISC-V 的 `sd` 和 LoongArch 的 `st.d`。另试过省略尚未发布的子页表的 TLB 刷新，首次四环境对照有三组变慢，该试验留在独立构建中。
+
+整轮比赛盘的四组 lmbench 共 144 个有效计分项，总分从 214.55 到 216.03（+1.48）。单独看四个 `fork+exit` 计分项，合计从 5.418 到 6.605（+1.187）。`fork+/bin/sh -c` 四项合计从 7.664 到 7.882（+0.218），已接近这四项合计 8 分的上限。进程启动时间成倍缩短时，整组 36 项里只有相关的几项会随之计分。
+
+### 两处应用能观察到的修复
+
+- **定时等待。** 旧内核将 glibc 的绝对到期时间当作相对时长。在两个架构上，独立回归都能复现 glibc 条件变量等到闹钟终止。最终整合内核在四环境各通过 10 项检查。原比赛盘 glibc 的静态、动态 `pthread_condattr_setclock` 和动态 `sem_init` 在两个架构均从超时恢复为 `Pass!`。LoongArch 的 glibc libctest 从 174/217 到 177/217，RISC-V 从 172/217 到 175/217。两边 musl 均为 217/217。平台仅对 musl 的 libctest 计分。[Linux futex 接口](https://man7.org/linux/man-pages/man2/FUTEX_WAIT_BITSET.2const.html)
+- **TCP 统计。** 上轮 glibc 的 iperf 在普通回环连接打印 774,909,488 次重传。旧版 `TCP_INFO` 返回成功但长度为零，接收缓冲区保留原内容。新版在两架构都返回最多 104 字节，受控延迟链路各报告两次重传，抓包各有三个相同序号的 SYN。短缓冲区、错误地址、重叠指针和 UDP、Unix 套接字的错误码均有回归覆盖。尚未采集的统计量填零。
+
+### 定时器分辨率与调度延迟
+
+读取计数器时，五类时钟在 RISC-V 实测步长为 100 ns，在 LoongArch 为 10 ns。`clock_getres` 现报告对应值。过期的绝对睡眠和零时长相对睡眠不再需要登记等待者。两架构专项调用各快 37%–66%。在 2,000 次连续读数中用非零相邻差值的最大公约数核对时间步长。
+
+用官方 cyclictest 交错运行两版，各覆盖 32 场。按本地 1 ms 最大延迟阈值，两版均为 0/32。两种 glibc 组合的场景最大值中位数变差，两种 musl 组合变好。比赛程序严格检查 1 ns，两个平台仍出现高精度定时器提示。这轮无法从该专项推导出稳定的 cyclictest 线上分差。
+
+### 逐文件修改
+
+| 文件 | 本次改动 |
+|---|---|
+| [kernel/src/syscall/sync/futex.rs](../kernel/src/syscall/sync/futex.rs) | 按命令解释等待时间。普通 WAIT 接收相对间隔。WAIT_BITSET 接收单调钟或实时时钟的绝对期限。零位掩码返回 EINVAL，已实现命令中仅 WAIT_BITSET 接受实时时钟标志。值已改变仍返回 EAGAIN。 |
+| [kernel/src/task/futex.rs](../kernel/src/task/futex.rs) | 在等待队列中使用 timeout_at 接收已经换算的绝对期限。登记监听器和重读用户字仍在同一把队列锁内完成，线程排队所花的时间计入超时预算。 |
+| [tests/futex_deadline.c](../tests/futex_deadline.c) | 分别检查相对、两种绝对时钟、非法时钟标志、已过期时字值匹配和不匹配、两种零掩码，以及 pthread 条件变量和 POSIX 信号量的定时等待。闹钟限制旧版上的等待时间。 |
+| [kernel/src/syscall/task/schedule.rs](../kernel/src/syscall/task/schedule.rs) | 零时长请求和已过的绝对期限可立即完成。相对请求先确定期限，提前被信号打断才写回剩余时间。CLOCK_BOOTTIME 支持两种睡眠方式。 |
+| [kernel/src/syscall/time.rs](../kernel/src/syscall/time.rs) | clock_getres 从目标平台计数器的一次 tick 换算分辨率。应用现在能区分 RISC-V 的 100 ns 和 LoongArch 的 10 ns。 |
+| [tests/sleep_deadline.c](../tests/sleep_deadline.c) | 检查五种时钟读数的步长、绝对与相对期限、信号打断和剩余时间写回，并对空等待路径进行批量计时。 |
+| [kernel/src/syscall/net/opt.rs](../kernel/src/syscall/net/opt.rs) | 单独处理 TCP_INFO。按调用方缓冲区长度复制最多 104 字节的 Linux ABI 前缀，并写回实际长度。使用用户内存接口分次读写，支持短缓冲区、零长度和未对齐的字节输出。 |
+| [vendor/axnet-ng-0.3.0-preview.2/src/options.rs](../vendor/axnet-ng-0.3.0-preview.2/src/options.rs) | 移除没有数据的 TCP_INFO 通用选项，将传输层统计类型提供给系统调用层。 |
+| [vendor/axnet-ng-0.3.0-preview.2/src/tcp.rs](../vendor/axnet-ng-0.3.0-preview.2/src/tcp.rs) | 按当前套接字读取一次连接快照。监听套接字单独报告 LISTEN，避免拿来电连接的状态当监听器状态。 |
+| [vendor/starry-smoltcp-0.12.1-preview.1/src/socket/tcp.rs](../vendor/starry-smoltcp-0.12.1-preview.1/src/socket/tcp.rs) | 从连接自身取得状态、MSS、RTO、已有的 RTT 样本及可用的拥塞窗口。实际发出重复序号范围的 TCP 段才计重传，复用连接前清零。 |
+| [tests/tcp_info.c](../tests/tcp_info.c) | 覆盖关闭、监听、已连接三种状态，以及截断、零长度、错误地址、重叠指针和连接重用。另有可选的受控网络延时回归，用抓包核对重传数。 |
+| [vendor/lwext4_rust-0.2.0/c/lwext4/src/ulibc.c](../vendor/lwext4_rust-0.2.0/c/lwext4/src/ulibc.c) | 优化最终链接进内核的弱符号 memset。处理完未对齐的起始字节后，主体每轮写四个对齐机器字，最后写剩余字节。零长度提前返回，填充值取低八位，避免编译器将循环改写为递归调用。 |
+| [tests/memset_bounds.c](../tests/memset_bounds.c) | 直接编译仓库中的 ulibc.c 并重命名待测符号。用保护页检查短写、跨页写、返回地址、不同对齐以及负值和高位截断。文件头给出两种架构的构建方式。 |
+| [docs/design/kernel/src/syscall/time.rs.md](../docs/design/kernel/src/syscall/time.rs.md) | 更新对应源码的接口契约、边界与控制流程。对应实现为 `kernel/src/syscall/time.rs`。 |
+| [vendor/starry-smoltcp-0.12.1-preview.1/cargo-checksum.json](../vendor/starry-smoltcp-0.12.1-preview.1/cargo-checksum.json) | 同步离线依赖 starry-smoltcp-0.12.1-preview.1 的 `src/socket/tcp.rs` 的 SHA-256。 |
+| [docs/design/kernel/src/syscall/task/schedule.rs.md](../docs/design/kernel/src/syscall/task/schedule.rs.md) | 更新对应源码的接口契约、边界与控制流程。对应实现为 `kernel/src/syscall/task/schedule.rs`。 |
+| [docs/design/kernel/src/syscall/net/opt.rs.md](../docs/design/kernel/src/syscall/net/opt.rs.md) | 更新对应源码的接口契约、边界与控制流程。对应实现为 `kernel/src/syscall/net/opt.rs`。 |
+| [docs/design/kernel/src/task/futex.rs.md](../docs/design/kernel/src/task/futex.rs.md) | 更新对应源码的接口契约、边界与控制流程。对应实现为 `kernel/src/task/futex.rs`。 |
+| [vendor/axnet-ng-0.3.0-preview.2/.cargo-checksum.json](../vendor/axnet-ng-0.3.0-preview.2/.cargo-checksum.json) | 同步离线依赖 axnet-ng-0.3.0-preview.2 的 `src/options.rs`、`src/tcp.rs` 的 SHA-256。 |
+| [docs/design/kernel/src/syscall/sync/futex.rs.md](../docs/design/kernel/src/syscall/sync/futex.rs.md) | 更新对应源码的接口契约、边界与控制流程。对应实现为 `kernel/src/syscall/sync/futex.rs`。 |
+| [vendor/lwext4_rust-0.2.0/cargo-checksum.json](../vendor/lwext4_rust-0.2.0/cargo-checksum.json) | 同步离线依赖 lwext4_rust-0.2.0 的 `c/lwext4/src/ulibc.c` 的 SHA-256。 |
+| [vendor/lwext4_rust-0.2.0/.cargo-checksum.json](../vendor/lwext4_rust-0.2.0/.cargo-checksum.json) | 同步离线依赖 lwext4_rust-0.2.0 的 `c/lwext4/src/ulibc.c` 的 SHA-256。 |
+| [vendor/starry-smoltcp-0.12.1-preview.1/.cargo-checksum.json](../vendor/starry-smoltcp-0.12.1-preview.1/.cargo-checksum.json) | 同步离线依赖 starry-smoltcp-0.12.1-preview.1 的 `src/socket/tcp.rs` 的 SHA-256。 |
+| [vendor/axnet-ng-0.3.0-preview.2/cargo-checksum.json](../vendor/axnet-ng-0.3.0-preview.2/cargo-checksum.json) | 同步离线依赖 axnet-ng-0.3.0-preview.2 的 `src/options.rs`、`src/tcp.rs` 的 SHA-256。 |
+
+<a id="round-scores"></a>
+
+### 两架构整轮验证
+
+| 组成 | 上轮已发布版 | 本轮发布版 | 净增量 |
+|---|---|---|---|
+| 本地可折算小计（含功能项） | 1458.83 | 1460.77 | +1.94 |
+| 历史参考项小计 | 172.32 | 177.78 | +5.46 |
+| LTP 对总分的贡献 | 1000 | 1000 | +0.00 |
+| **区域赛口径估计总分** | 未齐 | 2638.55 | 未齐 |
+
+**候选版本四环境得分**
+
+| 测试 | glibc-la | glibc-rv | musl-la | musl-rv | 合计 |
+|---|---|---|---|---|---|
+| basic | 102 | 102 | 102 | 102 | 408 |
+| busybox | 54 | 54 | 54 | 54 | 216 |
+| cyclictest | ~4 | ~4.77 | ~4 | ~4 | ~16.77 |
+| iozone | 37.91 | 37.41 | 37.95 | 37.47 | 150.74 |
+| iperf | ~6 | ~6 | ~6 | ~6 | ~24 |
+| libcbench | ~30.19 | ~28.83 | ~28.97 | ~27 | ~114.99 |
+| libctest | — | — | 217 | 217 | 434 |
+| lmbench | 54.16 | 53.71 | 54.41 | 53.76 | 216.03 |
+| ltp | 未跑 | 未跑 | 未跑 | 未跑 | 1000（假定） |
+| lua | 9 | 9 | 9 | 9 | 36 |
+| netperf | ~5.46 | ~5.76 | ~5 | ~5.80 | ~22.03 |
+
+带 ~ 的数值引用历史线上成绩。cyclictest、iperf、libcbench 和 netperf 缺少完整的平台性能基准，因此这些行的变化无法计入本轮净增量。分差按未舍入的数值计算，表内显示至小数点后两位。
+
+按约定跳过 LTP，1000 分只计入整轮估算。四列均无本轮通过数。
+
+上轮已发布版本缺少可折算结果的格为 netperf/glibc-la。
+
+**本地原始计数（基线 → 候选）**
+
+| 指标 | glibc-la | glibc-rv | musl-la | musl-rv |
+|---|---|---|---|---|
+| libcbench（有耗时输出的项目） | 27 → 27 | 27 → 27 | 27 → 27 | 27 → 27 |
+| netperf（成功用例） | 4 → 5 | 5 → 5 | 5 → 5 | 5 → 5 |
+| iperf（成功用例） | 6 → 6 | 6 → 6 | 6 → 6 | 6 → 6 |
+| cyclictest（达到本地延迟阈值的用例） | 0 → 0 | 0 → 0 | 0 → 1 | 0 → 1 |
+| libctest（本地通过数） | 174 → 177 | 172 → 175 | 217 → 217 | 217 → 217 |
+| unixbench（具名指标输出数） | 27 → 27 | 27 → 27 | 27 → 27 | 27 → 27 |
+
+原始计数反映用例覆盖或本地达标情况。glibc 的 libctest 和整个 UnixBench 仅作本地核验。
+
+**整轮耗时与串口**
+
+| 版本 | 架构 | QEMU 实耗 | 完整结束的测试组 | 脚本退出码 |
+|---|---|---|---|---|
+| 基线 | LoongArch | 25 分 01 秒 | 22 | 全为 0 |
+| 基线 | RISC-V | 27 分 02 秒 | 22 | 全为 0 |
+| 候选 | LoongArch | 23 分 54 秒 | 22 | 全为 0 |
+| 候选 | RISC-V | 24 分 06 秒 | 22 | 全为 0 |
+
+每个架构独立计时。两轮四份原始串口均有结束标记，QEMU 成功退出，未见内核 panic、看门狗超时或 QEMU 被信号终止。
+
+| 环境（基线 → 候选） | libctest 的 FAIL 行 | 其中子用例超时 | cyclictest 高精度定时器警告次数 |
+|---|---|---|---|
+| glibc-la | 43 → 40 | 5 → 2 | 4 → 4 |
+| glibc-rv | 45 → 42 | 5 → 2 | 4 → 4 |
+| musl-la | 0 → 0 | 0 → 0 | 4 → 4 |
+| musl-rv | 0 → 0 | 0 → 0 | 4 → 4 |
+
+| 版本 | 环境 | UnixBench 具名指标 | 脚本实耗 | 退出码 | sort.src 打开失败次数 | 其他异常行¹ | 缺少指标 |
+|---|---|---|---|---|---|---|---|
+| 基线 | glibc-la | 27/27 | 8 分 15 秒 | 0 | 128 | 0 | — |
+| 基线 | musl-la | 27/27 | 8 分 10 秒 | 0 | 199 | 0 | — |
+| 基线 | glibc-rv | 27/27 | 8 分 10 秒 | 0 | 133 | 0 | — |
+| 基线 | musl-rv | 27/27 | 8 分 06 秒 | 0 | 252 | 0 | — |
+| 候选 | glibc-la | 27/27 | 8 分 04 秒 | 0 | 335 | 0 | — |
+| 候选 | musl-la | 27/27 | 8 分 02 秒 | 0 | 515 | 0 | — |
+| 候选 | glibc-rv | 27/27 | 8 分 05 秒 | 0 | 361 | 0 | — |
+| 候选 | musl-rv | 27/27 | 8 分 01 秒 | 0 | 594 | 0 | — |
+
+UnixBench 每组期望 27 种数值输出。脚本退出和指标输出完整也可能伴随内部错误。其中 SHELL1、SHELL8、SHELL16 运行的 tst.sh 如无法打开 sort.src，其吞吐结果应剔除。¹ 在 UnixBench 组内逐行匹配错误、超时、拒绝访问和故障等关键字，与 sort.src 行分开统计。
+
+本地共配置 12 个测试大项。跳过 LTP 后，每个架构运行 11 项 × 2 种 libc，共 22 组。QEMU 每架构时限 3600 秒，UnixBench 每种 libc 的客户机脚本时限 600 秒。
+
+### 整轮读数说明
+
+两种架构各开一台独立 QEMU，RISC-V 固定在宿主 CPU 2，LoongArch 固定在 CPU 4。上一轮同样使用这两个核。上轮 LoongArch glibc 的 netperf 完成 4/5，本轮完成 5/5。单轮结果只能确认本次运行成功，服务刚启动时偶发首项失败的原因尚未证实。
+
+下面是串口里可以直接读出的部分网络数据，列内为上轮 → 本轮。收发双方均在客户机内。平台这几项的当前性能加分还缺对应基准。
+
+| 指标 | glibc-la | glibc-rv | musl-la | musl-rv |
+|---|---:|---:|---:|---:|
+| iperf BASIC_TCP 发送吞吐量（Mbit/s） | 578 → 407 | 858 → 881 | 849 → 812 | 862 → 881 |
+| netperf TCP_STREAM（Mbit/s） | 247.10 → 250.53 | 238.78 → 237.44 | 284.39 → 269.77 | 214.96 → 257.06 |
+| netperf TCP_RR（事务/s） | 4,699 → 4,370 | 2,880 → 2,289 | 3,662 → 4,584 | 2,976 → 3,072 |
+
+对 LoongArch glibc 的 BASIC_TCP 再做了八次固定宿主核的交错启动。每次先运行随盘的 BASIC_UDP，然后执行四次原 BASIC_TCP 命令。旧版与整合内核各有 16 个发送端结果，中位数 872.5 → 854.0 Mbit/s（−2.1%）。每次开机的首次测试为 872.5 → 826.5（−5.3%），同次开机后续测试为 870.5 → 858.0（−1.4%）。专项仍观察到小幅下降，整轮那一次约 30% 的降幅未能复现。
+
+另做了两组独立对照，每组内按旧、新、新、旧启动。仅修改 TCP_INFO 时发送中位数为 889.5 → 902 Mbit/s，仅修改清零时为 915 → 905.5 Mbit/s。清零组排除每次首次测量后，两版均为 905.5 Mbit/s。两组样本区间重叠，目前无法将整轮降幅定位到其中一处。
+
+RISC-V 和 LoongArch 均通过 `make all` 与 `make check`。五个修改的内核 Rust 文件通过项目 rustfmt 检查。最终内核在各自架构再次执行内存边界、futex 期限、五类时钟、TCP 状态和受控重传回归。
+
+<a id="previous-round"></a>
 
 ## 2026-12-02　TCP 短连接和 LoongArch 进程切换
 
@@ -66,7 +226,7 @@ RISC‑V 空 socket 创建和关闭的中位耗时从 170.10 降至 10.18 µs，
 | page_table_multiarch | [cargo-checksum.json](../vendor/page_table_multiarch-0.6.1/cargo-checksum.json)、[.cargo-checksum.json](../vendor/page_table_multiarch-0.6.1/.cargo-checksum.json) | `src/arch/loongarch64.rs` |
 | loongArch64 | [cargo-checksum.json](../vendor/loongArch64-0.2.5/cargo-checksum.json)、[.cargo-checksum.json](../vendor/loongArch64-0.2.5/.cargo-checksum.json) | `src/register/macros.rs` |
 
-<a id="round-scores"></a>
+<a id="round4-scores"></a>
 
 ### 整轮结果
 
@@ -177,7 +337,7 @@ python3 -u starry_eval.py run --arch all --timeout 3600 --strict --format md \
 
 OpenAI Codex 协助实现、复核源码与离线校验、运行双架构回归和整理本记录。
 
-<a id="previous-round"></a>
+<a id="round3"></a>
 
 ## 2026-12-02　线程唤醒、稀疏内存与 RISC-V 网卡
 

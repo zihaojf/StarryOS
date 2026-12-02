@@ -9,7 +9,7 @@
 
 实现 Linux futex 的内核侧等待队列与键空间：
 
-- `WaitQueue`：等待者集合（`Waker` + bitset），支持 `wait_if`/`wake`/`requeue`；
+- `WaitQueue`：等待者集合（弱事件引用 + bitset），支持 `wait_if`/`wake`/`requeue`；
 - `FutexKey`：区分**地址空间私有**的虚拟地址与**共享**区域（`SharedPages` 或文件映射）；
 - `FutexEntry`/`FutexTable`：地址 → 等待队列；
 - `futex_table_for(key)`：私有键查当前地址空间的表，共享键查按底层对象索引的全局表。
@@ -17,7 +17,7 @@
 ## 2. 关键类型
 
 ```rust
-pub struct WaitQueue { queue: SpinNoIrq<VecDeque<(Waker, u32)>> }
+pub struct WaitQueue { queue: SpinNoIrq<VecDeque<(Weak<Event>, u32)>> }
 pub enum FutexKey {
     Private { address: usize },
     Shared  { offset: usize, region: Result<Weak<SharedPages>, Weak<()>> },
@@ -30,24 +30,15 @@ static SHARED_FUTEX_TABLES: Mutex<FutexTables>;
 
 ## 3. 关键流程
 
-### 3.1 `WaitQueue::wait_if(bitset, timeout, cond)`
+### 3.1 `WaitQueue::wait_if(bitset, deadline, cond)`
 
-```text
-block_on(interruptible(future::timeout(timeout, poll_fn(|cx| {
-    if 首次进入:
-        lock queue;
-        if !cond() { return Ready(Ok(false)); }     // 值不匹配 → 不等待
-        queue.push_back((waker, bitset)); return Pending;
-    else Ready(Ok(true))
-}))))
-```
+持队列锁重读用户字。值已改变时立即返回 `Ok(false)`。值匹配时先建立事件监听器，再把弱事件引用和位掩码加入队列，随后释放锁。这样即使唤醒先于首次轮询到达，监听器也能收到通知。
 
-- `bitset` 用于 `FUTEX_WAIT_BITSET/WAKE_BITSET`：唤醒时 `(bitset & mask) != 0` 才唤醒。
-- 返回 `Ok(false)` 表示"条件已不满足，未等待"（`sys_futex` 映射为 `WouldBlock`）。
+注册后的等待可被信号打断。`future::timeout_at` 接收调用方算好的墙钟绝对期限，`None` 表示无限期等待。排队耗时也计入超时预算。
 
 ### 3.2 `wake(count, mask)`
 
-在 `SpinNoIrq` 下遍历 `VecDeque`，`retain` 命中者（`bitset & mask != 0` 且未超 `count`）→ `waker.wake_by_ref()`，返回实际唤醒数。
+持队列锁跳过掩码不匹配的等待者，并移除已失效的弱引用。对命中的存活事件执行 `notify(1)`，返回实际唤醒数，最多为 `count`。
 
 ### 3.3 `requeue(count, target)`
 
@@ -76,8 +67,6 @@ block_on(interruptible(future::timeout(timeout, poll_fn(|cx| {
 
 - **id 稳定性**：共享 futex 表以 `Weak::as_ptr` 为键，必须在底层对象存活期间保持唯一；`SHARED_FUTEX_TABLES` 用 `Arc<FutexTable>` 保活表本身，但不保活 key 对象。
 - **锁顺序**：`SHARED_FUTEX_TABLES` → `FutexTable.0` → `WaitQueue.queue`；`FutexGuard::drop` 内再取 `FutexTable.0`，调用方必须**先释放外层锁**（`drop_frame` 同理）。
-- `wait_if` 在 `poll_fn` 的首次 poll 中才检查条件并注册 waker；条件闭包只能读用户内存一次（`uaddr.vm_read()`）。
-- `Wake` 必须在持 `queue` 锁时调用 `waker.wake_by_ref()`；waker 的实现（`InterestWaker` 等）不能再获取同一把锁（否则死锁）。
 - `owner_dead` 由 robust list 置位，`sys_futex` 在 `wait` 返回后 `swap(false)` 并返回 `EOWNERDEAD`。
 
 ## 5. 与其他模块的关系

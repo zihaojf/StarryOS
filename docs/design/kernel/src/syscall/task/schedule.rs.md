@@ -2,7 +2,7 @@
 
 > 对应源码：`kernel/src/syscall/task/schedule.rs`
 > 所属子系统：调度/睡眠/亲和性/优先级
-> 依赖：`axtask::{AxCpuMask, current, future::{block_on, interruptible, sleep}}`、`linux_raw_sys::general::{CLOCK_*, TIMER_ABSTIME, PRIO_*, SCHED_RR, timespec}`、`starry_vm::{VmMutPtr, VmPtr, vm_load, vm_write_slice}`
+> 依赖：`axtask::{AxCpuMask, current, future::{block_on, interruptible, sleep_until}}`、`linux_raw_sys::general::{CLOCK_*, TIMER_ABSTIME, PRIO_*, SCHED_RR, timespec}`、`starry_vm::{VmMutPtr, VmPtr, vm_load, vm_write_slice}`
 > 被依赖：`syscall/task/mod.rs`、`syscall/mod.rs`
 
 ## 1. 文件职责
@@ -13,27 +13,16 @@
 
 ### 2.1 睡眠
 
-```rust
-fn sleep_impl(clock, dur) -> TimeValue {
-    let start = clock();
-    let _ = block_on(interruptible(sleep(dur)));   // 被打断也继续
-    clock() - start
-}
+`nanosleep` 和相对模式的 `clock_nanosleep` 共用 `sleep_relative`。零时长立即返回 0。其余请求先用当前墙上时间加上请求时长，得到定时器队列使用的截止时间，再通过 `block_on(interruptible(sleep_until(deadline)))` 等待。
 
-sys_nanosleep(req, rem):
-    req = try_into_time_value()?
-    actual = sleep_impl(monotonic_time, req)
-    若 req > actual（未睡够）：
-        写 rem = req - actual（若有）
-        Err(Interrupted)                          // EINTR
-    否则 Ok(0)
+绝对模式的 `clock_nanosleep` 按调用方选择的时钟换算截止时间。
 
-sys_clock_nanosleep(clock_id, flags, req, rem):
-    clock = REALTIME→wall_time | MONOTONIC→monotonic_time | 其他 InvalidInput
-    dur = TIMER_ABSTIME ? req - clock() : req
-    actual = sleep_impl(clock, dur)
-    未睡够 → 写 rem + Interrupted
-```
+| 时钟 | 绝对时间换算 |
+|---|---|
+| `CLOCK_REALTIME` | 直接使用请求值 |
+| `CLOCK_MONOTONIC`、`CLOCK_BOOTTIME` | 加上 `epochoffset_nanos()`，换算到定时器队列使用的墙上时间 |
+
+入队前，两个模式都把截止时间限制在有符号 64 位纳秒可表示的范围内。已到期的绝对请求立即成功。若信号打断一个仍未到期的请求，两种模式都返回 `EINTR`。仅相对模式会向非空的 `rem` 写入按实际排队截止时间计算的剩余时长。
 
 ### 2.2 亲和性
 
@@ -55,8 +44,8 @@ sys_clock_nanosleep(clock_id, flags, req, rem):
 ## 3. 不变量与约束
 
 - **C24**：`cpusetsize` 必须足够容纳 CPU 数（`*8 >= cpu_num`）；`nanosleep` 的 `timespec` 经 `TimeValueLike` 校验。
-- `sleep_impl` 忽略 `interruptible` 的返回（被打断不提前返回），通过"实际睡了多少"判断 EINTR——这是**近似**实现（信号处理在睡眠期间可能发生）。
-- `TIMER_ABSTIME` 的 `req - clock()` 用 `saturating_sub`（过去时间 → 0）。
+- 判断是否仍有剩余时长时使用注册等待前算出的同一截止时间。信号与到期同时发生时，已到期的请求成功返回。
+- `CLOCK_BOOTTIME` 与 `CLOCK_MONOTONIC` 在当前未实现系统挂起的内核中使用同一时间基准。
 - `sched_getaffinity` 只支持 `pid == 0`（当前线程）。
 - `sched_setaffinity` 的 pid 被忽略（总是设置当前线程）。
 - `getpriority` 恒 20（nice 的最小值），不反映真实调度优先级。
@@ -65,10 +54,10 @@ sys_clock_nanosleep(clock_id, flags, req, rem):
 
 | 模块 | 关系 |
 |---|---|
-| `axtask::future` | `sleep`/`interruptible`/`block_on` |
+| `axtask::future` | `sleep_until`/`interruptible`/`block_on` |
 | `task/signal.rs` | 打断睡眠的信号（`interruptible`） |
 | `task/ops.rs` | `get_process_data/get_process_group` |
-| `axhal::time` | `monotonic_time/wall_time` |
+| `axhal::time` | `wall_time/epochoffset_nanos` |
 | `time.rs` | `TimeValueLike` |
 | `syscall/task/mod.rs` | 门面 |
 
@@ -76,7 +65,6 @@ sys_clock_nanosleep(clock_id, flags, req, rem):
 
 - 调度策略/参数是占位（`SCHED_RR`、20）。
 - `sched_setaffinity` 只对当前线程生效（pid 忽略）。
-- `nanosleep` 的 EINTR 近似（睡眠被打断但实际时长可能不足；`interruptible` 的返回值被丢弃）。
 - 无 `sched_getrlimit/sched_setrlimit`、`sched_rr_get_interval`。
 - `PRIO_USER` 非 0 → `NoSuchProcess`（简化）。
 
