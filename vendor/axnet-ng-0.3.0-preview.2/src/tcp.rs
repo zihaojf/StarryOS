@@ -125,6 +125,15 @@ impl TcpSocket {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
     }
 
+    /// Return transport measurements, including the wrapper's passive listener state.
+    pub fn connection_info(&self) -> smol::ConnectionInfo {
+        let mut info = self.with_smol_socket(|socket| socket.connection_info());
+        if self.is_listening() {
+            info.state = smol::State::Listen;
+        }
+        info
+    }
+
     fn bound_endpoint(&self) -> AxResult<IpListenEndpoint> {
         let endpoint = self.with_smol_socket(|socket| socket.get_bound_endpoint());
         if endpoint.port == 0 {
@@ -204,9 +213,6 @@ impl Configurable for TcpSocket {
             }
             O::ReceiveBuffer(size) => {
                 **size = TCP_RX_BUF_LEN;
-            }
-            O::TcpInfo(_) => {
-                // TODO(mivik): implement TCP_INFO
             }
             _ => return Ok(false),
         }

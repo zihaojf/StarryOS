@@ -2,6 +2,7 @@ use core::time::Duration;
 
 use axerrno::{AxError, AxResult, LinuxError};
 use enum_dispatch::enum_dispatch;
+pub use smoltcp::socket::tcp::State as TcpState;
 
 macro_rules! define_options {
     ($($name:ident($value:ty),)*) => {
@@ -67,7 +68,6 @@ define_options! {
     // --- TCP level options (TCP_*) ----
     NoDelay(bool),
     MaxSegment(usize),
-    TcpInfo(()),
 
     // ---- IP level options (IP_*) ----
     Ttl(u8),

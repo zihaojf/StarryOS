@@ -456,6 +456,23 @@ pub enum CongestionControl {
     Cubic,
 }
 
+/// Transport measurements taken from a single TCP socket.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectionInfo {
+    /// Current TCP state.
+    pub state: State,
+    /// Maximum TCP payload size negotiated with the peer, in bytes.
+    pub mss: usize,
+    /// Congestion window, in bytes, when a congestion controller is active.
+    pub congestion_window: Option<usize>,
+    /// Retransmission timeout in milliseconds.
+    pub rto_ms: u32,
+    /// Smoothed round-trip time and variation in milliseconds, after the first sample.
+    pub rtt_ms: Option<(u32, u32)>,
+    /// Segments successfully transmitted again on this connection.
+    pub total_retrans: u32,
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -467,6 +484,7 @@ pub struct Socket<'a> {
     state: State,
     timer: Timer,
     rtte: RttEstimator,
+    total_retrans: u32,
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
@@ -582,6 +600,7 @@ impl<'a> Socket<'a> {
             state: State::Closed,
             timer: Timer::new(),
             rtte: RttEstimator::default(),
+            total_retrans: 0,
             assembler: Assembler::new(),
             tx_buffer,
             rx_buffer,
@@ -874,6 +893,19 @@ impl<'a> Socket<'a> {
         Some(self.tuple?.remote)
     }
 
+    /// Read measurements without changing the RTT estimator or TCP timers.
+    pub fn connection_info(&self) -> ConnectionInfo {
+        let window = self.congestion_controller.inner().window();
+        ConnectionInfo {
+            state: self.state,
+            mss: self.remote_mss,
+            congestion_window: (window != usize::MAX).then_some(window),
+            rto_ms: self.rtte.rto,
+            rtt_ms: self.rtte.have_measurement.then_some((self.rtte.srtt, self.rtte.rttvar)),
+            total_retrans: self.total_retrans,
+        }
+    }
+
     /// TCP data size negotiated at the handshake, or the protocol default before it.
     pub fn max_segment_size(&self) -> usize {
         self.remote_mss
@@ -904,6 +936,7 @@ impl<'a> Socket<'a> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
+        self.total_retrans = 0;
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -2640,6 +2673,12 @@ impl<'a> Socket<'a> {
         self.remote_last_win = repr.window_len;
 
         if repr.segment_len() > 0 {
+            // max_seq_sent is the end of the highest sequence range already emitted.
+            // Sequence comparisons handle wraparound. ACK-only packets and probes
+            // do not count, and an unsuccessful emit never reaches this point.
+            if self.rtte.max_seq_sent.is_some_and(|end| repr.seq_number < end) {
+                self.total_retrans = self.total_retrans.wrapping_add(1);
+            }
             self.rtte
                 .on_send(cx.now(), repr.seq_number + repr.segment_len());
             self.congestion_controller
