@@ -102,6 +102,23 @@ cfg_if! {
     }
 }
 
+// The RISC-V PLIC assigns each device a single source number. Other
+// interrupt domains use different encodings and should decode their own.
+#[cfg(all(bus = "mmio", target_arch = "riscv64"))]
+fn mmio_irq(base: usize) -> Option<usize> {
+    let node = axhal::dtb::get_fdt()?
+        .find_compatible(&["virtio,mmio"])
+        .find(|node| node.reg().is_some_and(|mut regs| regs.any(|reg| reg.address == base as u64)))?;
+    let parent = node.interrupt_parent()?;
+    if !parent.node.compatibles().any(|s| s == "riscv,plic0" || s == "sifive,plic-1.0.0") {
+        return None;
+    }
+    let mut entries = node.interrupts()?;
+    let mut specifier = entries.next()?;
+    let source = specifier.next()?;
+    (source != 0 && specifier.next().is_none()).then_some(source as usize)
+}
+
 /// A common driver for all VirtIO devices that implements [`DriverProbe`].
 pub struct VirtIoDriver<D: VirtIoDevMeta + ?Sized>(PhantomData<D>);
 
@@ -113,7 +130,11 @@ impl<D: VirtIoDevMeta> DriverProbe for VirtIoDriver<D> {
             axdriver_virtio::probe_mmio_device(base_vaddr.as_mut_ptr(), mmio_size)
             && ty == D::DEVICE_TYPE
         {
-            match D::try_new(transport, None) {
+            #[cfg(target_arch = "riscv64")]
+            let irq = mmio_irq(mmio_base);
+            #[cfg(not(target_arch = "riscv64"))]
+            let irq = None;
+            match D::try_new(transport, irq) {
                 Ok(dev) => return Some(dev),
                 Err(e) => {
                     warn!(
