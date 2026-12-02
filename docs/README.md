@@ -13,6 +13,7 @@
 | [`design/TRACEABILITY.md`](./design/TRACEABILITY.md) | 源码文件 ↔ 设计文档一一映射表 | 所有人、检查脚本 |
 | [`design/kernel/src/`](./design/kernel/src/) | 与 `kernel/src/**` 一一对应的逐文件设计文档 | 改内核的人 |
 | [`design/src/`](./design/src/) | 与顶层 `src/**` 一一对应的设计文档 | 改入口/init 的人 |
+| [`frontier-changelog.md`](./frontier-changelog.md) | Frontier 内核修改、专项对照和双架构整轮结果 | 队员、评审人 |
 | [`team-docker.md`](./team-docker.md) | Docker 开发环境配置（团队约定） | 所有人 |
 | [`x11.md`](./x11.md) | X11 图形环境使用说明 | 需要 GUI 的人 |
 

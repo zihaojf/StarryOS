@@ -37,6 +37,7 @@ N_TTY.bind_to(&proc).expect(...);
 
 let proc = ProcessData::new(proc, path, Arc::new(args.to_vec()),
                             Arc::new(Mutex::new(uspace)),
+                            Arc::default(), // init 地址空间的私有 futex 表
                             Arc::default(), None);
 
 { // 建立 fd 0/1/2
@@ -97,3 +98,7 @@ cx.root_dir().filesystem().flush().expect(...);
 ## 7. 变更影响面
 
 改本文件 → `docs/design/src/main.rs.md`、`kernel/src/task/mod.rs.md`、`kernel/src/mm/loader.rs.md`、`kernel/src/pseudofs/mod.rs.md`、`ARCHITECTURE.md#3`（启动时序）。
+
+## 变更记录
+
+- 9946e647 · 记录 init 创建私有 futex 表并传入 `ProcessData::new`。

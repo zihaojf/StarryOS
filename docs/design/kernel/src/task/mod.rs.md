@@ -45,7 +45,7 @@
 | `exit_event` | `Arc<PollSet>` | 进程退出事件（`PidFd::new_process`） |
 | `exit_signal` | `Option<Signo>` | 退出时发给父进程的信号；`None` 表示 init 或 clone 子进程 |
 | `signal` | `Arc<ProcessSignalManager>` | 进程级信号（动作表/待处理/trampoline） |
-| `futex_table` | `Arc<FutexTable>` | 私有 futex 表（每进程一张） |
+| `futex_table` | `Arc<FutexTable>` | 当前地址空间的私有 futex 表，随 `CLONE_VM` 共享 |
 | `umask` | `AtomicU32` | 文件权限掩码，默认 `0o022` |
 
 ### 2.3 `AsThread` trait
@@ -88,7 +88,7 @@ fn on_leave(&self) {
 - `ProcessData` 的字段用 `RwLock`/`Atomic` 单独保护，**没有**整体 `Mutex`；修改多字段要考虑一致性（如 `cmdline` 与 `exe_path` 在 execve 中一起改）。
 - `umask` 用 `SeqCst` 原子；`replace_umask` 返回旧值（`sys_umask` 语义）。
 - `is_clone_child()` 定义为 `exit_signal != Some(SIGCHLD)`（Linux 对 "clone child" 的定义）。
-- `futex_table` 每进程一张；共享 futex 走全局表（见 `task/futex.rs`）。
+- `ProcessData::new` 接收调用方传入的 `Arc<FutexTable>`。init 和普通 fork 使用各自的新表，`CLONE_VM` 复用父表。共享映射的 futex 键由 `task/futex.rs` 路由到全局表。
 
 ## 5. 与其他模块的关系
 
@@ -114,3 +114,7 @@ fn on_leave(&self) {
 ## 7. 变更影响面
 
 改本文件 → `task/*.md` 全部、`entry.rs.md`、`syscall/task/clone.rs.md`、`syscall/task/execve.rs.md`、`ARCHITECTURE.md#4`、`CONSTRAINTS.md`（若改 scope/退出契约）。
+
+## 变更记录
+
+- 9946e647 · 记录 `ProcessData::new` 接收私有 futex 表的所有权与共享方式。

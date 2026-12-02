@@ -38,7 +38,7 @@ static SESSION_TABLE: RwLock<WeakMap<Pid, Weak<Session>>>;
 ### 3.1 `do_exit(exit_code, group_exit)`
 
 ```text
-1. clear_child_tid：写 0（vm_write），若成功则按 FutexKey::new_current 找到 futex 并 wake(1, u32::MAX)，然后 yield_now()
+1. clear_child_tid 非空时尝试 vm_write(0)。成功后按 FutexKey::new_current 查表，表项存在则 wake(1, u32::MAX)，随后继续退出清理。
 2. robust_list_head 非空 → exit_robust_list(head)
 3. process.exit_thread(tid, exit_code) 返回 true（最后一个线程）时：
      process.exit()
@@ -98,3 +98,7 @@ time.set_state(state); // 仅 set_timer_state
 ## 7. 变更影响面
 
 改本文件 → `task/mod.rs.md`、`task/signal.rs.md`、`syscall/task/{exit,wait,clone}.rs.md`、`pseudofs/proc.rs.md`、`ARCHITECTURE.md#4.3`、`CONSTRAINTS.md` C16/C34。
+
+## 变更记录
+
+- 9946e647 · 补充 `clear_child_tid` 的空地址检查和唤醒后的退出流程。

@@ -54,7 +54,8 @@ PARENT_SETTID → 写 parent_tid
     aspace = VM ? 父 aspace.clone() : 父 aspace.try_clone() + copy_from_kernel
     set_page_table_root(aspace.root)
     signal_actions = SIGHAND ? 共享 : (CLEAR_SIGHAND ? 默认 : 拷贝)
-    proc_data = ProcessData::new(proc, exe_path, cmdline, aspace, signal_actions, exit_signal)
+    futex_table = VM ? 父 futex_table.clone() : 新建空表
+    proc_data = ProcessData::new(proc, exe_path, cmdline, aspace, futex_table, signal_actions, exit_signal)
     proc_data.set_umask(父 umask); set_heap_top(父 heap_top)
     scope:
         FILES ? FD_TABLE.scope_mut(new).clone_from(&FD_TABLE)         // 共享表
@@ -107,7 +108,7 @@ args.do_clone(uctx)
 | `file/mod.rs` | `FD_TABLE`/`PidFd` |
 | `axfs` | `FS_CONTEXT` |
 | `starry_process` | `Process::fork/add_thread` |
-| `task/futex.rs` | `ProcessData.futex_table`（新进程独立） |
+| `task/futex.rs` | 线程复用 `ProcessData`。单独创建进程时，有效 `CLONE_VM` 共享父进程的私有 futex 表，独立地址空间取得新表 |
 
 ## 8. 已知局限 / TODO
 
@@ -120,3 +121,7 @@ args.do_clone(uctx)
 ## 9. 变更影响面
 
 改本文件 → `syscall/task/{clone3,execve,wait}.rs.md`、`task/mod.rs.md`、`mm/aspace/mod.rs.md`、`file/mod.rs.md`、`CONSTRAINTS.md` C11/C16/C19、`ARCHITECTURE.md#4`。
+
+## 变更记录
+
+- 9946e647 · 补充私有 futex 表随有效 `CLONE_VM` 的共享规则。

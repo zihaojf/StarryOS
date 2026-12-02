@@ -7,12 +7,10 @@
 
 ## 1. 文件职责
 
-实现 `MAP_PRIVATE` 语义：初始可只读共享（文件内容），写时复制新页。
+实现 `MAP_PRIVATE` 的按需分配与写时复制。首次缺页时分配私有帧；fork 后父子可共享已有帧，写入时再分离。
 
 ```rust
-struct FrameRefCnt(u8);                          // 物理帧引用计数
-struct FrameTableRefCount { table: BTreeMap<PhysAddr, Arc<SpinNoIrq<FrameRefCnt>>> }
-static FRAME_TABLE: SpinNoIrq<FrameTableRefCount>;
+static EXTRA_REFS: SpinNoIrq<BTreeMap<PhysAddr, u32>>; // 同一帧除首个映射外的引用数
 
 #[derive(Clone)]
 pub struct CowBackend {
@@ -42,44 +40,38 @@ for addr in pages_in(range, size):
 
 ### 2.3 `alloc_new_at`
 
-- `alloc_new_frame(true)`（清零）→ `FRAME_TABLE.init_frame`（计数=1）；
+- `alloc_frame(true, self.size)` 分配清零的独占帧；
 - 若有 `file`：按 `vaddr - self.start` 计算文件偏移，`file.read_at` 填充（处理非对齐映射的 gap 与 `file_end` 截断）；
 - `pt.map(vaddr, frame, size, flags)`。
 
 ### 2.4 `handle_cow_fault`
 
 ```text
-frame = FRAME_TABLE.get_frame_ref(paddr)（无 → BadAddress）
-lock frame:
-  0 → assert
-  1 → 只有一个引用：直接 pt.protect(vaddr, flags)（升级为可写），返回
-  _ → 分配新页、copy_nonoverlapping 整页、pt.remap(vaddr, new, flags)、frame.drop_frame(old)
+EXTRA_REFS 中没有该帧 → 当前映射独占，pt.protect(vaddr, flags) 恢复写权限
+否则 → 分配新帧、复制整页、pt.remap 替换映射，成功后 release_frame 释放对旧帧的引用
 ```
 
 ### 2.5 `unmap`
 
-逐页 `pt.unmap` → 若映射存在，取 `FRAME_TABLE` 引用并 `drop_frame`（计数为 0 时摘表 + `dealloc_frame`）；未映射页直接跳过。
+`unmap` 和 `clone_map` 共用 `visit_allocated`。它先用 `pages_in` 验证范围两端按后端页大小对齐，再用 `next_occupied_run` 查找 `[start, end)` 内连续的非空叶项。缺少下级页表时直接越过该分支覆盖的地址范围；遇到叶表或大页边界时结束当前段。已撤销访问权限但尚未清除的页表项仍会被访问。
+
+`unmap` 在这些段内按后端页大小调用 `pt.unmap`。只有成功取回物理帧时才调用 `release_frame`。
 
 ### 2.6 `clone_map`（fork）
 
 ```text
-cow_flags = flags - WRITE
-for vaddr in range:
-  old_pt.query(vaddr):
-    Ok((paddr,...)) → frame.0 += 1；old_pt.protect(vaddr, cow_flags)；new_pt.map(vaddr, paddr, size, cow_flags)
-    Err(NotMapped) → 跳过
+child_flags = flags - WRITE
+visit_allocated(range, old_pt) 对每个候选页调用 share_page:
+  父页查询返回 NotMapped → 跳过，子进程仍可按需缺页
+  父页可写 → old_pt.protect 去掉写权限
+  share_frame 登记额外引用，new_pt.map 将同一帧按 child_flags 映射给子进程
 ```
 
-即：父子共享物理页、双方都降为只读，后续写触发 COW。
+若子页映射失败，先撤回该帧的额外引用。若本区间的克隆中途失败，撤销子页表中该区间已安装的映射，再返回错误。
 
 ## 3. 不变量与约束
 
-- **C9（核心）**：帧引用计数必须与 `FRAME_TABLE` 一致：
-  - `alloc_frame` 后必须 `init_frame`（`alloc_new_frame` 已做）；
-  - 减少引用必须走 `FrameRefCnt::drop_frame`（它先摘表再 `dealloc_frame`；注释说明顺序原因：先 dealloc 再摘表会让别的线程分配到同一物理页）；
-  - `drop_frame` 要求调用者**不持有 `FRAME_TABLE` 锁**（它内部会再取锁）。
-- `u8` 引用计数上限：`clone_map` 中 `frame.0 += 1` 后若为 `u8::MAX` 返回 `BadAddress`（避免溢出）。
-- `handle_cow_fault` 的 `frame` 锁顺序：`FRAME_TABLE` → `FrameRefCnt`；释放 `FRAME_TABLE` 后再 `frame.lock()`（`drop(frame_table)`）。
+- **C9（帧生命周期）**：持有当前地址空间锁时，该映射的帧保持有效。`share_frame` 用 `checked_add` 增加额外引用，溢出返回 `NoMemory`。`release_frame` 将额外引用减至零时摘表，此时还有一个映射持有帧；最后一个映射释放时才在表锁外调用 `dealloc_frame`。
 - `alloc_new_at` 中 `assert!(start < self.size as _)`：非对齐映射最多错开一页。
 - 文件内容只在 `alloc_new_at` 时读取一次；后续写不回写（`MAP_PRIVATE` 语义）。
 - `populate` 的 `flags` 是 VMA 权限，`access_flags` 是本次访问需要；COW 只处理"需要写但页只读"的情况。
@@ -94,12 +86,11 @@ for vaddr in range:
 | `syscall/mm/brk.rs` | 堆扩张用 `new_alloc` |
 | `mm/aspace/mod.rs` | `populate`/`clone_map` 调用方 |
 | `mm/aspace/backend/file.rs` | 提供 `FileBackend`（作为 `file` 字段） |
-| `backend/mod.rs` | `FRAME_TABLE` 相关辅助 |
+| `backend/mod.rs` | 提供 `pages_in`、`alloc_frame` 和 `dealloc_frame` |
 
 ## 5. 已知局限 / TODO
 
-- 无 COW 的批量优化（逐页处理）。
-- 帧引用计数 `u8`（最多 255 个地址空间共享同一页）。
+- 密集映射仍需逐页处理写保护、子页表映射和引用计数。
 - `clone_map` 只处理已映射页；未映射页在子进程首次访问时由 `populate` 分配（正确）。
 - 文件内容读取在 `populate` 时同步进行（可能阻塞在 I/O，但不在 aspace 锁外——`populate` 被 `handle_page_fault` 在持锁下调用的，**这是潜在阻塞点**，见 C8 的例外讨论）。
 - `unmap` 对 `pt.unmap` 返回的错误除 NotMapped 外未处理（`Ok((frame,..))` 分支才 drop）。
@@ -107,3 +98,7 @@ for vaddr in range:
 ## 6. 变更影响面
 
 改本文件 → `backend/mod.rs.md`、`mm/aspace/mod.rs.md`、`mm/loader.rs.md`、`syscall/mm/mmap.rs.md`、`syscall/mm/brk.rs.md`、`CONSTRAINTS.md` C9/C8。
+
+## 变更记录
+
+- 2026-12-02：同步 fork 与 unmap 对稀疏页表的遍历、失败回滚及共享帧引用规则。

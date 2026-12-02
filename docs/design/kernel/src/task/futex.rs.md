@@ -10,9 +10,9 @@
 实现 Linux futex 的内核侧等待队列与键空间：
 
 - `WaitQueue`：等待者集合（`Waker` + bitset），支持 `wait_if`/`wake`/`requeue`；
-- `FutexKey`：区分**进程私有**地址与**共享**区域（`SharedPages` 或文件映射）；
+- `FutexKey`：区分**地址空间私有**的虚拟地址与**共享**区域（`SharedPages` 或文件映射）；
 - `FutexEntry`/`FutexTable`：地址 → 等待队列；
-- `futex_table_for(key)`：私有走进程表，共享走全局按对象地址索引的表。
+- `futex_table_for(key)`：私有键查当前地址空间的表，共享键查按底层对象索引的全局表。
 
 ## 2. 关键类型
 
@@ -64,13 +64,13 @@ block_on(interruptible(future::timeout(timeout, poll_fn(|cx| {
 
 ### 3.5 `futex_table_for(key)`
 
-- `Private` → `current().as_thread().proc_data.futex_table`（每进程）。
+- `Private` → `current().as_thread().proc_data.futex_table`。以 `CLONE_VM` 共享地址空间的进程也共享此表。
 - `Shared` → 用 `Weak::as_ptr` 作为稳定标识（`SharedPages` 或文件句柄），在 `SHARED_FUTEX_TABLES` 中取/建表。
 - `FutexTables::get_or_insert` 每 100 次操作清理一次无人引用且为空的表（`operations` 计数）。
 
 ### 3.6 `FutexGuard`
 
-`get`/`get_or_insert` 返回的守卫；`Drop` 时若 `Arc::strong_count <= 2 && wq.is_empty()` 就删除表项（避免表无限增长）。
+`get` 与 `get_or_insert` 在表锁内取得表项引用。`FutexGuard::drop` 在同一把锁内检查队列和引用数。队列为空且仅剩表与当前守卫两个强引用时才删除表项，避免并发查找在同一个键下取得两个不同队列。
 
 ## 4. 不变量与约束
 
@@ -101,3 +101,7 @@ block_on(interruptible(future::timeout(timeout, poll_fn(|cx| {
 ## 7. 变更影响面
 
 改本文件 → `syscall/sync/futex.rs.md`、`task/mod.rs.md`、`task/ops.rs.md`、`mm/aspace/backend/{shared,file}.rs.md`、`ARCHITECTURE.md#11`。
+
+## 变更记录
+
+- 9946e647 · 记录私有表共享边界和守卫回收表项时的加锁条件。
