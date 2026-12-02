@@ -236,7 +236,7 @@ pub struct ProcessData {
     pub signal: Arc<ProcessSignalManager>,
 
     /// The futex table.
-    futex_table: Arc<FutexTable>,
+    pub(crate) futex_table: Arc<FutexTable>,
 
     /// The default mask for file permissions.
     umask: AtomicU32,
@@ -249,6 +249,7 @@ impl ProcessData {
         exe_path: String,
         cmdline: Arc<Vec<String>>,
         aspace: Arc<Mutex<AddrSpace>>,
+        futex_table: Arc<FutexTable>,
         signal_actions: Arc<SpinNoIrq<SignalActions>>,
         exit_signal: Option<Signo>,
     ) -> Arc<Self> {
@@ -271,7 +272,7 @@ impl ProcessData {
                 crate::config::SIGNAL_TRAMPOLINE,
             )),
 
-            futex_table: Arc::new(FutexTable::new()),
+            futex_table,
 
             umask: AtomicU32::new(0o022),
         })

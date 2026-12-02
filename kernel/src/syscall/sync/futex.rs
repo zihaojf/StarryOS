@@ -3,7 +3,7 @@ use core::sync::atomic::Ordering;
 use axerrno::{AxError, AxResult, LinuxError};
 use axtask::current;
 use linux_raw_sys::general::{
-    FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
+    FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
     FUTEX_WAKE_BITSET, robust_list_head, timespec,
 };
 use starry_vm::{VmMutPtr, VmPtr};
@@ -34,9 +34,13 @@ pub fn sys_futex(
          value3: {value3}",
     );
 
-    let key = FutexKey::new_current(uaddr.addr());
-
-    let futex_table = futex_table_for(&key);
+    let key_for = |address: usize| {
+        if futex_op & FUTEX_PRIVATE_FLAG != 0 {
+            FutexKey::Private { address }
+        } else {
+            FutexKey::new_current(address)
+        }
+    };
 
     let command = futex_op & (FUTEX_CMD_MASK as u32);
     match command {
@@ -54,6 +58,8 @@ pub fn sys_futex(
                 None
             };
 
+            let key = key_for(uaddr.addr());
+            let futex_table = futex_table_for(&key);
             let futex = futex_table.get_or_insert(&key);
 
             let bitset = if command == FUTEX_WAIT_BITSET {
@@ -76,6 +82,8 @@ pub fn sys_futex(
             }
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
+            let key = key_for(uaddr.addr());
+            let futex_table = futex_table_for(&key);
             let futex = futex_table.get(&key);
             let mut count = 0;
             if let Some(futex) = futex {
@@ -86,7 +94,10 @@ pub fn sys_futex(
                 };
                 count = futex.wq.wake(value as _, bitset);
             }
-            axtask::yield_now();
+            // Only a successful wake has a peer to hand the CPU to.
+            if count != 0 {
+                axtask::yield_now();
+            }
             Ok(count as _)
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
@@ -96,8 +107,10 @@ pub fn sys_futex(
             }
             let value2 = assert_unsigned(timeout.addr() as u32)?;
 
+            let key = key_for(uaddr.addr());
+            let futex_table = futex_table_for(&key);
             let futex = futex_table.get(&key);
-            let key2 = FutexKey::new_current(uaddr2.addr());
+            let key2 = key_for(uaddr2.addr());
             let table2 = futex_table_for(&key2);
             let futex2 = table2.get_or_insert(&key2);
 

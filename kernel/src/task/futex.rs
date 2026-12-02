@@ -174,11 +174,11 @@ impl FutexEntry {
 }
 
 /// A table mapping memory addresses to futex wait queues.
+#[derive(Default)]
 pub struct FutexTable(Mutex<HashMap<usize, Arc<FutexEntry>>>);
 
 impl FutexTable {
     /// Creates a new `FutexTable`.
-    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self(Mutex::new(HashMap::new()))
     }
@@ -232,8 +232,11 @@ impl Deref for FutexGuard<'_> {
 
 impl Drop for FutexGuard<'_> {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.inner) <= 2 && self.inner.wq.is_empty() {
-            self.table.0.lock().remove(&self.key);
+        let mut table = self.table.0.lock();
+        // Lookups clone the entry under this same lock. Keep its identity
+        // stable until the last caller and any requeued waiters are gone.
+        if Arc::strong_count(&self.inner) == 2 && self.inner.wq.is_empty() {
+            table.remove(&self.key);
         }
     }
 }

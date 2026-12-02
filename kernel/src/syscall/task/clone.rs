@@ -230,6 +230,11 @@ impl CloneArgs {
                 old_proc_data.exe_path.read().clone(),
                 old_proc_data.cmdline.read().clone(),
                 aspace,
+                if flags.contains(CloneFlags::VM) {
+                    old_proc_data.futex_table.clone()
+                } else {
+                    Arc::default()
+                },
                 signal_actions,
                 exit_signal,
             );

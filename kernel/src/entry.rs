@@ -61,6 +61,7 @@ pub fn init(args: &[String], envs: &[String]) {
         Arc::new(args.to_vec()),
         Arc::new(Mutex::new(uspace)),
         Arc::default(),
+        Arc::default(),
         None,
     );
 
