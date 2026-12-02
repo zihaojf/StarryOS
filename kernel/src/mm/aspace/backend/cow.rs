@@ -15,67 +15,30 @@ use super::{
     AddrSpace, Backend, BackendOps, PopulateCallback, alloc_frame, dealloc_frame, pages_in,
 };
 
-/// Shared frame reference counter.
-///
-/// The counter has to survive hundreds of fork() calls (hackbench creates up
-/// to 400 tasks), so it is 32 bits wide instead of 8.
-struct FrameRefCnt(u32);
+/// A private mapping owns its frame outright until fork shares it. Only
+/// additional mappings need an entry. The owning address-space lock pins
+/// the caller's mapping throughout a fault, fork, or unmap.
+static EXTRA_REFS: SpinNoIrq<BTreeMap<PhysAddr, u32>> = SpinNoIrq::new(BTreeMap::new());
 
-impl FrameRefCnt {
-    // This function may lock FRAME_TABLE again, so the caller should drop the lock first.
-    fn drop_frame(&mut self, paddr: PhysAddr, page_size: PageSize) {
-        assert!(self.0 > 0, "dropping unreferenced frame");
-        self.0 -= 1;
-        if self.0 == 0 {
-            // Remove the frame from FRAME_TABLE before deallocating it to avoid a race:
-            // if we dealloc the frame first, another thread could allocate the same
-            // physical frame before we remove the table entry. This function assumes
-            // the caller is not holding the FRAME_TABLE lock, so it is safe to lock
-            // FRAME_TABLE here and perform the removal.
-            FRAME_TABLE.lock().remove_frame(paddr);
-            dealloc_frame(paddr, page_size);
+fn share_frame(frame: PhysAddr) -> AxResult {
+    let mut refs = EXTRA_REFS.lock();
+    let extra = refs.entry(frame).or_insert(0);
+    *extra = extra.checked_add(1).ok_or(AxError::NoMemory)?;
+    Ok(())
+}
+
+fn release_frame(frame: PhysAddr, size: PageSize) {
+    let mut refs = EXTRA_REFS.lock();
+    if let Some(extra) = refs.get_mut(&frame) {
+        *extra -= 1;
+        if *extra == 0 {
+            refs.remove(&frame);
         }
+    } else {
+        drop(refs);
+        dealloc_frame(frame, size);
     }
 }
-
-struct FrameTableRefCount {
-    table: BTreeMap<PhysAddr, Arc<SpinNoIrq<FrameRefCnt>>>,
-}
-
-impl FrameTableRefCount {
-    const INITIAL_CNT: u32 = 1;
-
-    const fn new() -> Self {
-        Self {
-            table: BTreeMap::new(),
-        }
-    }
-
-    fn get_frame_ref(&mut self, paddr: PhysAddr) -> Option<Arc<SpinNoIrq<FrameRefCnt>>> {
-        self.table.get(&paddr).cloned()
-    }
-
-    fn init_frame(&mut self, paddr: PhysAddr) {
-        assert!(
-            !self.table.contains_key(&paddr),
-            "initializing already referenced frame"
-        );
-        self.table.insert(
-            paddr,
-            Arc::new(SpinNoIrq::new(FrameRefCnt(Self::INITIAL_CNT))),
-        );
-    }
-
-    fn remove_frame(&mut self, paddr: PhysAddr) {
-        assert!(
-            self.table.contains_key(&paddr),
-            "removing unreferenced frame"
-        );
-        self.table.remove(&paddr);
-    }
-}
-
-static FRAME_TABLE: SpinNoIrq<FrameTableRefCount> = SpinNoIrq::new(FrameTableRefCount::new());
 
 /// Copy-on-write mapping backend.
 ///
@@ -88,19 +51,13 @@ pub struct CowBackend {
 }
 
 impl CowBackend {
-    fn alloc_new_frame(&self, zeroed: bool) -> AxResult<PhysAddr> {
-        let frame = alloc_frame(zeroed, self.size)?;
-        FRAME_TABLE.lock().init_frame(frame);
-        Ok(frame)
-    }
-
     fn alloc_new_at(
         &self,
         vaddr: VirtAddr,
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> AxResult {
-        let frame = self.alloc_new_frame(true)?;
+        let frame = alloc_frame(true, self.size)?;
 
         if let Some((file, file_start, file_end)) = &self.file {
             let buf = unsafe {
@@ -117,9 +74,39 @@ impl CowBackend {
                 .map_or(u64::MAX, |end| end.saturating_sub(file_start))
                 .min((buf.len() - start) as u64) as usize;
 
-            file.read_at(&mut &mut buf[start..start + max_read], file_start)?;
+            if let Err(err) = file.read_at(&mut &mut buf[start..start + max_read], file_start) {
+                dealloc_frame(frame, self.size);
+                return Err(err);
+            }
         }
-        pt.map(vaddr, frame, self.size, flags)?;
+        if let Err(err) = pt.map(vaddr, frame, self.size, flags) {
+            dealloc_frame(frame, self.size);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn share_page(
+        &self,
+        addr: VirtAddr,
+        child_flags: MappingFlags,
+        parent: &mut PageTableCursor,
+        child: &mut PageTableCursor,
+    ) -> AxResult {
+        let (frame, old_flags, size) = match parent.query(addr) {
+            Ok(entry) => entry,
+            Err(PagingError::NotMapped) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        assert_eq!(size, self.size);
+        if old_flags.contains(MappingFlags::WRITE) {
+            parent.protect(addr, child_flags)?;
+        }
+        share_frame(frame)?;
+        if let Err(e) = child.map(addr, frame, size, child_flags) {
+            release_frame(frame, size);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -130,34 +117,24 @@ impl CowBackend {
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> AxResult {
-        let mut frame_table = FRAME_TABLE.lock();
-        let frame = frame_table
-            .get_frame_ref(paddr)
-            .ok_or(AxError::BadAddress)?;
-        drop(frame_table);
-        let mut frame = frame.lock();
-        assert!(frame.0 > 0, "invalid frame reference count");
-        match frame.0 {
-            1 => {
-                // Only one reference, just upgrade the permissions.
-                pt.protect(vaddr, flags)?;
-                return Ok(());
-            }
-            _ => {
-                // Multiple references, need to copy the frame.
-                let new_frame = self.alloc_new_frame(false)?;
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        phys_to_virt(paddr).as_ptr(),
-                        phys_to_virt(new_frame).as_mut_ptr(),
-                        self.size as _,
-                    );
-                }
-                pt.remap(vaddr, new_frame, flags)?;
-                frame.drop_frame(paddr, self.size);
-            }
+        if !EXTRA_REFS.lock().contains_key(&paddr) {
+            pt.protect(vaddr, flags)?;
+            return Ok(());
         }
 
+        let new_frame = alloc_frame(false, self.size)?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                phys_to_virt(paddr).as_ptr(),
+                phys_to_virt(new_frame).as_mut_ptr(),
+                self.size as usize,
+            );
+        }
+        if let Err(err) = pt.remap(vaddr, new_frame, flags) {
+            dealloc_frame(new_frame, self.size);
+            return Err(err.into());
+        }
+        release_frame(paddr, self.size);
         Ok(())
     }
 }
@@ -182,14 +159,36 @@ impl BackendOps for CowBackend {
         for addr in pages_in(range, self.size)? {
             if let Ok((frame, _flags, page_size)) = pt.unmap(addr) {
                 assert_eq!(page_size, self.size);
-                let frame_ref = FRAME_TABLE
-                    .lock()
-                    .get_frame_ref(frame)
-                    .ok_or(AxError::BadAddress)?;
-                let mut frame_ref = frame_ref.lock();
-                frame_ref.drop_frame(frame, self.size);
+                release_frame(frame, self.size);
             } else {
                 // Deallocation is needn't if the page is not allocated.
+            }
+        }
+        Ok(())
+    }
+
+    fn protect(
+        &self,
+        range: VirtAddrRange,
+        flags: MappingFlags,
+        pt: &mut PageTableCursor,
+    ) -> AxResult {
+        if !flags.contains(MappingFlags::WRITE) {
+            return Ok(pt.protect_region(range.start, range.size(), flags)?);
+        }
+        for addr in pages_in(range, self.size)? {
+            match pt.query(addr) {
+                Ok((frame, _, _)) => {
+                    let writable = !EXTRA_REFS.lock().contains_key(&frame);
+                    let pte_flags = if writable {
+                        flags
+                    } else {
+                        flags - MappingFlags::WRITE
+                    };
+                    pt.protect(addr, pte_flags)?;
+                }
+                Err(PagingError::NotMapped) => {}
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())
@@ -235,50 +234,14 @@ impl BackendOps for CowBackend {
         new_pt: &mut PageTableCursor,
         _new_aspace: &Arc<Mutex<AddrSpace>>,
     ) -> AxResult<Backend> {
-        let cow_flags = flags - MappingFlags::WRITE;
-
-        for vaddr in pages_in(range, self.size)? {
-            // Copy data from old memory area to new memory area.
-            match old_pt.query(vaddr) {
-                Ok((paddr, _, page_size)) => {
-                    assert_eq!(page_size, self.size);
-                    // If the page is mapped in the old page table:
-                    // - Update its permissions in the old page table using `flags`.
-                    // - Map the same physical page into the new page table at the same
-                    // virtual address, with the same page size and `flags`.
-                    let frame = FRAME_TABLE
-                        .lock()
-                        .get_frame_ref(paddr)
-                        .ok_or_else(|| {
-                            warn!("cow clone: no frame ref for {paddr:?} at {vaddr:?}");
-                            AxError::BadAddress
-                        })?;
-                    let mut frame = frame.lock();
-                    assert!(frame.0 > 0, "referencing unreferenced frame");
-                    if frame.0 == u32::MAX {
-                        warn!("cow clone: frame refcount overflow for {paddr:?} at {vaddr:?}");
-                        return Err(AxError::BadAddress);
-                    }
-                    frame.0 += 1;
-                    let mapped = old_pt
-                        .protect(vaddr, cow_flags)
-                        .and_then(|_| new_pt.map(vaddr, paddr, self.size, cow_flags));
-                    if let Err(e) = mapped {
-                        // Give the extra reference back, otherwise a failed
-                        // fork leaks one reference per page and slowly drives
-                        // the counter to its limit.
-                        frame.drop_frame(paddr, self.size);
-                        warn!("cow clone: cannot map {vaddr:?}: {e:?}");
-                        return Err(e.into());
-                    }
-                }
-                // If the page is not mapped, skip it.
-                Err(PagingError::NotMapped) => {}
-                Err(e) => {
-                    warn!("cow clone: page table query failed at {vaddr:?}: {e:?}");
-                    return Err(AxError::BadAddress);
-                }
-            };
+        let child_flags = flags - MappingFlags::WRITE;
+        for addr in pages_in(range, self.size)? {
+            if let Err(e) = self.share_page(addr, child_flags, old_pt, new_pt) {
+                // The child has not yet published this memory area. Undo
+                // the pages installed so far before the fork is abandoned.
+                self.unmap(VirtAddrRange::new(range.start, addr), new_pt)?;
+                return Err(e);
+            }
         }
 
         Ok(Backend::Cow(self.clone()))

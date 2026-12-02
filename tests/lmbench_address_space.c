@@ -57,7 +57,27 @@ static void wave(unsigned generation) {
     assert(munmap((void *)word, 4096) == 0);
 }
 
+static void verify_protection_after_fork(void) {
+    volatile uint32_t *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(page != MAP_FAILED);
+    *page = 11;
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        assert(mprotect((void *)page, 4096, PROT_READ) == 0);
+        assert(mprotect((void *)page, 4096, PROT_READ | PROT_WRITE) == 0);
+        *page = 22;
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(*page == 11);
+    assert(munmap((void *)page, 4096) == 0);
+}
+
 int main(void) {
+    verify_protection_after_fork();
     wave(1000);
     wave(2000);
     puts("PASS address-space reuse, COW, mprotect and remap");

@@ -21,6 +21,7 @@ pub use self::backend::*;
 pub struct AddrSpace {
     va_range: VirtAddrRange,
     areas: MemorySet<Backend>,
+    mmap_hint: VirtAddr,
     pt: PageTable,
 }
 
@@ -65,6 +66,7 @@ impl AddrSpace {
         Ok(Self {
             va_range: VirtAddrRange::from_start_size(base, size),
             areas: MemorySet::new(),
+            mmap_hint: base,
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
         })
     }
@@ -94,6 +96,26 @@ impl AddrSpace {
         align: usize,
     ) -> Option<VirtAddr> {
         self.areas.find_free_area(hint, size, limit, align)
+    }
+
+    /// Continue unhinted mmap searches near the last usable gap. Fall back
+    /// to the full range if the tail cannot accommodate the request.
+    pub fn find_mmap_area(
+        &mut self,
+        hint: VirtAddr,
+        size: usize,
+        align: usize,
+    ) -> Option<VirtAddr> {
+        let unhinted = hint.as_usize() == 0;
+        let start = if unhinted { self.mmap_hint } else { hint };
+        let address = self
+            .find_free_area(start, size, self.va_range, align)
+            .or_else(|| self.find_free_area(self.base(), size, self.va_range, align))?;
+        if unhinted {
+            // Start at the same address if the caller subsequently fails to map it.
+            self.mmap_hint = address;
+        }
+        Some(address)
     }
 
     pub fn find_area(&self, vaddr: VirtAddr) -> Option<&MemoryArea<Backend>> {
@@ -184,6 +206,7 @@ impl AddrSpace {
         self.validate_region(start, size)?;
 
         self.areas.unmap(start, size, &mut self.pt)?;
+        self.mmap_hint = self.mmap_hint.min(start);
         Ok(())
     }
 
@@ -261,6 +284,7 @@ impl AddrSpace {
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
         self.areas.clear(&mut self.pt).unwrap();
+        self.mmap_hint = self.base();
     }
 
     /// Checks whether an access to the specified memory region is valid.

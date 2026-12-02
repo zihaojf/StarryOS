@@ -5,7 +5,7 @@ use axfs::FileBackend;
 use axhal::paging::{MappingFlags, PageSize};
 use axtask::current;
 use linux_raw_sys::general::*;
-use memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_up_4k};
+use memory_addr::{MemoryAddr, VirtAddr, align_up_4k};
 use starry_vm::{vm_load, vm_write_slice};
 
 use crate::{
@@ -157,18 +157,7 @@ pub fn sys_mmap(
     } else {
         let align = page_size as usize;
         aspace
-            .find_free_area(
-                VirtAddr::from(start),
-                length,
-                VirtAddrRange::new(aspace.base(), aspace.end()),
-                align,
-            )
-            .or(aspace.find_free_area(
-                aspace.base(),
-                length,
-                VirtAddrRange::new(aspace.base(), aspace.end()),
-                align,
-            ))
+            .find_mmap_area(VirtAddr::from(start), length, align)
             .ok_or(AxError::NoMemory)?
     };
 
