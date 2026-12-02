@@ -76,15 +76,41 @@ int fflush(FILE *f)
         return 0;
 }
 
-// +++++++++ uClibc +++++++++
-
-__attribute__((weak)) 
+/*
+ * This freestanding fallback can service page clears throughout the kernel.
+ * Volatile accesses prevent the compiler from folding its loops into a call
+ * back to memset. Word accesses only start at a properly aligned address.
+ */
+__attribute__((weak))
 void *memset(void *s, int c, size_t n)
 {
-        register unsigned char *p = (unsigned char *)s;
-        while (n)
-        {
-                *p++ = (unsigned char)c;
+        typedef size_t __attribute__((__may_alias__)) fill_word;
+        const unsigned char byte = (unsigned char)c;
+        volatile unsigned char *p = s;
+
+        while (n && (uintptr_t)p % sizeof(fill_word)) {
+                *p++ = byte;
+                --n;
+        }
+        if (!n)
+                return s;
+        volatile fill_word *words = (volatile fill_word *)p;
+        const fill_word value = ONES * byte;
+        while (n >= 4 * sizeof(fill_word)) {
+                words[0] = value;
+                words[1] = value;
+                words[2] = value;
+                words[3] = value;
+                words += 4;
+                n -= 4 * sizeof(fill_word);
+        }
+        while (n >= sizeof(fill_word)) {
+                *words++ = value;
+                n -= sizeof(fill_word);
+        }
+        p = (volatile unsigned char *)words;
+        while (n) {
+                *p++ = byte;
                 --n;
         }
         return s;
