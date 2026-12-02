@@ -34,14 +34,14 @@ impl WaitQueue {
         Self::default()
     }
 
-    /// Waits if the given condition is met.
+    /// Waits if the condition is met, until an optional absolute wall-clock deadline.
     ///
     /// Returns `false` if the condition is not met and no actual waiting
     /// occurs.
     pub fn wait_if(
         &self,
         bitset: u32,
-        timeout: Option<Duration>,
+        deadline: Option<Duration>,
         condition: impl FnOnce() -> bool,
     ) -> AxResult<bool> {
         let event = Arc::new(Event::new());
@@ -56,7 +56,7 @@ impl WaitQueue {
             queue.push_back((Arc::downgrade(&event), bitset));
             listener
         };
-        block_on(interruptible(future::timeout(timeout, listener)))??;
+        block_on(interruptible(future::timeout_at(deadline, listener)))??;
         Ok(true)
     }
 
