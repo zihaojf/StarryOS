@@ -193,7 +193,48 @@ pub(crate) struct AxRunQueue {
     scheduler: SpinRaw<Scheduler>,
     /// Ready real-time tasks, bucketed by priority. A task in a higher bucket is
     /// always picked before the normal scheduler is consulted.
-    rt: [VecDeque<AxTaskRef>; RT_PRIO_LEVELS],
+    rt: SpinRaw<RtReadyQueue>,
+}
+
+struct RtReadyQueue {
+    buckets: [VecDeque<AxTaskRef>; RT_PRIO_LEVELS],
+    occupied: u128,
+}
+
+const _: () = assert!(RT_PRIO_LEVELS <= u128::BITS as usize);
+
+impl RtReadyQueue {
+    fn highest(&self) -> Option<usize> {
+        self.occupied.checked_ilog2().map(|p| p as usize)
+    }
+
+    fn push(&mut self, task: AxTaskRef) {
+        let p = (task.rt_priority() as usize).min(RT_PRIO_LEVELS - 1);
+        self.buckets[p].push_back(task);
+        self.occupied |= 1u128 << p;
+    }
+
+    fn pop(&mut self) -> Option<AxTaskRef> {
+        let p = self.highest()?;
+        let task = self.buckets[p].pop_front();
+        if self.buckets[p].is_empty() {
+            self.occupied &= !(1u128 << p);
+        }
+        task
+    }
+
+    fn remove(&mut self, task: &AxTaskRef) -> bool {
+        let p = (task.rt_priority() as usize).min(RT_PRIO_LEVELS - 1);
+        let bucket = &mut self.buckets[p];
+        let Some(index) = bucket.iter().position(|t| Arc::ptr_eq(t, task)) else {
+            return false;
+        };
+        bucket.remove(index);
+        if bucket.is_empty() {
+            self.occupied &= !(1u128 << p);
+        }
+        true
+    }
 }
 
 /// A reference to the run queue with specific guard.
@@ -247,7 +288,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         assert!(task.is_ready());
         let should_preempt = task.should_preempt_current() && self.inner.cpu_id == this_cpu_id();
         if task.is_realtime() {
-            self.inner.rt_push(task);
+            self.inner.rt.lock().push(task);
         } else {
             self.inner.scheduler.lock().add_task(task);
         }
@@ -269,10 +310,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         let was_ready = task.is_ready();
         let removed = if was_ready {
             if task.is_realtime() {
-                let bucket = (task.rt_priority() as usize).min(RT_PRIO_LEVELS - 1);
-                let before = self.inner.rt[bucket].len();
-                self.inner.rt[bucket].retain(|t| !Arc::ptr_eq(t, task));
-                self.inner.rt[bucket].len() < before
+                self.inner.rt.lock().remove(task)
             } else {
                 self.inner.scheduler.lock().remove_task(task).is_some()
             }
@@ -285,7 +323,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
 
         if was_ready && removed && !task.is_idle() {
             if task.is_realtime() {
-                self.inner.rt_push(task.clone());
+                self.inner.rt.lock().push(task.clone());
             } else {
                 self.inner.scheduler.lock().add_task(task.clone());
             }
@@ -297,9 +335,8 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
             && self.inner.cpu_id == this_cpu_id()
             && Arc::ptr_eq(task, &crate::current())
         {
-            let higher_rt_ready = self.inner.rt.iter().enumerate().rev().any(|(p, b)| {
-                !b.is_empty() && (!task.is_realtime() || p > task.rt_priority() as usize)
-            });
+            let higher_rt_ready = self.inner.rt.lock().highest()
+                .is_some_and(|p| !task.is_realtime() || p > task.rt_priority() as usize);
             if higher_rt_ready {
                 #[cfg(feature = "preempt")]
                 crate::current().set_preempt_pending(true);
@@ -312,7 +349,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
     /// This function does nothing if the task is not in [`TaskState::Blocked`],
     /// which means the task is already unblocked by other cores.
     pub fn unblock_task(&mut self, task: AxTaskRef, resched: bool) {
-        let task_id_name = task.id_name();
+        let debug_task = log_enabled!(log::Level::Debug).then(|| task.clone());
         // Compare before the reference is moved into the run queue.
         let higher_priority = task.should_preempt_current();
         // Try to change the state of the task from `Blocked` to `Ready`,
@@ -326,7 +363,9 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         {
             // Since now, the task to be unblocked is in the `Ready` state.
             let cpu_id = self.inner.cpu_id;
-            debug!("task unblock: {task_id_name} on run_queue {cpu_id}");
+            if let Some(task) = debug_task {
+                debug!("task unblock: {} on run_queue {cpu_id}", task.id_name());
+            }
             // Note: when the task is unblocked on another CPU's run queue,
             // we just ingiore the `resched` flag.
             if (resched || higher_priority) && cpu_id == this_cpu_id() {
@@ -513,22 +552,11 @@ impl AxRunQueue {
         Self {
             cpu_id,
             scheduler: SpinRaw::new(scheduler),
-            rt: [const { VecDeque::new() }; RT_PRIO_LEVELS],
+            rt: SpinRaw::new(RtReadyQueue {
+                buckets: [const { VecDeque::new() }; RT_PRIO_LEVELS],
+                occupied: 0,
+            }),
         }
-    }
-
-    /// Inserts a real-time task into the ready bucket of its priority.
-    fn rt_push(&mut self, task: AxTaskRef) {
-        let prio = (task.rt_priority() as usize).min(RT_PRIO_LEVELS - 1);
-        self.rt[prio].push_back(task);
-    }
-
-    /// Pops the highest priority real-time task, if there is any.
-    fn rt_pop(&mut self) -> Option<AxTaskRef> {
-        self.rt
-            .iter_mut()
-            .rev()
-            .find_map(|bucket| bucket.pop_front())
     }
 
     /// Puts target task into current run queue with `Ready` state
@@ -572,7 +600,7 @@ impl AxRunQueue {
                 // Real-time tasks never enter the round-robin queue, they are
                 // re-inserted by priority so that `resched()` picks them ahead
                 // of every normal task.
-                self.rt_push(task);
+                self.rt.lock().push(task);
             } else {
                 self.scheduler.lock().put_prev_task(task, preempt);
             }
@@ -587,7 +615,8 @@ impl AxRunQueue {
     fn resched(&mut self) {
         // Real-time tasks always win, the normal scheduler is consulted only
         // when no real-time task is ready.
-        let next = if let Some(task) = self.rt_pop() {
+        let rt_task = self.rt.lock().pop();
+        let next = if let Some(task) = rt_task {
             task
         } else {
             self.scheduler
