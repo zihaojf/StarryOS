@@ -687,36 +687,35 @@ pub mod checksum {
         ((sum >> 16) as u16) + (sum as u16)
     }
 
+    fn short_sum(bytes: &[u8]) -> u32 {
+        let mut words = bytes.chunks_exact(2);
+        let sum: u32 = words.by_ref().map(|pair| u32::from(NetworkEndian::read_u16(pair))).sum();
+        sum + words.remainder().first().map_or(0, |&b| u32::from(b) << 8)
+    }
+
     /// Compute an RFC 1071 compliant checksum (without the final complement).
-    pub fn data(mut data: &[u8]) -> u16 {
-        let mut accum = 0;
-
-        // For each 32-byte chunk...
-        const CHUNK_SIZE: usize = 32;
-        while data.len() >= CHUNK_SIZE {
-            let mut d = &data[..CHUNK_SIZE];
-            // ... take by 2 bytes and sum them.
-            while d.len() >= 2 {
-                accum += NetworkEndian::read_u16(d) as u32;
-                d = &d[2..];
-            }
-
-            data = &data[CHUNK_SIZE..];
+    pub fn data(data: &[u8]) -> u16 {
+        if data.len() < 16 {
+            return propagate_carries(short_sum(data));
         }
 
-        // Sum the rest that does not fit the last 32-byte chunk,
-        // taking by 2 bytes.
-        while data.len() >= 2 {
-            accum += NetworkEndian::read_u16(data) as u32;
-            data = &data[2..];
+        // SAFETY: All bit patterns are valid u32s. align_to supplies the aligned,
+        // disjoint middle section and we only read through the resulting references.
+        let (head, words, tail) = unsafe { data.align_to::<u32>() };
+        let mut bulk = 0u32;
+        // Sum in native byte order and fold between bounded blocks to avoid overflow
+        // on slices longer than a single IP packet.
+        for block in words.chunks(65536) {
+            let sum: u64 = block.iter().map(|&word| u64::from(word)).sum();
+            let halves = (sum >> 32) + u64::from(sum as u32);
+            let folded = (halves >> 32) as u32 + halves as u32;
+            bulk = u32::from(propagate_carries(bulk + u32::from(propagate_carries(folded))));
         }
-
-        // Add the last remaining odd byte, if any.
-        if let Some(&value) = data.first() {
-            accum += (value as u32) << 8;
-        }
-
-        propagate_carries(accum)
+        let rest = propagate_carries(u32::from((bulk as u16).to_be()) + short_sum(tail));
+        // When the middle begins on an odd byte of the packet, its network-order
+        // high and low octets exchange roles, including those of the trailing bytes.
+        let rest = if head.len() % 2 == 0 { rest } else { rest.swap_bytes() };
+        propagate_carries(short_sum(head) + u32::from(rest))
     }
 
     /// Combine several RFC 1071 compliant checksums.

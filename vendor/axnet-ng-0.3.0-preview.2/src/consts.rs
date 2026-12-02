@@ -12,6 +12,8 @@ pub const GATEWAY: &str = env_or_default!("AX_GW");
 pub const IP_PREFIX: u8 = 24;
 
 pub const STANDARD_MTU: usize = 1500;
+// Loopback frames stay inside the in-memory router and need no Ethernet framing.
+pub const LOOPBACK_MTU: usize = 4 * 1024;
 
 pub const TCP_RX_BUF_LEN: usize = 64 * 1024;
 pub const TCP_TX_BUF_LEN: usize = 64 * 1024;

@@ -9,7 +9,7 @@ use smoltcp::{
 };
 
 use crate::{
-    consts::{SOCKET_BUFFER_SIZE, STANDARD_MTU},
+    consts::{LOOPBACK_MTU, SOCKET_BUFFER_SIZE},
     device::Device,
 };
 
@@ -21,7 +21,7 @@ impl LoopbackDevice {
     pub fn new() -> Self {
         let buffer = PacketBuffer::new(
             vec![PacketMetadata::EMPTY; SOCKET_BUFFER_SIZE],
-            vec![0u8; STANDARD_MTU * SOCKET_BUFFER_SIZE],
+            vec![0u8; LOOPBACK_MTU * SOCKET_BUFFER_SIZE],
         );
         Self {
             buffer,
@@ -35,7 +35,16 @@ impl Device for LoopbackDevice {
         "lo"
     }
 
-    fn recv(&mut self, buffer: &mut PacketBuffer<()>, _timestamp: Instant) -> bool {
+    fn recv(&mut self, buffer: &mut PacketBuffer<'static, ()>, _timestamp: Instant) -> bool {
+        if self.buffer.is_empty() {
+            return false;
+        }
+        if buffer.is_empty() {
+            // Both queues have identical capacities. Hand all pending frames to
+            // the router at once, retaining its empty storage for the next burst.
+            core::mem::swap(buffer, &mut self.buffer);
+            return true;
+        }
         self.buffer.dequeue().ok().is_some_and(|(_, rx_buf)| {
             buffer
                 .enqueue(rx_buf.len(), ())

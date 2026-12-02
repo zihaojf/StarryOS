@@ -6,7 +6,7 @@ use core::{
 
 use axerrno::AxResult;
 use axpoll::{IoEvents, Pollable};
-use axtask::future::{block_on, poll_io, timeout};
+use axtask::future::{block_on, blocking_io, poll_io, timeout};
 
 use crate::{
     get_service,
@@ -78,8 +78,12 @@ impl GeneralOptions {
         pollable: &P,
         f: F,
     ) -> AxResult<T> {
+        let duration = self.send_timeout();
+        if duration.is_none() {
+            return blocking_io(pollable, IoEvents::OUT, self.nonblocking(), f);
+        }
         block_on(timeout(
-            self.send_timeout(),
+            duration,
             poll_io(pollable, IoEvents::OUT, self.nonblocking(), f),
         ))?
     }
@@ -89,8 +93,12 @@ impl GeneralOptions {
         pollable: &P,
         f: F,
     ) -> AxResult<T> {
+        let duration = self.recv_timeout();
+        if duration.is_none() {
+            return blocking_io(pollable, IoEvents::IN, self.nonblocking(), f);
+        }
         block_on(timeout(
-            self.recv_timeout(),
+            duration,
             poll_io(pollable, IoEvents::IN, self.nonblocking(), f),
         ))?
     }

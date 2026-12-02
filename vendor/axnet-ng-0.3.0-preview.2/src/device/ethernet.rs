@@ -261,7 +261,7 @@ impl Device for EthernetDevice {
         &self.name
     }
 
-    fn recv(&mut self, buffer: &mut PacketBuffer<()>, timestamp: Instant) -> bool {
+    fn recv(&mut self, buffer: &mut PacketBuffer<'static, ()>, timestamp: Instant) -> bool {
         loop {
             let rx_buf = match self.inner.receive() {
                 Ok(buf) => buf,

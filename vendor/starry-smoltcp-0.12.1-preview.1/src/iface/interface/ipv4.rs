@@ -414,7 +414,9 @@ impl InterfaceInner {
     pub(super) fn dispatch_ipv4_frag<Tx: TxToken>(&mut self, tx_token: Tx, frag: &mut Fragmenter) {
         let caps = self.caps.clone();
 
-        let mtu_max = self.ip_mtu();
+        let header_len = frag.ipv4.repr.buffer_len();
+        let path_mtu = self.ip_mtu_for(frag.ipv4.repr.dst_addr.into());
+        let mtu_max = header_len + ((path_mtu - header_len) & !7);
         let ip_len = (frag.packet_len - frag.sent_bytes + frag.ipv4.repr.buffer_len()).min(mtu_max);
         let payload_len = ip_len - frag.ipv4.repr.buffer_len();
 

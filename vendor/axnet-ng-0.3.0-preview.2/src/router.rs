@@ -10,7 +10,7 @@ use smoltcp::{
 
 use crate::{
     LISTEN_TABLE,
-    consts::{SOCKET_BUFFER_SIZE, STANDARD_MTU},
+    consts::{LOOPBACK_MTU, SOCKET_BUFFER_SIZE, STANDARD_MTU},
     device::Device,
 };
 
@@ -69,11 +69,11 @@ impl Router {
     pub fn new() -> Self {
         let rx_buffer = PacketBuffer::new(
             vec![PacketMetadata::EMPTY; SOCKET_BUFFER_SIZE],
-            vec![0u8; STANDARD_MTU * SOCKET_BUFFER_SIZE],
+            vec![0u8; LOOPBACK_MTU * SOCKET_BUFFER_SIZE],
         );
         let tx_buffer = PacketBuffer::new(
             vec![PacketMetadata::EMPTY; SOCKET_BUFFER_SIZE],
-            vec![0u8; STANDARD_MTU * SOCKET_BUFFER_SIZE],
+            vec![0u8; LOOPBACK_MTU * SOCKET_BUFFER_SIZE],
         );
         Self {
             rx_buffer,
@@ -238,6 +238,7 @@ impl smoltcp::phy::Device for Router {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = STANDARD_MTU;
+        caps.loopback_ip_mtu = Some(LOOPBACK_MTU);
         caps.max_burst_size = Some(SOCKET_BUFFER_SIZE);
         caps
     }

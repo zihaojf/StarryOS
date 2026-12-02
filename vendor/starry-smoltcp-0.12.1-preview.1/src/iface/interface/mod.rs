@@ -797,6 +797,15 @@ impl InterfaceInner {
         self.caps.ip_mtu()
     }
 
+    pub(crate) fn ip_mtu_for(&self, destination: IpAddress) -> usize {
+        if let Some(mtu) = self.caps.loopback_ip_mtu {
+            if core::net::IpAddr::from(destination).is_loopback() {
+                return mtu;
+            }
+        }
+        self.caps.ip_mtu()
+    }
+
     #[allow(unused)] // unused depending on which sockets are enabled, and in tests
     pub(crate) fn rand(&mut self) -> &mut Rand {
         &mut self.rand
@@ -1160,9 +1169,11 @@ impl InterfaceInner {
             return Ok(());
         }
 
-        // Dispatch IP/Ethernet:
-
-        let caps = self.caps.clone();
+        // Dispatch IP/Ethernet using the outgoing route's packet size.
+        let ip_mtu = self.ip_mtu_for(ip_repr.dst_addr());
+        let mut caps = self.caps.clone();
+        let link_header_len = caps.max_transmission_unit - caps.ip_mtu();
+        caps.max_transmission_unit = ip_mtu + link_header_len;
 
         #[cfg(feature = "proto-ipv4-fragmentation")]
         let ipv4_id = self.next_ipv4_frag_ident();
@@ -1221,16 +1232,15 @@ impl InterfaceInner {
             #[cfg(feature = "proto-ipv4")]
             IpRepr::Ipv4(repr) => {
                 // If we have an IPv4 packet, then we need to check if we need to fragment it.
-                if total_ip_len > self.caps.ip_mtu() {
+                if total_ip_len > ip_mtu {
                     #[cfg(feature = "proto-ipv4-fragmentation")]
                     {
                         net_debug!("start fragmentation");
 
                         // Calculate how much we will send now (including the Ethernet header).
-                        let tx_len = self.caps.max_transmission_unit;
-
                         let ip_header_len = repr.buffer_len();
-                        let first_frag_ip_len = self.caps.ip_mtu();
+                        let first_frag_ip_len = ip_header_len + ((ip_mtu - ip_header_len) & !7);
+                        let tx_len = first_frag_ip_len + link_header_len;
 
                         if frag.buffer.len() < total_ip_len {
                             net_debug!(
@@ -1316,7 +1326,7 @@ impl InterfaceInner {
             #[cfg(feature = "proto-ipv6")]
             IpRepr::Ipv6(_) => {
                 // Check if we need to fragment it.
-                if total_ip_len > self.caps.ip_mtu() {
+                if total_ip_len > ip_mtu {
                     net_debug!("IPv6 fragmentation support is unimplemented. Dropping.");
                     Ok(())
                 } else {

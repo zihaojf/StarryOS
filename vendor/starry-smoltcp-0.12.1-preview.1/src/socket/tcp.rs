@@ -865,6 +865,11 @@ impl<'a> Socket<'a> {
         Some(self.tuple?.remote)
     }
 
+    /// TCP data size negotiated at the handshake, or the protocol default before it.
+    pub fn max_segment_size(&self) -> usize {
+        self.remote_mss
+    }
+
     /// get bound endpoint.
     #[inline]
     pub fn get_bound_endpoint(&self) -> IpListenEndpoint {
@@ -1837,10 +1842,10 @@ impl<'a> Socket<'a> {
                         tcp_trace!("received SYNACK with zero MSS, ignoring");
                         return None;
                     }
-                    self.congestion_controller
-                        .inner_mut()
-                        .set_mss(max_seg_size as usize);
-                    self.remote_mss = max_seg_size as usize
+                    self.remote_mss = (max_seg_size as usize).min(
+                        cx.ip_mtu_for(ip_repr.src_addr()) - ip_repr.header_len() - TCP_HEADER_LEN,
+                    );
+                    self.congestion_controller.inner_mut().set_mss(self.remote_mss);
                 }
 
                 self.tuple = Some(Tuple {
@@ -1891,7 +1896,9 @@ impl<'a> Socket<'a> {
                         tcp_trace!("received SYNACK with zero MSS, ignoring");
                         return None;
                     }
-                    self.remote_mss = max_seg_size as usize;
+                    self.remote_mss = (max_seg_size as usize).min(
+                        cx.ip_mtu_for(ip_repr.src_addr()) - ip_repr.header_len() - TCP_HEADER_LEN,
+                    );
                     self.congestion_controller
                         .inner_mut()
                         .set_mss(self.remote_mss);
@@ -2211,7 +2218,8 @@ impl<'a> Socket<'a> {
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
-        let ip_header_len = match self.tuple.unwrap().local.addr {
+        let tuple = self.tuple.unwrap();
+        let ip_header_len = match tuple.local.addr {
             #[cfg(feature = "proto-ipv4")]
             IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
             #[cfg(feature = "proto-ipv6")]
@@ -2219,7 +2227,7 @@ impl<'a> Socket<'a> {
         };
 
         // Max segment size we're able to send due to MTU limitations.
-        let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
+        let local_mss = cx.ip_mtu_for(tuple.remote.addr) - ip_header_len - TCP_HEADER_LEN;
 
         // The effective max segment size, taking into account our and remote's limits.
         let effective_mss = local_mss.min(self.remote_mss);
@@ -2513,7 +2521,7 @@ impl<'a> Socket<'a> {
                 // 3. MSS we can send, determined by our MTU.
                 let size = win_limit
                     .min(self.remote_mss)
-                    .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN);
+                    .min(cx.ip_mtu_for(tuple.remote.addr) - ip_repr.header_len() - TCP_HEADER_LEN);
 
                 let offset = self.remote_last_seq - self.local_seq_no;
                 repr.payload = self.tx_buffer.get_allocated(offset, size);
@@ -2575,7 +2583,7 @@ impl<'a> Socket<'a> {
 
         if repr.control == TcpControl::Syn {
             // Fill the MSS option. See RFC 6691 for an explanation of this calculation.
-            let max_segment_size = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
+            let max_segment_size = cx.ip_mtu_for(tuple.remote.addr) - ip_repr.header_len() - TCP_HEADER_LEN;
             repr.max_seg_size = Some(max_segment_size as u16);
         }
 

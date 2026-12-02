@@ -258,6 +258,10 @@ pub struct DeviceCapabilities {
     /// Most common IP MTU is 1500. Minimum is 576 (for IPv4) or 1280 (for IPv6). Maximum is 9216 octets.
     pub max_transmission_unit: usize,
 
+    /// IP MTU for loopback destinations on devices which route local traffic internally.
+    /// Other destinations use the ordinary link MTU.
+    pub loopback_ip_mtu: Option<usize>,
+
     /// Maximum burst size, in terms of MTU.
     ///
     /// The network device is unable to send or receive bursts large than the value returned

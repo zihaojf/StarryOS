@@ -174,8 +174,7 @@ impl Configurable for TcpSocket {
                 **keep_alive = self.with_smol_socket(|socket| socket.keep_alive().is_some());
             }
             O::MaxSegment(max_segment) => {
-                // TODO(mivik): get actual MSS
-                **max_segment = 1460;
+                **max_segment = self.with_smol_socket(|socket| socket.max_segment_size());
             }
             O::SendBuffer(size) => {
                 **size = TCP_TX_BUF_LEN;
@@ -354,28 +353,39 @@ impl SocketOps for TcpSocket {
         })
     }
 
-    fn send(&self, mut src: impl Read, _options: SendOptions) -> AxResult<usize> {
-        // SAFETY: `self.handle` should be initialized in a connected socket.
-        self.general.send_poller(self, || {
+    fn send(&self, mut src: impl Read + IoBuf, _options: SendOptions) -> AxResult<usize> {
+        let mut sent = 0;
+        let result = self.general.send_poller(self, || {
             poll_interfaces();
             self.with_smol_socket(|socket| {
-                if !socket.is_active() {
-                    Err(AxError::NotConnected)
-                } else if !socket.can_send() {
-                    Err(AxError::WouldBlock)
-                } else {
-                    // connected, and the tx buffer is not full
-                    let len = socket
+                if !socket.may_send() {
+                    return Err(AxError::NotConnected);
+                }
+                while src.remaining() > 0 && socket.can_send() {
+                    let n = socket
                         .send(|buffer| {
                             let result = src.read(buffer);
-                            let len = result.unwrap_or(0);
-                            (len, result)
+                            (result.unwrap_or(0), result)
                         })
-                        .map_err(|_| ax_err_type!(NotConnected, "not connected?"))??;
-                    Ok(len)
+                        .map_err(|_| AxError::NotConnected)??;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    sent += n;
+                }
+                if src.remaining() == 0 {
+                    Ok(())
+                } else {
+                    Err(AxError::WouldBlock)
                 }
             })
-        })
+        });
+        // A signal, timeout, or user-memory fault after partial progress must
+        // report the queued prefix so that a retry cannot duplicate bytes.
+        if sent == 0 {
+            result?;
+        }
+        Ok(sent)
     }
 
     fn recv(&self, mut dst: impl Write + IoBufMut, options: RecvOptions<'_>) -> AxResult<usize> {
