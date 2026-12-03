@@ -176,3 +176,111 @@ impl Pollable for SimpleFile {
 
     fn register(&self, _context: &mut Context<'_>, _events: IoEvents) {}
 }
+
+/// Snapshot-backed `/proc/profile` file so multi-chunk reads (`>4 KiB`) see a
+/// consistent JSON payload and `echo reset > /proc/profile` (`O_TRUNC`) works
+/// without regenerating dumps.
+#[cfg(feature = "profile")]
+pub struct ProfileFile {
+    node: SimpleFsNode,
+    snapshot: spin::Mutex<Vec<u8>>,
+}
+
+#[cfg(feature = "profile")]
+impl ProfileFile {
+    pub fn new(fs: Arc<SimpleFs>) -> Arc<Self> {
+        Arc::new(Self {
+            node: SimpleFsNode::new(fs, NodeType::RegularFile, NodePermission::default()),
+            snapshot: spin::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[cfg(feature = "profile")]
+#[inherit_methods(from = "self.node")]
+impl NodeOps for ProfileFile {
+    fn inode(&self) -> u64;
+
+    fn metadata(&self) -> VfsResult<Metadata>;
+
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+
+    fn filesystem(&self) -> &dyn FilesystemOps;
+
+    fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+
+    fn len(&self) -> VfsResult<u64> {
+        let mut snap = self.snapshot.lock();
+        if snap.is_empty() {
+            *snap = crate::profile::dump_json().into_bytes();
+        }
+        Ok(snap.len() as u64)
+    }
+
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE
+    }
+}
+
+#[cfg(feature = "profile")]
+impl FileNodeOps for ProfileFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let mut snap = self.snapshot.lock();
+        if offset == 0 && snap.is_empty() {
+            *snap = crate::profile::dump_json().into_bytes();
+        }
+        let off = offset as usize;
+        if off >= snap.len() {
+            snap.clear();
+            return Ok(0);
+        }
+        let n = (snap.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&snap[off..off + n]);
+        if off + n >= snap.len() {
+            snap.clear();
+        }
+        Ok(n)
+    }
+
+    fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        let text = core::str::from_utf8(buf).unwrap_or("").trim();
+        if text.is_empty() || text == "reset" || text.starts_with("reset") {
+            if text.starts_with("reset") {
+                crate::profile::reset();
+            }
+            self.snapshot.lock().clear();
+            return Ok(buf.len());
+        }
+        Err(VfsError::InvalidInput)
+    }
+
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        let n = self.write_at(buf, 0)?;
+        Ok((n, 0))
+    }
+
+    fn set_len(&self, len: u64) -> VfsResult<()> {
+        if len == 0 {
+            self.snapshot.lock().clear();
+            return Ok(());
+        }
+        Err(VfsError::InvalidInput)
+    }
+
+    fn set_symlink(&self, _target: &str) -> VfsResult<()> {
+        Err(VfsError::InvalidInput)
+    }
+}
+
+#[cfg(feature = "profile")]
+impl Pollable for ProfileFile {
+    fn poll(&self) -> IoEvents {
+        IoEvents::IN | IoEvents::OUT
+    }
+
+    fn register(&self, _context: &mut Context<'_>, _events: IoEvents) {}
+}

@@ -212,6 +212,8 @@ impl GlobalAllocator {
             let layout = Layout::from_size_align(num_pages * PAGE_SIZE, align_pow2).unwrap();
             let ptr = balloc.alloc(layout)?;
             self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
+            #[cfg(feature = "profile")]
+            crate::profile::record_alloc(kind, num_pages);
             Ok(ptr.as_ptr() as usize)
         }
         #[cfg(not(feature = "level-1"))]
@@ -220,6 +222,8 @@ impl GlobalAllocator {
             if !matches!(kind, UsageKind::RustHeap) {
                 self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
             }
+            #[cfg(feature = "profile")]
+            crate::profile::record_alloc(kind, num_pages);
             Ok(addr)
         }
     }
@@ -252,6 +256,8 @@ impl GlobalAllocator {
             if !matches!(kind, UsageKind::RustHeap) {
                 self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
             }
+            #[cfg(feature = "profile")]
+            crate::profile::record_alloc(kind, num_pages);
             Ok(addr)
         }
     }
@@ -263,6 +269,8 @@ impl GlobalAllocator {
     /// behavior is undefined.
     pub fn dealloc_pages(&self, pos: usize, num_pages: usize, kind: UsageKind) {
         self.usages.lock().dealloc(kind, num_pages * PAGE_SIZE);
+        #[cfg(feature = "profile")]
+        crate::profile::record_dealloc(kind, num_pages);
         #[cfg(feature = "level-1")]
         {
             // single-level allocator: deallocate to the byte allocator.

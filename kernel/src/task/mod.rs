@@ -87,6 +87,10 @@ pub struct Thread {
 
     /// Self exit event
     pub exit_event: Arc<PollSet>,
+
+    /// Per-thread profiling state (zero-sized when `profile` feature is disabled).
+    #[allow(dead_code)]
+    pub(crate) profile: crate::profile::ThreadProfileState,
 }
 
 impl Thread {
@@ -109,6 +113,7 @@ impl Thread {
             oom_score_adj: AtomicI32::new(200),
             accessing_user_memory: AtomicBool::new(false),
             exit_event: Arc::default(),
+            profile: crate::profile::ThreadProfileState::new(),
         })
     }
 
@@ -180,9 +185,11 @@ impl TaskExt for Box<Thread> {
         let scope = self.proc_data.scope.read();
         unsafe { ActiveScope::set(&scope) };
         core::mem::forget(scope);
+        crate::profile::on_task_enter(self);
     }
 
     fn on_leave(&self) {
+        crate::profile::on_task_leave(self);
         ActiveScope::set_global();
         unsafe { self.proc_data.scope.force_read_decrement() };
     }

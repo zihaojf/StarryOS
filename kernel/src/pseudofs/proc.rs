@@ -473,6 +473,12 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         SimpleDir::new_maker(fs.clone(), Arc::new(sys))
     });
 
+    #[cfg(feature = "profile")]
+    root.add(
+        "profile",
+        crate::pseudofs::ProfileFile::new(fs.clone()),
+    );
+
     let proc_dir = ProcFsHandler(fs.clone());
     SimpleDir::new_maker(fs, Arc::new(proc_dir.chain(root)))
 }

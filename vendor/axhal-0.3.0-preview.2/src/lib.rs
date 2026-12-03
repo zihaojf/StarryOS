@@ -74,6 +74,87 @@ pub mod irq;
 #[cfg(feature = "paging")]
 pub mod paging;
 
+#[cfg(feature = "profile")]
+pub mod profile {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static IRQ_ENTER_HOOK: AtomicUsize = AtomicUsize::new(0);
+    static IRQ_EXIT_HOOK: AtomicUsize = AtomicUsize::new(0);
+    static IDLE_ENTER_HOOK: AtomicUsize = AtomicUsize::new(0);
+    static IDLE_EXIT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn register_mode_hooks(
+        irq_enter: fn(),
+        irq_exit: fn(),
+        idle_enter: fn(),
+        idle_exit: fn(),
+    ) {
+        IRQ_ENTER_HOOK.store(irq_enter as *const () as usize, Ordering::Release);
+        IRQ_EXIT_HOOK.store(irq_exit as *const () as usize, Ordering::Release);
+        IDLE_ENTER_HOOK.store(idle_enter as *const () as usize, Ordering::Release);
+        IDLE_EXIT_HOOK.store(idle_exit as *const () as usize, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn call_hook(slot: &AtomicUsize) {
+        let addr = slot.load(Ordering::Acquire);
+        if addr != 0 {
+            let f = unsafe { core::mem::transmute::<usize, fn()>(addr) };
+            f();
+        }
+    }
+
+    #[inline(always)]
+    pub fn on_irq_enter() {
+        call_hook(&IRQ_ENTER_HOOK);
+    }
+
+    #[inline(always)]
+    pub fn on_irq_exit() {
+        call_hook(&IRQ_EXIT_HOOK);
+    }
+
+    #[inline(always)]
+    pub fn on_idle_enter() {
+        call_hook(&IDLE_ENTER_HOOK);
+    }
+
+    #[inline(always)]
+    pub fn on_idle_exit() {
+        call_hook(&IDLE_EXIT_HOOK);
+    }
+
+    pub fn tlb_flush_asid() -> u64 {
+        axcpu::profile::tlb_flush_asid()
+    }
+
+    #[inline(never)]
+    pub fn tlb_flush_all() -> u64 {
+        let mut total = axcpu::profile::tlb_flush_all();
+        #[cfg(feature = "paging")]
+        {
+            total += page_table_multiarch::profile::tlb_flush_all();
+        }
+        total
+    }
+
+    pub fn tlb_flush_page() -> u64 {
+        let mut total = axcpu::profile::tlb_flush_page();
+        #[cfg(feature = "paging")]
+        {
+            total += page_table_multiarch::profile::tlb_flush_page();
+        }
+        total
+    }
+
+    #[inline(never)]
+    pub fn reset_tlb_counters() {
+        axcpu::profile::reset();
+        #[cfg(feature = "paging")]
+        page_table_multiarch::profile::reset();
+    }
+}
+
 /// Console input and output.
 pub mod console {
     #[cfg(feature = "irq")]

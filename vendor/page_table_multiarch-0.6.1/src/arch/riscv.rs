@@ -19,8 +19,12 @@ impl SvVirtAddr for VirtAddr {
     #[inline]
     fn flush_tlb(vaddr: Option<Self>) {
         if let Some(vaddr) = vaddr {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_flush_page();
             unsafe { core::arch::asm!("sfence.vma {va}, zero", va = in(reg) vaddr.as_usize()); }
         } else {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_flush_all();
             riscv::asm::sfence_vma_all();
         }
     }
@@ -31,6 +35,8 @@ impl SvVirtAddr for VirtAddr {
             && let Some(va) = va
             && va.as_usize() < (1usize << 38)
         {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_flush_page();
             riscv::asm::sfence_vma(crate::local_asid::tag(root), va.as_usize());
         } else {
             Self::flush_tlb(va);

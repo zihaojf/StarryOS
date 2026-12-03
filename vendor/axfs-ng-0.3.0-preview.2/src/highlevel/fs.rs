@@ -155,21 +155,35 @@ impl FsContext {
 
     /// Resolves a path starting from `current_dir`.
     pub fn resolve(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
+        #[cfg(feature = "profile")]
+        let _t0 = axhal::time::current_ticks();
         let mut follow_count = 0;
-        let (dir, name) = self.resolve_inner(path.as_ref(), &mut follow_count)?;
-        match name {
-            Some(name) => self.lookup(&dir, name, &mut follow_count),
-            None => Ok(dir),
-        }
+        let res = (|| {
+            let (dir, name) = self.resolve_inner(path.as_ref(), &mut follow_count)?;
+            match name {
+                Some(name) => self.lookup(&dir, name, &mut follow_count),
+                None => Ok(dir),
+            }
+        })();
+        #[cfg(feature = "profile")]
+        crate::profile::record_vfs_lookup(axhal::time::current_ticks().saturating_sub(_t0));
+        res
     }
 
     /// Resolves a path starting from `current_dir` not following symlinks.
     pub fn resolve_no_follow(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
-        let (dir, name) = self.resolve_inner(path.as_ref(), &mut 0)?;
-        match name {
-            Some(name) => dir.lookup_no_follow(name),
-            None => Ok(dir),
-        }
+        #[cfg(feature = "profile")]
+        let _t0 = axhal::time::current_ticks();
+        let res = (|| {
+            let (dir, name) = self.resolve_inner(path.as_ref(), &mut 0)?;
+            match name {
+                Some(name) => dir.lookup_no_follow(name),
+                None => Ok(dir),
+            }
+        })();
+        #[cfg(feature = "profile")]
+        crate::profile::record_vfs_lookup(axhal::time::current_ticks().saturating_sub(_t0));
+        res
     }
 
     /// Taking current node as root directory, resolves a path starting from
@@ -178,14 +192,21 @@ impl FsContext {
     /// Returns `(parent_dir, entry_name)`, where `entry_name` is the name of
     /// the entry.
     pub fn resolve_parent<'a>(&self, path: &'a Path) -> VfsResult<(Location, Cow<'a, str>)> {
-        let (dir, name) = self.resolve_inner(path, &mut 0)?;
-        if let Some(name) = name {
-            Ok((dir, Cow::Borrowed(name)))
-        } else if let Some(parent) = dir.parent() {
-            Ok((parent, Cow::Owned(dir.name().to_owned())))
-        } else {
-            Err(VfsError::InvalidInput)
-        }
+        #[cfg(feature = "profile")]
+        let _t0 = axhal::time::current_ticks();
+        let res = (|| {
+            let (dir, name) = self.resolve_inner(path, &mut 0)?;
+            if let Some(name) = name {
+                Ok((dir, Cow::Borrowed(name)))
+            } else if let Some(parent) = dir.parent() {
+                Ok((parent, Cow::Owned(dir.name().to_owned())))
+            } else {
+                Err(VfsError::InvalidInput)
+            }
+        })();
+        #[cfg(feature = "profile")]
+        crate::profile::record_vfs_lookup(axhal::time::current_ticks().saturating_sub(_t0));
+        res
     }
 
     /// Resolves a path starting from `current_dir`, returning the parent
@@ -196,12 +217,19 @@ impl FsContext {
     /// entry's non-existence. It simply raises an error if the entry name is
     /// not present in the path.
     pub fn resolve_nonexistent<'a>(&self, path: &'a Path) -> VfsResult<(Location, &'a str)> {
-        let (dir, name) = self.resolve_inner(path, &mut 0)?;
-        if let Some(name) = name {
-            Ok((dir, name))
-        } else {
-            Err(VfsError::InvalidInput)
-        }
+        #[cfg(feature = "profile")]
+        let _t0 = axhal::time::current_ticks();
+        let res = (|| {
+            let (dir, name) = self.resolve_inner(path, &mut 0)?;
+            if let Some(name) = name {
+                Ok((dir, name))
+            } else {
+                Err(VfsError::InvalidInput)
+            }
+        })();
+        #[cfg(feature = "profile")]
+        crate::profile::record_vfs_lookup(axhal::time::current_ticks().saturating_sub(_t0));
+        res
     }
 
     /// Retrieves metadata for the file.

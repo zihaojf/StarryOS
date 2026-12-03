@@ -24,6 +24,43 @@ pub use page::GlobalPage;
 #[cfg(feature = "tracking")]
 pub mod tracking;
 
+#[cfg(feature = "profile")]
+pub mod profile {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::UsageKind;
+
+    static FRAME_ALLOC: AtomicU64 = AtomicU64::new(0);
+    static FRAME_DEALLOC: AtomicU64 = AtomicU64::new(0);
+
+    #[inline(always)]
+    pub(crate) fn record_alloc(kind: UsageKind, num_pages: usize) {
+        if matches!(kind, UsageKind::VirtMem | UsageKind::PageTable) {
+            FRAME_ALLOC.fetch_add(num_pages as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_dealloc(kind: UsageKind, num_pages: usize) {
+        if matches!(kind, UsageKind::VirtMem | UsageKind::PageTable) {
+            FRAME_DEALLOC.fetch_add(num_pages as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn frame_alloc() -> u64 {
+        FRAME_ALLOC.load(Ordering::Relaxed)
+    }
+
+    pub fn frame_dealloc() -> u64 {
+        FRAME_DEALLOC.load(Ordering::Relaxed)
+    }
+
+    pub fn reset() {
+        FRAME_ALLOC.store(0, Ordering::Relaxed);
+        FRAME_DEALLOC.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Kinds of memory usage for tracking.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray, IntoStaticStr)]

@@ -101,6 +101,11 @@ impl CowBackend {
             dealloc_frame(frame, self.size);
             return Err(err.into());
         }
+        if self.file.is_some() {
+            crate::profile::inc_pf_file();
+        } else {
+            crate::profile::inc_pf_anon();
+        }
         Ok(())
     }
 
@@ -226,6 +231,7 @@ impl BackendOps for CowBackend {
                         && !page_flags.contains(MappingFlags::WRITE)
                     {
                         self.handle_cow_fault(addr, paddr, flags, pt)?;
+                        crate::profile::inc_pf_cow();
                         pages += 1;
                     } else if page_flags.contains(access_flags) {
                         pages += 1;

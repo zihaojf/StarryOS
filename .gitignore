@@ -3,11 +3,17 @@
 *.elf
 *.bin
 *.dbg
+*.uimg
 **/target/
+/target-fg/
 /.axconfig.*
 *.img
 /kernel-rv
+/kernel-rv-*
 /kernel-la
+/kernel-la-*
+qemu.log
+netdump.pcap
 /.cargo
 /.crates*
 /mnt

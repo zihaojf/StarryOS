@@ -49,6 +49,7 @@ preempt = [
     "percpu?/preempt",
     "kernel_guard/preempt",
 ]
+profile = ["axhal/profile"]
 sched-cfs = [
     "multitask",
     "preempt",

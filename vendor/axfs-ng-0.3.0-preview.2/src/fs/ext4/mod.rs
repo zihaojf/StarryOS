@@ -23,17 +23,29 @@ impl Ext4Disk {
 impl BlockDevice for Ext4Disk {
     fn read_blocks(&mut self, block_id: u64, buf: &mut [u8]) -> Ext4Result<usize> {
         if self.cache.read(block_id, buf) {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_blk_cache_hit();
             return Ok(buf.len());
         }
-        self.device
-            .read_block(block_id, buf)
-            .map_err(|_| Ext4Error::new(EIO as _, None))?;
+        #[cfg(feature = "profile")]
+        crate::profile::inc_blk_cache_miss();
+        #[cfg(feature = "profile")]
+        let _t0 = axhal::time::current_ticks();
+        let res = self.device.read_block(block_id, buf);
+        #[cfg(feature = "profile")]
+        crate::profile::record_blk_read(axhal::time::current_ticks().saturating_sub(_t0));
+        res.map_err(|_| Ext4Error::new(EIO as _, None))?;
         self.cache.remember(block_id, buf);
         Ok(buf.len())
     }
 
     fn write_blocks(&mut self, block_id: u64, buf: &[u8]) -> Ext4Result<usize> {
-        if self.device.write_block(block_id, buf).is_err() {
+        #[cfg(feature = "profile")]
+        let _t0 = axhal::time::current_ticks();
+        let res = self.device.write_block(block_id, buf);
+        #[cfg(feature = "profile")]
+        crate::profile::record_blk_write(axhal::time::current_ticks().saturating_sub(_t0));
+        if res.is_err() {
             self.cache.invalidate(block_id, buf.len());
             return Err(Ext4Error::new(EIO as _, None));
         }

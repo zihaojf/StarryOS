@@ -24,13 +24,17 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
 
             let thr = curr.as_thread();
             while !thr.pending_exit() {
-                let reason = uctx.run();
+                let reason = {
+                    let _user_prof = crate::profile::UserGuard::enter();
+                    uctx.run()
+                };
 
                 set_timer_state(&curr, thr, TimerState::Kernel);
 
                 match reason {
                     ReturnReason::Syscall => handle_syscall(&mut uctx),
                     ReturnReason::PageFault(addr, flags) => {
+                        let _pf_prof = crate::profile::PageFaultGuard::enter();
                         if !thr.proc_data.aspace.lock().handle_page_fault(addr, flags) {
                             info!(
                                 "{:?}: segmentation fault at {:#x} {:?}",

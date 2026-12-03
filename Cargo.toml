@@ -50,6 +50,7 @@ repository.workspace = true
 
 [features]
 default = []
+profile = ["starry-kernel/profile"]
 release-log-error = ["dep:log", "log/release_max_level_error"]
 qemu = [
     "axfeat/defplat",
@@ -89,6 +90,13 @@ platforms = ["riscv64gc-unknown-none-elf", "loongarch64-unknown-none-softfloat"]
 all-features = true
 
 [patch.crates-io]
+# Track local counter implementations in Cargo incremental builds.
+axcpu = { path = "vendor/axcpu-0.3.0-preview.8" }
+axhal = { path = "vendor/axhal-0.3.0-preview.2" }
+axalloc = { path = "vendor/axalloc-0.3.0-preview.2" }
+axfs-ng = { path = "vendor/axfs-ng-0.3.0-preview.2" }
+axtask = { path = "vendor/axtask-0.3.0-preview.2" }
+page_table_multiarch = { path = "vendor/page_table_multiarch-0.6.1" }
 # 平台提交副本偶尔会漏掉 vendor 下的某些 crate；这里给 axfs-ng-vfs 一份自带副本兜底，
 # 保证 directory source 里缺这个包时仍能编译。
 axfs-ng-vfs = { path = "third_party/axfs-ng-vfs" }

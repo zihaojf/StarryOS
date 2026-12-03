@@ -64,6 +64,8 @@ impl PagingMetaData for LA64MetaData {
         // including when COW or unmap modifies an inactive address space.
         match vaddr {
             Some(va) if va.as_usize() < (1usize << 47) && root.as_usize() != 0 => {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_flush_page();
                 let tag = local_asid::tag(root);
                 unsafe {
                     asm!("dbar 0; invtlb 0x06, {tag}, {va}", tag=in(reg) tag, va=in(reg) va.as_usize());
@@ -77,6 +79,8 @@ impl PagingMetaData for LA64MetaData {
     fn flush_tlb(vaddr: Option<VirtAddr>) {
         unsafe {
             if let Some(vaddr) = vaddr.filter(|_| !local_asid::enabled()) {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_flush_page();
                 // <https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html#_dbar>
                 //
                 // Only after all previous load/store access operations are completely
@@ -92,6 +96,8 @@ impl PagingMetaData for LA64MetaData {
                 // a global translation from the shared kernel page table.
                 asm!("dbar 0; invtlb 0x06, $r0, {reg}", reg = in(reg) vaddr.as_usize());
             } else {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_flush_all();
                 // op 0x0: Clear all page table entries
                 asm!("dbar 0; invtlb 0x00, $r0, $r0");
             }

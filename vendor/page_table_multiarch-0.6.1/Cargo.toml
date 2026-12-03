@@ -52,6 +52,7 @@ all-features = true
 axerrno = ["dep:axerrno"]
 copy-from = ["dep:bitmaps"]
 default = []
+profile = []
 
 [lib]
 name = "page_table_multiarch"

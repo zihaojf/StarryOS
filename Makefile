@@ -47,7 +47,7 @@ COMMON_ENV := \
 	AX_GW=10.0.2.2 \
 	AX_MODE=release
 
-.PHONY: all rv la prepare clean run-rv run-la kernel-rv kernel-la check check-rv check-la
+.PHONY: all rv la rv-profile la-profile prepare clean run-rv run-la kernel-rv kernel-la check check-rv check-la
 
 all: rv la
 
@@ -94,6 +94,32 @@ la: prepare $(MKPHYSELF)
 		--features "release-log-error,qemu"
 	@$(MKPHYSELF) $(LA_ELF) kernel-la 0xffff_8000_0000_0000 0x0020_0040
 	@echo "==> kernel-la is ready"
+
+rv-profile: prepare $(MKPHYSELF)
+	@echo "==> Building kernel-rv-profile ($(RV_TARGET))"
+	@AX_CONFIG_PATH=$(CURDIR)/$(RV_CONFIG) \
+	 AX_ARCH=riscv64 \
+	 AX_PLATFORM=$(RV_PLATFORM) \
+	 AX_TARGET=$(RV_TARGET) \
+	 $(COMMON_ENV) \
+	 RUSTFLAGS="-C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(RV_TARGET)/release/linker_$(RV_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
+	 $(CARGO) build --release --offline --target $(RV_TARGET) --target-dir $(TARGET_DIR) \
+		--features "release-log-error,qemu,axfeat/bus-mmio,profile"
+	@$(MKPHYSELF) $(RV_ELF) kernel-rv-profile 0xffff_ffc0_0000_0000 0x8020_0000
+	@echo "==> kernel-rv-profile is ready"
+
+la-profile: prepare $(MKPHYSELF)
+	@echo "==> Building kernel-la-profile ($(LA_TARGET))"
+	@AX_CONFIG_PATH=$(CURDIR)/$(LA_CONFIG) \
+	 AX_ARCH=loongarch64 \
+	 AX_PLATFORM=$(LA_PLATFORM) \
+	 AX_TARGET=$(LA_TARGET) \
+	 $(COMMON_ENV) \
+	 RUSTFLAGS="-C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(LA_TARGET)/release/linker_$(LA_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
+	 $(CARGO) build --release --offline --target $(LA_TARGET) --target-dir $(TARGET_DIR) \
+		--features "release-log-error,qemu,profile"
+	@$(MKPHYSELF) $(LA_ELF) kernel-la-profile 0xffff_8000_0000_0000 0x0020_0040
+	@echo "==> kernel-la-profile is ready"
 
 # Lint with the same environment as the real build.  axconfig reads
 # AX_CONFIG_PATH at compile time (vendored axconfig_macros falls back to a

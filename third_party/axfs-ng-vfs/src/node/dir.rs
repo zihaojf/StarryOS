@@ -165,8 +165,14 @@ impl DirNode {
     fn lookup_locked(&self, name: &str, children: &mut DirChildren) -> VfsResult<DirEntry> {
         use hashbrown::hash_map::EntryRef;
         match children.entry_ref(name) {
-            EntryRef::Occupied(e) => Ok(e.get().clone()),
+            EntryRef::Occupied(e) => {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_dentry_hit();
+                Ok(e.get().clone())
+            }
             EntryRef::Vacant(e) => {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_dentry_miss();
                 let node = self.ops.lookup(name)?;
                 if self.ops.is_cacheable() {
                     e.insert(node.clone());
@@ -192,7 +198,14 @@ impl DirNode {
     /// Looks up a directory entry by name in cache.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
         if self.ops.is_cacheable() {
-            self.cache.lock().get(name).cloned()
+            let hit = self.cache.lock().get(name).cloned();
+            #[cfg(feature = "profile")]
+            if hit.is_some() {
+                crate::profile::inc_dentry_hit();
+            } else {
+                crate::profile::inc_dentry_miss();
+            }
+            hit
         } else {
             None
         }

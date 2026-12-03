@@ -13,6 +13,37 @@ mod bits64;
 #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64", doc, docsrs))]
 pub mod local_asid;
 
+#[cfg(feature = "profile")]
+pub mod profile {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static TLB_FLUSH_ALL: AtomicU64 = AtomicU64::new(0);
+    static TLB_FLUSH_PAGE: AtomicU64 = AtomicU64::new(0);
+
+    #[inline(always)]
+    pub(crate) fn inc_flush_all() {
+        TLB_FLUSH_ALL.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn inc_flush_page() {
+        TLB_FLUSH_PAGE.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn tlb_flush_all() -> u64 {
+        TLB_FLUSH_ALL.load(Ordering::Relaxed)
+    }
+
+    pub fn tlb_flush_page() -> u64 {
+        TLB_FLUSH_PAGE.load(Ordering::Relaxed)
+    }
+
+    pub fn reset() {
+        TLB_FLUSH_ALL.store(0, Ordering::Relaxed);
+        TLB_FLUSH_PAGE.store(0, Ordering::Relaxed);
+    }
+}
+
 use core::fmt::Debug;
 
 use arrayvec::ArrayVec;

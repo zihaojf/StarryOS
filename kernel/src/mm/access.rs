@@ -257,6 +257,7 @@ pub(crate) use nullable;
 
 #[register_trap_handler(PAGE_FAULT)]
 fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags) -> bool {
+    let _pf_prof = crate::profile::PageFaultGuard::enter();
     debug!("Page fault at {vaddr:#x}, access_flags: {access_flags:#x?}");
 
     let curr = current();

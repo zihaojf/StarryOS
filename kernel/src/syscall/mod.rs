@@ -21,11 +21,15 @@ pub use self::{
 use crate::task::AsThread;
 
 pub fn handle_syscall(uctx: &mut UserContext) {
-    let Some(sysno) = Sysno::new(uctx.sysno()) else {
+    let sysno = Sysno::new(uctx.sysno());
+    crate::profile::record_syscall_entry(sysno.is_some());
+    let Some(sysno) = sysno else {
         warn!("Invalid syscall number: {}", uctx.sysno());
         uctx.set_retval(-LinuxError::ENOSYS.code() as _);
         return;
     };
+
+    let _syscall_prof = crate::profile::SyscallGuard::enter(sysno as usize);
 
     trace!("Syscall {sysno:?}");
 

@@ -32,7 +32,7 @@ pub unsafe fn enable_local_asids() {
     unsafe {
         satp::set(old.mode(), old.asid(), old.ppn());
     }
-    asm::sfence_vma_all();
+    flush_tlb(None);
     if supported {
         unsafe {
             page_table_multiarch::local_asid::enable();
@@ -104,6 +104,8 @@ pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
         let (tag, replace) = unsafe { page_table_multiarch::local_asid::claim(root_paddr) };
         unsafe { satp::set(satp::Mode::Sv39, tag, root_paddr.as_usize() >> 12) };
         if replace {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_tlb_flush_asid();
             unsafe {
                 core::arch::asm!("sfence.vma zero, {tag}", tag = in(reg) tag);
             }
@@ -136,8 +138,12 @@ pub unsafe fn write_kernel_page_table(root_paddr: PhysAddr) {
 #[inline]
 pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     if let Some(vaddr) = vaddr {
+        #[cfg(feature = "profile")]
+        crate::profile::inc_tlb_flush_page();
         unsafe { core::arch::asm!("sfence.vma {va}, zero", va = in(reg) vaddr.as_usize()); }
     } else {
+        #[cfg(feature = "profile")]
+        crate::profile::inc_tlb_flush_all();
         asm::sfence_vma_all();
     }
 }

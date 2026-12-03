@@ -32,6 +32,37 @@
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "profile")]
+pub mod profile {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static CTX_SWITCH_COUNT: AtomicU64 = AtomicU64::new(0);
+    static TASK_YIELD_COUNT: AtomicU64 = AtomicU64::new(0);
+
+    #[inline(always)]
+    pub(crate) fn inc_ctx_switch() {
+        CTX_SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn inc_task_yield() {
+        TASK_YIELD_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn ctx_switch_count() -> u64 {
+        CTX_SWITCH_COUNT.load(Ordering::Relaxed)
+    }
+
+    pub fn task_yield_count() -> u64 {
+        TASK_YIELD_COUNT.load(Ordering::Relaxed)
+    }
+
+    pub fn reset() {
+        CTX_SWITCH_COUNT.store(0, Ordering::Relaxed);
+        TASK_YIELD_COUNT.store(0, Ordering::Relaxed);
+    }
+}
+
 cfg_if::cfg_if! {
     if #[cfg(feature = "multitask")] {
         #[macro_use]

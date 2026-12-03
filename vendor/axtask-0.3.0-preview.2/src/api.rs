@@ -239,6 +239,8 @@ pub fn set_current_affinity(cpumask: AxCpuMask) -> bool {
 /// Current task gives up the CPU time voluntarily, and switches to another
 /// ready task.
 pub fn yield_now() {
+    #[cfg(feature = "profile")]
+    crate::profile::inc_task_yield();
     current_run_queue::<NoPreemptIrqSave>().yield_current()
 }
 
@@ -272,6 +274,12 @@ pub fn run_idle() -> ! {
         yield_now();
         trace!("idle task: waiting for IRQs...");
         #[cfg(feature = "irq")]
-        axhal::asm::wait_for_irqs();
+        {
+            #[cfg(feature = "profile")]
+            axhal::profile::on_idle_enter();
+            axhal::asm::wait_for_irqs();
+            #[cfg(feature = "profile")]
+            axhal::profile::on_idle_exit();
+        }
     }
 }

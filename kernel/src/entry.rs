@@ -18,6 +18,7 @@ use crate::{
 
 /// Initialize and run initproc.
 pub fn init(args: &[String], envs: &[String]) {
+    crate::profile::init();
     #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
     if axconfig::plat::MAX_CPU_NUM == 1 {
         // This platform cannot start a second CPU while the local tags are in use.
@@ -42,7 +43,37 @@ pub fn init(args: &[String], envs: &[String]) {
         })
         .expect("Failed to create user address space");
 
-    let (entry_vaddr, ustack_top) = load_user_app(&mut uspace, None, args, envs)
+    let mut merged_envs = envs.to_vec();
+    let bootargs = axhal::dtb::get_chosen_bootargs();
+    #[cfg(target_arch = "loongarch64")]
+    let bootargs = bootargs.or_else(|| {
+        if axconfig::PLATFORM != "loongarch64-qemu-virt" {
+            return None;
+        }
+        // QEMU virt direct ELF boot puts -append in the first 512 bytes
+        // of the reserved boot_info ROM (hw/loongarch/boot.c:init_boot_rom).
+        let ptr = axhal::mem::phys_to_virt(0.into()).as_ptr();
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, 512) };
+        core::ffi::CStr::from_bytes_until_nul(bytes).ok()?.to_str().ok()
+    });
+    if let Some(bootargs) = bootargs {
+        for token in bootargs.split_whitespace() {
+            if let Some(val) = token.strip_prefix("TEST_ONLY=") {
+                merged_envs.push(alloc::format!("TEST_ONLY={}", val.replace(',', " ")));
+            } else if let Some(val) = token.strip_prefix("TEST_SKIP=") {
+                let normalized = if val == "none" {
+                    String::new()
+                } else {
+                    val.replace(',', " ")
+                };
+                merged_envs.push(alloc::format!("TEST_SKIP={normalized}"));
+            } else if token.starts_with("STARRY_PROFILE=") {
+                merged_envs.push(token.to_string());
+            }
+        }
+    }
+
+    let (entry_vaddr, ustack_top) = load_user_app(&mut uspace, None, args, &merged_envs)
         .unwrap_or_else(|e| panic!("Failed to load user app: {}", e));
 
     let uctx = UserContext::new(entry_vaddr.into(), ustack_top, 0);

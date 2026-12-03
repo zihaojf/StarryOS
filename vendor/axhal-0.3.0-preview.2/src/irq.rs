@@ -35,6 +35,8 @@ pub fn register_irq_hook(hook: fn(usize)) -> bool {
 #[register_trap_handler(IRQ)]
 pub fn irq_handler(vector: usize) -> bool {
     let guard = kernel_guard::NoPreempt::new();
+    #[cfg(feature = "profile")]
+    crate::profile::on_irq_enter();
 
     if let Some(irq) = handle(vector) {
         let hook = IRQ_HOOK.load(Ordering::SeqCst);
@@ -44,6 +46,8 @@ pub fn irq_handler(vector: usize) -> bool {
         }
     }
 
+    #[cfg(feature = "profile")]
+    crate::profile::on_irq_exit();
     drop(guard); // rescheduling may occur when preemption is re-enabled.
     true
 }

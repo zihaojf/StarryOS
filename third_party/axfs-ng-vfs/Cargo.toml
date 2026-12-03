@@ -34,6 +34,10 @@ keywords = [
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Starry-OS/axfs-ng-vfs"
 
+[features]
+default = []
+profile = []
+
 [lib]
 name = "axfs_ng_vfs"
 path = "src/lib.rs"

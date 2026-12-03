@@ -18,6 +18,7 @@ pub mod entry;
 mod config;
 mod file;
 mod mm;
+pub mod profile;
 mod pseudofs;
 mod syscall;
 mod task;

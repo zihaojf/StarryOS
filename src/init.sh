@@ -230,6 +230,9 @@ run_testcode() {
         # lat_proc exec runs before the test script's own `cp hello /tmp`.
         [ -f "$dir/hello" ] && $BB cp "$dir/hello" /tmp/hello
     fi
+    if [ "${STARRY_PROFILE:-0}" = "1" ] && [ -e /proc/profile ]; then
+        echo reset > /proc/profile 2>/dev/null || :
+    fi
     echo "#### StarryOS: running $dir/$script ####"
     if [ "$script" = "lmbench_testcode.sh" ] && [ -n "$BB" ]; then
         (
@@ -249,6 +252,10 @@ run_testcode() {
     fi
     st=$?
     echo "#### StarryOS: finished $dir/$script (status $st) ####"
+    if [ "${STARRY_PROFILE:-0}" = "1" ] && [ -r /proc/profile ]; then
+        echo "#### StarryOS: profile $dir/$script ####"
+        $BB cat /proc/profile
+    fi
 }
 
 ARCH=$($BB uname -m 2>/dev/null)

@@ -63,6 +63,10 @@ paging = [
     "dep:page_table_multiarch",
 ]
 plat-dyn = ["axplat-dyn"]
+profile = [
+    "axcpu/profile",
+    "page_table_multiarch?/profile",
+]
 rtc = [
     "axplat-x86-pc?/rtc",
     "axplat-aarch64-qemu-virt?/rtc",

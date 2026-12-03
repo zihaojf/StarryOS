@@ -78,6 +78,8 @@ pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
     if local_asid::enabled() {
         let (tag, replace) = unsafe { local_asid::claim(root_paddr) };
         if replace {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_tlb_flush_asid();
             unsafe {
                 asm!("dbar 0; invtlb 0x04, {tag}, $r0", tag = in(reg) tag);
             }
@@ -107,6 +109,8 @@ pub unsafe fn write_kernel_page_table(root_paddr: PhysAddr) {
 pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     unsafe {
         if let Some(vaddr) = vaddr.filter(|_| !local_asid::enabled()) {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_tlb_flush_page();
             // <https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html#_dbar>
             //
             // Only after all previous load/store access operations are completely
@@ -122,6 +126,8 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
             // a global translation from the shared kernel page table.
             asm!("dbar 0; invtlb 0x06, $r0, {reg}", reg = in(reg) vaddr.as_usize());
         } else {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_tlb_flush_all();
             // op 0x0: Clear all page table entries
             asm!("dbar 0; invtlb 0x00, $r0, $r0");
         }

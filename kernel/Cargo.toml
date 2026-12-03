@@ -12,6 +12,13 @@ repository.workspace = true
 dev-log = []
 input = ["dep:axinput", "axfeat/input"]
 memtrack = ["axfeat/dwarf", "axalloc/tracking", "dep:gimli"]
+profile = [
+    "axalloc/profile",
+    "axfs/profile",
+    "axfs-ng-vfs/profile",
+    "axhal/profile",
+    "axtask/profile",
+]
 vsock = ["axfeat/vsock"]
 
 [dependencies]

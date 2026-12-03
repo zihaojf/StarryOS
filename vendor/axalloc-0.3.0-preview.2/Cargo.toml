@@ -52,6 +52,7 @@ page-alloc-64g = [
     "dep:axallocator",
     "axallocator/page-alloc-64g",
 ]
+profile = []
 slab = [
     "dep:axallocator",
     "axallocator/slab",

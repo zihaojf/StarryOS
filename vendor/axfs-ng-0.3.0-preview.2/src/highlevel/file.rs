@@ -535,8 +535,12 @@ impl CachedFile {
         // TODO: Matching the result of `get_mut` confuses compiler. See
         // https://users.rust-lang.org/t/return-do-not-release-mutable-borrow/55757.
         if cache.contains(&pn) {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_page_cache_hit();
             return Ok((cache.get_mut(&pn).unwrap(), None));
         }
+        #[cfg(feature = "profile")]
+        crate::profile::inc_page_cache_miss();
         let evicted = self.make_room(file, cache)?;
 
         // Page not in cache, read it
@@ -577,7 +581,15 @@ impl CachedFile {
 
     /// Invokes `f` with the cached page at `pn`, or `None` if it is not cached.
     pub fn with_page<R>(&self, pn: u32, f: impl FnOnce(Option<&mut PageCache>) -> R) -> R {
-        f(self.shared.page_cache.lock().get_mut(&pn))
+        let mut guard = self.shared.page_cache.lock();
+        let page = guard.get_mut(&pn);
+        #[cfg(feature = "profile")]
+        if page.is_some() {
+            crate::profile::inc_page_cache_hit();
+        } else {
+            crate::profile::inc_page_cache_miss();
+        }
+        f(page)
     }
 
     /// Invokes `f` with the cached page at `pn`, loading it from disk if absent.
@@ -660,6 +672,8 @@ impl CachedFile {
             let count = buf.remaining().min(PAGE_SIZE - start);
             let mut cache = self.shared.page_cache.lock();
             if count == PAGE_SIZE && !cache.contains(&pn) {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_page_cache_miss();
                 // The old bytes are all replaced. Publish only after the input
                 // copy and any necessary eviction have both succeeded.
                 self.make_room(file, &mut cache)?;

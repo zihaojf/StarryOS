@@ -165,6 +165,7 @@ impl BackendOps for FileBackend {
                                 page.expect("page should be present").mark_dirty();
                             }
                             pt.remap(addr, paddr, flags)?;
+                            crate::profile::inc_pf_file();
                             pages += 1;
                             AxResult::Ok(())
                         })?;
@@ -187,6 +188,7 @@ impl BackendOps for FileBackend {
                             to_be_evicted.push(pn);
                         }
                         pt.map(addr, page.paddr(), PageSize::Size4K, map_flags)?;
+                        crate::profile::inc_pf_file();
                         pages += 1;
                         Ok(())
                     })?;
