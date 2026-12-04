@@ -8,7 +8,10 @@ use core::{
 use axerrno::{AxError, AxResult};
 use axpoll::{IoEvents, PollSet, Pollable};
 use axsync::Mutex;
-use axtask::{current, future::blocking_io};
+use axtask::{
+    current,
+    future::{block_on, blocking_io, poll_io},
+};
 use linux_raw_sys::{general::S_IFIFO, ioctl::FIONREAD};
 use memory_addr::PAGE_SIZE_4K;
 use ringbuf::{
@@ -51,6 +54,21 @@ impl Drop for Pipe {
 }
 
 impl Pipe {
+    fn blocking_io<T>(&self, events: IoEvents, mut op: impl FnMut() -> AxResult<T>) -> AxResult<T> {
+        let nonblocking = self.nonblocking();
+        match blocking_io(self, events, true, &mut op) {
+            blocked @ Err(AxError::WouldBlock) if !nonblocking => {
+                // Feed the probe result into the first poll. poll_io registers
+                // the waiter and retries the operation before it can sleep.
+                let mut initial = Some(blocked);
+                block_on(poll_io(self, events, false, || {
+                    initial.take().unwrap_or_else(&mut op)
+                }))
+            }
+            result => result,
+        }
+    }
+
     pub fn new() -> (Pipe, Pipe) {
         let shared = Arc::new(Shared {
             buffer: Mutex::new(HeapRb::new(RING_BUFFER_INIT_SIZE)),
@@ -124,7 +142,7 @@ impl FileLike for Pipe {
             return Ok(0);
         }
 
-        blocking_io(self, IoEvents::IN, self.nonblocking(), || {
+        self.blocking_io(IoEvents::IN, || {
             let cons = self.shared.buffer.lock();
             let (left, right) = cons.as_slices();
             if left.is_empty() && right.is_empty() {
@@ -158,7 +176,7 @@ impl FileLike for Pipe {
 
         let mut total_written = 0;
 
-        blocking_io(self, IoEvents::OUT, self.nonblocking(), || {
+        self.blocking_io(IoEvents::OUT, || {
             if self.closed() {
                 raise_pipe();
                 return Err(AxError::BrokenPipe);
