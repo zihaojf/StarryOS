@@ -119,6 +119,7 @@ impl std::error::Error for RecvError {}
 #[derive(Debug)]
 pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
+    connected_peer: Option<IpEndpoint>,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -134,6 +135,7 @@ impl<'a> Socket<'a> {
     pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
         Socket {
             endpoint: IpListenEndpoint::default(),
+            connected_peer: None,
             rx_buffer,
             tx_buffer,
             hop_limit: None,
@@ -245,6 +247,7 @@ impl<'a> Socket<'a> {
 
         // Reset the RX and TX buffers of the socket.
         self.tx_buffer.reset();
+        self.connected_peer = None;
         self.rx_buffer.reset();
 
         #[cfg(feature = "async")]
@@ -477,19 +480,47 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_bytes_count()
     }
 
+    /// Restrict incoming unicast datagrams to a connected peer.
+    pub fn set_connected_peer(&mut self, peer: IpEndpoint) {
+        self.connected_peer = Some(peer);
+    }
+
+    /// Apply the same unicast address and peer checks to local and wire delivery.
+    pub fn accepts_unicast(&self, source: IpEndpoint, dest: IpEndpoint) -> bool {
+        self.endpoint.port == dest.port
+            && self.endpoint.addr.is_none_or(|addr| addr == dest.addr)
+            && self.connected_peer.is_none_or(|peer| {
+                (peer.addr.is_unspecified() || peer.addr == source.addr)
+                    && (peer.port == 0 || peer.port == source.port)
+            })
+    }
+
+    /// Queued transmissions must run before another send can use direct delivery.
+    pub fn has_pending_send(&self) -> bool {
+        !self.tx_buffer.is_empty()
+    }
+
+    /// Fill a local datagram atomically, falling back to normal dispatch on queue wrap/full.
+    pub fn receive_local_with<E>(
+        &mut self, size: usize, metadata: UdpMetadata, fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Option<Result<(), E>> {
+        let result = self.rx_buffer.try_enqueue_contiguous(size, metadata, fill)?;
+        #[cfg(feature = "async")]
+        if result.is_ok() {
+            self.rx_waker.wake();
+        }
+        Some(result)
+    }
+
     pub(crate) fn accepts(&self, cx: &mut Context, ip_repr: &IpRepr, repr: &UdpRepr) -> bool {
         if self.endpoint.port != repr.dst_port {
             return false;
         }
-        if self.endpoint.addr.is_some()
-            && self.endpoint.addr != Some(ip_repr.dst_addr())
-            && !cx.is_broadcast(&ip_repr.dst_addr())
-            && !ip_repr.dst_addr().is_multicast()
-        {
-            return false;
-        }
-
-        true
+        cx.is_broadcast(&ip_repr.dst_addr()) || ip_repr.dst_addr().is_multicast()
+            || self.accepts_unicast(
+                IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
+                IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
+            )
     }
 
     pub(crate) fn process(

@@ -366,6 +366,13 @@ pub trait Device {
     /// arbitrary moment in time, such as system startup.
     fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>>;
 
+    /// Accept an in-order TCP segment for direct local delivery. A device opting
+    /// in must verify the route and schedule its normal loopback wake and poll.
+    #[cfg(feature = "socket-tcp")]
+    fn begin_local_tcp(&mut self, _addr: crate::wire::IpAddress, _ip_len: usize) -> bool {
+        false
+    }
+
     /// Get a description of device capabilities.
     fn capabilities(&self) -> DeviceCapabilities;
 }

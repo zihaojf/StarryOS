@@ -15,7 +15,7 @@ use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, OpenOptions};
 use axfs_ng_vfs::DeviceId;
 use axio::prelude::*;
-use axpoll::Pollable;
+use axpoll::{IoEvents, Pollable};
 use axtask::current;
 use downcast_rs::{DowncastSync, impl_downcast};
 use linux_raw_sys::general::{RLIMIT_NOFILE, stat, statx, statx_timestamp};
@@ -136,6 +136,10 @@ pub type IoSrc<'a> = dyn ReadBuf + 'a;
 
 #[allow(dead_code)]
 pub trait FileLike: Pollable + DowncastSync {
+    fn poll_in_batch(&self, _network_polled: &mut bool) -> IoEvents {
+        self.poll()
+    }
+
     fn read(&self, _dst: &mut IoDst) -> AxResult<usize> {
         Err(AxError::InvalidInput)
     }

@@ -57,8 +57,9 @@ fn do_poll(
             timeout,
             poll_io(&fds, IoEvents::empty(), false, || {
                 let mut res = 0usize;
+                let mut network_polled = false;
                 for ((fd, events), revents) in fds.0.iter().zip(revents.iter_mut()) {
-                    let mut result = fd.poll();
+                    let mut result = fd.poll_in_batch(&mut network_polled);
                     if result.contains(IoEvents::IN) {
                         result |= IoEvents::RDNORM;
                     }

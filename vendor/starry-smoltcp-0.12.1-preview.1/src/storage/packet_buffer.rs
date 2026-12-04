@@ -163,6 +163,28 @@ impl<'a, H> PacketBuffer<'a, H> {
         Ok(size)
     }
 
+    /// Fill a contiguous receive slot and publish it only after the copy succeeds.
+    /// Return None without invoking the writer if a wrap or a full queue prevents this.
+    pub(crate) fn try_enqueue_contiguous<E>(
+        &mut self, size: usize, header: H, fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Option<Result<(), E>> {
+        if self.metadata_ring.is_full() {
+            return None;
+        }
+        let (_, result) = self.payload_ring.enqueue_many_with(|available| {
+            let Some(slot) = available.get_mut(..size) else { return (0, None) };
+            match fill(slot) {
+                Ok(()) => (size, Some(Ok(()))),
+                Err(err) => (0, Some(Err(err))),
+            }
+        });
+        if let Some(Ok(())) = &result {
+            *self.metadata_ring.enqueue_one().expect("reserved metadata slot") =
+                PacketMetadata::packet(size, header);
+        }
+        result
+    }
+
     fn dequeue_padding(&mut self) {
         let _ = self.metadata_ring.dequeue_one_with(|metadata| {
             if metadata.is_padding() {

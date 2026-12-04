@@ -96,6 +96,8 @@ axhal = { path = "vendor/axhal-0.3.0-preview.2" }
 axalloc = { path = "vendor/axalloc-0.3.0-preview.2" }
 axfs-ng = { path = "vendor/axfs-ng-0.3.0-preview.2" }
 axtask = { path = "vendor/axtask-0.3.0-preview.2" }
+axnet-ng = { path = "vendor/axnet-ng-0.3.0-preview.2" }
+starry-smoltcp = { path = "vendor/starry-smoltcp-0.12.1-preview.1" }
 page_table_multiarch = { path = "vendor/page_table_multiarch-0.6.1" }
 # 平台提交副本偶尔会漏掉 vendor 下的某些 crate；这里给 axfs-ng-vfs 一份自带副本兜底，
 # 保证 directory source 里缺这个包时仍能编译。

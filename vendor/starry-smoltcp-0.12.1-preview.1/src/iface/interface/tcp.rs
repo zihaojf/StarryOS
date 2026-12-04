@@ -3,6 +3,48 @@ use super::*;
 use crate::socket::tcp::Socket;
 
 impl InterfaceInner {
+    // The sender keeps its TX data for retransmission. The peer's normal TCP
+    // state machine copies that data straight into its RX ring while both
+    // sockets are exclusively borrowed. Only an immediate ACK may need a frame.
+    pub(super) fn deliver_local_tcp<'s, 'sockets: 's>(
+        &mut self,
+        device: &mut (impl Device + ?Sized),
+        peers: impl Iterator<Item = &'s mut crate::iface::socket_set::SocketStorage<'sockets>>,
+        ip: &IpRepr,
+        tcp: &TcpRepr,
+    ) -> Option<Option<Packet<'static>>> {
+        if tcp.payload.len() < 1024 || tcp.ack_number.is_none()
+            || !matches!(tcp.control, TcpControl::None | TcpControl::Psh)
+            || ip.src_addr() != ip.dst_addr()
+            || !core::net::IpAddr::from(ip.dst_addr()).is_loopback()
+        {
+            return None;
+        }
+        let mut receiver = None;
+        for slot in peers {
+            let Some(item) = &mut slot.inner else { continue };
+            match &mut item.socket {
+                #[cfg(feature = "socket-raw")]
+                crate::socket::Socket::Raw(_) => return None,
+                crate::socket::Socket::Tcp(sock) if sock.accepts(self, ip, tcp) => {
+                    if receiver.is_some() || !sock.accepts_local_data(tcp) {
+                        return None;
+                    }
+                    receiver = Some(sock);
+                }
+                _ => {}
+            }
+        }
+        let receiver = receiver?;
+        if !device.begin_local_tcp(ip.dst_addr(), ip.buffer_len()) {
+            return None;
+        }
+        let mut tcp = *tcp;
+        Packet::limit_tcp_window(ip, &self.caps, &mut tcp);
+        Some(receiver.process_local_data(self, ip, &tcp)
+            .map(|(ip, ack)| Packet::new(ip, IpPayload::Tcp(ack))))
+    }
+
     pub(crate) fn process_tcp<'frame>(
         &mut self,
         sockets: &mut SocketSet,

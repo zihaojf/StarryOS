@@ -30,6 +30,20 @@ pub struct RingBuffer<'a, T: 'a> {
     length: usize,
 }
 
+impl RingBuffer<'_, u8> {
+    // The caller must also check that there are no out-of-order bytes staged
+    // outside the readable window. Only an empty ring may change its origin.
+    pub(crate) fn align_empty_to(&mut self, src: &[u8]) {
+        if self.is_empty() {
+            let offset = src.as_ptr().addr().wrapping_sub(self.storage.as_ptr().addr())
+                & (core::mem::align_of::<usize>() - 1);
+            if offset + src.len() <= self.capacity() {
+                self.read_at = offset;
+            }
+        }
+    }
+}
+
 impl<'a, T: 'a> RingBuffer<'a, T> {
     /// Create a ring buffer with the given storage.
     ///

@@ -5,7 +5,7 @@ user_copy:
 
 	or	$t1, $a0, $a1
 	andi	$t1, $t1, 7
-	bnez	$t1, 1f
+	bnez	$t1, .Lunaligned
 	sltui	$t1, $a2, 8
 	bnez	$t1, 1f
 
@@ -25,6 +25,7 @@ user_copy:
 	.popsection
 	.endm
 
+.Laligned:
 	sltui	$t1, $a2, 64
 	bnez	$t1, 4f
 .Lbulk:
@@ -62,3 +63,56 @@ user_copy:
 	_asm_extable 5b, 3b
 	_asm_extable 1b, 3b
 	_asm_extable 2b, 3b
+
+.Lunaligned:
+	// Amortize the alignment prologue only on long copies.
+	sltui	$t1, $a2, 64
+	bnez	$t1, 1b
+
+	// Copy 8..15 bytes so dst is aligned and a subsequent aligned-down
+	// source load stays inside the original source interval.
+	sub.d	$t1, $zero, $a0
+	andi	$t1, $t1, 7
+	addi.d	$t1, $t1, 8
+.Lprefix_load:
+	ld.b	$t0, $a1, 0
+.Lprefix_store:
+	st.b	$t0, $a0, 0
+	addi.d	$a0, $a0, 1
+	addi.d	$a1, $a1, 1
+	addi.d	$a2, $a2, -1
+	addi.d	$t1, $t1, -1
+	bnez	$t1, .Lprefix_load
+	_asm_extable .Lprefix_load, 3b
+	_asm_extable .Lprefix_store, 3b
+
+	andi	$t5, $a1, 7
+	beqz	$t5, .Laligned
+	sub.d	$t1, $a1, $t5
+	slli.d	$t5, $t5, 3
+	sub.d	$t6, $zero, $t5	// variable shifts use the low six bits
+.Lfirst_word:
+	ld.d	$t3, $t1, 0
+	// The next aligned load is wholly within the requested range when
+	// at least 16 bytes remain. Keep a1/a2 at the first uncommitted byte.
+.Lnext_word:
+	ld.d	$t4, $t1, 8
+	srl.d	$t0, $t3, $t5
+	sll.d	$t2, $t4, $t6
+	or	$t0, $t0, $t2
+.Ljoined_store:
+	st.d	$t0, $a0, 0
+	move	$t3, $t4
+	addi.d	$t1, $t1, 8
+	addi.d	$a0, $a0, 8
+	addi.d	$a1, $a1, 8
+	addi.d	$a2, $a2, -8
+	sltui	$t7, $a2, 16
+	beqz	$t7, .Lnext_word
+	b	1b
+
+	// A look-ahead load may fault while a prefix of this word is still
+	// readable. Retry bytewise to report exactly how much was copied.
+	_asm_extable .Lfirst_word, 1b
+	_asm_extable .Lnext_word, 1b
+	_asm_extable .Ljoined_store, 3b

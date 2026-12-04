@@ -29,7 +29,7 @@ use crate::{
 
 type TcpBuffers = (smol::SocketBuffer<'static>, smol::SocketBuffer<'static>);
 
-// Retain at most two send/receive pairs (256 KiB). Closed sockets give up
+// Retain at most two send/receive pairs. Closed sockets give up
 // their storage only; protocol state and wakers always belong to one socket.
 static SPARE_BUFFERS: Mutex<[Option<TcpBuffers>; 2]> = Mutex::new([None, None]);
 
@@ -383,36 +383,52 @@ impl SocketOps for TcpSocket {
     }
 
     fn send(&self, mut src: impl Read + IoBuf, _options: SendOptions) -> AxResult<usize> {
+        let short = src.remaining() <= crate::consts::STANDARD_MTU;
+        let mut local = false;
         let mut sent = 0;
         let result = self.general.send_poller(self, || {
-            poll_interfaces();
-            self.with_smol_socket(|socket| {
-                if !socket.may_send() {
-                    return Err(AxError::NotConnected);
-                }
-                while src.remaining() > 0 && socket.can_send() {
-                    let n = socket
-                        .send(|buffer| {
-                            let result = src.read(buffer);
-                            (result.unwrap_or(0), result)
-                        })
-                        .map_err(|_| AxError::NotConnected)??;
-                    if n == 0 {
-                        return Ok(());
+            let before = sent;
+            let result = crate::try_io(|| {
+                self.with_smol_socket(|socket| {
+                    if !socket.may_send() {
+                        return Err(AxError::NotConnected);
                     }
-                    sent += n;
-                }
-                if src.remaining() == 0 {
-                    Ok(())
-                } else {
-                    Err(AxError::WouldBlock)
-                }
-            })
+                    if short {
+                        local = socket.remote_endpoint()
+                            .is_some_and(|peer| core::net::IpAddr::from(peer.addr).is_loopback());
+                    }
+                    while src.remaining() > 0 && socket.can_send() {
+                        let n = socket
+                            .send(|buffer| {
+                                let result = src.read(buffer);
+                                (result.unwrap_or(0), result)
+                            })
+                            .map_err(|_| AxError::NotConnected)??;
+                        if n == 0 {
+                            return Ok(());
+                        }
+                        sent += n;
+                    }
+                    if src.remaining() == 0 {
+                        Ok(())
+                    } else {
+                        Err(AxError::WouldBlock)
+                    }
+                })
+            });
+            if sent != before {
+                // Deliver the queued prefix even if this write will block or return short.
+                poll_interfaces();
+            }
+            result
         });
         // A signal, timeout, or user-memory fault after partial progress must
         // report the queued prefix so that a retry cannot duplicate bytes.
         if sent == 0 {
             result?;
+        }
+        if sent != 0 && local {
+            self.general.note_local_send();
         }
         Ok(sent)
     }
@@ -421,8 +437,7 @@ impl SocketOps for TcpSocket {
         if self.rx_closed.load(Ordering::Acquire) {
             return Err(AxError::NotConnected);
         }
-        self.general.recv_poller(self, || {
-            poll_interfaces();
+        self.general.recv_ip(self, dst.remaining_mut(), || {
             self.with_smol_socket(|socket| {
                 if socket.recv_queue() > 0 {
                     if options.flags.contains(RecvFlags::PEEK) {
@@ -513,9 +528,8 @@ impl SocketOps for TcpSocket {
     }
 }
 
-impl Pollable for TcpSocket {
-    fn poll(&self) -> IoEvents {
-        poll_interfaces();
+impl TcpSocket {
+    pub(crate) fn readiness(&self) -> IoEvents {
         let mut events = match self.state() {
             State::Connecting => self.poll_connect(),
             State::Connected | State::Idle | State::Closed => self.poll_stream(),
@@ -524,6 +538,13 @@ impl Pollable for TcpSocket {
         };
         events.set(IoEvents::RDHUP, self.rx_closed.load(Ordering::Acquire));
         events
+    }
+}
+
+impl Pollable for TcpSocket {
+    fn poll(&self) -> IoEvents {
+        poll_interfaces();
+        self.readiness()
     }
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {

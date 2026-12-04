@@ -23,6 +23,10 @@ impl Deref for Socket {
 }
 
 impl FileLike for Socket {
+    fn poll_in_batch(&self, network_polled: &mut bool) -> IoEvents {
+        self.0.poll_in_batch(network_polled)
+    }
+
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         self.recv(dst, RecvOptions::default())
     }

@@ -13,9 +13,10 @@ use crate::{
     device::Device,
 };
 
+pub(crate) static LOOPBACK_POLL: PollSet = PollSet::new();
+
 pub struct LoopbackDevice {
     buffer: PacketBuffer<'static, ()>,
-    poll: PollSet,
 }
 impl LoopbackDevice {
     pub fn new() -> Self {
@@ -23,10 +24,7 @@ impl LoopbackDevice {
             vec![PacketMetadata::EMPTY; SOCKET_BUFFER_SIZE],
             vec![0u8; LOOPBACK_MTU * SOCKET_BUFFER_SIZE],
         );
-        Self {
-            buffer,
-            poll: PollSet::new(),
-        }
+        Self { buffer }
     }
 }
 
@@ -58,7 +56,7 @@ impl Device for LoopbackDevice {
         match self.buffer.enqueue(packet.len(), ()) {
             Ok(tx_buf) => {
                 tx_buf.copy_from_slice(packet);
-                self.poll.wake();
+                LOOPBACK_POLL.wake();
                 true
             }
             Err(_) => {
@@ -71,7 +69,16 @@ impl Device for LoopbackDevice {
         }
     }
 
+    fn take_tx_batch(&mut self, frames: &mut PacketBuffer<'static, ()>) -> bool {
+        if !self.buffer.is_empty() {
+            return false;
+        }
+        core::mem::swap(frames, &mut self.buffer);
+        LOOPBACK_POLL.wake();
+        true
+    }
+
     fn register_waker(&self, waker: &Waker) {
-        self.poll.register(waker);
+        LOOPBACK_POLL.register(waker);
     }
 }

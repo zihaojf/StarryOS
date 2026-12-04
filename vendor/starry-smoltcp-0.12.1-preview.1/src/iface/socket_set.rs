@@ -10,7 +10,7 @@ use crate::socket::{AnySocket, Socket};
 /// sockets when creating an Interface.
 #[derive(Debug, Default)]
 pub struct SocketStorage<'a> {
-    inner: Option<Item<'a>>,
+    pub(crate) inner: Option<Item<'a>>,
 }
 
 impl<'a> SocketStorage<'a> {
@@ -88,6 +88,10 @@ impl<'a> SocketSet<'a> {
                 put(index, &mut sockets[index], socket)
             }
         }
+    }
+
+    pub(crate) fn slots_mut(&mut self) -> &mut [SocketStorage<'a>] {
+        &mut self.sockets
     }
 
     /// Get a socket from the set by its handle, as mutable.

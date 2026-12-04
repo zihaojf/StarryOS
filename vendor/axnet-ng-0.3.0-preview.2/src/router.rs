@@ -5,7 +5,9 @@ use smoltcp::{
     phy::{DeviceCapabilities, Medium},
     storage::PacketMetadata,
     time::Instant,
-    wire::{IpAddress, IpCidr, IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket},
+    wire::{
+        IpAddress, IpCidr, IpProtocol, IpVersion, Ipv4Address, Ipv4Packet, Ipv6Packet, TcpPacket,
+    },
 };
 
 use crate::{
@@ -60,8 +62,11 @@ impl RouteTable {
 }
 
 pub struct Router {
+    local_tcp_progress: bool,
     rx_buffer: PacketBuffer,
     tx_buffer: PacketBuffer,
+    // Set only when every queued frame has the same IPv4 loopback endpoints.
+    local_batch: Option<(Ipv4Address, Ipv4Address)>,
     pub(crate) devices: Vec<Box<dyn Device>>,
     pub(crate) table: RouteTable,
 }
@@ -76,8 +81,10 @@ impl Router {
             vec![0u8; LOOPBACK_MTU * SOCKET_BUFFER_SIZE],
         );
         Self {
+            local_tcp_progress: false,
             rx_buffer,
             tx_buffer,
+            local_batch: None,
             devices: Vec::new(),
             table: RouteTable::new(),
         }
@@ -99,7 +106,20 @@ impl Router {
     }
 
     pub fn dispatch(&mut self, timestamp: Instant) -> bool {
-        let mut poll_next = false;
+        let mut poll_next = core::mem::take(&mut self.local_tcp_progress);
+        if poll_next {
+            crate::device::LOOPBACK_POLL.wake();
+        }
+        if let Some((src, dst)) = self.local_batch.take() {
+            if let Some(rule) = self.table.lookup(&IpAddress::Ipv4(dst)) {
+                if rule.via.is_none()
+                    && rule.src == IpAddress::Ipv4(src)
+                    && self.devices[rule.dev].take_tx_batch(&mut self.tx_buffer)
+                {
+                    return true;
+                }
+            }
+        }
         while let Ok(((), packet)) = self.tx_buffer.dequeue() {
             match IpVersion::of_packet(packet).expect("got invalid IP packet") {
                 IpVersion::Ipv4 => {
@@ -150,17 +170,34 @@ impl Router {
     }
 }
 
-pub struct TxToken<'a>(&'a mut PacketBuffer);
+pub struct TxToken<'a> {
+    queue: &'a mut PacketBuffer,
+    local_batch: &'a mut Option<(Ipv4Address, Ipv4Address)>,
+}
 
 impl smoltcp::phy::TxToken for TxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        f(self
-            .0
-            .enqueue(len, ())
-            .expect("This was checked before creating the TxToken"))
+        let first = self.queue.is_empty();
+        let frame = self.queue.enqueue(len, ()).expect("transmit queue full");
+        let result = f(frame);
+        if first || self.local_batch.is_some() {
+            let endpoints = if IpVersion::of_packet(frame) == Ok(IpVersion::Ipv4) {
+                Ipv4Packet::new_checked(&*frame).ok().and_then(|ip| {
+                    ip.dst_addr()
+                        .is_loopback()
+                        .then(|| (ip.src_addr(), ip.dst_addr()))
+                })
+            } else {
+                None
+            };
+            if first || *self.local_batch != endpoints {
+                *self.local_batch = if first { endpoints } else { None };
+            }
+        }
+        result
     }
 }
 
@@ -221,7 +258,10 @@ impl smoltcp::phy::Device for Router {
         } else {
             Some((
                 RxToken(self.rx_buffer.dequeue().unwrap().1),
-                TxToken(&mut self.tx_buffer),
+                TxToken {
+                    queue: &mut self.tx_buffer,
+                    local_batch: &mut self.local_batch,
+                },
             ))
         }
     }
@@ -230,8 +270,24 @@ impl smoltcp::phy::Device for Router {
         if self.tx_buffer.is_full() {
             None
         } else {
-            Some(TxToken(&mut self.tx_buffer))
+            Some(TxToken {
+                queue: &mut self.tx_buffer,
+                local_batch: &mut self.local_batch,
+            })
         }
+    }
+
+    fn begin_local_tcp(&mut self, addr: IpAddress, ip_len: usize) -> bool {
+        // Preserve ordering with frames already queued for the regular stack.
+        if ip_len > LOOPBACK_MTU || !self.rx_buffer.is_empty() || !self.tx_buffer.is_empty() {
+            return false;
+        }
+        let Some(rule) = self.table.lookup(&addr) else { return false };
+        if rule.via.is_some() || rule.src != addr || self.devices[rule.dev].name() != "lo" {
+            return false;
+        }
+        self.local_tcp_progress = true;
+        true
     }
 
     fn capabilities(&self) -> DeviceCapabilities {

@@ -31,7 +31,10 @@ pub fn check_signals(
             do_exit(1, true);
         }
         SignalOSAction::Continue => {
-            // TODO: implement continue
+            // No handler frame will restore a temporarily replaced syscall mask.
+            if let Some(mask) = restore_blocked {
+                thr.signal.set_blocked(mask);
+            }
         }
         SignalOSAction::Handler => {
             // do nothing

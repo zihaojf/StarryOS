@@ -19,7 +19,7 @@ use spin::RwLock;
 
 use crate::{
     RecvFlags, RecvOptions, SOCKET_SET, SendOptions, Shutdown, SocketAddrEx, SocketOps,
-    consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
+    consts::{LOOPBACK_MTU, UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
     general::GeneralOptions,
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
@@ -61,6 +61,62 @@ impl UdpSocket {
 
     fn with_smol_socket<R>(&self, f: impl FnOnce(&mut smol::Socket) -> R) -> R {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
+    }
+
+    fn try_local_send(
+        &self, src: &mut (impl Read + IoBuf), dest: IpEndpoint, source_addr: IpAddress,
+    ) -> Option<AxResult<usize>> {
+        // Only the configured loopback source addressed to itself, in one IPv4 datagram.
+        let size = src.remaining();
+        if source_addr != dest.addr || !matches!(dest.addr, IpAddress::Ipv4(_))
+            || size > LOOPBACK_MTU - 28
+        {
+            return None;
+        }
+        let mut sockets = SOCKET_SET.inner.lock();
+        let sender = sockets.get::<smol::Socket>(self.handle);
+        if !sender.is_open() || sender.has_pending_send() {
+            return None;
+        }
+        let source = IpEndpoint::new(source_addr, sender.endpoint().port);
+        let mut receiver = None;
+        for (handle, socket) in sockets.iter() {
+            match socket {
+                smoltcp::socket::Socket::Raw(_) => return None,
+                smoltcp::socket::Socket::Udp(s) if s.accepts_unicast(source, dest) => {
+                    if receiver.replace(handle).is_some() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let receiver = sockets.get_mut::<smol::Socket>(receiver?);
+        let was_empty = !receiver.can_recv();
+        let before = receiver.recv_queue();
+        let high_water = receiver.payload_recv_capacity() / 2;
+        let metadata = UdpMetadata {
+            endpoint: source, local_address: Some(dest.addr), meta: PacketMeta::default(),
+        };
+        let copied = receiver.receive_local_with(size, metadata, |buf| {
+            let n = src.read(buf)?;
+            if n != size {
+                return Err(AxError::InvalidInput);
+            }
+            Ok(())
+        })?;
+        if let Err(err) = copied {
+            return Some(Err(err));
+        }
+        let pressure = before < high_water && receiver.recv_queue() >= high_water;
+        drop(sockets);
+        if was_empty {
+            crate::device::LOOPBACK_POLL.wake();
+        }
+        if pressure {
+            axtask::yield_now();
+        }
+        Some(Ok(size))
     }
 
     fn remote_endpoint(&self) -> AxResult<(IpEndpoint, IpAddress)> {
@@ -161,6 +217,7 @@ impl SocketOps for UdpSocket {
 
         let remote_addr = IpEndpoint::from(remote_addr);
         let src = get_service().get_source_address(&remote_addr.addr);
+        self.with_smol_socket(|socket| socket.set_connected_peer(remote_addr));
         *guard = Some((remote_addr, src));
         debug!("UDP socket {}: connected to {}", self.handle, remote_addr);
         Ok(())
@@ -186,43 +243,55 @@ impl SocketOps for UdpSocket {
             )))?;
         }
         let local = IpAddr::from(remote_addr.addr).is_loopback();
-        self.general.send_poller(self, || {
-            if crate::poll_interfaces_inner(local) {
-                // Give local readers a turn before their packet queues overflow.
-                // All network locks have been released before switching tasks.
+        let short = src.remaining() <= crate::consts::STANDARD_MTU;
+        let result = self.general.send_poller(self, || {
+            if local {
+                if let Some(result) = self.try_local_send(&mut src, remote_addr, source_addr) {
+                    return result;
+                }
+            }
+            let result = crate::try_io(|| {
+                self.with_smol_socket(|socket| {
+                    if !socket.is_open() {
+                        // not connected
+                        Err(ax_err_type!(NotConnected))
+                    } else if !socket.can_send() {
+                        Err(AxError::WouldBlock)
+                    } else {
+                        let buf = socket
+                            .send(
+                                src.remaining(),
+                                UdpMetadata {
+                                    endpoint: remote_addr,
+                                    local_address: Some(source_addr),
+                                    meta: PacketMeta::default(),
+                                },
+                            )
+                            .map_err(|e| match e {
+                                smol::SendError::BufferFull => AxError::WouldBlock,
+                                smol::SendError::Unaddressable => {
+                                    ax_err_type!(ConnectionRefused, "unaddressable")
+                                }
+                            })?;
+                        let read = src.read(buf)?;
+                        assert_eq!(read, buf.len());
+                        Ok(read)
+                    }
+                })
+            });
+            if result.is_ok() && crate::poll_interfaces_inner(local) {
+                // Let the local reader drain its queue after crossing the high-water mark.
                 axtask::yield_now();
             }
-            self.with_smol_socket(|socket| {
-                if !socket.is_open() {
-                    // not connected
-                    Err(ax_err_type!(NotConnected))
-                } else if !socket.can_send() {
-                    Err(AxError::WouldBlock)
-                } else {
-                    let buf = socket
-                        .send(
-                            src.remaining(),
-                            UdpMetadata {
-                                endpoint: remote_addr,
-                                local_address: Some(source_addr),
-                                meta: PacketMeta::default(),
-                            },
-                        )
-                        .map_err(|e| match e {
-                            smol::SendError::BufferFull => AxError::WouldBlock,
-                            smol::SendError::Unaddressable => {
-                                ax_err_type!(ConnectionRefused, "unaddressable")
-                            }
-                        })?;
-                    let read = src.read(buf)?;
-                    assert_eq!(read, buf.len());
-                    Ok(read)
-                }
-            })
-        })
+            result
+        });
+        if short && local && result.is_ok() {
+            self.general.note_local_send();
+        }
+        result
     }
 
-    fn recv(&self, mut dst: impl Write, options: RecvOptions) -> AxResult<usize> {
+    fn recv(&self, mut dst: impl Write + IoBufMut, options: RecvOptions) -> AxResult<usize> {
         if self.local_addr.read().is_none() {
             ax_bail!(NotConnected);
         }
@@ -236,8 +305,7 @@ impl SocketOps for UdpSocket {
             None => ExpectedRemote::Expecting(self.remote_endpoint()?.0),
         };
 
-        self.general.recv_poller(self, || {
-            poll_interfaces();
+        self.general.recv_ip(self, dst.remaining_mut(), || {
             self.with_smol_socket(|socket| {
                 if !socket.is_open() {
                     // not bound
@@ -316,9 +384,8 @@ impl SocketOps for UdpSocket {
     }
 }
 
-impl Pollable for UdpSocket {
-    fn poll(&self) -> IoEvents {
-        poll_interfaces();
+impl UdpSocket {
+    pub(crate) fn readiness(&self) -> IoEvents {
         if self.local_addr.read().is_none() {
             return IoEvents::empty();
         }
@@ -329,6 +396,13 @@ impl Pollable for UdpSocket {
             events.set(IoEvents::OUT, socket.can_send());
         });
         events
+    }
+}
+
+impl Pollable for UdpSocket {
+    fn poll(&self) -> IoEvents {
+        poll_interfaces();
+        self.readiness()
     }
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {

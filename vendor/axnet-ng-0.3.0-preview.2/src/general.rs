@@ -24,6 +24,7 @@ pub(crate) struct GeneralOptions {
     recv_timeout_nanos: AtomicU64,
 
     device_mask: AtomicU32,
+    local_send_pending: AtomicBool,
 }
 impl Default for GeneralOptions {
     fn default() -> Self {
@@ -40,6 +41,7 @@ impl GeneralOptions {
             recv_timeout_nanos: AtomicU64::new(0),
 
             device_mask: AtomicU32::new(0),
+            local_send_pending: AtomicBool::new(false),
         }
     }
 
@@ -86,6 +88,35 @@ impl GeneralOptions {
             duration,
             poll_io(pollable, IoEvents::OUT, self.nonblocking(), f),
         ))?
+    }
+
+    pub(crate) fn note_local_send(&self) {
+        self.local_send_pending.store(true, Ordering::Relaxed);
+    }
+
+    /// After a short loopback send the peer can already be runnable. Give it
+    /// one scheduling turn if a blocking read would otherwise poll and sleep.
+    pub(crate) fn recv_ip<P: Pollable, T>(
+        &self,
+        socket: &P,
+        capacity: usize,
+        mut read: impl FnMut() -> AxResult<T>,
+    ) -> AxResult<T> {
+        // Streaming readers do not need to touch the per-socket handoff flag.
+        if capacity > crate::consts::STANDARD_MTU || !self.local_send_pending.load(Ordering::Relaxed) {
+            return self.recv_poller(socket, || crate::try_io(&mut read));
+        }
+        let mut handoff = self.local_send_pending.swap(false, Ordering::Relaxed)
+            && !self.nonblocking() && self.recv_timeout().is_none();
+        self.recv_poller(socket, || {
+            crate::try_io(|| match read() {
+                Err(axerrno::AxError::WouldBlock) if core::mem::take(&mut handoff) => {
+                    axtask::yield_now();
+                    read()
+                }
+                result => result,
+            })
+        })
     }
 
     pub fn recv_poller<P: Pollable, F: FnMut() -> AxResult<T>, T>(

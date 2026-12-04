@@ -699,14 +699,33 @@ pub mod checksum {
             return propagate_carries(short_sum(data));
         }
 
+        if data.len() >= 128 {
+            aligned_data::<true>(data)
+        } else {
+            aligned_data::<false>(data)
+        }
+    }
+
+    // Keep the unrolled loop's register saves out of the short-packet path.
+    #[inline(never)]
+    fn aligned_data<const UNROLL: bool>(data: &[u8]) -> u16 {
         // SAFETY: All bit patterns are valid u32s. align_to supplies the aligned,
         // disjoint middle section and we only read through the resulting references.
+        #[allow(unsafe_code)]
         let (head, words, tail) = unsafe { data.align_to::<u32>() };
         let mut bulk = 0u32;
         // Sum in native byte order and fold between bounded blocks to avoid overflow
         // on slices longer than a single IP packet.
-        for block in words.chunks(65536) {
-            let sum: u64 = block.iter().map(|&word| u64::from(word)).sum();
+        for mut block in words.chunks(65536) {
+            let mut sum = 0u64;
+            if UNROLL {
+                // Advance and branch once per 32 bytes on scalar targets.
+                while let Some((group, rest)) = block.split_first_chunk::<8>() {
+                    sum += group.iter().copied().map(u64::from).sum::<u64>();
+                    block = rest;
+                }
+            }
+            sum += block.iter().copied().map(u64::from).sum::<u64>();
             let halves = (sum >> 32) + u64::from(sum as u32);
             let folded = (halves >> 32) as u32 + halves as u32;
             bulk = u32::from(propagate_carries(bulk + u32::from(propagate_carries(folded))));

@@ -1570,6 +1570,24 @@ impl<'a> Socket<'a> {
         Some(self.ack_reply(ip_repr, repr))
     }
 
+    pub(crate) fn process_local_data(
+        &mut self,
+        cx: &mut Context,
+        ip: &IpRepr,
+        tcp: &TcpRepr,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        debug_assert!(self.accepts_local_data(tcp));
+        self.rx_buffer.align_empty_to(tcp.payload);
+        self.process(cx, ip, tcp)
+    }
+
+    pub(crate) fn accepts_local_data(&self, repr: &TcpRepr) -> bool {
+        self.state == State::Established
+            && self.assembler.is_empty()
+            && repr.seq_number == self.remote_seq_no + self.rx_buffer.len()
+            && repr.payload.len() <= self.rx_buffer.window()
+    }
+
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
         if self.state == State::Closed {
             return false;

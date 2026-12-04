@@ -8,7 +8,8 @@ mod loopback;
 mod vsock;
 
 pub use ethernet::*;
-pub use loopback::*;
+pub use loopback::LoopbackDevice;
+pub(crate) use loopback::LOOPBACK_POLL;
 #[cfg(feature = "vsock")]
 pub use vsock::*;
 
@@ -22,6 +23,11 @@ pub trait Device: Send + Sync {
     /// operation. This is true for loopback devices and can be used to speed
     /// up packet processing.
     fn send(&mut self, next_hop: IpAddress, packet: &[u8], timestamp: Instant) -> bool;
+
+    /// Take a whole queue routed to this device, if it can receive it immediately.
+    fn take_tx_batch(&mut self, _frames: &mut PacketBuffer<'static, ()>) -> bool {
+        false
+    }
 
     fn register_waker(&self, waker: &Waker);
 }

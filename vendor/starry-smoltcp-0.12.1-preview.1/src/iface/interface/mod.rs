@@ -669,7 +669,11 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        for item in sockets.items_mut() {
+        let slots = sockets.slots_mut();
+        for idx in 0..slots.len() {
+            let (before, rest) = slots.split_at_mut(idx);
+            let (slot, after) = rest.split_first_mut().unwrap();
+            let Some(item) = &mut slot.inner else { continue };
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
@@ -679,6 +683,20 @@ impl Interface {
 
             let mut neighbor_addr = None;
             let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
+                #[cfg(feature = "socket-tcp")]
+                if let IpPayload::Tcp(tcp) = response.payload() {
+                    if let Some(reply) = inner.deliver_local_tcp(
+                        device, before.iter_mut().chain(after.iter_mut()), &response.ip_repr(), tcp,
+                    ) {
+                        if let Some(reply) = reply {
+                            if let Some(token) = device.transmit(inner.now) {
+                                inner.dispatch_ip(token, PacketMeta::default(), reply, &mut self.fragmenter).ok();
+                            }
+                        }
+                        result = PollResult::SocketStateChanged;
+                        return Ok(());
+                    }
+                }
                 neighbor_addr = Some(response.ip_repr().dst_addr());
                 let t = device.transmit(inner.now).ok_or_else(|| {
                     net_debug!("failed to transmit IP: device exhausted");

@@ -145,6 +145,17 @@ pub fn poll_interfaces() {
     poll_interfaces_inner(false);
 }
 
+/// Try already-queued work before paying for another interface poll.
+fn try_io<T>(mut operation: impl FnMut() -> axerrno::AxResult<T>) -> axerrno::AxResult<T> {
+    match operation() {
+        Err(axerrno::AxError::WouldBlock) => {
+            poll_interfaces();
+            operation()
+        }
+        result => result,
+    }
+}
+
 fn poll_interfaces_inner(check_local_udp: bool) -> bool {
     loop {
         let mut service = get_service();

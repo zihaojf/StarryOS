@@ -1,77 +1,140 @@
-use alloc::vec::Vec;
-use core::{fmt, time::Duration};
+use alloc::sync::Arc;
+use core::{task::Context, time::Duration};
 
-use axerrno::{AxError, AxResult};
+use axerrno::{AxError, AxResult, LinuxError};
+use axhal::uspace::UserContext;
 use axio::Read;
-use axpoll::IoEvents;
-use axtask::future::{self, block_on, poll_io};
-use bitmaps::Bitmap;
+use axpoll::{IoEvents, Pollable};
+use axtask::future::{self, block_on, blocking_io, poll_io};
+use bitmaps::{Bitmap, Bits, BitsImpl};
 use linux_raw_sys::general::*;
+use smallvec::SmallVec;
 use starry_signal::SignalSet;
 use starry_vm::{VmPtr, vm_write_slice};
 
-use super::FdPollSet;
 use crate::{
-    file::current_files,
+    file::{FileLike, current_files},
     mm::{UserConstPtr, UserPtr, VmBytes, nullable},
     syscall::signal::check_sigset_size,
-    task::with_blocked_signals,
+    task::{AsThread, check_signals},
     time::TimeValueLike,
 };
 
-type Bits = Bitmap<{ __FD_SETSIZE as usize }>;
-
-struct FdSet {
-    ptr: UserPtr<__kernel_fd_set>,
-    bytes: usize,
-    bits: Bits,
+struct SelectFile {
+    file: Arc<dyn FileLike>,
+    index: usize,
+    interest: IoEvents,
 }
 
-impl FdSet {
-    fn load(ptr: UserPtr<__kernel_fd_set>, nfds: usize) -> AxResult<Self> {
-        let bytes = nfds.div_ceil(usize::BITS as usize) * size_of::<usize>();
-        let mut bits = Bits::new();
+#[derive(Default)]
+struct SelectFiles(SmallVec<[SelectFile; 8]>);
+
+impl Pollable for SelectFiles {
+    fn poll(&self) -> IoEvents {
+        unreachable!()
+    }
+
+    fn register(&self, cx: &mut Context<'_>, _: IoEvents) {
+        for entry in &self.0 {
+            entry
+                .file
+                .register(cx, entry.interest | IoEvents::ALWAYS_POLL);
+        }
+    }
+}
+
+fn select_bits<const N: usize>(
+    nfds: usize,
+    pointers: [UserPtr<__kernel_fd_set>; 3],
+    timeout: Option<Duration>,
+) -> AxResult<isize>
+where
+    BitsImpl<N>: Bits,
+{
+    let bytes = nfds.div_ceil(usize::BITS as usize) * size_of::<usize>();
+    let mut input = [Bitmap::<N>::new(); 3];
+    for (ptr, bits) in pointers.iter().zip(&mut input) {
         if bytes != 0 && !ptr.is_null() {
             VmBytes::new(ptr.address().as_ptr(), bytes).read(&mut bits.as_mut()[..bytes])?;
-            bits &= Bits::mask(nfds);
+            *bits &= Bitmap::mask(nfds);
         }
-        Ok(Self { ptr, bytes, bits })
     }
-
-    fn store(&self, bits: Bits) -> AxResult<()> {
-        if self.bytes != 0 && !self.ptr.is_null() {
-            vm_write_slice(
-                self.ptr.address().as_mut_ptr(),
-                &bits.as_bytes()[..self.bytes],
-            )?;
+    let [read, write, except] = &input;
+    let mut files = SelectFiles::default();
+    let fixed = {
+        let handle = current_files();
+        let table = handle.read();
+        let mut fixed = Bitmap::<N>::new();
+        let dest = fixed.as_mut();
+        dest.copy_from_slice(&table.always_ready().as_bytes()[..dest.len()]);
+        let dynamic = (*read | *write | *except) & !fixed;
+        for index in &dynamic {
+            let file = table.get(index).ok_or(AxError::BadFileDescriptor)?;
+            let mut interest = IoEvents::empty();
+            interest.set(IoEvents::IN, read.get(index));
+            interest.set(IoEvents::OUT, write.get(index));
+            interest.set(IoEvents::ERR, except.get(index));
+            files.0.push(SelectFile {
+                file: file.inner.clone(),
+                index,
+                interest,
+            });
         }
-        Ok(())
-    }
-}
-
-impl fmt::Debug for FdSet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(&self.bits).finish()
-    }
-}
-
-fn fixed_ready_count(
-    read: &FdSet,
-    write: &FdSet,
-    except: &FdSet,
-    fixed: &Bits,
-    nfds: u32,
-) -> Option<u32> {
-    let mut count = 0;
-    for i in 0..nfds.div_ceil(u128::BITS) as usize {
-        let r = read.bits.as_value()[i];
-        let w = write.bits.as_value()[i];
-        if (r | w | except.bits.as_value()[i]) & !fixed.as_value()[i] != 0 {
-            return None;
+        fixed
+    };
+    let mut ready = [*read & fixed, *write & fixed, Bitmap::new()];
+    let fixed_count = ready[0].len() + ready[1].len();
+    let count = {
+        let deadline = timeout
+            .filter(|d| !d.is_zero())
+            .and_then(|d| d.checked_add(axhal::time::wall_time()));
+        let mut scan = || {
+            let mut count = fixed_count;
+            let mut network_polled = false;
+            for entry in &files.0 {
+                let raw = entry.file.poll_in_batch(&mut network_polled);
+                if entry.interest.contains(IoEvents::IN)
+                    && raw.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR)
+                {
+                    ready[0].set(entry.index, true);
+                    count += 1;
+                }
+                if entry.interest.contains(IoEvents::OUT)
+                    && raw.intersects(IoEvents::OUT | IoEvents::ERR)
+                {
+                    ready[1].set(entry.index, true);
+                    count += 1;
+                }
+                if entry.interest.contains(IoEvents::ERR)
+                    && raw.intersects(IoEvents::PRI | IoEvents::ERR)
+                {
+                    ready[2].set(entry.index, true);
+                    count += 1;
+                }
+            }
+            // An unsuccessful scan leaves all three output masks empty.
+            if count == 0 {
+                Err(AxError::WouldBlock)
+            } else {
+                Ok(count)
+            }
+        };
+        match blocking_io(&files, IoEvents::empty(), true, &mut scan) {
+            Err(AxError::WouldBlock) if timeout == Some(Duration::ZERO) => Ok(0),
+            Err(AxError::WouldBlock) => block_on(future::timeout_at(
+                deadline,
+                poll_io(&files, IoEvents::empty(), false, scan),
+            ))
+            .unwrap_or(Ok(0)),
+            result => result,
         }
-        count += r.count_ones() + w.count_ones();
+    }?;
+    for (ptr, bits) in pointers.iter().zip(&ready) {
+        if bytes != 0 && !ptr.is_null() {
+            vm_write_slice(ptr.address().as_mut_ptr(), &bits.as_bytes()[..bytes])?;
+        }
     }
-    (count > 0).then_some(count)
+    Ok(count as isize)
 }
 
 fn do_select(
@@ -80,94 +143,16 @@ fn do_select(
     writefds: UserPtr<__kernel_fd_set>,
     exceptfds: UserPtr<__kernel_fd_set>,
     timeout: Option<Duration>,
-    sigmask: UserConstPtr<SignalSetWithSize>,
 ) -> AxResult<isize> {
     if nfds > __FD_SETSIZE {
         return Err(AxError::InvalidInput);
     }
-    let sigmask = if let Some(sigmask) = nullable!(sigmask.get_as_ref())? {
-        check_sigset_size(sigmask.sigsetsize)?;
-        let set = sigmask.set;
-        nullable!(set.get_as_ref())?.copied()
+    let pointers = [readfds, writefds, exceptfds];
+    if nfds <= 64 {
+        select_bits::<64>(nfds as usize, pointers, timeout)
     } else {
-        None
-    };
-
-    let read = FdSet::load(readfds, nfds as usize)?;
-    let write = FdSet::load(writefds, nfds as usize)?;
-    let except = FdSet::load(exceptfds, nfds as usize)?;
-    debug!("sys_select <= nfds: {nfds} read: {read:?} write: {write:?} except: {except:?}");
-
-    let handle = current_files();
-    let table = handle.read();
-    let fixed = table.always_ready();
-    // A descriptor marked here can never have exceptional events. Only inspect
-    // the words covered by nfds, even when the process has many high-numbered fds.
-    if let Some(count) = fixed_ready_count(&read, &write, &except, &fixed, nfds) {
-        drop(table);
-        drop(handle);
-        with_blocked_signals(sigmask, || {
-            axtask::future::blocking_io(&FdPollSet(Vec::new()), IoEvents::empty(), true, || Ok(()))
-        })?;
-        read.store(read.bits)?;
-        write.store(write.bits)?;
-        except.store(Bits::new())?;
-        return Ok(count as isize);
+        select_bits::<{ __FD_SETSIZE as usize }>(nfds as usize, pointers, timeout)
     }
-    let read_ready = read.bits & fixed;
-    let write_ready = write.bits & fixed;
-    let dynamic = (read.bits | write.bits | except.bits) & !fixed;
-    let mut files = Vec::with_capacity(dynamic.len());
-    let mut indices = Vec::with_capacity(dynamic.len());
-    for index in &dynamic {
-        let file = table.get(index).ok_or(AxError::BadFileDescriptor)?;
-        let mut events = IoEvents::empty();
-        events.set(IoEvents::IN, read.bits.get(index));
-        events.set(IoEvents::OUT, write.bits.get(index));
-        events.set(IoEvents::ERR, except.bits.get(index));
-        files.push((file.inner.clone(), events));
-        indices.push(index);
-    }
-    drop(table);
-    drop(handle);
-    let files = FdPollSet(files);
-
-    let (r, w, e) = with_blocked_signals(sigmask, || {
-        block_on(future::timeout(
-            timeout,
-            poll_io(&files, IoEvents::empty(), false, || {
-                let (mut r, mut w, mut e) = (read_ready, write_ready, Bits::new());
-                for ((file, interest), &index) in files.0.iter().zip(&indices) {
-                    let raw = file.poll();
-                    if interest.contains(IoEvents::IN)
-                        && raw.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR)
-                    {
-                        r.set(index, true);
-                    }
-                    if interest.contains(IoEvents::OUT)
-                        && raw.intersects(IoEvents::OUT | IoEvents::ERR)
-                    {
-                        w.set(index, true);
-                    }
-                    if interest.contains(IoEvents::ERR)
-                        && raw.intersects(IoEvents::PRI | IoEvents::ERR)
-                    {
-                        e.set(index, true);
-                    }
-                }
-                if r.is_empty() && w.is_empty() && e.is_empty() {
-                    Err(AxError::WouldBlock)
-                } else {
-                    Ok((r, w, e))
-                }
-            }),
-        ))
-        .unwrap_or_else(|_| Ok((Bits::new(), Bits::new(), Bits::new())))
-    })?;
-    read.store(r)?;
-    write.store(w)?;
-    except.store(e)?;
-    Ok((r.len() + w.len() + e.len()) as isize)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -196,7 +181,6 @@ pub fn sys_select(
             };
             Some(time.try_into_time_value()?)
         },
-        0.into(),
     )
 }
 
@@ -208,6 +192,7 @@ pub struct SignalSetWithSize {
 }
 
 pub fn sys_pselect6(
+    uctx: &mut UserContext,
     nfds: u32,
     readfds: UserPtr<__kernel_fd_set>,
     writefds: UserPtr<__kernel_fd_set>,
@@ -215,24 +200,46 @@ pub fn sys_pselect6(
     timeout: UserConstPtr<timespec>,
     sigmask: UserConstPtr<SignalSetWithSize>,
 ) -> AxResult<isize> {
-    do_select(
-        nfds,
-        readfds,
-        writefds,
-        exceptfds,
-        if timeout.is_null() {
-            None
-        } else {
-            // The ABI structure consists solely of integer fields.
-            let time = unsafe {
-                timeout
-                    .address()
-                    .as_ptr_of::<timespec>()
-                    .vm_read_uninit()?
-                    .assume_init()
-            };
-            Some(time.try_into_time_value()?)
-        },
-        sigmask,
-    )
+    let timeout = if timeout.is_null() {
+        None
+    } else {
+        // The ABI structure consists solely of integer fields.
+        let time = unsafe {
+            timeout
+                .address()
+                .as_ptr_of::<timespec>()
+                .vm_read_uninit()?
+                .assume_init()
+        };
+        Some(time.try_into_time_value()?)
+    };
+    if nfds > __FD_SETSIZE {
+        return Err(AxError::InvalidInput);
+    }
+    let select = || do_select(nfds, readfds, writefds, exceptfds, timeout);
+    let Some(arg) = nullable!(sigmask.get_as_ref())? else {
+        return select();
+    };
+    check_sigset_size(arg.sigsetsize)?;
+    let set = arg.set;
+    let Some(mask) = nullable!(set.get_as_ref())?.copied() else {
+        return select();
+    };
+
+    let curr = axtask::current();
+    let thr = curr.as_thread();
+    let previous = thr.signal.set_blocked(mask);
+    // A signal queued while blocked may already be deliverable with this mask.
+    // Save the caller's EINTR and original mask in the signal frame, exactly
+    // as sigsuspend does. The live context then holds the handler's argument.
+    uctx.set_retval(-LinuxError::EINTR.code() as usize);
+    if check_signals(thr, uctx, Some(previous)) {
+        return Ok(uctx.retval() as isize);
+    }
+    let result = select();
+    if matches!(result, Err(AxError::Interrupted)) && check_signals(thr, uctx, Some(previous)) {
+        return Ok(uctx.retval() as isize);
+    }
+    thr.signal.set_blocked(previous);
+    result
 }

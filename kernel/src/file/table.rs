@@ -35,8 +35,8 @@ impl FileTable {
         self.occupied.len()
     }
 
-    pub fn always_ready(&self) -> Bitmap<AX_FILE_LIMIT> {
-        self.always_ready
+    pub fn always_ready(&self) -> &Bitmap<AX_FILE_LIMIT> {
+        &self.always_ready
     }
 
     pub fn add(&mut self, entry: FileDescriptor) -> AxResult<usize> {

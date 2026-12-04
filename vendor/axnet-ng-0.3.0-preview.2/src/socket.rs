@@ -195,6 +195,24 @@ pub enum Socket {
     Vsock(VsockSocket),
 }
 
+impl Socket {
+    /// Poll the IP stack once across all TCP/UDP descriptors in one readiness scan.
+    pub fn poll_in_batch(&self, network_polled: &mut bool) -> IoEvents {
+        if !matches!(self, Self::Tcp(_) | Self::Udp(_)) {
+            return self.poll();
+        }
+        if !*network_polled {
+            crate::poll_interfaces();
+            *network_polled = true;
+        }
+        match self {
+            Self::Tcp(tcp) => tcp.readiness(),
+            Self::Udp(udp) => udp.readiness(),
+            _ => unreachable!(),
+        }
+    }
+}
+
 impl Pollable for Socket {
     fn poll(&self) -> IoEvents {
         match self {
