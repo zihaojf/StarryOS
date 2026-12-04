@@ -85,6 +85,35 @@ static void verify_writeback(const char *path) {
     assert(read(fd, page, 1) == 0 && close(fd) == 0);
 }
 
+static unsigned char *map_readonly(const char *path) {
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    unsigned char *page = mmap(NULL, block, PROT_READ, MAP_SHARED, fd, 0);
+    assert(page != MAP_FAILED && close(fd) == 0);
+    return page;
+}
+
+static void verify_reopened_mapping(const char *path) {
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    assert(fd >= 0);
+    memset(data, 0x85, block);
+    assert(write(fd, data, block) == block && close(fd) == 0);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        unsigned char *page = map_readonly(path);
+        assert(page[0] == 0x85 && page[block - 1] == 0x85);
+        assert(munmap(page, block) == 0);
+    }
+
+    // Reopening after truncate and regrowth must not restore the old tail.
+    fd = open(path, O_RDWR);
+    assert(fd >= 0 && ftruncate(fd, 1) == 0 && ftruncate(fd, block) == 0);
+    assert(close(fd) == 0);
+    unsigned char *page = map_readonly(path);
+    assert(page[0] == 0x85 && page[1] == 0 && page[block - 1] == 0);
+    assert(munmap(page, block) == 0);
+}
+
 int main(void) {
     const char *path = "./file-growth-check";
     verify_growth(path, 0, block);
@@ -93,6 +122,7 @@ int main(void) {
     verify_growth(path, block - 7, block * 2 + 15);
     verify_partial_writes(path);
     verify_writeback(path);
+    verify_reopened_mapping(path);
     assert(unlink(path) == 0);
     puts("PASS file growth preserves prefix and clears new bytes");
     return 0;

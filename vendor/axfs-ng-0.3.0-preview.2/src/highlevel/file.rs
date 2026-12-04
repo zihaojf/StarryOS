@@ -382,7 +382,23 @@ struct EvictListener {
 
 intrusive_adapter!(EvictListenerAdapter = Box<EvictListener>: EvictListener { link: LinkedListAtomicLink });
 
+// Only the mount holds a strong reference while a mapping is active. Removing
+// its slot on mutation prevents an old mapping from returning obsolete pages.
+#[cfg(feature = "ext4")]
+pub(crate) type ClosedMapping = Mutex<Option<LruCache<u32, PageCache>>>;
+
+#[cfg(feature = "ext4")]
+#[derive(Default)]
+enum MappingReuse {
+    #[default]
+    Unused,
+    ReadOnly(Weak<ClosedMapping>),
+    Disabled,
+}
+
 struct CachedFileShared {
+    #[cfg(feature = "ext4")]
+    mapping_reuse: Mutex<MappingReuse>,
     page_cache: Mutex<LruCache<u32, PageCache>>,
     evict_listeners: Mutex<LinkedList<EvictListenerAdapter>>,
 }
@@ -390,6 +406,8 @@ struct CachedFileShared {
 impl CachedFileShared {
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "ext4")]
+            mapping_reuse: Mutex::new(MappingReuse::Unused),
             page_cache: Mutex::new({
                 let mut pages = LruCache::unbounded();
                 pages.resize(NonZeroUsize::new(256).unwrap());
@@ -401,6 +419,8 @@ impl CachedFileShared {
 
     pub fn new_unbounded() -> Self {
         Self {
+            #[cfg(feature = "ext4")]
+            mapping_reuse: Mutex::new(MappingReuse::Unused),
             page_cache: Mutex::new(LruCache::unbounded()),
             evict_listeners: Mutex::new(LinkedList::default()),
         }
@@ -480,6 +500,26 @@ impl CachedFile {
     /// Returns `true` if this file is backed by an in-memory filesystem (e.g. tmpfs).
     pub fn in_memory(&self) -> bool {
         self.in_memory
+    }
+
+    /// Reuse clean frames across consecutive read-only shared mappings.
+    pub fn prepare_shared_mapping(&self, _file_flags: FileFlags) {
+        #[cfg(feature = "ext4")]
+        {
+            let mut pages = self.shared.page_cache.lock();
+            let mut reuse = self.shared.mapping_reuse.lock();
+            if _file_flags.contains(FileFlags::WRITE) {
+                *reuse = MappingReuse::Disabled;
+            } else if matches!(*reuse, MappingReuse::Unused) && pages.is_empty() {
+                if let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
+                    let slot = inode.mapping_slot();
+                    if let Some(saved) = slot.lock().take() {
+                        *pages = saved;
+                    }
+                    *reuse = MappingReuse::ReadOnly(Arc::downgrade(&slot));
+                }
+            }
+        }
     }
 
     /// Registers a listener that is called when a page is evicted from cache.
@@ -765,6 +805,10 @@ impl CachedFile {
 
     /// Flushes all cached pages back to disk.
     pub fn sync(&self, data_only: bool) -> VfsResult<()> {
+        self.sync_inner(data_only, false)
+    }
+
+    fn sync_inner(&self, data_only: bool, _closing: bool) -> VfsResult<()> {
         if self.in_memory {
             return Ok(());
         }
@@ -778,6 +822,20 @@ impl CachedFile {
         }
         let mut dirty: Vec<u32> = guard.iter().filter(|(_, p)| p.dirty).map(|(&pn, _)| pn).collect();
         if dirty.is_empty() {
+            #[cfg(feature = "ext4")]
+            if _closing && !guard.is_empty()
+                && let MappingReuse::ReadOnly(slot) = &*self.shared.mapping_reuse.lock()
+                && let Some(slot) = slot.upgrade()
+            {
+                file.sync(data_only)?;
+                let empty = LruCache::unbounded();
+                let saved = core::mem::replace(&mut *guard, empty);
+                // A concurrent reopen through the node's weak reference may
+                // still use the emptied cache; retain its original capacity.
+                guard.resize(saved.cap());
+                *slot.lock() = Some(saved);
+                return Ok(());
+            }
             guard.clear();
             return file.sync(data_only);
         }
@@ -833,7 +891,7 @@ impl Drop for CachedFile {
             // need to drop it.
             return;
         }
-        if let Err(err) = self.sync(false) {
+        if let Err(err) = self.sync_inner(false, true) {
             warn!("Failed to sync file on drop: {err:?}");
         }
     }

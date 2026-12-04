@@ -37,6 +37,7 @@ impl FileBackendInner {
         if self.handle.load(Ordering::Acquire) != 0 {
             panic!("Listener already registered");
         }
+        self.cache.prepare_shared_mapping(self.flags);
         let aspace = Arc::downgrade(aspace);
         let handle = self.cache.add_evict_listener({
             let this = Arc::downgrade(self);

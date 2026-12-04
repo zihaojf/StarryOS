@@ -29,6 +29,10 @@ impl Inode {
         })
     }
 
+    pub(crate) fn mapping_slot(&self) -> Arc<crate::highlevel::ClosedMapping> {
+        self.fs.mapping_slot(self.ino)
+    }
+
     fn create_entry(&self, entry: &lwext4_rust::DirEntry, name: impl Into<String>) -> DirEntry {
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),

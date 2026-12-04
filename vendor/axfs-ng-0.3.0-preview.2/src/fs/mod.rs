@@ -3,7 +3,7 @@ use axfs_ng_vfs::{Filesystem, VfsResult};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "ext4")] {
-        mod ext4;
+        pub(crate) mod ext4;
         type DefaultFilesystem = ext4::Ext4Filesystem;
     } else if #[cfg(feature = "fat")] {
         mod fat;

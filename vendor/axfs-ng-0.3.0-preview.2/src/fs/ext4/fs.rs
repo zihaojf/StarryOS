@@ -31,6 +31,8 @@ pub struct Ext4Filesystem {
     inner: Mutex<LwExt4Filesystem>,
     root_dir: OnceCell<DirEntry>,
     revision: AtomicUsize,
+    // One recently mapped file per mount, at most 256 additional 4 KiB frames.
+    closed_mapping: Mutex<Option<(u32, Arc<crate::highlevel::ClosedMapping>)>>,
     clean_pages: Mutex<lru::LruCache<u32, FilePages>>,
     metadata_cache: spin::Mutex<lru::LruCache<u32, (usize, Metadata)>>,
 }
@@ -44,6 +46,7 @@ impl Ext4Filesystem {
             inner: Mutex::new(ext4),
             root_dir: OnceCell::new(),
             revision: AtomicUsize::new(0),
+            closed_mapping: Mutex::new(None),
             clean_pages: Mutex::new(lru::LruCache::new(NonZeroUsize::new(CACHED_FILES).unwrap())),
             metadata_cache: spin::Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
         });
@@ -96,14 +99,29 @@ impl Ext4Filesystem {
         Ok(n)
     }
 
+    pub(super) fn mapping_slot(&self, ino: u32) -> Arc<crate::highlevel::ClosedMapping> {
+        let mut current = self.closed_mapping.lock();
+        if let Some((owner, slot)) = &*current && *owner == ino {
+            return slot.clone();
+        }
+        let slot = Arc::new(crate::highlevel::ClosedMapping::new(None));
+        *current = Some((ino, slot.clone()));
+        slot
+    }
+
     // Called under the filesystem lock, also on paths that may partially fail.
     pub(super) fn invalidate_pages(&self, ino: u32) {
+        let mut current = self.closed_mapping.lock();
+        if current.as_ref().is_some_and(|(owner, _)| *owner == ino) {
+            current.take();
+        }
         self.clean_pages.lock().pop(&ino);
     }
 
     // A failed unlink or rename can already have reclaimed a destination inode.
     // Drop clean copies before the operation without doing an extra directory lookup.
     pub(super) fn invalidate_namespace_pages(&self) {
+        self.closed_mapping.lock().take();
         self.clean_pages.lock().clear();
     }
 
