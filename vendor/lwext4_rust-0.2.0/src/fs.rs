@@ -225,24 +225,27 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     fn unlink_inner(&mut self, dir: u32, name: &str) -> Ext4Result {
-        let mut dir_ref = self.inode_ref(dir)?;
-        let child = self.clone_ref(&dir_ref).lookup(name)?.entry().ino();
-        let mut child_ref = self.inode_ref(child)?;
-
-        if self.clone_ref(&child_ref).has_children()? {
-            return Err(Ext4Error::new(ENOTEMPTY as _, None));
+        let dir_ref = self.inode_ref(dir)?;
+        if !dir_ref.is_dir() {
+            return Err(Ext4Error::new(ENOTDIR as _, None));
         }
-        if child_ref.inode_type() == InodeType::Directory {
+        let mut found = dir_ref.lookup(name)?;
+        let mut child_ref = self.inode_ref(found.entry().ino())?;
+        if child_ref.is_dir() {
+            drop(found);
+            if self.clone_ref(&child_ref).has_children()? {
+                return Err(Ext4Error::new(ENOTEMPTY as _, None));
+            }
             // According to `ext4_trunc_dir`
             let bs = get_block_size(&self.inner.as_mut().sb);
             child_ref.truncate(bs as _)?;
-        }
-
-        dir_ref.remove_entry(name, &mut child_ref)?;
-
-        if child_ref.is_dir() {
+            let mut dir_ref = self.inode_ref(dir)?;
+            dir_ref.remove_entry(name, &mut child_ref)?;
             dir_ref.dec_nlink();
             child_ref.dec_nlink();
+        } else {
+            // No directory mutation occurred since lookup. Reuse its pinned block.
+            found.remove(&mut child_ref)?;
         }
         if child_ref.nlink() == 0 {
             child_ref.truncate(0)?;
