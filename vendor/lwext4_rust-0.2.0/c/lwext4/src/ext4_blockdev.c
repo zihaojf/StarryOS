@@ -254,6 +254,8 @@ int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
 		return EOK;
 	}
 
+	b->buf->dir_ino = 0;
+	b->buf->bitmap_bytes = 0;
 	r = ext4_blocks_get_direct(bdev, b->data, lba, 1);
 	if (r != EOK) {
 		ext4_bcache_free(bdev->bc, b);

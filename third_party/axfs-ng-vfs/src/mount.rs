@@ -562,6 +562,15 @@ impl Location {
         Ok(())
     }
 
+    /// Flush each mounted filesystem without holding a child-list lock across I/O.
+    pub fn flush_tree(&self) -> VfsResult<()> {
+        let mut result = Ok(());
+        for mount in self.mountpoint.subtree() {
+            result = result.and(mount.root_location().filesystem().flush());
+        }
+        result
+    }
+
     pub fn unmount(&self) -> VfsResult<()> {
         if !self.is_root_of_mount() || !self.mountpoint.children.lock().is_empty() {
             return Err(if self.is_root_of_mount() {
@@ -613,6 +622,7 @@ impl Location {
         if !self.mountpoint.children.lock().is_empty() {
             return Err(VfsError::ResourceBusy);
         }
+        self.filesystem().flush()?;
         let old = *self.mountpoint.propagation.lock();
         self.mountpoint.leave_group(old);
         let mut siblings = parent.mountpoint.children.lock();
@@ -641,6 +651,7 @@ impl Location {
         }
         self.unmount_children()?;
         if self.mountpoint.is_root() {
+            self.filesystem().flush()?;
             self.entry.as_dir()?.forget();
             Ok(())
         } else {

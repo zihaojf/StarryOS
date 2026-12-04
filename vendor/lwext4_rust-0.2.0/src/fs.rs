@@ -74,6 +74,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             };
             let bd = result.bdev.inner.as_mut();
             ext4_block_bind_bcache(bd, bd.bc).context("ext4_block_bind_bcache")?;
+            ext4_block_cache_write_back(bd, 1).context("enable metadata writeback")?;
             Ok(result)
         }
     }
@@ -130,20 +131,8 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn write_at(&mut self, ino: u32, buf: &[u8], offset: u64) -> Ext4Result<usize> {
         self.inode_ref(ino)?.write_at(buf, offset)
     }
-    // Keep repeated changes to a bitmap, group descriptor or inode block in
-    // the cache until this single operation has released all its inode refs.
-    fn with_metadata_writeback<R>(
-        &mut self,
-        op: impl FnOnce(&mut Self) -> Ext4Result<R>,
-    ) -> Ext4Result<R> {
-        let guard = WritebackGuard::new(self.bdev.inner.as_mut());
-        let result = op(self);
-        let flushed = guard.finish();
-        result.and_then(|value| flushed.map(|()| value))
-    }
-
     pub fn set_len(&mut self, ino: u32, len: u64) -> Ext4Result<()> {
-        self.with_metadata_writeback(|fs| fs.inode_ref(ino)?.set_len(len))
+        self.inode_ref(ino)?.set_len(len)
     }
     pub fn set_symlink(&mut self, ino: u32, buf: &[u8]) -> Ext4Result<()> {
         self.inode_ref(ino)?.set_symlink(buf)
@@ -156,15 +145,11 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn create(&mut self, parent: u32, name: &str, ty: InodeType, mode: u32) -> Ext4Result<u32> {
-        self.with_metadata_writeback(|fs| fs.create_inner(parent, name, ty, mode))
+        self.create_with_owner(parent, name, ty, mode, None)
     }
 
-    fn create_inner(
-        &mut self,
-        parent: u32,
-        name: &str,
-        ty: InodeType,
-        mode: u32,
+    pub fn create_with_owner(
+        &mut self, parent: u32, name: &str, ty: InodeType, mode: u32, owner: Option<(u32, u32)>,
     ) -> Ext4Result<u32> {
         let mut child = self.alloc_inode(ty)?;
         let mut parent = self.inode_ref(parent)?;
@@ -176,6 +161,10 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         }
         child.set_mode((child.mode() & !0o777) | (mode & 0o777));
 
+        if let Some((uid, gid)) = owner {
+            child.set_owner(uid as _, gid as _);
+        }
+        child.update_ctime();
         Ok(child.ino())
     }
 
@@ -221,10 +210,6 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn unlink(&mut self, dir: u32, name: &str) -> Ext4Result {
-        self.with_metadata_writeback(|fs| fs.unlink_inner(dir, name))
-    }
-
-    fn unlink_inner(&mut self, dir: u32, name: &str) -> Ext4Result {
         let dir_ref = self.inode_ref(dir)?;
         if !dir_ref.is_dir() {
             return Err(Ext4Error::new(ENOTDIR as _, None));
@@ -287,6 +272,9 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
 impl<Hal: SystemHal, Dev: BlockDevice> Drop for Ext4Filesystem<Hal, Dev> {
     fn drop(&mut self) {
+        if let Err(err) = self.flush() {
+            log::error!("ext4 final writeback failed: {err:?}");
+        }
         unsafe {
             let r = ext4_fs_fini(self.inner.as_mut());
             if r != 0 {
@@ -297,25 +285,5 @@ impl<Hal: SystemHal, Dev: BlockDevice> Drop for Ext4Filesystem<Hal, Dev> {
             ext4_block_fini(bdev);
             ext4_bcache_fini_dynamic(bdev.bc);
         }
-    }
-}
-
-pub(crate) struct WritebackGuard {
-    bdev: *mut ext4_blockdev,
-}
-impl WritebackGuard {
-    pub fn new(bdev: *mut ext4_blockdev) -> Self {
-        unsafe { ext4_block_cache_write_back(bdev, 1) };
-        Self { bdev }
-    }
-
-    fn finish(self) -> Ext4Result<()> {
-        let guard = core::mem::ManuallyDrop::new(self);
-        unsafe { ext4_block_cache_write_back(guard.bdev, 0) }.context("flush metadata writeback")
-    }
-}
-impl Drop for WritebackGuard {
-    fn drop(&mut self) {
-        unsafe { ext4_block_cache_write_back(self.bdev, 0) };
     }
 }

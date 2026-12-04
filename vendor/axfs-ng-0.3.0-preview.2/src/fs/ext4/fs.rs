@@ -27,7 +27,17 @@ const PAGE_BYTES: usize = 4096;
 
 type FilePages = lru::LruCache<u64, Vec<u8>>;
 
+// Only ENOENT observations made under the filesystem lock are remembered.
+// Every mutation advances the same revision before touching lwext4.
+struct MissingName {
+    revision: usize,
+    parent: u32,
+    len: usize,
+    name: [u8; 255],
+}
+
 pub struct Ext4Filesystem {
+    missing_name: Mutex<MissingName>,
     inner: Mutex<LwExt4Filesystem>,
     root_dir: OnceCell<DirEntry>,
     revision: AtomicUsize,
@@ -44,6 +54,9 @@ impl Ext4Filesystem {
 
         let fs = Arc::new(Self {
             inner: Mutex::new(ext4),
+            missing_name: Mutex::new(MissingName {
+                revision: 0, parent: 0, len: 0, name: [0; 255],
+            }),
             root_dir: OnceCell::new(),
             revision: AtomicUsize::new(0),
             closed_mapping: Mutex::new(None),
@@ -66,6 +79,27 @@ impl Ext4Filesystem {
         let guard = self.inner.lock();
         self.revision.fetch_add(1, Ordering::Release);
         guard
+    }
+
+    pub(super) fn remember_missing(&self, parent: u32, name: &str) {
+        let mut miss = self.missing_name.lock();
+        if name.len() <= miss.name.len() {
+            miss.name[..name.len()].copy_from_slice(name.as_bytes());
+            miss.len = name.len();
+            miss.parent = parent;
+            miss.revision = self.revision();
+        }
+    }
+
+    pub(super) fn lock_for_create(
+        &self, parent: u32, name: &str,
+    ) -> (MutexGuard<'_, LwExt4Filesystem>, bool) {
+        let fs = self.inner.lock();
+        let previous = self.revision.fetch_add(1, Ordering::Release);
+        let miss = self.missing_name.lock();
+        let absent = miss.revision == previous && miss.parent == parent
+            && &miss.name[..miss.len] == name.as_bytes();
+        (fs, absent)
     }
 
     pub(super) fn read_page(&self, ino: u32, dst: &mut [u8], offset: u64) -> VfsResult<usize> {

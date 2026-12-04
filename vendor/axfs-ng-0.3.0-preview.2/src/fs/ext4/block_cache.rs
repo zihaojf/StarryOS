@@ -58,6 +58,34 @@ impl BlockCache {
         true
     }
 
+    fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
+        // Sector buffers are normally word-aligned. Compare machine words
+        // directly; the freestanding bytewise memcmp is costly on full pages.
+        // u64 accepts every bit pattern, and both slices are immutable.
+        let (lh, lw, lt) = unsafe { left.align_to::<u64>() };
+        let (rh, rw, rt) = unsafe { right.align_to::<u64>() };
+        if lh.len() != rh.len() {
+            return left == right;
+        }
+        lh == rh && lt == rt && lw.iter().zip(rw).all(|(a, b)| *a == *b)
+    }
+
+    /// Test against clean bytes obtained from successful device operations.
+    /// A partial or missing match must submit the entire write.
+    pub fn matches(&self, sector: u64, mut src: &[u8]) -> bool {
+        if self.0.is_empty() || src.is_empty() {
+            return false;
+        }
+        for (page, offset, n) in Self::chunks(sector, src.len()) {
+            let slot = &self.0[page as usize % CACHE_PAGES];
+            if slot.tag != Some(page) || !Self::equal_bytes(&slot.bytes[offset..offset + n], &src[..n]) {
+                return false;
+            }
+            src = &src[n..];
+        }
+        true
+    }
+
     /// Called after the whole device operation succeeded. Partial transfers
     /// can refresh an existing page but cannot establish the other bytes.
     pub fn remember(&mut self, sector: u64, mut src: &[u8]) {

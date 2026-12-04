@@ -117,12 +117,21 @@ impl PollSet {
 
     /// Wakes up all registered wakers.
     pub fn wake(&self) -> usize {
-        // Ordinary pipe handoff has one waiter. Keep that case allocation-free,
-        // and run callbacks after releasing the registration lock.
-        let inner = core::mem::take(&mut *self.0.lock());
-        let count = usize::from(inner.first.is_some()) + inner.others.len();
-        for w in inner.first.into_iter().chain(inner.others) {
-            w.wake();
+        let mut inner = self.0.lock();
+        let Some(first) = inner.first.take() else {
+            return 0;
+        };
+        if inner.others.is_empty() {
+            drop(inner);
+            first.wake();
+            return 1;
+        }
+        let others = core::mem::take(&mut inner.others);
+        drop(inner);
+        let count = 1 + others.len();
+        first.wake();
+        for waker in others {
+            waker.wake();
         }
         count
     }

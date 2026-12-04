@@ -61,6 +61,9 @@ uint32_t ext4_crc32(uint32_t crc, const void *buf, uint32_t size);
  * @return	updated crc32c value*/
 uint32_t ext4_crc32c(uint32_t crc, const void *buf, uint32_t size);
 
+/* CRC32C difference for one flipped bit with this many later bits. */
+uint32_t ext4_crc32c_bit_delta(uint32_t trailing_bits);
+
 #ifdef __cplusplus
 }
 #endif

@@ -6,7 +6,7 @@ use core::{
 use super::InodeRef;
 
 use crate::{
-    Ext4Result, InodeType, SystemHal, WritebackGuard, error::Context, ffi::*, util::get_block_size,
+    Ext4Result, InodeType, SystemHal, error::Context, ffi::*, util::get_block_size,
 };
 
 fn take<'a>(buf: &mut &'a [u8], cnt: usize) -> &'a [u8] {
@@ -102,7 +102,6 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                 block_start += 1;
             }
 
-            let guard = WritebackGuard::new(bdev);
 
             // Each block corresponds to a fblock, and we can read multiple
             // fblocks at once if they are consecutive.
@@ -133,7 +132,6 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             }
             flush_fblock_segment(&mut buf, fblock_start, fblock_count)?;
 
-            drop(guard);
 
             assert!(buf.len() < block_size as usize);
             if !buf.is_empty() {
@@ -231,8 +229,6 @@ impl<Hal: SystemHal> InodeRef<Hal> {
 
     pub fn truncate(&mut self, size: u64) -> Ext4Result<()> {
         unsafe {
-            let bdev = (*self.inner.fs).bdev;
-            let _guard = WritebackGuard::new(bdev);
             ext4_fs_truncate_inode(self.inner.as_mut(), size).context("ext4_fs_truncate_inode")
         }
     }

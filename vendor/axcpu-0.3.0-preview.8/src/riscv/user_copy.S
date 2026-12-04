@@ -100,6 +100,17 @@ user_copy:
     j       .Laligned_tail
 
 .Lsmall_copy:
+    li      t2, 4
+    bne     a2, t2, .Lsmall_words
+    or      t1, a0, a1
+    andi    t1, t1, 3
+    bnez    t1, .Lbyte_copy_tail
+5:  lw      t1, 0(a1)
+6:  sw      t1, 0(a0)
+    _asm_extable 5b, .Lerr_copy_user
+    _asm_extable 6b, .Lerr_copy_user
+    j       .Lout_copy_user
+.Lsmall_words:
     or      t1, a0, a1
     andi    t1, t1, XLENB-1
     bnez    t1, .Lbyte_copy_tail

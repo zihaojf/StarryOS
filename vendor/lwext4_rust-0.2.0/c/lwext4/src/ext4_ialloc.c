@@ -110,11 +110,9 @@ static uint32_t ext4_ialloc_bitmap_csum(struct ext4_sblock *sb,	void *bitmap)
 #define ext4_ialloc_bitmap_csum(...) 0
 #endif
 
-void ext4_ialloc_set_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
-				 void *bitmap __unused)
+static void ext4_ialloc_store_bitmap_crc(struct ext4_sblock *sb, struct ext4_bgroup *bg, uint32_t csum)
 {
 	int desc_size = ext4_sb_get_desc_size(sb);
-	uint32_t csum = ext4_ialloc_bitmap_csum(sb, bitmap);
 	uint16_t lo_csum = to_le16(csum & 0xFFFF),
 		 hi_csum = to_le16(csum >> 16);
 
@@ -128,14 +126,26 @@ void ext4_ialloc_set_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
 
 }
 
+void ext4_ialloc_set_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
+				 void *bitmap __unused)
+{
+	ext4_ialloc_store_bitmap_crc(sb, bg, ext4_ialloc_bitmap_csum(sb, bitmap));
+}
+
 #if CONFIG_META_CSUM_ENABLE
 static bool
 ext4_ialloc_verify_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
-			       void *bitmap __unused)
+			       struct ext4_block *block)
 {
 
 	int desc_size = ext4_sb_get_desc_size(sb);
-	uint32_t csum = ext4_ialloc_bitmap_csum(sb, bitmap);
+	uint32_t bytes = ext4_get32(sb, inodes_per_group) / 8;
+	struct ext4_buf *buf = block->buf;
+	if (!buf->bitmap_bytes || buf->bitmap_bytes != bytes) {
+		buf->bitmap_crc = ext4_ialloc_bitmap_csum(sb, block->data);
+		buf->bitmap_bytes = bytes;
+	}
+	uint32_t csum = buf->bitmap_crc;
 	uint16_t lo_csum = to_le16(csum & 0xFFFF),
 		 hi_csum = to_le16(csum >> 16);
 
@@ -154,6 +164,34 @@ ext4_ialloc_verify_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
 #else
 #define ext4_ialloc_verify_bitmap_csum(...) true
 #endif
+
+/* The cached CRC comes from the actual bytes verified above, even if the
+ * descriptor was stale. A repeated set/clear leaves it unchanged. */
+static void ext4_ialloc_change_bit(struct ext4_sblock *sb, struct ext4_bgroup *bg,
+				    struct ext4_block *block, uint32_t bit, bool set)
+{
+	uint32_t bytes = ext4_get32(sb, inodes_per_group) / 8;
+	bool __unused changed = ext4_bmap_is_bit_set(block->data, bit) != set;
+	if (set)
+		ext4_bmap_bit_set(block->data, bit);
+	else
+		ext4_bmap_bit_clr(block->data, bit);
+
+	uint32_t crc = 0;
+	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
+		if (CONFIG_META_CSUM_ENABLE && bytes && block->buf->bitmap_bytes == bytes && bit / 8 < bytes) {
+			crc = block->buf->bitmap_crc;
+			if (changed)
+				crc ^= ext4_crc32c_bit_delta(bytes * 8 - 1 - bit);
+		} else {
+			crc = ext4_ialloc_bitmap_csum(sb, block->data);
+		}
+		ext4_ialloc_store_bitmap_crc(sb, bg, crc);
+	}
+	ext4_trans_set_block_dirty(block->buf);
+	block->buf->bitmap_crc = crc;
+	block->buf->bitmap_bytes = bytes;
+}
 
 int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 {
@@ -178,7 +216,7 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	if (rc != EOK)
 		return rc;
 
-	if (!ext4_ialloc_verify_bitmap_csum(sb, bg, b.data)) {
+	if (!ext4_ialloc_verify_bitmap_csum(sb, bg, &b)) {
 		ext4_dbg(DEBUG_IALLOC,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
@@ -187,9 +225,7 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 
 	/* Free i-node in the bitmap */
 	uint32_t index_in_group = ext4_ialloc_inode_to_bgidx(sb, index);
-	ext4_bmap_bit_clr(b.data, index_in_group);
-	ext4_ialloc_set_bitmap_csum(sb, bg, b.data);
-	ext4_trans_set_block_dirty(b.buf);
+	ext4_ialloc_change_bit(sb, bg, &b, index_in_group, false);
 
 	/* Put back the block with bitmap */
 	rc = ext4_block_set(fs->bdev, &b);
@@ -271,7 +307,7 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 				return rc;
 			}
 
-			if (!ext4_ialloc_verify_bitmap_csum(sb, bg, b.data)) {
+			if (!ext4_ialloc_verify_bitmap_csum(sb, bg, &b)) {
 				ext4_dbg(DEBUG_IALLOC,
 					DBG_WARN "Bitmap checksum failed."
 					"Group: %" PRIu32"\n",
@@ -283,8 +319,11 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 			uint32_t idx_in_bg;
 
 			inodes_in_bg = ext4_inodes_in_group_cnt(sb, bgid);
-			rc = ext4_bmap_bit_find_clr(b.data, 0, inodes_in_bg,
-						    &idx_in_bg);
+			uint32_t first = fs->last_inode_bg_id == bgid &&
+					 fs->next_inode_bit < inodes_in_bg ? fs->next_inode_bit : 0;
+			rc = ext4_bmap_bit_find_clr(b.data, first, inodes_in_bg, &idx_in_bg);
+			if (rc == ENOSPC && first)
+				rc = ext4_bmap_bit_find_clr(b.data, 0, first, &idx_in_bg);
 			/* Block group has not any free i-node */
 			if (rc == ENOSPC) {
 				rc = ext4_block_set(fs->bdev, &b);
@@ -302,12 +341,7 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 				continue;
 			}
 
-			ext4_bmap_bit_set(b.data, idx_in_bg);
-
-			/* Free i-node found, save the bitmap */
-			ext4_ialloc_set_bitmap_csum(sb,bg,
-						    b.data);
-			ext4_trans_set_block_dirty(b.buf);
+			ext4_ialloc_change_bit(sb, bg, &b, idx_in_bg, true);
 
 			ext4_block_set(fs->bdev, &b);
 			if (rc != EOK) {
@@ -351,6 +385,7 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 			*idx = ext4_ialloc_bgidx_to_inode(sb, idx_in_bg, bgid);
 
 			fs->last_inode_bg_id = bgid;
+			fs->next_inode_bit = idx_in_bg + 1;
 
 			return EOK;
 		}

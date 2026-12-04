@@ -40,6 +40,9 @@ impl BlockDevice for Ext4Disk {
     }
 
     fn write_blocks(&mut self, block_id: u64, buf: &[u8]) -> Ext4Result<usize> {
+        if self.cache.matches(block_id, buf) {
+            return Ok(buf.len());
+        }
         #[cfg(feature = "profile")]
         let _t0 = axhal::time::current_ticks();
         let res = self.device.write_block(block_id, buf);

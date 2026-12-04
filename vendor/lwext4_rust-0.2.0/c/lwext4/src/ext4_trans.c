@@ -47,6 +47,8 @@
 int ext4_trans_set_block_dirty(struct ext4_buf *buf)
 {
 	int r = EOK;
+	buf->dir_ino = 0;
+	buf->bitmap_bytes = 0;
 #if CONFIG_JOURNALING_ENABLE
 	struct ext4_fs *fs = buf->bc->bdev->fs;
 	struct ext4_block block = {
@@ -71,6 +73,8 @@ int ext4_trans_block_get_noread(struct ext4_blockdev *bdev,
 	int r = ext4_block_get_noread(bdev, b, lba);
 	if (r != EOK)
 		return r;
+	b->buf->dir_ino = 0;
+	b->buf->bitmap_bytes = 0;
 
 	return r;
 }

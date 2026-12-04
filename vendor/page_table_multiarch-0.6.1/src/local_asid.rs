@@ -2,13 +2,23 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use memory_addr::PhysAddr;
 
-const SLOTS: usize = 128;
+// Tags 1..=192 fit the eight-bit minimum on both architectures.
+const WAYS: usize = 3;
+const SETS: usize = 64;
+const SLOTS: usize = SETS * WAYS;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static OWNERS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 
-fn slot(root: PhysAddr) -> usize {
+static NEXT: [AtomicUsize; SETS] = [const { AtomicUsize::new(0) }; SETS];
+
+fn set(root: PhysAddr) -> usize {
     let page = root.as_usize() >> 12;
-    (page ^ (page >> 7)) & (SLOTS - 1)
+    (page ^ (page >> 6)) & (SETS - 1)
+}
+
+fn ways(root: PhysAddr) -> core::ops::Range<usize> {
+    let first = set(root) * WAYS;
+    first..first + WAYS
 }
 
 /// Whether context switches can retain tagged translations on this machine.
@@ -24,38 +34,52 @@ pub unsafe fn enable() {
     ENABLED.store(true, Ordering::Release);
 }
 
-/// The hardware tag for this root. Zero is reserved for the boot context.
+/// Find the tag for a targeted invalidation. An unclaimed root has no
+/// usable translations and its next claim always issues an ASID fence.
 pub fn tag(root: PhysAddr) -> usize {
     if root.as_usize() == 0 {
-        0
-    } else {
-        slot(root) + 1
+        return 0;
     }
+    ways(root)
+        .find(|&i| OWNERS[i].load(Ordering::Relaxed) == root.as_usize())
+        .map_or(0, |i| i + 1)
 }
 
-/// Claim the root's slot. A different owner requires a tag-specific fence.
+/// Claim a tag for a root. Fence on every new assignment, even an empty
+/// slot: a recycled physical root can leave old translations in hardware.
 ///
 /// # Safety
-/// Called with IRQs disabled while installing the matching page-table root.
+/// Called on the single enabled CPU with IRQs disabled during installation.
 pub unsafe fn claim(root: PhysAddr) -> (usize, bool) {
-    let tag = tag(root);
-    if tag == 0 {
-        return (tag, false);
+    if root.as_usize() == 0 {
+        return (0, false);
     }
-    let owner = &OWNERS[tag - 1];
-    let replace = owner.load(Ordering::Relaxed) != root.as_usize();
-    if replace {
-        owner.store(root.as_usize(), Ordering::Relaxed);
+    let mut unused = None;
+    for i in ways(root) {
+        let owner = OWNERS[i].load(Ordering::Relaxed);
+        if owner == root.as_usize() {
+            return (i + 1, false);
+        }
+        if owner == 0 && unused.is_none() {
+            unused = Some(i);
+        }
     }
-    (tag, replace)
+    let index = unused.unwrap_or_else(|| {
+        let bucket = set(root);
+        let way = NEXT[bucket].load(Ordering::Relaxed);
+        NEXT[bucket].store((way + 1) % WAYS, Ordering::Relaxed);
+        bucket * WAYS + way
+    });
+    OWNERS[index].store(root.as_usize(), Ordering::Relaxed);
+    (index + 1, true)
 }
 
 /// A newly allocated root page denotes a new address space, even on frame reuse.
 pub fn root_allocated(root: PhysAddr) {
-    let _ = OWNERS[slot(root)].compare_exchange(
-        root.as_usize(),
-        0,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
+    let tag = tag(root);
+    if tag != 0 {
+        let _ = OWNERS[tag - 1].compare_exchange(
+            root.as_usize(), 0, Ordering::Relaxed, Ordering::Relaxed,
+        );
+    }
 }

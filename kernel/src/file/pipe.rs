@@ -2,7 +2,7 @@ use alloc::{borrow::Cow, format, sync::Arc};
 use core::{
     mem,
     sync::atomic::{AtomicBool, Ordering},
-    task::Context,
+    task::{Context, Poll, Waker},
 };
 
 use axerrno::{AxError, AxResult};
@@ -10,7 +10,7 @@ use axpoll::{IoEvents, PollSet, Pollable};
 use axsync::Mutex;
 use axtask::{
     current,
-    future::{block_on, blocking_io, poll_io},
+    future::{block_on, blocking_io, interruptible},
 };
 use linux_raw_sys::{general::S_IFIFO, ioctl::FIONREAD};
 use memory_addr::PAGE_SIZE_4K;
@@ -54,16 +54,17 @@ impl Drop for Pipe {
 }
 
 impl Pipe {
-    fn blocking_io<T>(&self, events: IoEvents, mut op: impl FnMut() -> AxResult<T>) -> AxResult<T> {
-        let nonblocking = self.nonblocking();
-        match blocking_io(self, events, true, &mut op) {
-            blocked @ Err(AxError::WouldBlock) if !nonblocking => {
-                // Feed the probe result into the first poll. poll_io registers
-                // the waiter and retries the operation before it can sleep.
-                let mut initial = Some(blocked);
-                block_on(poll_io(self, events, false, || {
-                    initial.take().unwrap_or_else(&mut op)
-                }))
+    fn blocking_io<T>(
+        &self, events: IoEvents, mut op: impl FnMut(Option<&Waker>) -> AxResult<T>,
+    ) -> AxResult<T> {
+        match blocking_io(self, events, true, || op(None)) {
+            Err(AxError::WouldBlock) if !self.nonblocking() => {
+                block_on(interruptible(core::future::poll_fn(|cx| {
+                    match op(Some(cx.waker())) {
+                        Err(AxError::WouldBlock) => Poll::Pending,
+                        result => Poll::Ready(result),
+                    }
+                })))?
             }
             result => result,
         }
@@ -116,10 +117,16 @@ impl Pipe {
         if new_size < buffer.occupied_len() {
             return Err(AxError::ResourceBusy);
         }
+        let was_full = buffer.is_full();
         let old_buffer = mem::replace(&mut *buffer, HeapRb::new(new_size));
         let (left, right) = old_buffer.as_slices();
         buffer.push_slice(left);
         buffer.push_slice(right);
+        let writable = !buffer.is_full();
+        drop(buffer);
+        if was_full && writable {
+            self.shared.poll_tx.wake();
+        }
         Ok(())
     }
 }
@@ -142,23 +149,29 @@ impl FileLike for Pipe {
             return Ok(0);
         }
 
-        self.blocking_io(IoEvents::IN, || {
+        self.blocking_io(IoEvents::IN, |waiter| {
             let cons = self.shared.buffer.lock();
             let (left, right) = cons.as_slices();
             if left.is_empty() && right.is_empty() {
+                // The buffer lock excludes producers until registration is visible.
+                // Close can race independently, so check it after registering.
+                if let Some(w) = waiter {
+                    self.shared.poll_rx.register(w);
+                }
                 return if self.closed() {
                     Ok(0)
                 } else {
                     Err(AxError::WouldBlock)
                 };
             }
+            let was_full = cons.is_full();
             let mut count = dst.write(left)?;
             if count == left.len() && !right.is_empty() && !dst.is_full() {
                 count += dst.write(right)?;
             }
             unsafe { cons.advance_read_index(count) };
             drop(cons);
-            if count != 0 {
+            if was_full && count != 0 {
                 self.shared.poll_tx.wake();
             }
             Ok(count)
@@ -176,17 +189,26 @@ impl FileLike for Pipe {
 
         let mut total_written = 0;
 
-        self.blocking_io(IoEvents::OUT, || {
+        self.blocking_io(IoEvents::OUT, |waiter| {
             if self.closed() {
                 raise_pipe();
                 return Err(AxError::BrokenPipe);
             }
 
-            let written = {
+            let (written, was_empty, retry) = {
                 let mut prod = self.shared.buffer.lock();
                 if prod.vacant_len() == 0 {
+                    if let Some(w) = waiter {
+                        self.shared.poll_tx.register(w);
+                        if self.closed() {
+                            drop(prod);
+                            raise_pipe();
+                            return Err(AxError::BrokenPipe);
+                        }
+                    }
                     return Err(AxError::WouldBlock);
                 }
+                let was_empty = prod.is_empty();
                 let (left, right) = prod.vacant_slices_mut();
                 // `MaybeUninit::slice_assume_init_mut` is not available on the
                 // toolchain used by the evaluation image; the ring buffer
@@ -202,10 +224,26 @@ impl FileLike for Pipe {
                     count += src.read(right)?;
                 }
                 unsafe { prod.advance_write_index(count) };
-                count
+                let mut retry = false;
+                if total_written + count < size && !self.nonblocking()
+                    && let Some(w) = waiter
+                {
+                    if prod.vacant_len() == 0 {
+                        self.shared.poll_tx.register(w);
+                        retry = self.closed();
+                    } else {
+                        retry = count != 0;
+                    }
+                }
+                (count, was_empty, retry)
             };
+            if retry && let Some(w) = waiter {
+                w.wake_by_ref();
+            }
             if written > 0 {
-                self.shared.poll_rx.wake();
+                if was_empty {
+                    self.shared.poll_rx.wake();
+                }
                 total_written += written;
                 if total_written == size || self.nonblocking() {
                     return Ok(total_written);

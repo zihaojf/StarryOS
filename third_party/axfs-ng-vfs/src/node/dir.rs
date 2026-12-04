@@ -66,6 +66,24 @@ pub trait DirNodeOps: NodeOps {
         permission: NodePermission,
     ) -> VfsResult<DirEntry>;
 
+    /// Initialize ownership before publishing the new directory entry.
+    fn create_with_owner(
+        &self, name: &str, node_type: NodeType, permission: NodePermission,
+        owner: Option<(u32, u32)>,
+    ) -> VfsResult<DirEntry> {
+        let entry = self.create(name, node_type, permission)?;
+        if owner.is_some()
+            && let Err(err) = entry.update_metadata(MetadataUpdate {
+                owner,
+                ..Default::default()
+            })
+        {
+            self.unlink(name)?;
+            return Err(err);
+        }
+        Ok(entry)
+    }
+
     /// Creates a link to a node.
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry>;
 
@@ -275,16 +293,7 @@ impl DirNode {
         owner: Option<(u32, u32)>,
         children: &mut DirChildren,
     ) -> VfsResult<DirEntry> {
-        let entry = self.ops.create(name, node_type, permission)?;
-        if owner.is_some()
-            && let Err(err) = entry.update_metadata(MetadataUpdate {
-                owner,
-                ..Default::default()
-            })
-        {
-            self.ops.unlink(name)?;
-            return Err(err);
-        }
+        let entry = self.ops.create_with_owner(name, node_type, permission, owner)?;
         children.insert(name.to_owned(), entry.clone());
         Ok(entry)
     }

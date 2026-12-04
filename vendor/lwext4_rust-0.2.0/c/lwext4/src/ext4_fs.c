@@ -70,6 +70,10 @@ int ext4_fs_init(struct ext4_fs *fs, struct ext4_blockdev *bdev,
 	fs->bdev = bdev;
 
 	fs->read_only = read_only;
+	fs->next_inode_bit = 0;
+	memset(fs->dir_filters, 0, sizeof(fs->dir_filters));
+	memset(fs->dir_lookup_hint, 0, sizeof(fs->dir_lookup_hint));
+	memset(fs->dir_insert_hint, 0, sizeof(fs->dir_insert_hint));
 
 	r = ext4_sb_read(fs->bdev, &fs->sb);
 	if (r != EOK)
@@ -872,6 +876,14 @@ int ext4_fs_alloc_inode(struct ext4_fs *fs, struct ext4_inode_ref *inode_ref,
 	if (rc != EOK) {
 		ext4_ialloc_free_inode(fs, index, is_dir);
 		return rc;
+	}
+
+	/* All names installed in this new directory pass through add_entry.
+	 * Tracking starts only with a known empty inode, never a disk lookup. */
+	if (is_dir) {
+		struct ext4_dir_filter *filter = &fs->dir_filters[index % 8];
+		memset(filter, 0, sizeof(*filter));
+		filter->ino = index;
 	}
 
 	/* Initialize i-node */

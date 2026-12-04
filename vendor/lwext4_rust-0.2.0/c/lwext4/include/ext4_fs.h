@@ -53,6 +53,13 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
+/* Bounded negative lookup filter for newly allocated linear directories.
+ * Bits are only added until the entire slot is replaced. */
+struct ext4_dir_filter {
+	uint32_t ino;
+	uint64_t names[64];
+};
+
 struct ext4_fs {
 	bool read_only;
 
@@ -63,6 +70,12 @@ struct ext4_fs {
 	uint64_t inode_blocks_per_level[4];
 
 	uint32_t last_inode_bg_id;
+	uint32_t next_inode_bit;
+	/* Starting positions for circular scans of linear directories. Stale
+	 * hints are harmless, including on inode number reuse or collisions. */
+	uint32_t dir_lookup_hint[16];
+	uint32_t dir_insert_hint[16];
+	struct ext4_dir_filter dir_filters[8];
 
 	struct jbd_fs *jbd_fs;
 	struct jbd_journal *jbd_journal;

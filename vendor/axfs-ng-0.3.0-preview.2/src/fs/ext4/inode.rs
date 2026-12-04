@@ -53,7 +53,11 @@ impl Inode {
     }
 
     fn lookup_locked(&self, fs: &mut LwExt4Filesystem, name: &str) -> VfsResult<DirEntry> {
-        let mut result = fs.lookup(self.ino, name).map_err(into_vfs_err)?;
+        let mut result = fs.lookup(self.ino, name).map_err(into_vfs_err).inspect_err(|err| {
+            if *err == VfsError::NotFound {
+                self.fs.remember_missing(self.ino, name);
+            }
+        })?;
         let entry = result.entry();
         Ok(self.create_entry(&entry, name))
     }
@@ -225,6 +229,13 @@ impl DirNodeOps for Inode {
         node_type: NodeType,
         permission: NodePermission,
     ) -> VfsResult<DirEntry> {
+        self.create_with_owner(name, node_type, permission, None)
+    }
+
+    fn create_with_owner(
+        &self, name: &str, node_type: NodeType, permission: NodePermission,
+        owner: Option<(u32, u32)>,
+    ) -> VfsResult<DirEntry> {
         let inode_type = match node_type {
             NodeType::Fifo => InodeType::Fifo,
             NodeType::CharacterDevice => InodeType::CharacterDevice,
@@ -237,15 +248,18 @@ impl DirNodeOps for Inode {
                 return Err(VfsError::InvalidData);
             }
         };
-        let mut fs = self.fs.lock_for_update();
-        if fs.lookup(self.ino, name).is_ok() {
-            return Err(VfsError::AlreadyExists);
+        let (mut fs, absent) = self.fs.lock_for_create(self.ino, name);
+        if !absent {
+            match fs.lookup(self.ino, name).map_err(into_vfs_err) {
+                Ok(_) => return Err(VfsError::AlreadyExists),
+                Err(VfsError::NotFound) => {}
+                Err(err) => return Err(err),
+            }
         }
         let ino = fs
-            .create(self.ino, name, inode_type, permission.bits() as _)
+            .create_with_owner(self.ino, name, inode_type, permission.bits() as _, owner)
             .map_err(into_vfs_err)?;
         self.fs.invalidate_pages(ino);
-        self.update_ctime_locked(&mut fs, ino)?;
 
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),

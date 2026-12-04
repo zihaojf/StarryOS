@@ -273,20 +273,26 @@ impl FsContext {
 
     /// Removes a file from the filesystem.
     pub fn remove_file(&self, path: impl AsRef<Path>) -> VfsResult<()> {
-        let entry = self.resolve_no_follow(path.as_ref())?;
-        entry
-            .parent()
-            .ok_or(VfsError::IsADirectory)?
-            .unlink(entry.name(), false)
+        self.remove(path.as_ref(), false)
     }
 
     /// Removes a directory from the filesystem.
     pub fn remove_dir(&self, path: impl AsRef<Path>) -> VfsResult<()> {
-        let entry = self.resolve_no_follow(path.as_ref())?;
-        entry
-            .parent()
-            .ok_or(VfsError::ResourceBusy)?
-            .unlink(entry.name(), true)
+        self.remove(path.as_ref(), true)
+    }
+
+    fn remove(&self, path: &Path, is_dir: bool) -> VfsResult<()> {
+        #[cfg(feature = "profile")]
+        let start = axhal::time::current_ticks();
+        let parent = self.resolve_inner(path, &mut 0);
+        #[cfg(feature = "profile")]
+        crate::profile::record_vfs_lookup(axhal::time::current_ticks().saturating_sub(start));
+        let (dir, name) = parent?;
+        if let Some(name) = name {
+            return dir.unlink(name, is_dir);
+        }
+        let err = if is_dir { VfsError::ResourceBusy } else { VfsError::IsADirectory };
+        dir.parent().ok_or(err)?.unlink(dir.name(), is_dir)
     }
 
     /// Renames a file or directory to a new name, replacing the original file

@@ -554,11 +554,13 @@ pub fn sys_renameat2(
 }
 
 pub fn sys_sync() -> AxResult<isize> {
-    warn!("dummy sys_sync");
+    let root = FS_CONTEXT.lock().root_dir().clone();
+    root.flush_tree()?;
     Ok(0)
 }
 
-pub fn sys_syncfs(_fd: i32) -> AxResult<isize> {
-    warn!("dummy sys_syncfs");
+pub fn sys_syncfs(fd: i32) -> AxResult<isize> {
+    let loc = resolve_at(fd, None, AT_EMPTY_PATH)?.into_file().ok_or(AxError::InvalidInput)?;
+    loc.filesystem().flush()?;
     Ok(0)
 }
