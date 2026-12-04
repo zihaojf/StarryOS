@@ -40,6 +40,53 @@ fn release_frame(frame: PhysAddr, size: PageSize) {
     }
 }
 
+/// One immutable entry-page image per hot static ELF. Its owner uses the
+/// same frame reference accounting as fork and mprotect.
+pub(crate) struct ElfEntryPage(PhysAddr);
+
+impl ElfEntryPage {
+    pub(crate) fn install(
+        slot: &mut Option<Self>,
+        bytes: &[u8],
+        within_page: usize,
+        addr: VirtAddr,
+        flags: MappingFlags,
+        pt: &mut PageTableCursor,
+    ) -> AxResult {
+        debug_assert!(!flags.contains(MappingFlags::WRITE));
+        let matches = slot.as_ref().is_some_and(|old| {
+            let data = unsafe {
+                slice::from_raw_parts(phys_to_virt(old.0).as_ptr(), PageSize::Size4K as usize)
+            };
+            data[within_page..within_page + bytes.len()] == *bytes
+        });
+        if !matches {
+            let frame = alloc_frame(true, PageSize::Size4K)?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    phys_to_virt(frame).as_mut_ptr().add(within_page),
+                    bytes.len(),
+                );
+            }
+            *slot = Some(Self(frame));
+        }
+        let frame = slot.as_ref().unwrap().0;
+        share_frame(frame)?;
+        if let Err(err) = pt.map(addr, frame, PageSize::Size4K, flags) {
+            release_frame(frame, PageSize::Size4K);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ElfEntryPage {
+    fn drop(&mut self) {
+        release_frame(self.0, PageSize::Size4K);
+    }
+}
+
 /// Copy-on-write mapping backend.
 ///
 /// This corresponds to the `MAP_PRIVATE` flag.

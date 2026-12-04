@@ -548,7 +548,7 @@ impl CachedFile {
         if self.in_memory {
             page.data().fill(0);
         } else {
-            let read = file.read_at(page.data(), pn as u64 * PAGE_SIZE as u64)?;
+            let read = file.read_page(page.data(), pn as u64 * PAGE_SIZE as u64)?;
             // File-backed mappings must never expose allocator contents beyond EOF.
             page.data()[read..].fill(0);
         }
@@ -576,6 +576,21 @@ impl CachedFile {
             self.evict_lru(file, cache)
         } else {
             Ok(None)
+        }
+    }
+
+    /// Visits a resident range in one file page without reading from disk.
+    pub fn with_resident_bytes(&self, offset: u64, len: usize, visit: impl FnOnce(&[u8])) {
+        let Ok(pn) = u32::try_from(offset / PAGE_SIZE as u64) else {
+            return;
+        };
+        let start = (offset % PAGE_SIZE as u64) as usize;
+        let mut pages = self.shared.page_cache.lock();
+        if let Some(page) = pages.get_mut(&pn)
+            && len <= PAGE_SIZE - start
+            && self.inner.len().is_ok_and(|size| offset <= size && len as u64 <= size - offset)
+        {
+            visit(&page.data()[start..start + len]);
         }
     }
 

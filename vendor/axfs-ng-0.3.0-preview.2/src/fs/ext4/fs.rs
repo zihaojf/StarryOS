@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::OnceCell,
     num::NonZeroUsize,
@@ -19,10 +19,19 @@ use super::{
 
 const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 256 };
 
+// Each mount retains at most 8 MiB
+// of clean file data in addition to its block-device cache.
+const CACHED_FILES: usize = 8;
+const PAGES_PER_FILE: usize = 256;
+const PAGE_BYTES: usize = 4096;
+
+type FilePages = lru::LruCache<u64, Vec<u8>>;
+
 pub struct Ext4Filesystem {
     inner: Mutex<LwExt4Filesystem>,
     root_dir: OnceCell<DirEntry>,
     revision: AtomicUsize,
+    clean_pages: Mutex<lru::LruCache<u32, FilePages>>,
     metadata_cache: spin::Mutex<lru::LruCache<u32, (usize, Metadata)>>,
 }
 
@@ -35,6 +44,7 @@ impl Ext4Filesystem {
             inner: Mutex::new(ext4),
             root_dir: OnceCell::new(),
             revision: AtomicUsize::new(0),
+            clean_pages: Mutex::new(lru::LruCache::new(NonZeroUsize::new(CACHED_FILES).unwrap())),
             metadata_cache: spin::Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
         });
         let _ = fs.root_dir.set(DirEntry::new_dir(
@@ -53,6 +63,48 @@ impl Ext4Filesystem {
         let guard = self.inner.lock();
         self.revision.fetch_add(1, Ordering::Release);
         guard
+    }
+
+    pub(super) fn read_page(&self, ino: u32, dst: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let mut fs = self.lock();
+        if dst.len() != PAGE_BYTES || offset % PAGE_BYTES as u64 != 0 {
+            return fs.read_at(ino, dst, offset).map_err(into_vfs_err);
+        }
+        let mut cache = self.clean_pages.lock();
+        if let Some(data) = cache.get_mut(&ino).and_then(|pages| pages.get(&offset)) {
+            dst.copy_from_slice(data);
+            return Ok(PAGE_BYTES);
+        }
+        drop(cache);
+        let n = fs.read_at(ino, dst, offset).map_err(into_vfs_err)?;
+        if n == PAGE_BYTES {
+            let mut cache = self.clean_pages.lock();
+            let pages = cache.get_or_insert_mut(ino, || {
+                lru::LruCache::new(NonZeroUsize::new(PAGES_PER_FILE).unwrap())
+            });
+            let mut data = if pages.len() == PAGES_PER_FILE {
+                pages.pop_lru().unwrap().1
+            } else {
+                Vec::new()
+            };
+            data.clear();
+            if data.try_reserve_exact(n).is_ok() {
+                data.extend_from_slice(dst);
+                pages.put(offset, data);
+            }
+        }
+        Ok(n)
+    }
+
+    // Called under the filesystem lock, also on paths that may partially fail.
+    pub(super) fn invalidate_pages(&self, ino: u32) {
+        self.clean_pages.lock().pop(&ino);
+    }
+
+    // A failed unlink or rename can already have reclaimed a destination inode.
+    // Drop clean copies before the operation without doing an extra directory lookup.
+    pub(super) fn invalidate_namespace_pages(&self) {
+        self.clean_pages.lock().clear();
     }
 
     fn revision(&self) -> usize {

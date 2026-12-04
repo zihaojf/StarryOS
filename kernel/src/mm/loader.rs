@@ -1,7 +1,7 @@
 //! User address space management.
 
 use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
-use core::{ffi::CStr, iter};
+use core::{cell::RefCell, ffi::CStr, iter};
 
 use axerrno::{AxError, AxResult};
 use axfs::{CachedFile, FS_CONTEXT, FileBackend};
@@ -20,7 +20,7 @@ use uluru::LRUCache;
 
 use crate::{
     config::{USER_SPACE_BASE, USER_SPACE_SIZE},
-    mm::aspace::{AddrSpace, Backend},
+    mm::aspace::{AddrSpace, Backend, ElfEntryPage},
 };
 
 /// Creates a new empty user address space.
@@ -85,6 +85,7 @@ fn map_elf<'a>(
     uspace: &mut AddrSpace,
     base: usize,
     entry: &'a ElfCacheEntry,
+    static_exec: bool,
 ) -> AxResult<ELFParser<'a>> {
     let elf_parser = ELFParser::new(entry.borrow_elf(), base).map_err(|_| AxError::InvalidData)?;
     let cache = entry.borrow_cache();
@@ -126,7 +127,29 @@ fn map_elf<'a>(
             backend,
         )?;
 
-        // TDOO: flush the I-cache
+        let pc = elf_parser.entry();
+        if static_exec
+            && ph.flags.is_execute()
+            && !ph.flags.is_write()
+            && pc.checked_sub(vaddr).is_some_and(|off| (off as u64) < ph.file_size)
+        {
+            let page = VirtAddr::from_usize(pc).align_down_4k();
+            let start = vaddr.max(page.as_usize());
+            let pad = start - page.as_usize();
+            let file_offset = ph.offset + (start - vaddr) as u64;
+            let bytes = (ph.file_size - (start - vaddr) as u64).min((PAGE_SIZE_4K - pad) as u64);
+            // Do not fault in a cold page or expose bytes beyond a shortened file.
+            cache.with_resident_bytes(file_offset, bytes as usize, |data| {
+                let _ = ElfEntryPage::install(
+                    &mut entry.borrow_entry_page().borrow_mut(),
+                    data,
+                    pad,
+                    page,
+                    mapping_flags(ph.flags),
+                    &mut uspace.page_table_mut().cursor(),
+                );
+            });
+        }
     }
 
     Ok(elf_parser)
@@ -139,6 +162,7 @@ fn map_elf_error(err: &'static str) -> AxError {
 
 #[self_referencing]
 struct ElfCacheEntry {
+    entry_page: RefCell<Option<ElfEntryPage>>,
     cache: CachedFile,
     data: Vec<u8>,
     #[borrows(data)]
@@ -153,7 +177,7 @@ impl ElfCacheEntry {
         let mut data = vec![0; 4096];
         let read = cache.read_at(&mut data[..], 0)?;
         data.truncate(read);
-        match ElfCacheEntry::try_new_or_recover::<AxError>(cache.clone(), data, |data| {
+        match ElfCacheEntry::try_new_or_recover::<AxError>(RefCell::new(None), cache.clone(), data, |data| {
             let builder = ELFHeadersBuilder::new(data).map_err(map_elf_error)?;
             let range = builder.ph_range();
             if range.end as usize <= data.len() {
@@ -234,9 +258,9 @@ impl ElfLoader {
             (entry, None)
         };
 
-        let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf)?;
+        let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf, ldso.is_none())?;
         let ldso = ldso
-            .map(|elf| map_elf(uspace, crate::config::USER_INTERP_BASE, elf))
+            .map(|elf| map_elf(uspace, crate::config::USER_INTERP_BASE, elf, false))
             .transpose()?;
 
         let entry = VirtAddr::from_usize(

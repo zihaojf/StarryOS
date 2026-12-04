@@ -139,6 +139,10 @@ impl NodeOps for Inode {
 }
 
 impl FileNodeOps for Inode {
+    fn read_page(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.fs.read_page(self.ino, buf, offset)
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.fs
             .lock()
@@ -147,14 +151,15 @@ impl FileNodeOps for Inode {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.fs
-            .lock_for_update()
-            .write_at(self.ino, buf, offset)
+        let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_pages(self.ino);
+        fs.write_at(self.ino, buf, offset)
             .map_err(into_vfs_err)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_pages(self.ino);
         let length = fs
             .with_inode_ref(self.ino, |inode| Ok(inode.size()))
             .map_err(into_vfs_err)?;
@@ -163,16 +168,16 @@ impl FileNodeOps for Inode {
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.fs
-            .lock_for_update()
-            .set_len(self.ino, len)
+        let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_pages(self.ino);
+        fs.set_len(self.ino, len)
             .map_err(into_vfs_err)
     }
 
     fn set_symlink(&self, target: &str) -> VfsResult<()> {
-        self.fs
-            .lock_for_update()
-            .set_symlink(self.ino, target.as_bytes())
+        let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_pages(self.ino);
+        fs.set_symlink(self.ino, target.as_bytes())
             .map_err(into_vfs_err)
     }
 }
@@ -235,6 +240,7 @@ impl DirNodeOps for Inode {
         let ino = fs
             .create(self.ino, name, inode_type, permission.bits() as _)
             .map_err(into_vfs_err)?;
+        self.fs.invalidate_pages(ino);
         self.update_ctime_locked(&mut fs, ino)?;
 
         let reference = Reference::new(
@@ -264,15 +270,16 @@ impl DirNodeOps for Inode {
     }
 
     fn unlink(&self, name: &str) -> VfsResult<()> {
-        self.fs
-            .lock_for_update()
-            .unlink(self.ino, name)
+        let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_namespace_pages();
+        fs.unlink(self.ino, name)
             .map_err(into_vfs_err)
     }
 
     fn rename(&self, src_name: &str, dst_dir: &DirNode, dst_name: &str) -> VfsResult<()> {
         let dst_dir: Arc<Self> = dst_dir.downcast().map_err(|_| VfsError::InvalidInput)?;
         let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_namespace_pages();
         fs.rename(self.ino, src_name, dst_dir.ino, dst_name)
             .map_err(into_vfs_err)
     }
