@@ -121,11 +121,22 @@ where
         };
         match blocking_io(&files, IoEvents::empty(), true, &mut scan) {
             Err(AxError::WouldBlock) if timeout == Some(Duration::ZERO) => Ok(0),
-            Err(AxError::WouldBlock) => block_on(future::timeout_at(
-                deadline,
-                poll_io(&files, IoEvents::empty(), false, scan),
-            ))
-            .unwrap_or(Ok(0)),
+            Err(AxError::WouldBlock) => {
+                // The synchronous scan just found nothing. Register the waker
+                // before the next scan; that recheck catches racing arrivals.
+                let mut just_scanned = true;
+                block_on(future::timeout_at(
+                    deadline,
+                    poll_io(&files, IoEvents::empty(), false, || {
+                        if core::mem::take(&mut just_scanned) {
+                            Err(AxError::WouldBlock)
+                        } else {
+                            scan()
+                        }
+                    }),
+                ))
+                .unwrap_or(Ok(0))
+            }
             result => result,
         }
     }?;

@@ -549,7 +549,11 @@ impl Pollable for TcpSocket {
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
-            self.general.register_waker(context.waker());
+            let waiting_for_syn = self.is_listening()
+                && self.bound_endpoint().is_ok_and(|endpoint| {
+                    LISTEN_TABLE.register_if_empty(endpoint.port, context.waker())
+                });
+            get_service().register_waker(self.general.device_mask(), context.waker(), !waiting_for_syn);
         }
         if events.contains(IoEvents::RDHUP) {
             self.poll_rx_closed.register(context.waker());

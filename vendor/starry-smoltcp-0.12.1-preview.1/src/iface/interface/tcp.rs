@@ -13,7 +13,11 @@ impl InterfaceInner {
         ip: &IpRepr,
         tcp: &TcpRepr,
     ) -> Option<Option<Packet<'static>>> {
-        if tcp.payload.len() < 1024 || tcp.ack_number.is_none()
+        // An in-order pure ACK can update the established peer before the next
+        // socket transmits. Queuing it would force that data through IP as well.
+        let pure_ack = tcp.payload.is_empty() && tcp.control == TcpControl::None
+            && tcp.ack_number.is_some();
+        if (!pure_ack && tcp.payload.len() < 1024) || tcp.ack_number.is_none()
             || !matches!(tcp.control, TcpControl::None | TcpControl::Psh)
             || ip.src_addr() != ip.dst_addr()
             || !core::net::IpAddr::from(ip.dst_addr()).is_loopback()
@@ -41,8 +45,12 @@ impl InterfaceInner {
         }
         let mut tcp = *tcp;
         Packet::limit_tcp_window(ip, &self.caps, &mut tcp);
-        Some(receiver.process_local_data(self, ip, &tcp)
-            .map(|(ip, ack)| Packet::new(ip, IpPayload::Tcp(ack))))
+        let reply = if pure_ack {
+            receiver.process(self, ip, &tcp)
+        } else {
+            receiver.process_local_data(self, ip, &tcp)
+        };
+        Some(reply.map(|(ip, ack)| Packet::new(ip, IpPayload::Tcp(ack))))
     }
 
     pub(crate) fn process_tcp<'frame>(

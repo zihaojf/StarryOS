@@ -61,7 +61,7 @@ impl Service {
         }
     }
 
-    pub fn register_waker(&mut self, mask: u32, waker: &Waker) {
+    pub fn register_waker(&mut self, mask: u32, waker: &Waker, include_loopback: bool) {
         let next = self.iface.poll_at(now(), &SOCKET_SET.inner.lock());
 
         if let Some(t) = next {
@@ -82,7 +82,7 @@ impl Service {
         }
 
         for (i, device) in self.router.devices.iter().enumerate() {
-            if mask & (1 << i) != 0 {
+            if mask & (1 << i) != 0 && (include_loopback || device.name() != "lo") {
                 device.register_waker(waker);
             }
         }

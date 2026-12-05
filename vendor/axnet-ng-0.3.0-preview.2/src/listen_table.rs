@@ -1,7 +1,8 @@
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
-use core::ops::DerefMut;
+use core::{ops::DerefMut, task::Waker};
 
 use axerrno::{AxError, AxResult};
+use axpoll::PollSet;
 use axsync::Mutex;
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
@@ -20,6 +21,7 @@ const PORT_NUM: usize = 65536;
 struct ListenTableEntryInner {
     listen_endpoint: IpListenEndpoint,
     syn_queue: VecDeque<SocketHandle>,
+    incoming: PollSet,
 }
 
 impl ListenTableEntryInner {
@@ -27,6 +29,7 @@ impl ListenTableEntryInner {
         Self {
             listen_endpoint,
             syn_queue: VecDeque::with_capacity(LISTEN_QUEUE_SIZE),
+            incoming: PollSet::new(),
         }
     }
 }
@@ -78,11 +81,25 @@ impl ListenTable {
         debug!("TCP socket unlisten on {}", port);
         // Queued sockets are removed from the socket set as the entry drops.
         let entry = self.tcp[port as usize].lock().take();
-        drop(entry);
+        if let Some(entry) = entry {
+            entry.incoming.wake();
+        }
     }
 
     fn listen_entry(&self, port: u16) -> Arc<Mutex<Option<Box<ListenTableEntryInner>>>> {
         self.tcp[port as usize].clone()
+    }
+
+    // A local sender drains loopback ingress synchronously. An empty listener
+    // needs a notification only when a SYN is queued for its own port.
+    pub fn register_if_empty(&self, port: u16, waker: &Waker) -> bool {
+        let guard = self.tcp[port as usize].lock();
+        let Some(entry) = guard.as_ref() else { return false };
+        if !entry.syn_queue.is_empty() {
+            return false;
+        }
+        entry.incoming.register(waker);
+        true
     }
 
     pub fn can_accept(&self, port: u16) -> AxResult<bool> {
@@ -157,6 +174,9 @@ impl ListenTable {
                 handle, src, entry.listen_endpoint
             );
             entry.syn_queue.push_back(handle);
+            if entry.syn_queue.len() == 1 {
+                entry.incoming.wake();
+            }
         }
     }
 }
