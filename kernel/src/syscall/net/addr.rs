@@ -12,6 +12,8 @@ use axerrno::{AxError, AxResult, LinuxError};
 use axnet::vsock::VsockAddr;
 use axnet::{SocketAddrEx, unix::UnixSocketAddr};
 use linux_raw_sys::net::*;
+use memory_addr::PAGE_SIZE_4K;
+use starry_vm::VmPtr;
 
 use crate::mm::{UserConstPtr, UserPtr};
 
@@ -79,7 +81,9 @@ impl SocketAddrExt for SocketAddrV4 {
         if addrlen != size_of::<sockaddr_in>() as socklen_t {
             return Err(AxError::InvalidInput);
         }
-        let addr_in = addr.cast::<sockaddr_in>().get_as_ref()?;
+        let raw = addr.address().as_ptr_of::<sockaddr_in>().vm_read_uninit()?;
+        // SAFETY: sockaddr_in contains only integers and byte arrays.
+        let addr_in = unsafe { raw.assume_init() };
         if addr_in.sin_family as u32 != AF_INET {
             return Err(AxError::from(LinuxError::EAFNOSUPPORT));
         }
@@ -112,7 +116,12 @@ impl SocketAddrExt for SocketAddrV6 {
         if addrlen != size_of::<sockaddr_in6>() as socklen_t {
             return Err(AxError::InvalidInput);
         }
-        let addr_in6 = addr.cast::<sockaddr_in6>().get_as_ref()?;
+        let raw = addr
+            .address()
+            .as_ptr_of::<sockaddr_in6>()
+            .vm_read_uninit()?;
+        // SAFETY: all bit patterns are valid for the integer fields and address union.
+        let addr_in6 = unsafe { raw.assume_init() };
         if addr_in6.sin6_family as u32 != AF_INET6 {
             return Err(AxError::from(LinuxError::EAFNOSUPPORT));
         }
@@ -244,8 +253,29 @@ impl SocketAddrExt for VsockAddr {
 
 impl SocketAddrExt for SocketAddrEx {
     fn read_from_user(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> AxResult<Self> {
+        // Try a single checked copy for IP-sized addresses. Other families can
+        // have the same length; each decoder checks the family in its copy.
+        // At a page boundary, read the family before touching a second page.
+        const V4_LEN: usize = size_of::<sockaddr_in>();
+        const V6_LEN: usize = size_of::<sockaddr_in6>();
+        let len = addrlen as usize;
+        if len <= PAGE_SIZE_4K - addr.address().as_usize() % PAGE_SIZE_4K {
+            let ip = match len {
+                V4_LEN => SocketAddrV4::read_from_user(addr, addrlen)
+                    .ok()
+                    .map(SocketAddr::V4),
+                V6_LEN => SocketAddrV6::read_from_user(addr, addrlen)
+                    .ok()
+                    .map(SocketAddr::V6),
+                _ => None,
+            };
+            if let Some(ip) = ip {
+                return Ok(Self::Ip(ip));
+            }
+        }
         match read_family(addr, addrlen)? as u32 {
-            AF_INET | AF_INET6 => SocketAddr::read_from_user(addr, addrlen).map(Self::Ip),
+            AF_INET => SocketAddrV4::read_from_user(addr, addrlen).map(|ip| Self::Ip(ip.into())),
+            AF_INET6 => SocketAddrV6::read_from_user(addr, addrlen).map(|ip| Self::Ip(ip.into())),
             AF_UNIX => UnixSocketAddr::read_from_user(addr, addrlen).map(Self::Unix),
             #[cfg(feature = "vsock")]
             AF_VSOCK => VsockAddr::read_from_user(addr, addrlen).map(Self::Vsock),
