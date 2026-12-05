@@ -444,7 +444,7 @@ impl SocketOps for TcpSocket {
         self.general.recv_ip(self, dst.remaining_mut(), || {
             self.with_smol_socket(|socket| {
                 if socket.recv_queue() > 0 {
-                    socket.prepare_local_read(dst.write_offset_mod8(), dst.remaining_mut());
+                    socket.prepare_local_read(dst.remaining_mut(), || dst.write_offset_mod8());
                     if options.flags.contains(RecvFlags::PEEK) {
                         dst.write(
                             socket

@@ -529,6 +529,9 @@ impl SharedRanges {
     }
 
     fn read<'b>(&'b self, ring: &'b SocketBuffer<'_>, offset: usize, size: usize) -> &'b [u8] {
+        if self.spans.is_empty() {
+            return ring.get_allocated(offset, size);
+        }
         match self.locate(offset, size) {
             Ok((bytes, range)) => &bytes[range],
             Err(gap) => ring.get_allocated(offset, gap),
@@ -1507,7 +1510,9 @@ impl<'a> Socket<'a> {
     {
         self.recv_error_check()?;
         #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-        self.materialize_rx();
+        if !self.shared_rx.spans.is_empty() {
+            self.materialize_rx();
+        }
 
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
@@ -1543,7 +1548,12 @@ impl<'a> Socket<'a> {
     /// Check the actual reader before exposing an immutable range. Readers may
     /// change buffers, issue a short read, peek, or switch to scatter/gather IO.
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-    pub fn prepare_local_read(&mut self, offset: Option<usize>, capacity: usize) {
+    pub fn prepare_local_read(&mut self, capacity: usize, offset: impl FnOnce() -> Option<usize>) {
+        if capacity < 16 * 1024 && self.shared_rx.spans.is_empty() {
+            self.bulk_read_phase = None;
+            return;
+        }
+        let offset = offset();
         self.bulk_read_phase = offset.filter(|_| capacity >= 16 * 1024)
             .map(|o| o.wrapping_sub(self.shared_rx.head) & 7);
         if let Some(span) = self.shared_rx.spans.front() {
@@ -1560,6 +1570,11 @@ impl<'a> Socket<'a> {
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
     pub fn recv_readonly<R>(&mut self, read: impl FnOnce(&[u8]) -> (usize, R)) -> Result<R, RecvError> {
         self.recv_error_check()?;
+        if self.shared_rx.spans.is_empty() && self.bulk_read_phase.is_none() {
+            let (size, result) = self.rx_buffer.dequeue_many_with(|buf| read(buf));
+            self.remote_seq_no += size;
+            return Ok(result);
+        }
         let bytes = self.shared_rx.read(&self.rx_buffer, 0, self.rx_buffer.len());
         let (size, result) = read(bytes);
         assert!(size <= bytes.len());
@@ -2318,8 +2333,10 @@ impl<'a> Socket<'a> {
             );
             self.tx_buffer.dequeue_allocated(ack_len);
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-            if let Some(bytes) = self.shared_tx.consume(ack_len) {
-                self.tx_spare = Some(bytes);
+            if !self.shared_tx.spans.is_empty() {
+                if let Some(bytes) = self.shared_tx.consume(ack_len) {
+                    self.tx_spare = Some(bytes);
+                }
             }
 
             // There's new room available in tx_buffer, wake the waiting task if any.
