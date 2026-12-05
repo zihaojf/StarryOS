@@ -682,11 +682,11 @@ impl Interface {
             }
 
             let mut neighbor_addr = None;
-            let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
+            let mut emit = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet, _fresh_tcp_data: bool| {
                 #[cfg(feature = "socket-tcp")]
                 if let IpPayload::Tcp(tcp) = response.payload() {
                     if let Some(reply) = inner.deliver_local_tcp(
-                        device, before.iter_mut().chain(after.iter_mut()), &response.ip_repr(), tcp,
+                        device, before.iter_mut().chain(after.iter_mut()), &response.ip_repr(), tcp, _fresh_tcp_data,
                     ) {
                         if let Some(reply) = reply {
                             if let Some(token) = device.transmit(inner.now) {
@@ -715,26 +715,29 @@ impl Interface {
             let result = match &mut item.socket {
                 #[cfg(feature = "socket-raw")]
                 Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
-                    respond(
+                    emit(
                         inner,
                         PacketMeta::default(),
                         Packet::new(ip, IpPayload::Raw(raw)),
+                        false,
                     )
                 }),
                 #[cfg(feature = "socket-icmp")]
                 Socket::Icmp(socket) => {
                     socket.dispatch(&mut self.inner, |inner, response| match response {
                         #[cfg(feature = "proto-ipv4")]
-                        (IpRepr::Ipv4(ipv4_repr), IcmpRepr::Ipv4(icmpv4_repr)) => respond(
+                        (IpRepr::Ipv4(ipv4_repr), IcmpRepr::Ipv4(icmpv4_repr)) => emit(
                             inner,
                             PacketMeta::default(),
                             Packet::new_ipv4(ipv4_repr, IpPayload::Icmpv4(icmpv4_repr)),
+                            false,
                         ),
                         #[cfg(feature = "proto-ipv6")]
-                        (IpRepr::Ipv6(ipv6_repr), IcmpRepr::Ipv6(icmpv6_repr)) => respond(
+                        (IpRepr::Ipv6(ipv6_repr), IcmpRepr::Ipv6(icmpv6_repr)) => emit(
                             inner,
                             PacketMeta::default(),
                             Packet::new_ipv6(ipv6_repr, IpPayload::Icmpv6(icmpv6_repr)),
+                            false,
                         ),
                         #[allow(unreachable_patterns)]
                         _ => unreachable!(),
@@ -743,33 +746,36 @@ impl Interface {
                 #[cfg(feature = "socket-udp")]
                 Socket::Udp(socket) => {
                     socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
-                        respond(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)))
+                        emit(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)), false)
                     })
                 }
                 #[cfg(feature = "socket-tcp")]
-                Socket::Tcp(socket) => socket.dispatch(&mut self.inner, |inner, (ip, tcp)| {
-                    respond(
+                Socket::Tcp(socket) => socket.dispatch(&mut self.inner, |inner, (ip, tcp), fresh_data| {
+                    emit(
                         inner,
                         PacketMeta::default(),
                         Packet::new(ip, IpPayload::Tcp(tcp)),
+                        fresh_data,
                     )
                 }),
                 #[cfg(feature = "socket-dhcpv4")]
                 Socket::Dhcpv4(socket) => {
                     socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
-                        respond(
+                        emit(
                             inner,
                             PacketMeta::default(),
                             Packet::new_ipv4(ip, IpPayload::Dhcpv4(udp, dhcp)),
+                            false,
                         )
                     })
                 }
                 #[cfg(feature = "socket-dns")]
                 Socket::Dns(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dns)| {
-                    respond(
+                    emit(
                         inner,
                         PacketMeta::default(),
                         Packet::new(ip, IpPayload::Udp(udp, dns)),
+                        false,
                     )
                 }),
             };

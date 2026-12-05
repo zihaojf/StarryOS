@@ -12,12 +12,13 @@ impl InterfaceInner {
         peers: impl Iterator<Item = &'s mut crate::iface::socket_set::SocketStorage<'sockets>>,
         ip: &IpRepr,
         tcp: &TcpRepr,
+        fresh_data: bool,
     ) -> Option<Option<Packet<'static>>> {
         // An in-order pure ACK can update the established peer before the next
         // socket transmits. Queuing it would force that data through IP as well.
         let pure_ack = tcp.payload.is_empty() && tcp.control == TcpControl::None
             && tcp.ack_number.is_some();
-        if (!pure_ack && tcp.payload.len() < 1024) || tcp.ack_number.is_none()
+        if (!pure_ack && (tcp.payload.is_empty() || !fresh_data)) || tcp.ack_number.is_none()
             || !matches!(tcp.control, TcpControl::None | TcpControl::Psh)
             || ip.src_addr() != ip.dst_addr()
             || !core::net::IpAddr::from(ip.dst_addr()).is_loopback()

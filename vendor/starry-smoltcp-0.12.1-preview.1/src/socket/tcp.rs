@@ -2405,7 +2405,7 @@ impl<'a> Socket<'a> {
 
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
-        F: FnOnce(&mut Context, (IpRepr, TcpRepr)) -> Result<(), E>,
+        F: FnOnce(&mut Context, (IpRepr, TcpRepr), bool) -> Result<(), E>,
     {
         if self.tuple.is_none() {
             return Ok(());
@@ -2655,7 +2655,12 @@ impl<'a> Socket<'a> {
         // to not waste time waiting for the retransmit timer on packets that we know
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
-        emit(cx, (ip_repr, repr))?;
+        let retransmitted = self.rtte.max_seq_sent.is_some_and(|end| repr.seq_number < end);
+        // The peer can still expect the sequence number of a lost segment or probe.
+        // Only the sender knows whether this emission is fresh application data.
+        let fresh_data = self.state == State::Established
+            && !is_keep_alive && !is_zero_window_probe && !retransmitted;
+        emit(cx, (ip_repr, repr), fresh_data)?;
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -2694,7 +2699,7 @@ impl<'a> Socket<'a> {
             // max_seq_sent is the end of the highest sequence range already emitted.
             // Sequence comparisons handle wraparound. ACK-only packets and probes
             // do not count, and an unsuccessful emit never reaches this point.
-            if self.rtte.max_seq_sent.is_some_and(|end| repr.seq_number < end) {
+            if retransmitted {
                 self.total_retrans = self.total_retrans.wrapping_add(1);
             }
             self.rtte
@@ -2953,7 +2958,7 @@ mod test {
         let mut sent = 0;
         let result = socket
             .socket
-            .dispatch(&mut socket.cx, |_, (ip_repr, tcp_repr)| {
+            .dispatch(&mut socket.cx, |_, (ip_repr, tcp_repr), _| {
                 assert_eq!(ip_repr.next_header(), IpProtocol::Tcp);
                 assert_eq!(ip_repr.src_addr(), LOCAL_ADDR.into());
                 assert_eq!(ip_repr.dst_addr(), REMOTE_ADDR.into());
@@ -2974,7 +2979,7 @@ mod test {
         socket.cx.set_now(timestamp);
 
         let mut fail = false;
-        let result: Result<(), ()> = socket.socket.dispatch(&mut socket.cx, |_, _| {
+        let result: Result<(), ()> = socket.socket.dispatch(&mut socket.cx, |_, _, _| {
             fail = true;
             Ok(())
         });
@@ -7819,7 +7824,7 @@ mod test {
 
         s.set_hop_limit(Some(0x2a));
         assert_eq!(
-            s.socket.dispatch(&mut s.cx, |_, (ip_repr, _)| {
+            s.socket.dispatch(&mut s.cx, |_, (ip_repr, _), _| {
                 assert_eq!(ip_repr.hop_limit(), 0x2a);
                 Ok::<_, ()>(())
             }),
