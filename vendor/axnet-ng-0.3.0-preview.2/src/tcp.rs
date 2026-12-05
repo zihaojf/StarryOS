@@ -398,12 +398,16 @@ impl SocketOps for TcpSocket {
                             .is_some_and(|peer| core::net::IpAddr::from(peer.addr).is_loopback());
                     }
                     while src.remaining() > 0 && socket.can_send() {
-                        let n = socket
-                            .send(|buffer| {
-                                let result = src.read(buffer);
-                                (result.unwrap_or(0), result)
-                            })
-                            .map_err(|_| AxError::NotConnected)??;
+                        let requested = src.remaining();
+                        let offset = if requested >= 16 * 1024 { src.read_offset_mod8() } else { None };
+                        let fill = |buffer: &mut [u8]| {
+                            let result = src.read(buffer);
+                            (result.unwrap_or(0), result)
+                        };
+                        let n = match offset {
+                            Some(offset) => socket.send_local_bulk(requested, offset, fill),
+                            None => socket.send(fill),
+                        }.map_err(|_| AxError::NotConnected)??;
                         if n == 0 {
                             return Ok(());
                         }
@@ -440,6 +444,7 @@ impl SocketOps for TcpSocket {
         self.general.recv_ip(self, dst.remaining_mut(), || {
             self.with_smol_socket(|socket| {
                 if socket.recv_queue() > 0 {
+                    socket.prepare_local_read(dst.write_offset_mod8(), dst.remaining_mut());
                     if options.flags.contains(RecvFlags::PEEK) {
                         dst.write(
                             socket
@@ -448,7 +453,7 @@ impl SocketOps for TcpSocket {
                         )
                     } else {
                         socket
-                            .recv(|buf| {
+                            .recv_readonly(|buf| {
                                 let result = dst.write(buf);
                                 let len = result.unwrap_or(0);
                                 (len, result)

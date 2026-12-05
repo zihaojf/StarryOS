@@ -473,6 +473,90 @@ pub struct ConnectionInfo {
     pub total_retrans: u32,
 }
 
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+type SharedBytes = alloc::sync::Arc<alloc::vec::Vec<u8>>;
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub(crate) type LocalTcpBacking<'b> = Option<&'b SharedBytes>;
+#[cfg(not(all(feature = "alloc", target_has_atomic = "ptr")))]
+pub(crate) type LocalTcpBacking<'b> = Option<&'b ()>;
+
+// Absolute byte positions wrap together with the logical ring head. Only the
+// small set of immutable ranges needs metadata; all gaps live in the normal ring.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[derive(Debug)]
+struct SharedSpan {
+    at: usize,
+    bytes: SharedBytes,
+    start: usize,
+    end: usize,
+}
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+impl SharedSpan {
+    fn len(&self) -> usize {
+        self.end - self.start
+    }
+}
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+#[derive(Debug, Default)]
+struct SharedRanges {
+    head: usize,
+    spans: alloc::collections::VecDeque<SharedSpan>,
+}
+
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+impl SharedRanges {
+    // Bound pinned storage and the cost of locating a segment during egress.
+    fn reserve_slot(&mut self) -> bool {
+        self.spans.len() < 4 && self.spans.try_reserve(1).is_ok()
+    }
+
+    /// Return the backing and its slice bounds, or the contiguous ordinary gap.
+    fn locate(&self, offset: usize, size: usize) -> Result<(&SharedBytes, core::ops::Range<usize>), usize> {
+        for span in &self.spans {
+            let at = span.at.wrapping_sub(self.head);
+            if offset < at {
+                return Err(size.min(at - offset));
+            }
+            let within = offset - at;
+            if within < span.len() {
+                let start = span.start + within;
+                return Ok((&span.bytes, start..start + size.min(span.end - start)));
+            }
+        }
+        Err(size)
+    }
+
+    fn read<'b>(&'b self, ring: &'b SocketBuffer<'_>, offset: usize, size: usize) -> &'b [u8] {
+        match self.locate(offset, size) {
+            Ok((bytes, range)) => &bytes[range],
+            Err(gap) => ring.get_allocated(offset, gap),
+        }
+    }
+
+    // Return the last retired allocation so the sender can reuse it once the
+    // receiver has also dropped its reference.
+    fn consume(&mut self, count: usize) -> Option<SharedBytes> {
+        let mut retired = None;
+        while let Some(first) = self.spans.front_mut() {
+            let at = first.at.wrapping_sub(self.head);
+            if count <= at {
+                break;
+            }
+            let used = (count - at).min(first.len());
+            first.at = first.at.wrapping_add(used);
+            first.start += used;
+            if first.start != first.end {
+                break;
+            }
+            retired = Some(self.spans.pop_front().unwrap().bytes);
+        }
+        self.head = self.head.wrapping_add(count);
+        retired
+    }
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -488,6 +572,15 @@ pub struct Socket<'a> {
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    shared_tx: SharedRanges,
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    tx_spare: Option<SharedBytes>,
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    shared_rx: SharedRanges,
+    // Reader address phase relative to the receive stream's logical head.
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    bulk_read_phase: Option<usize>,
     tx_buffer: SocketBuffer<'a>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
@@ -605,6 +698,14 @@ impl<'a> Socket<'a> {
             tx_buffer,
             rx_buffer,
             rx_fin_received: false,
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            shared_tx: SharedRanges::default(),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            tx_spare: None,
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            shared_rx: SharedRanges::default(),
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            bulk_read_phase: None,
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -940,6 +1041,13 @@ impl<'a> Socket<'a> {
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
+        #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+        {
+            self.shared_rx = SharedRanges::default();
+            self.bulk_read_phase = None;
+            self.shared_tx = SharedRanges::default();
+            self.tx_spare = None;
+        }
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
@@ -1320,6 +1428,52 @@ impl<'a> Socket<'a> {
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
     }
 
+    /// Fill an owned transmit range directly from a large local writer. Other
+    /// writes use the normal ring, including writes queued on either side of this range.
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    pub fn send_local_bulk<R>(
+        &mut self,
+        requested: usize,
+        writer_offset: usize,
+        fill: impl FnOnce(&mut [u8]) -> (usize, R),
+    ) -> Result<R, SendError> {
+        let size = requested.min(self.tx_buffer.window()).min(128 * 1024);
+        if size < 16 * 1024
+            || self.state != State::Established
+            || !self.remote_endpoint().is_some_and(|p| core::net::IpAddr::from(p.addr).is_loopback())
+            || !self.shared_tx.reserve_slot()
+        {
+            return self.send(fill);
+        }
+        let mut bytes = self.tx_spare.take()
+            .filter(|b| alloc::sync::Arc::strong_count(b) == 1)
+            .unwrap_or_default();
+        let storage = alloc::sync::Arc::get_mut(&mut bytes).unwrap();
+        // Place the first payload byte at the same word offset as the writer.
+        let mask = 7;
+        let needed = size + mask;
+        if storage.len() < needed {
+            if storage.try_reserve_exact(needed - storage.len()).is_err() {
+                return self.send(fill);
+            }
+            storage.resize(needed, 0);
+        }
+        let start = writer_offset.wrapping_sub(storage.as_ptr().addr()) & mask;
+        let (len, result) = fill(&mut storage[start..start + size]);
+        assert!(len <= size);
+        let at = self.shared_tx.head.wrapping_add(self.tx_buffer.len());
+        self.send_impl(|ring| {
+            ring.enqueue_unallocated(len);
+            (len, ())
+        })?;
+        if len != 0 {
+            self.shared_tx.spans.push_back(SharedSpan { at, bytes, start, end: start + len });
+        } else {
+            self.tx_spare = Some(bytes);
+        }
+        Ok(result)
+    }
+
     /// Enqueue a sequence of octets to be sent, and fill it from a slice.
     ///
     /// This function returns the amount of octets actually enqueued, which is limited
@@ -1352,6 +1506,8 @@ impl<'a> Socket<'a> {
         F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
     {
         self.recv_error_check()?;
+        #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+        self.materialize_rx();
 
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
@@ -1384,6 +1540,45 @@ impl<'a> Socket<'a> {
         self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
     }
 
+    /// Check the actual reader before exposing an immutable range. Readers may
+    /// change buffers, issue a short read, peek, or switch to scatter/gather IO.
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    pub fn prepare_local_read(&mut self, offset: Option<usize>, capacity: usize) {
+        self.bulk_read_phase = offset.filter(|_| capacity >= 16 * 1024)
+            .map(|o| o.wrapping_sub(self.shared_rx.head) & 7);
+        if let Some(span) = self.shared_rx.spans.front() {
+            if span.at == self.shared_rx.head {
+                let expected = (span.bytes.as_ptr().addr() + span.start) & 7;
+                if capacity < 4096 || offset != Some(expected) {
+                    self.materialize_rx();
+                }
+            }
+        }
+    }
+
+    /// Read from an immutable receive range or the regular ring.
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    pub fn recv_readonly<R>(&mut self, read: impl FnOnce(&[u8]) -> (usize, R)) -> Result<R, RecvError> {
+        self.recv_error_check()?;
+        let bytes = self.shared_rx.read(&self.rx_buffer, 0, self.rx_buffer.len());
+        let (size, result) = read(bytes);
+        assert!(size <= bytes.len());
+        self.shared_rx.consume(size);
+        self.rx_buffer.dequeue_allocated(size);
+        self.remote_seq_no += size;
+        Ok(result)
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    fn materialize_rx(&mut self) {
+        for span in self.shared_rx.spans.drain(..) {
+            let offset = span.at.wrapping_sub(self.shared_rx.head);
+            self.rx_buffer.overwrite_allocated(offset, &span.bytes[span.start..span.end]);
+        }
+        // Head is a private coordinate system. Once there are no spans, regular
+        // reads may advance the ring independently until another span is added.
+    }
+
     /// Dequeue a sequence of received octets, and fill a slice from it.
     ///
     /// This function returns the amount of octets actually dequeued, which is limited
@@ -1404,6 +1599,9 @@ impl<'a> Socket<'a> {
     pub fn peek(&mut self, size: usize) -> Result<&[u8], RecvError> {
         self.recv_error_check()?;
 
+        #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+        let buffer = self.shared_rx.read(&self.rx_buffer, 0, size);
+        #[cfg(not(all(feature = "alloc", target_has_atomic = "ptr")))]
         let buffer = self.rx_buffer.get_allocated(0, size);
         if !buffer.is_empty() {
             #[cfg(any(test, feature = "verbose"))]
@@ -1417,6 +1615,8 @@ impl<'a> Socket<'a> {
     ///
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
+        #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+        self.materialize_rx();
         Ok(self.rx_buffer.read_allocated(0, data))
     }
 
@@ -1575,10 +1775,41 @@ impl<'a> Socket<'a> {
         cx: &mut Context,
         ip: &IpRepr,
         tcp: &TcpRepr,
+        #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))] backing: Option<&SharedBytes>,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts_local_data(tcp));
         self.rx_buffer.align_empty_to(tcp.payload);
-        self.process(cx, ip, tcp)
+        self.process_with_backing(cx, ip, tcp, #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))] backing)
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    fn share_rx_span(&mut self, bytes: &SharedBytes, payload: &[u8]) -> bool {
+        // A regular ring segment can follow a shared TX prefix. Verify that the
+        // actual dispatched slice is inside the owned allocation before sharing.
+        let Some(start) = (payload.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize) else {
+            return false;
+        };
+        if start > bytes.len() || payload.len() > bytes.len() - start {
+            return false;
+        }
+        let end = start + payload.len();
+        let at = self.shared_rx.head.wrapping_add(self.rx_buffer.len());
+        if payload.len() < 4096 || self.bulk_read_phase != Some(start.wrapping_add(bytes.as_ptr().addr()).wrapping_sub(at) & 7) {
+            return false;
+        }
+        if let Some(last) = self.shared_rx.spans.back_mut() {
+            if last.at.wrapping_add(last.len()) == at && last.end == start
+                && alloc::sync::Arc::ptr_eq(&last.bytes, bytes)
+            {
+                last.end = end;
+                return true;
+            }
+        }
+        if !self.shared_rx.reserve_slot() {
+            return false;
+        }
+        self.shared_rx.spans.push_back(SharedSpan { at, bytes: bytes.clone(), start, end });
+        true
     }
 
     pub(crate) fn accepts_local_data(&self, repr: &TcpRepr) -> bool {
@@ -1623,6 +1854,16 @@ impl<'a> Socket<'a> {
         cx: &mut Context,
         ip_repr: &IpRepr,
         repr: &TcpRepr,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        self.process_with_backing(cx, ip_repr, repr, #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))] None)
+    }
+
+    fn process_with_backing(
+        &mut self,
+        cx: &mut Context,
+        ip_repr: &IpRepr,
+        repr: &TcpRepr,
+        #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))] backing: Option<&SharedBytes>,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
 
@@ -2076,6 +2317,10 @@ impl<'a> Socket<'a> {
                 self.tx_buffer.len() - ack_len
             );
             self.tx_buffer.dequeue_allocated(ack_len);
+            #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+            if let Some(bytes) = self.shared_tx.consume(ack_len) {
+                self.tx_spare = Some(bytes);
+            }
 
             // There's new room available in tx_buffer, wake the waiting task if any.
             #[cfg(feature = "async")]
@@ -2210,8 +2455,17 @@ impl<'a> Socket<'a> {
             payload_len,
             payload_offset
         );
-        let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
-        debug_assert!(len_written == payload_len);
+        #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+        let shared = backing.is_some_and(|bytes| {
+            payload_offset == 0 && assembler_was_empty && contig_len == payload.len()
+                && self.share_rx_span(bytes, payload)
+        });
+        #[cfg(not(all(feature = "alloc", target_has_atomic = "ptr")))]
+        let shared = false;
+        if !shared {
+            let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+            debug_assert_eq!(len_written, payload_len);
+        }
 
         if contig_len != 0 {
             // Enqueue the contiguous data octets in front of the buffer.
@@ -2405,7 +2659,7 @@ impl<'a> Socket<'a> {
 
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
     where
-        F: FnOnce(&mut Context, (IpRepr, TcpRepr), bool) -> Result<(), E>,
+        F: FnOnce(&mut Context, (IpRepr, TcpRepr), bool, LocalTcpBacking<'_>) -> Result<(), E>,
     {
         if self.tuple.is_none() {
             return Ok(());
@@ -2584,7 +2838,14 @@ impl<'a> Socket<'a> {
                     .min(cx.ip_mtu_for(tuple.remote.addr) - ip_repr.header_len() - TCP_HEADER_LEN);
 
                 let offset = self.remote_last_seq - self.local_seq_no;
-                repr.payload = self.tx_buffer.get_allocated(offset, size);
+                #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+                {
+                    repr.payload = self.shared_tx.read(&self.tx_buffer, offset, size);
+                }
+                #[cfg(not(all(feature = "alloc", target_has_atomic = "ptr")))]
+                {
+                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                }
 
                 // If we've sent everything we had in the buffer, follow it with the PSH or FIN
                 // flags, depending on whether the transmit half of the connection is open.
@@ -2660,7 +2921,13 @@ impl<'a> Socket<'a> {
         // Only the sender knows whether this emission is fresh application data.
         let fresh_data = self.state == State::Established
             && !is_keep_alive && !is_zero_window_probe && !retransmitted;
-        emit(cx, (ip_repr, repr), fresh_data)?;
+        #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+        let backing = if fresh_data && repr.payload.len() >= 4096 && !self.shared_tx.spans.is_empty() {
+            self.shared_tx.locate(self.remote_last_seq - self.local_seq_no, 1).ok().map(|(bytes, _)| bytes)
+        } else { None };
+        #[cfg(not(all(feature = "alloc", target_has_atomic = "ptr")))]
+        let backing = None;
+        emit(cx, (ip_repr, repr), fresh_data, backing)?;
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -2958,7 +3225,7 @@ mod test {
         let mut sent = 0;
         let result = socket
             .socket
-            .dispatch(&mut socket.cx, |_, (ip_repr, tcp_repr), _| {
+            .dispatch(&mut socket.cx, |_, (ip_repr, tcp_repr), _, _| {
                 assert_eq!(ip_repr.next_header(), IpProtocol::Tcp);
                 assert_eq!(ip_repr.src_addr(), LOCAL_ADDR.into());
                 assert_eq!(ip_repr.dst_addr(), REMOTE_ADDR.into());
@@ -2979,7 +3246,7 @@ mod test {
         socket.cx.set_now(timestamp);
 
         let mut fail = false;
-        let result: Result<(), ()> = socket.socket.dispatch(&mut socket.cx, |_, _, _| {
+        let result: Result<(), ()> = socket.socket.dispatch(&mut socket.cx, |_, _, _, _| {
             fail = true;
             Ok(())
         });
@@ -7824,7 +8091,7 @@ mod test {
 
         s.set_hop_limit(Some(0x2a));
         assert_eq!(
-            s.socket.dispatch(&mut s.cx, |_, (ip_repr, _), _| {
+            s.socket.dispatch(&mut s.cx, |_, (ip_repr, _), _, _| {
                 assert_eq!(ip_repr.hop_limit(), 0x2a);
                 Ok::<_, ()>(())
             }),

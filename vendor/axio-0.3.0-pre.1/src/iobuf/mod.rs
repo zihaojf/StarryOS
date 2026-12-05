@@ -8,6 +8,9 @@ pub use self::ext::{IoBufExt, IoBufMutExt};
 /// This is an optional extension to [`Read`](crate::Read). A reader may not have a deterministic
 /// length, but an `IoBuf` can report how many bytes are remaining to be read.
 pub trait IoBuf {
+    /// Low three address bits of the next contiguous buffer, when known.
+    fn read_offset_mod8(&self) -> Option<usize> { None }
+
     /// Returns the number of bytes between the current position and the end of the buffer.
     fn remaining(&self) -> usize;
 
@@ -23,6 +26,9 @@ pub trait IoBuf {
 /// This is an optional extension to [`Write`](crate::Write). A writer may not have a deterministic
 /// length, but an `IoBufMut` can report how much space is remaining to be written.
 pub trait IoBufMut {
+    /// Low three address bits of the next contiguous buffer, when known.
+    fn write_offset_mod8(&self) -> Option<usize> { None }
+
     /// Returns the number of bytes that can be written from the current position until the end of
     /// the buffer is reached.
     fn remaining_mut(&self) -> usize;

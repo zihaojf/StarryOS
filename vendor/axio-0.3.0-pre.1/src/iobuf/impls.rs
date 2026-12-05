@@ -12,6 +12,7 @@ impl<R: IoBuf + ?Sized> IoBuf for &R {
     fn remaining(&self) -> usize {
         (**self).remaining()
     }
+    fn read_offset_mod8(&self) -> Option<usize> { (**self).read_offset_mod8() }
 }
 
 impl<W: IoBufMut + ?Sized> IoBufMut for &W {
@@ -19,6 +20,7 @@ impl<W: IoBufMut + ?Sized> IoBufMut for &W {
     fn remaining_mut(&self) -> usize {
         (**self).remaining_mut()
     }
+    fn write_offset_mod8(&self) -> Option<usize> { (**self).write_offset_mod8() }
 }
 
 impl<R: IoBuf + ?Sized> IoBuf for &mut R {
@@ -26,6 +28,7 @@ impl<R: IoBuf + ?Sized> IoBuf for &mut R {
     fn remaining(&self) -> usize {
         (**self).remaining()
     }
+    fn read_offset_mod8(&self) -> Option<usize> { (**self).read_offset_mod8() }
 }
 
 impl<W: IoBufMut + ?Sized> IoBufMut for &mut W {
@@ -33,6 +36,7 @@ impl<W: IoBufMut + ?Sized> IoBufMut for &mut W {
     fn remaining_mut(&self) -> usize {
         (**self).remaining_mut()
     }
+    fn write_offset_mod8(&self) -> Option<usize> { (**self).write_offset_mod8() }
 }
 
 #[cfg(feature = "alloc")]
@@ -41,6 +45,7 @@ impl<R: IoBuf + ?Sized> IoBuf for Box<R> {
     fn remaining(&self) -> usize {
         (**self).remaining()
     }
+    fn read_offset_mod8(&self) -> Option<usize> { (**self).read_offset_mod8() }
 }
 
 #[cfg(feature = "alloc")]
@@ -49,6 +54,7 @@ impl<W: IoBufMut + ?Sized> IoBufMut for Box<W> {
     fn remaining_mut(&self) -> usize {
         (**self).remaining_mut()
     }
+    fn write_offset_mod8(&self) -> Option<usize> { (**self).write_offset_mod8() }
 }
 
 // =============================================================================

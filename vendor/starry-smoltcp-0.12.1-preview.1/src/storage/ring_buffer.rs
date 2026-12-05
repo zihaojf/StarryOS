@@ -383,6 +383,19 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         &self.storage[start_at..start_at + size]
     }
 
+    /// Restore an occupied range, including wraparound.
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    pub(crate) fn overwrite_allocated(&mut self, offset: usize, data: &[T])
+    where
+        T: Copy,
+    {
+        assert!(offset <= self.length && data.len() <= self.length - offset);
+        let at = self.get_idx(offset);
+        let first = data.len().min(self.capacity() - at);
+        self.storage[at..at + first].copy_from_slice(&data[..first]);
+        self.storage[..data.len() - first].copy_from_slice(&data[first..]);
+    }
+
     /// Read as many elements from allocated buffer elements into the given slice
     /// starting at the given offset past the first allocated element, and return
     /// the amount read.

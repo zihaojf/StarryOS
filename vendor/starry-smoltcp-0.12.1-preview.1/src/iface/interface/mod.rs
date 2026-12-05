@@ -682,11 +682,12 @@ impl Interface {
             }
 
             let mut neighbor_addr = None;
-            let mut emit = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet, _fresh_tcp_data: bool| {
+            let mut emit = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet, _fresh_tcp_data: bool,
+                #[cfg(feature = "socket-tcp")] _backing: crate::socket::tcp::LocalTcpBacking<'_>| {
                 #[cfg(feature = "socket-tcp")]
                 if let IpPayload::Tcp(tcp) = response.payload() {
                     if let Some(reply) = inner.deliver_local_tcp(
-                        device, before.iter_mut().chain(after.iter_mut()), &response.ip_repr(), tcp, _fresh_tcp_data,
+                        device, before.iter_mut().chain(after.iter_mut()), &response.ip_repr(), tcp, _fresh_tcp_data, _backing,
                     ) {
                         if let Some(reply) = reply {
                             if let Some(token) = device.transmit(inner.now) {
@@ -720,6 +721,8 @@ impl Interface {
                         PacketMeta::default(),
                         Packet::new(ip, IpPayload::Raw(raw)),
                         false,
+                        #[cfg(feature = "socket-tcp")]
+                        None,
                     )
                 }),
                 #[cfg(feature = "socket-icmp")]
@@ -731,6 +734,8 @@ impl Interface {
                             PacketMeta::default(),
                             Packet::new_ipv4(ipv4_repr, IpPayload::Icmpv4(icmpv4_repr)),
                             false,
+                            #[cfg(feature = "socket-tcp")]
+                            None,
                         ),
                         #[cfg(feature = "proto-ipv6")]
                         (IpRepr::Ipv6(ipv6_repr), IcmpRepr::Ipv6(icmpv6_repr)) => emit(
@@ -738,6 +743,8 @@ impl Interface {
                             PacketMeta::default(),
                             Packet::new_ipv6(ipv6_repr, IpPayload::Icmpv6(icmpv6_repr)),
                             false,
+                            #[cfg(feature = "socket-tcp")]
+                            None,
                         ),
                         #[allow(unreachable_patterns)]
                         _ => unreachable!(),
@@ -746,16 +753,16 @@ impl Interface {
                 #[cfg(feature = "socket-udp")]
                 Socket::Udp(socket) => {
                     socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
-                        emit(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)), false)
+                        emit(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)), false, #[cfg(feature = "socket-tcp")] None)
                     })
                 }
                 #[cfg(feature = "socket-tcp")]
-                Socket::Tcp(socket) => socket.dispatch(&mut self.inner, |inner, (ip, tcp), fresh_data| {
+                Socket::Tcp(socket) => socket.dispatch(&mut self.inner, |inner, (ip, tcp), fresh_data, backing| {
                     emit(
                         inner,
                         PacketMeta::default(),
                         Packet::new(ip, IpPayload::Tcp(tcp)),
-                        fresh_data,
+                        fresh_data, backing,
                     )
                 }),
                 #[cfg(feature = "socket-dhcpv4")]
@@ -766,6 +773,8 @@ impl Interface {
                             PacketMeta::default(),
                             Packet::new_ipv4(ip, IpPayload::Dhcpv4(udp, dhcp)),
                             false,
+                            #[cfg(feature = "socket-tcp")]
+                            None,
                         )
                     })
                 }
@@ -776,6 +785,8 @@ impl Interface {
                         PacketMeta::default(),
                         Packet::new(ip, IpPayload::Udp(udp, dns)),
                         false,
+                        #[cfg(feature = "socket-tcp")]
+                        None,
                     )
                 }),
             };

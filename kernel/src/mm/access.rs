@@ -363,6 +363,8 @@ impl Read for VmBytes {
 }
 
 impl IoBuf for VmBytes {
+    fn read_offset_mod8(&self) -> Option<usize> { Some(self.ptr.addr() & 7) }
+
     fn remaining(&self) -> usize {
         self.len
     }
@@ -408,6 +410,8 @@ impl Write for VmBytesMut {
 }
 
 impl IoBufMut for VmBytesMut {
+    fn write_offset_mod8(&self) -> Option<usize> { Some(self.ptr.addr() & 7) }
+
     fn remaining_mut(&self) -> usize {
         self.len
     }

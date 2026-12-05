@@ -13,6 +13,7 @@ impl InterfaceInner {
         ip: &IpRepr,
         tcp: &TcpRepr,
         fresh_data: bool,
+        _backing: crate::socket::tcp::LocalTcpBacking<'_>,
     ) -> Option<Option<Packet<'static>>> {
         // An in-order pure ACK can update the established peer before the next
         // socket transmits. Queuing it would force that data through IP as well.
@@ -49,7 +50,7 @@ impl InterfaceInner {
         let reply = if pure_ack {
             receiver.process(self, ip, &tcp)
         } else {
-            receiver.process_local_data(self, ip, &tcp)
+            receiver.process_local_data(self, ip, &tcp, #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))] _backing)
         };
         Some(reply.map(|(ip, ack)| Packet::new(ip, IpPayload::Tcp(ack))))
     }
