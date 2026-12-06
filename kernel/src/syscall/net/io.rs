@@ -113,7 +113,7 @@ fn recv_impl(
     )?;
 
     if let Some(remote_addr) = remote_addr {
-        remote_addr.write_to_user(addr, addrlen.get_as_mut()?)?;
+        remote_addr.write_to_user_ptr(addr, addrlen)?;
     }
 
     if let Some(mut builder) = cmsg_builder {

@@ -1,6 +1,6 @@
 //! A blocking mutex implementation.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 use axtask::{current, future::block_on, yield_now};
 use event_listener::{Event, listener};
@@ -13,6 +13,24 @@ use event_listener::{Event, listener};
 pub struct RawMutex {
     event: Event,
     owner_id: AtomicU64,
+    waiters: AtomicUsize,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    #[inline(always)]
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl RawMutex {
@@ -22,6 +40,7 @@ impl RawMutex {
         Self {
             event: Event::new(),
             owner_id: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
         }
     }
 }
@@ -96,6 +115,7 @@ unsafe impl lock_api::RawMutex for RawMutex {
             }
 
             listener!(self.event => listener);
+            let _waiter = WaiterGuard::enter(&self.waiters);
 
             owner_id = self.owner_id.load(Ordering::Acquire);
             if owner_id == 0 {
@@ -103,6 +123,7 @@ unsafe impl lock_api::RawMutex for RawMutex {
             }
 
             block_on(listener);
+            drop(_waiter);
             owner_id = self.owner_id.load(Ordering::Acquire);
         }
     }
@@ -126,7 +147,12 @@ unsafe impl lock_api::RawMutex for RawMutex {
             "{} tried to release mutex it doesn't own",
             current().id_name()
         );
-        self.event.notify(1);
+        // Ensure the unlocked store is visible before reading `waiters`, paired
+        // with `waiters.fetch_add(1, SeqCst)` before `owner_id.load(Acquire)`.
+        fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Relaxed) != 0 {
+            self.event.notify(1);
+        }
     }
 
     #[inline(always)]

@@ -88,11 +88,10 @@ where
         let deadline = timeout
             .filter(|d| !d.is_zero())
             .and_then(|d| d.checked_add(axhal::time::wall_time()));
-        let mut scan = || {
+        let mut scan_ready = |allow_poll: bool| {
             let mut count = fixed_count;
-            let mut network_polled = false;
             for entry in &files.0 {
-                let raw = entry.file.poll_in_batch(&mut network_polled);
+                let raw = entry.file.readiness();
                 if entry.interest.contains(IoEvents::IN)
                     && raw.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR)
                 {
@@ -112,27 +111,57 @@ where
                     count += 1;
                 }
             }
-            // An unsuccessful scan leaves all three output masks empty.
-            if count == 0 {
-                Err(AxError::WouldBlock)
-            } else {
-                Ok(count)
+            if count != 0 {
+                return Ok(count);
             }
+            if allow_poll && !files.0.is_empty() {
+                let mut network_polled = false;
+                for entry in &files.0 {
+                    let raw = entry.file.poll_in_batch(&mut network_polled);
+                    if entry.interest.contains(IoEvents::IN)
+                        && raw.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR)
+                    {
+                        ready[0].set(entry.index, true);
+                        count += 1;
+                    }
+                    if entry.interest.contains(IoEvents::OUT)
+                        && raw.intersects(IoEvents::OUT | IoEvents::ERR)
+                    {
+                        ready[1].set(entry.index, true);
+                        count += 1;
+                    }
+                    if entry.interest.contains(IoEvents::ERR)
+                        && raw.intersects(IoEvents::PRI | IoEvents::ERR)
+                    {
+                        ready[2].set(entry.index, true);
+                        count += 1;
+                    }
+                }
+                if count != 0 {
+                    return Ok(count);
+                }
+            }
+            // An unsuccessful scan leaves all three output masks empty.
+            Err(AxError::WouldBlock)
         };
-        match blocking_io(&files, IoEvents::empty(), true, &mut scan) {
+        match blocking_io(&files, IoEvents::empty(), true, || scan_ready(true)) {
             Err(AxError::WouldBlock) if timeout == Some(Duration::ZERO) => Ok(0),
             Err(AxError::WouldBlock) => {
                 // The synchronous scan just found nothing. Register the waker
                 // before the next scan; that recheck catches racing arrivals.
-                let mut just_scanned = true;
+                let mut phase = 0u8;
                 block_on(future::timeout_at(
                     deadline,
-                    poll_io(&files, IoEvents::empty(), false, || {
-                        if core::mem::take(&mut just_scanned) {
+                    poll_io(&files, IoEvents::empty(), false, || match phase {
+                        0 => {
+                            phase = 1;
                             Err(AxError::WouldBlock)
-                        } else {
-                            scan()
                         }
+                        1 => {
+                            phase = 2;
+                            scan_ready(false)
+                        }
+                        _ => scan_ready(true),
                     }),
                 ))
                 .unwrap_or(Ok(0))

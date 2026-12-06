@@ -1,4 +1,5 @@
 use alloc::vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use axerrno::{AxError, AxResult};
 use axsync::Mutex;
@@ -12,6 +13,7 @@ use smoltcp::{
 pub(crate) struct SocketSetWrapper<'a> {
     pub inner: Mutex<SocketSet<'a>>,
     pub new_socket: Event,
+    udp_generation: AtomicU64,
 }
 
 impl<'a> SocketSetWrapper<'a> {
@@ -19,11 +21,26 @@ impl<'a> SocketSetWrapper<'a> {
         Self {
             inner: Mutex::new(SocketSet::new(vec![])),
             new_socket: Event::new(),
+            udp_generation: AtomicU64::new(0),
         }
     }
 
+    // All demultiplexing changes and cache lookups run under the socket-set lock.
+    // At saturation, caching is disabled instead of reusing an old generation.
+    pub fn udp_generation(&self) -> u64 {
+        self.udp_generation.load(Ordering::Relaxed)
+    }
+
+    pub fn invalidate_udp_peers(&self) {
+        self.udp_generation
+            .store(self.udp_generation().saturating_add(1), Ordering::Relaxed);
+    }
+
     pub fn add<T: AnySocket<'a>>(&self, socket: T) -> SocketHandle {
-        let handle = self.inner.lock().add(socket);
+        let mut set = self.inner.lock();
+        let handle = set.add(socket);
+        self.invalidate_udp_peers();
+        drop(set);
         debug!("socket {}: created", handle);
         self.new_socket.notify(1);
         handle
@@ -74,7 +91,9 @@ impl<'a> SocketSetWrapper<'a> {
     }
 
     pub fn remove(&self, handle: SocketHandle) {
-        self.inner.lock().remove(handle);
+        let mut set = self.inner.lock();
+        set.remove(handle);
+        self.invalidate_udp_peers();
         debug!("socket {}: destroyed", handle);
     }
 }

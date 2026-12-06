@@ -136,6 +136,10 @@ pub type IoSrc<'a> = dyn ReadBuf + 'a;
 
 #[allow(dead_code)]
 pub trait FileLike: Pollable + DowncastSync {
+    fn readiness(&self) -> IoEvents {
+        self.poll()
+    }
+
     fn poll_in_batch(&self, _network_polled: &mut bool) -> IoEvents {
         self.poll()
     }

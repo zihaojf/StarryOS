@@ -23,6 +23,10 @@ impl Deref for Socket {
 }
 
 impl FileLike for Socket {
+    fn readiness(&self) -> IoEvents {
+        self.0.readiness()
+    }
+
     fn poll_in_batch(&self, network_polled: &mut bool) -> IoEvents {
         self.0.poll_in_batch(network_polled)
     }

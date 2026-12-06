@@ -34,11 +34,19 @@ pub(crate) fn new_udp_socket() -> smol::Socket<'static> {
     )
 }
 
+fn source_address_for(addr: &IpAddress) -> IpAddress {
+    match *addr {
+        IpAddress::Ipv4(v4) if v4.octets()[0] == 127 => IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
+        _ => get_service().get_source_address(addr),
+    }
+}
+
 /// A UDP socket that provides POSIX-like APIs.
 pub struct UdpSocket {
     handle: SocketHandle,
     local_addr: RwLock<Option<IpEndpoint>>,
     peer_addr: RwLock<Option<(IpEndpoint, IpAddress)>>,
+    local_peer: spin::Mutex<Option<(u64, IpEndpoint, IpEndpoint, SocketHandle)>>,
 
     general: GeneralOptions,
 }
@@ -54,6 +62,7 @@ impl UdpSocket {
             handle,
             local_addr: RwLock::new(None),
             peer_addr: RwLock::new(None),
+            local_peer: spin::Mutex::new(None),
 
             general: GeneralOptions::new(),
         }
@@ -65,6 +74,7 @@ impl UdpSocket {
 
     fn try_local_send(
         &self, src: &mut (impl Read + IoBuf), dest: IpEndpoint, source_addr: IpAddress,
+        connected: bool,
     ) -> Option<AxResult<usize>> {
         // Only the configured loopback source addressed to itself, in one IPv4 datagram.
         let size = src.remaining();
@@ -79,19 +89,36 @@ impl UdpSocket {
             return None;
         }
         let source = IpEndpoint::new(source_addr, sender.endpoint().port);
-        let mut receiver = None;
-        for (handle, socket) in sockets.iter() {
-            match socket {
-                smoltcp::socket::Socket::Raw(_) => return None,
-                smoltcp::socket::Socket::Udp(s) if s.accepts_unicast(source, dest) => {
-                    if receiver.replace(handle).is_some() {
-                        return None;
+        let generation = SOCKET_SET.udp_generation();
+        let cached = if connected && generation != u64::MAX {
+            self.local_peer
+                .lock()
+                .filter(|&(g, s, d, _)| (g, s, d) == (generation, source, dest))
+        } else {
+            None
+        };
+        let handle = if let Some((_, _, _, handle)) = cached {
+            handle
+        } else {
+            let mut receiver = None;
+            for (handle, socket) in sockets.iter() {
+                match socket {
+                    smoltcp::socket::Socket::Raw(_) => return None,
+                    smoltcp::socket::Socket::Udp(s) if s.accepts_unicast(source, dest) => {
+                        if receiver.replace(handle).is_some() {
+                            return None;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        let receiver = sockets.get_mut::<smol::Socket>(receiver?);
+            let handle = receiver?;
+            if connected && generation != u64::MAX {
+                *self.local_peer.lock() = Some((generation, source, dest, handle));
+            }
+            handle
+        };
+        let receiver = sockets.get_mut::<smol::Socket>(handle);
         let was_empty = !receiver.can_recv();
         let before = receiver.recv_queue();
         let high_water = receiver.payload_recv_capacity() / 2;
@@ -192,6 +219,7 @@ impl SocketOps for UdpSocket {
         }
 
         self.with_smol_socket(|socket| {
+            SOCKET_SET.invalidate_udp_peers();
             socket.bind(endpoint).map_err(|e| match e {
                 smol::BindError::InvalidState => ax_err_type!(InvalidInput, "already bound"),
                 smol::BindError::Unaddressable => ax_err_type!(ConnectionRefused, "unaddressable"),
@@ -216,21 +244,24 @@ impl SocketOps for UdpSocket {
         }
 
         let remote_addr = IpEndpoint::from(remote_addr);
-        let src = get_service().get_source_address(&remote_addr.addr);
-        self.with_smol_socket(|socket| socket.set_connected_peer(remote_addr));
+        let src = source_address_for(&remote_addr.addr);
+        self.with_smol_socket(|socket| {
+            SOCKET_SET.invalidate_udp_peers();
+            socket.set_connected_peer(remote_addr);
+        });
         *guard = Some((remote_addr, src));
         debug!("UDP socket {}: connected to {}", self.handle, remote_addr);
         Ok(())
     }
 
     fn send(&self, mut src: impl Read + IoBuf, options: SendOptions) -> AxResult<usize> {
-        let (remote_addr, source_addr) = match options.to {
+        let ((remote_addr, source_addr), connected) = match options.to {
             Some(addr) => {
                 let addr = IpEndpoint::from(addr.into_ip()?);
-                let src = get_service().get_source_address(&addr.addr);
-                (addr, src)
+                let src = source_address_for(&addr.addr);
+                ((addr, src), false)
             }
-            None => self.remote_endpoint()?,
+            None => (self.remote_endpoint()?, true),
         };
         if remote_addr.port == 0 || remote_addr.addr.is_unspecified() {
             ax_bail!(InvalidInput, "invalid address");
@@ -243,10 +274,13 @@ impl SocketOps for UdpSocket {
             )))?;
         }
         let local = IpAddr::from(remote_addr.addr).is_loopback();
+        let connected = local && connected;
         let short = src.remaining() <= crate::consts::STANDARD_MTU;
         let result = self.general.send_poller(self, || {
             if local {
-                if let Some(result) = self.try_local_send(&mut src, remote_addr, source_addr) {
+                if let Some(result) =
+                    self.try_local_send(&mut src, remote_addr, source_addr, connected)
+                {
                     return result;
                 }
             }
@@ -378,6 +412,7 @@ impl SocketOps for UdpSocket {
 
         self.with_smol_socket(|socket| {
             debug!("UDP socket {}: shutting down", self.handle);
+            SOCKET_SET.invalidate_udp_peers();
             socket.close();
         });
         Ok(())

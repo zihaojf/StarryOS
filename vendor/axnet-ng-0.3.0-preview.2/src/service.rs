@@ -22,6 +22,8 @@ pub struct Service {
     pub iface: Interface,
     router: Router,
     timeout: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    timeout_deadline: Option<TimeValue>,
+    timeout_waker: Option<Waker>,
 }
 impl Service {
     pub fn new(mut router: Router) -> Self {
@@ -32,6 +34,8 @@ impl Service {
             iface,
             router,
             timeout: None,
+            timeout_deadline: None,
+            timeout_waker: None,
         }
     }
 
@@ -62,22 +66,38 @@ impl Service {
     }
 
     pub fn register_waker(&mut self, mask: u32, waker: &Waker, include_loopback: bool) {
-        let next = self.iface.poll_at(now(), &SOCKET_SET.inner.lock());
+        let now_ns = wall_time_nanos();
+        let now_inst = Instant::from_micros_const((now_ns / NANOS_PER_MICROS) as i64);
+        let next = self.iface.poll_at(now_inst, &SOCKET_SET.inner.lock());
 
         if let Some(t) = next {
             let next = TimeValue::from_micros(t.total_micros() as _);
+            let now_val = TimeValue::from_nanos(now_ns);
+            let same_timer = self.timeout.is_some()
+                && next > now_val
+                && self.timeout_deadline == Some(next)
+                && self
+                    .timeout_waker
+                    .as_ref()
+                    .is_some_and(|w| w.will_wake(waker));
 
-            // drop old timeout future
-            self.timeout = None;
+            if !same_timer {
+                // drop old timeout future
+                self.timeout = None;
+                self.timeout_deadline = Some(next);
+                self.timeout_waker = Some(waker.clone());
 
-            let mut fut = Box::pin(sleep_until(next));
-            let mut cx = Context::from_waker(waker);
+                let mut fut = Box::pin(sleep_until(next));
+                let mut cx = Context::from_waker(waker);
 
-            if fut.as_mut().poll(&mut cx).is_ready() {
-                waker.wake_by_ref();
-                return;
-            } else {
-                self.timeout = Some(fut);
+                if fut.as_mut().poll(&mut cx).is_ready() {
+                    self.timeout_deadline = None;
+                    self.timeout_waker = None;
+                    waker.wake_by_ref();
+                    return;
+                } else {
+                    self.timeout = Some(fut);
+                }
             }
         }
 

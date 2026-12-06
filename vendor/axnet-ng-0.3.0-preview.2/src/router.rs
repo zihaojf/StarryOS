@@ -106,10 +106,10 @@ impl Router {
     }
 
     pub fn dispatch(&mut self, timestamp: Instant) -> bool {
-        let mut poll_next = core::mem::take(&mut self.local_tcp_progress);
-        if poll_next {
+        if core::mem::take(&mut self.local_tcp_progress) {
             crate::device::LOOPBACK_POLL.wake();
         }
+        let mut poll_next = false;
         if let Some((src, dst)) = self.local_batch.take() {
             if let Some(rule) = self.table.lookup(&IpAddress::Ipv4(dst)) {
                 if rule.via.is_none()

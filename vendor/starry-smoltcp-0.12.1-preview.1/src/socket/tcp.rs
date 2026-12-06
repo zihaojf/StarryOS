@@ -538,10 +538,9 @@ impl SharedRanges {
         }
     }
 
-    // Return the last retired allocation so the sender can reuse it once the
+    // Retire every completed span so the sender can reuse them once the
     // receiver has also dropped its reference.
-    fn consume(&mut self, count: usize) -> Option<SharedBytes> {
-        let mut retired = None;
+    fn consume_with(&mut self, count: usize, mut on_retire: impl FnMut(SharedBytes)) {
         while let Some(first) = self.spans.front_mut() {
             let at = first.at.wrapping_sub(self.head);
             if count <= at {
@@ -553,9 +552,14 @@ impl SharedRanges {
             if first.start != first.end {
                 break;
             }
-            retired = Some(self.spans.pop_front().unwrap().bytes);
+            on_retire(self.spans.pop_front().unwrap().bytes);
         }
         self.head = self.head.wrapping_add(count);
+    }
+
+    fn consume(&mut self, count: usize) -> Option<SharedBytes> {
+        let mut retired = None;
+        self.consume_with(count, |bytes| retired = Some(bytes));
         retired
     }
 }
@@ -578,7 +582,7 @@ pub struct Socket<'a> {
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
     shared_tx: SharedRanges,
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-    tx_spare: Option<SharedBytes>,
+    tx_spares: [Option<SharedBytes>; 4],
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
     shared_rx: SharedRanges,
     // Reader address phase relative to the receive stream's logical head.
@@ -704,7 +708,7 @@ impl<'a> Socket<'a> {
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
             shared_tx: SharedRanges::default(),
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-            tx_spare: None,
+            tx_spares: [const { None }; 4],
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
             shared_rx: SharedRanges::default(),
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -1049,7 +1053,7 @@ impl<'a> Socket<'a> {
             self.shared_rx = SharedRanges::default();
             self.bulk_read_phase = None;
             self.shared_tx = SharedRanges::default();
-            self.tx_spare = None;
+            self.tx_spares = [const { None }; 4];
         }
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
@@ -1431,6 +1435,50 @@ impl<'a> Socket<'a> {
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
     }
 
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    fn take_tx_spare(&mut self) -> SharedBytes {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, slot) in self.tx_spares.iter().enumerate() {
+            if let Some(b) = slot {
+                if alloc::sync::Arc::strong_count(b) == 1 {
+                    let len = b.len();
+                    if best.is_none_or(|(_, best_len)| len > best_len) {
+                        best = Some((idx, len));
+                    }
+                }
+            }
+        }
+        best.and_then(|(idx, _)| self.tx_spares[idx].take())
+            .unwrap_or_default()
+    }
+
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    fn push_tx_spare(&mut self, bytes: SharedBytes) {
+        if let Some(slot) = self.tx_spares.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(bytes);
+            return;
+        }
+        if alloc::sync::Arc::strong_count(&bytes) == 1 {
+            if let Some(slot) = self
+                .tx_spares
+                .iter_mut()
+                .find(|s| s.as_ref().is_some_and(|b| alloc::sync::Arc::strong_count(b) != 1))
+            {
+                *slot = Some(bytes);
+                return;
+            }
+        }
+        if let Some(slot) = self
+            .tx_spares
+            .iter_mut()
+            .min_by_key(|s| s.as_ref().map_or(0, |b| b.len()))
+        {
+            if slot.as_ref().is_some_and(|b| b.len() < bytes.len()) {
+                *slot = Some(bytes);
+            }
+        }
+    }
+
     /// Fill an owned transmit range directly from a large local writer. Other
     /// writes use the normal ring, including writes queued on either side of this range.
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -1448,15 +1496,14 @@ impl<'a> Socket<'a> {
         {
             return self.send(fill);
         }
-        let mut bytes = self.tx_spare.take()
-            .filter(|b| alloc::sync::Arc::strong_count(b) == 1)
-            .unwrap_or_default();
+        let mut bytes = self.take_tx_spare();
         let storage = alloc::sync::Arc::get_mut(&mut bytes).unwrap();
         // Place the first payload byte at the same word offset as the writer.
         let mask = 7;
         let needed = size + mask;
         if storage.len() < needed {
             if storage.try_reserve_exact(needed - storage.len()).is_err() {
+                self.push_tx_spare(bytes);
                 return self.send(fill);
             }
             storage.resize(needed, 0);
@@ -1472,7 +1519,7 @@ impl<'a> Socket<'a> {
         if len != 0 {
             self.shared_tx.spans.push_back(SharedSpan { at, bytes, start, end: start + len });
         } else {
-            self.tx_spare = Some(bytes);
+            self.push_tx_spare(bytes);
         }
         Ok(result)
     }
@@ -2334,8 +2381,16 @@ impl<'a> Socket<'a> {
             self.tx_buffer.dequeue_allocated(ack_len);
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
             if !self.shared_tx.spans.is_empty() {
-                if let Some(bytes) = self.shared_tx.consume(ack_len) {
-                    self.tx_spare = Some(bytes);
+                let mut retired = [const { None }; 4];
+                let mut retired_len = 0;
+                self.shared_tx.consume_with(ack_len, |bytes| {
+                    if retired_len < retired.len() {
+                        retired[retired_len] = Some(bytes);
+                        retired_len += 1;
+                    }
+                });
+                for slot in retired.into_iter().flatten() {
+                    self.push_tx_spare(slot);
                 }
             }
 
@@ -2656,7 +2711,7 @@ impl<'a> Socket<'a> {
     /// more data can be sent. According to the Linux kernel implementation, "significant" means
     /// doubling the receive window. The Linux kernel implementation can be found at
     /// <https://elixir.bootlin.com/linux/v6.9.9/source/net/ipv4/tcp.c#L1472>.
-    fn window_to_update(&self) -> bool {
+    pub fn window_to_update(&self) -> bool {
         match self.state {
             State::SynSent
             | State::SynReceived

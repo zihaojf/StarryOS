@@ -130,7 +130,7 @@ pub fn sys_accept4(
     debug!("sys_accept => fd: {fd}, addr: {remote_addr:?}");
 
     if !addr.is_null() {
-        remote_addr.write_to_user(addr, addrlen.get_as_mut()?)?;
+        remote_addr.write_to_user_ptr(addr, addrlen)?;
     }
 
     Ok(fd)

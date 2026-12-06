@@ -1,5 +1,8 @@
 use alloc::{string::String, vec};
-use core::task::Waker;
+use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    task::Waker,
+};
 
 use axdriver::prelude::*;
 use axtask::future::register_irq_waker;
@@ -32,6 +35,9 @@ pub struct EthernetDevice {
     ip: Ipv4Cidr,
 
     pending_packets: PacketBuffer<'static, IpAddress>,
+    last_rx_poll: Instant,
+    active_until: Instant,
+    force_poll: AtomicBool,
 }
 impl EthernetDevice {
     const NEIGHBOR_TTL: Duration = Duration::from_secs(60);
@@ -52,6 +58,9 @@ impl EthernetDevice {
             ip,
 
             pending_packets,
+            last_rx_poll: Instant::ZERO,
+            active_until: Instant::ZERO,
+            force_poll: AtomicBool::new(true),
         }
     }
 
@@ -262,6 +271,14 @@ impl Device for EthernetDevice {
     }
 
     fn recv(&mut self, buffer: &mut PacketBuffer<'static, ()>, timestamp: Instant) -> bool {
+        let recent_activity = timestamp < self.active_until || !self.pending_packets.is_empty();
+        if !self.force_poll.swap(false, Ordering::AcqRel)
+            && !recent_activity
+            && timestamp < self.last_rx_poll + Duration::from_millis(1)
+        {
+            return false;
+        }
+        self.last_rx_poll = timestamp;
         loop {
             let rx_buf = match self.inner.receive() {
                 Ok(buf) => buf,
@@ -272,6 +289,7 @@ impl Device for EthernetDevice {
                     return false;
                 }
             };
+            self.active_until = timestamp + Duration::from_millis(50);
             trace!(
                 "RECV {} bytes: {:02X?}",
                 rx_buf.packet_len(),
@@ -287,6 +305,7 @@ impl Device for EthernetDevice {
     }
 
     fn send(&mut self, next_hop: IpAddress, packet: &[u8], timestamp: Instant) -> bool {
+        self.active_until = timestamp + Duration::from_millis(50);
         if next_hop.is_broadcast() || self.ip.broadcast().map(IpAddress::Ipv4) == Some(next_hop) {
             Self::send_to(
                 &mut self.inner,
@@ -334,6 +353,7 @@ impl Device for EthernetDevice {
     }
 
     fn register_waker(&self, waker: &Waker) {
+        self.force_poll.store(true, Ordering::Release);
         if let Some(irq) = self.inner.irq_num() {
             register_irq_waker(irq, waker);
         }

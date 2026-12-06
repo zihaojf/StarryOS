@@ -441,11 +441,12 @@ impl SocketOps for TcpSocket {
         if self.rx_closed.load(Ordering::Acquire) {
             return Err(AxError::NotConnected);
         }
-        self.general.recv_ip(self, dst.remaining_mut(), || {
+        let mut flush_window = false;
+        let result = self.general.recv_ip(self, dst.remaining_mut(), || {
             self.with_smol_socket(|socket| {
                 if socket.recv_queue() > 0 {
                     socket.prepare_local_read(dst.remaining_mut(), || dst.write_offset_mod8());
-                    if options.flags.contains(RecvFlags::PEEK) {
+                    let res = if options.flags.contains(RecvFlags::PEEK) {
                         dst.write(
                             socket
                                 .peek(dst.remaining_mut())
@@ -459,7 +460,11 @@ impl SocketOps for TcpSocket {
                                 (len, result)
                             })
                             .map_err(|_| ax_err_type!(NotConnected, "not connected?"))?
+                    };
+                    if res.as_ref().is_ok_and(|&n| n > 0) && socket.window_to_update() {
+                        flush_window = true;
                     }
+                    res
                 } else if !socket.is_active() {
                     if self.was_connected.load(Ordering::Acquire) {
                         Ok(0)
@@ -472,7 +477,11 @@ impl SocketOps for TcpSocket {
                     Err(AxError::WouldBlock)
                 }
             })
-        })
+        });
+        if flush_window {
+            poll_interfaces();
+        }
+        result
     }
 
     fn local_addr(&self) -> AxResult<SocketAddrEx> {

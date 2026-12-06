@@ -13,7 +13,7 @@ use axnet::vsock::VsockAddr;
 use axnet::{SocketAddrEx, unix::UnixSocketAddr};
 use linux_raw_sys::net::*;
 use memory_addr::PAGE_SIZE_4K;
-use starry_vm::VmPtr;
+use starry_vm::{VmMutPtr, VmPtr, vm_write_slice};
 
 use crate::mm::{UserConstPtr, UserPtr};
 
@@ -27,6 +27,15 @@ pub trait SocketAddrExt: Sized {
     /// This method serializes the current socket address instance into the
     /// [`sockaddr`] structure pointed to by `addr` in user space.
     fn write_to_user(&self, addr: UserPtr<sockaddr>, addrlen: &mut socklen_t) -> AxResult<()>;
+
+    /// Reads `addrlen`, writes the serialized address, and updates `addrlen` via `starry_vm`.
+    fn write_to_user_ptr(&self, addr: UserPtr<sockaddr>, addrlen: UserPtr<socklen_t>) -> AxResult<()> {
+        let len_ptr = addrlen.address().as_mut_ptr_of::<socklen_t>();
+        let mut len = len_ptr.vm_read()?;
+        self.write_to_user(addr, &mut len)?;
+        len_ptr.vm_write(len)?;
+        Ok(())
+    }
 
     /// Gets the address family of the socket address.
     #[allow(dead_code)]
@@ -45,9 +54,7 @@ unsafe fn cast_to_slice<T>(value: &T) -> &[u8] {
 }
 fn fill_addr(addr: UserPtr<sockaddr>, addrlen: &mut socklen_t, data: &[u8]) -> AxResult<()> {
     let len = (*addrlen as usize).min(data.len());
-    addr.cast::<u8>()
-        .get_as_mut_slice(len)?
-        .copy_from_slice(&data[..len]);
+    vm_write_slice(addr.address().as_mut_ptr(), &data[..len])?;
     *addrlen = data.len() as _;
     Ok(())
 }

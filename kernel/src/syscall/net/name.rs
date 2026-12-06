@@ -17,7 +17,7 @@ pub fn sys_getsockname(
     let local_addr = socket.local_addr()?;
     debug!("sys_getsockname <= fd: {fd}, addr: {local_addr:?}");
 
-    local_addr.write_to_user(addr, addrlen.get_as_mut()?)?;
+    local_addr.write_to_user_ptr(addr, addrlen)?;
     Ok(0)
 }
 
@@ -30,6 +30,6 @@ pub fn sys_getpeername(
     let peer_addr = socket.peer_addr()?;
     debug!("sys_getpeername <= fd: {fd}, addr: {peer_addr:?}");
 
-    peer_addr.write_to_user(addr, addrlen.get_as_mut()?)?;
+    peer_addr.write_to_user_ptr(addr, addrlen)?;
     Ok(0)
 }

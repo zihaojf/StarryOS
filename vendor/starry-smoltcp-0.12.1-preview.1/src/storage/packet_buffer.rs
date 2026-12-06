@@ -164,25 +164,35 @@ impl<'a, H> PacketBuffer<'a, H> {
     }
 
     /// Fill a contiguous receive slot and publish it only after the copy succeeds.
-    /// Return None without invoking the writer if a wrap or a full queue prevents this.
+    /// If the packet needs to wrap, publish the padding and payload together.
     pub(crate) fn try_enqueue_contiguous<E>(
         &mut self, size: usize, header: H, fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
     ) -> Option<Result<(), E>> {
-        if self.metadata_ring.is_full() {
+        if self.metadata_ring.is_full() || size > self.payload_ring.window() {
             return None;
         }
-        let (_, result) = self.payload_ring.enqueue_many_with(|available| {
-            let Some(slot) = available.get_mut(..size) else { return (0, None) };
-            match fill(slot) {
-                Ok(()) => (size, Some(Ok(()))),
-                Err(err) => (0, Some(Err(err))),
-            }
-        });
-        if let Some(Ok(())) = &result {
-            *self.metadata_ring.enqueue_one().expect("reserved metadata slot") =
-                PacketMetadata::packet(size, header);
+        if size > self.payload_ring.contiguous_window() && self.payload_ring.is_empty() {
+            self.payload_ring.clear();
         }
-        result
+        let tail = self.payload_ring.contiguous_window();
+        let padding = if size <= tail {
+            0
+        } else if self.metadata_ring.window() >= 2 && size <= self.payload_ring.window() - tail {
+            tail
+        } else {
+            return None;
+        };
+        let slot = self.payload_ring.get_unallocated(padding, size);
+        debug_assert_eq!(slot.len(), size);
+        if let Err(e) = fill(slot) {
+            return Some(Err(e));
+        }
+        if padding != 0 {
+            *self.metadata_ring.enqueue_one().unwrap() = PacketMetadata::padding(padding);
+        }
+        *self.metadata_ring.enqueue_one().unwrap() = PacketMetadata::packet(size, header);
+        self.payload_ring.enqueue_unallocated(padding + size);
+        Some(Ok(()))
     }
 
     fn dequeue_padding(&mut self) {
