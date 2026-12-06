@@ -77,8 +77,13 @@ impl Ext4Filesystem {
     /// Invalidate inode metadata while holding the filesystem mutation lock.
     pub(crate) fn lock_for_update(&self) -> MutexGuard<'_, LwExt4Filesystem> {
         let guard = self.inner.lock();
-        self.revision.fetch_add(1, Ordering::Release);
+        self.invalidate_metadata();
         guard
+    }
+
+    // Caller holds the filesystem mutation lock.
+    pub(super) fn invalidate_metadata(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn remember_missing(&self, parent: u32, name: &str) {

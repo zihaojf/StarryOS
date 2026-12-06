@@ -24,6 +24,14 @@ pub trait FileNodeOps: NodeOps + Pollable {
     /// written and `offset` is the new file size.
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
 
+    /// Extend to at least this size before a buffered write.
+    fn ensure_len(&self, end: u64) -> VfsResult<()> {
+        if end > self.len()? {
+            self.set_len(end)?;
+        }
+        Ok(())
+    }
+
     /// Sets the size of the file.
     fn set_len(&self, len: u64) -> VfsResult<()>;
 

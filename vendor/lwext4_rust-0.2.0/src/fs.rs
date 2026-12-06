@@ -43,8 +43,17 @@ pub struct StatFs {
     pub block_size: u32,
 }
 
+// A successful extension into a newly allocated block cleared the whole block.
+#[derive(Clone, Copy)]
+struct ZeroTail {
+    ino: u32,
+    eof: u64,
+    end: u64,
+}
+
 pub struct Ext4Filesystem<Hal: SystemHal, Dev: BlockDevice> {
     inner: Box<ext4_fs>,
+    zero_tails: [Option<ZeroTail>; 16],
     bdev: Ext4BlockDevice<Dev>,
     _phantom: PhantomData<Hal>,
 }
@@ -69,6 +78,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
             let mut result = Self {
                 inner: fs,
+                zero_tails: [None; 16],
                 bdev,
                 _phantom: PhantomData,
             };
@@ -80,6 +90,13 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     fn inode_ref(&mut self, ino: u32) -> Ext4Result<InodeRef<Hal>> {
+        // A mutable inode handle may overwrite, truncate or release this inode.
+        let slot = ino as usize % self.zero_tails.len();
+        self.zero_tails[slot] = None;
+        self.load_inode(ino)
+    }
+
+    fn load_inode(&mut self, ino: u32) -> Ext4Result<InodeRef<Hal>> {
         unsafe {
             let mut result = InodeRef::new(mem::zeroed());
             ext4_fs_get_inode_ref(self.inner.as_mut(), ino, result.inner.as_mut())
@@ -115,22 +132,50 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             let mut result = InodeRef::new(mem::zeroed());
             ext4_fs_alloc_inode(self.inner.as_mut(), result.inner.as_mut(), ty as _)
                 .context("ext4_fs_get_inode_ref")?;
+            let slot = result.ino() as usize % self.zero_tails.len();
+            self.zero_tails[slot] = None;
             ext4_fs_inode_blocks_init(self.inner.as_mut(), result.inner.as_mut());
             Ok(result)
         }
     }
 
     pub fn get_attr(&mut self, ino: u32, attr: &mut FileAttr) -> Ext4Result<()> {
-        self.inode_ref(ino)?.get_attr(attr);
+        self.load_inode(ino)?.get_attr(attr);
         Ok(())
     }
 
     pub fn read_at(&mut self, ino: u32, buf: &mut [u8], offset: u64) -> Ext4Result<usize> {
-        self.inode_ref(ino)?.read_at(buf, offset)
+        self.load_inode(ino)?.read_at(buf, offset)
     }
     pub fn write_at(&mut self, ino: u32, buf: &[u8], offset: u64) -> Ext4Result<usize> {
         self.inode_ref(ino)?.write_at(buf, offset)
     }
+    pub fn ensure_len(&mut self, ino: u32, end: u64, on_growth: impl FnOnce()) -> Ext4Result<()> {
+        let slot = ino as usize % self.zero_tails.len();
+        let tail = self.zero_tails[slot].filter(|t| t.ino == ino);
+        let mut inode = self.load_inode(ino)?;
+        let old = inode.size();
+        if end <= old {
+            return Ok(());
+        }
+
+        on_growth();
+        self.zero_tails[slot] = None;
+        if let Some(t) = tail.filter(|t| t.eof == old && end <= t.end) {
+            // Only previously initialized bytes become visible.
+            unsafe { ext4_inode_set_size(inode.inner.inode, end) };
+            inode.mark_dirty();
+            self.zero_tails[slot] = Some(ZeroTail { eof: end, ..t });
+        } else {
+            inode.set_len(end)?;
+            let block = u64::from(get_block_size(inode.superblock()));
+            if end.div_ceil(block) > old.div_ceil(block) && end % block != 0 {
+                self.zero_tails[slot] = Some(ZeroTail { ino, eof: end, end: end.next_multiple_of(block) });
+            }
+        }
+        Ok(())
+    }
+
     pub fn set_len(&mut self, ino: u32, len: u64) -> Ext4Result<()> {
         self.inode_ref(ino)?.set_len(len)
     }

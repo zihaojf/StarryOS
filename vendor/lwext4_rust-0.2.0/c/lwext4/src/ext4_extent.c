@@ -2029,6 +2029,26 @@ int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 	if (blocks_count)
 		*blocks_count = 0;
 
+	/* Most files fit their extent map in the inode. A mapped block needs
+	 * neither a path allocation nor a reference to an external tree node. */
+	if (ext_depth(inode_ref->inode) == 0) {
+		struct ext4_extent_path leaf = { .header = ext_inode_hdr(inode_ref->inode) };
+		if (to_le16(leaf.header->entries_count) <=
+		    (sizeof(inode_ref->inode->blocks) - sizeof(*leaf.header)) / sizeof(*ex)) {
+			ext4_ext_binsearch(&leaf, iblock);
+			ex = leaf.extent;
+			if (ex && !ext4_ext_is_unwritten(ex)) {
+				ext4_lblk_t first = to_le32(ex->first_block);
+				uint16_t count = ext4_ext_get_actual_len(ex);
+				if (iblock >= first && iblock - first < count) {
+					allocated = count - (iblock - first);
+					newblock = ext4_ext_pblock(ex) + (iblock - first);
+					goto out;
+				}
+			}
+		}
+	}
+
 	/* find extent for this block */
 	err = ext4_find_extent(inode_ref, iblock, &path, 0);
 	if (err != EOK) {

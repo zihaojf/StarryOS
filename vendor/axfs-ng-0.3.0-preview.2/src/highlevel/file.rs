@@ -715,9 +715,7 @@ impl CachedFile {
         let file = self.inner.entry().as_file()?;
         {
             let _cache = self.shared.page_cache.lock();
-            if end > file.len()? {
-                file.set_len(end)?;
-            }
+            file.ensure_len(end)?;
         }
         let mut written = 0;
         while buf.remaining() != 0 {
