@@ -175,6 +175,13 @@ impl FileNodeOps for Inode {
         Ok((written, length + written as u64))
     }
 
+    fn ensure_len(&self, end: u64) -> VfsResult<()> {
+        self.fs.lock().ensure_len(self.ino, end, || {
+            self.fs.invalidate_metadata();
+            self.fs.invalidate_pages(self.ino);
+        }).map_err(into_vfs_err)
+    }
+
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let mut fs = self.fs.lock_for_update();
         self.fs.invalidate_pages(self.ino);
