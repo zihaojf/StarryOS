@@ -8,6 +8,7 @@ use axdriver::{AxBlockDevice, prelude::BlockDriverOps};
 pub use fs::*;
 pub use inode::*;
 use core::ops::Range;
+use alloc::vec::Vec;
 use lwext4_rust::{BlockDevice, Ext4Error, Ext4Result, EXT4_DEV_BSIZE, ffi::EIO};
 
 static ZEROES: [u8; 64 * 1024] = [0; 64 * 1024];
@@ -18,11 +19,13 @@ pub(crate) struct Ext4Disk {
     // Pending aligned zero writes, in device sectors. All unrelated writes
     // drain this range first so allocation metadata cannot overtake its data.
     zeroes: Range<u64>,
+    // Reused for a short data write into a pending zero-filled block.
+    write_buf: Vec<u8>,
 }
 
 impl Ext4Disk {
     fn new(device: AxBlockDevice) -> Self {
-        Self { device, cache: block_cache::BlockCache::new(), zeroes: 0..0 }
+        Self { device, cache: block_cache::BlockCache::new(), zeroes: 0..0, write_buf: Vec::new() }
     }
 
     fn drain_zeroes(&mut self) -> Ext4Result<()> {
@@ -79,7 +82,8 @@ impl BlockDevice for Ext4Disk {
 
     fn write_blocks(&mut self, block_id: u64, buf: &[u8]) -> Ext4Result<usize> {
         let end = block_id.saturating_add((buf.len() / EXT4_DEV_BSIZE) as u64);
-        if buf.len() == 4096 && end <= self.device.num_blocks()
+        if !buf.is_empty() && buf.len() <= ZEROES.len() && buf.len() % EXT4_DEV_BSIZE == 0
+            && end <= self.device.num_blocks()
             && buf.chunks_exact(8).all(|word| word == [0; 8])
         {
             if !self.zeroes.is_empty() && (end < self.zeroes.start || block_id > self.zeroes.end) {
@@ -97,6 +101,36 @@ impl BlockDevice for Ext4Disk {
             return Ok(buf.len());
         }
         if !self.zeroes.is_empty() {
+            if block_id <= self.zeroes.start && end >= self.zeroes.end {
+                // This write supplies every pending sector, including the
+                // case where it also overwrites sectors outside the run.
+                self.write_device(block_id, buf)?;
+                self.zeroes = 0..0;
+                return Ok(buf.len());
+            }
+            let pending_sectors = self.zeroes.end - self.zeroes.start;
+            if block_id >= self.zeroes.start && end <= self.zeroes.end
+                && buf.len() % EXT4_DEV_BSIZE == 0 && end > block_id
+                && pending_sectors <= (4096 / EXT4_DEV_BSIZE) as u64
+            {
+                // Materialize the full block once. Bytes outside the user's
+                // write are known zero, even if the disk still holds old data.
+                let bytes = pending_sectors as usize * EXT4_DEV_BSIZE;
+                let start = self.zeroes.start;
+                let offset = (block_id - start) as usize * EXT4_DEV_BSIZE;
+                let mut scratch = core::mem::take(&mut self.write_buf);
+                scratch.clear();
+                if scratch.try_reserve_exact(bytes).is_ok() {
+                    scratch.resize(bytes, 0);
+                    scratch[offset..offset + buf.len()].copy_from_slice(buf);
+                    let result = self.write_device(start, &scratch);
+                    self.write_buf = scratch;
+                    result?;
+                    self.zeroes = 0..0;
+                    return Ok(buf.len());
+                }
+                self.write_buf = scratch;
+            }
             // A write replacing the front of the pending run also establishes
             // those sectors. Retire them only after the device accepts it.
             if block_id == self.zeroes.start && end <= self.zeroes.end && end > block_id {
