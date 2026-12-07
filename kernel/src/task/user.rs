@@ -1,6 +1,5 @@
 use axhal::uspace::{ExceptionKind, ReturnReason, UserContext};
 use axtask::TaskInner;
-use kernel_guard::NoPreempt;
 use starry_process::Pid;
 use starry_signal::{SignalInfo, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
@@ -73,9 +72,9 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
 
                 // Any trap (syscall, page fault, IRQ, etc.) may have triggered a wakeup
                 // or tick that set `need_resched` while returning through kernel mode.
-                // Drop a transient `NoPreempt` guard so `enable_preempt()` checks
-                // `current_check_preempt_pending()` uniformly before re-entering user space.
-                drop(NoPreempt::new());
+                // Check `need_resched` before re-entering user space without extra
+                // preempt-counter RMWs when no reschedule is pending.
+                axtask::check_preempt_pending();
 
                 set_timer_state(&curr, thr, TimerState::User);
                 curr.clear_interrupt();

@@ -14,7 +14,7 @@ use starry_vm::VmMutPtr;
 use crate::{
     file::{FileLike, PidFd, close_file_like},
     mm::copy_from_kernel,
-    task::{AsThread, ProcessData, Thread, add_task_to_table, new_user_task},
+    task::{AsThread, ProcessData, Thread, add_task_to_table, add_thread_to_table, new_user_task},
 };
 
 bitflags! {
@@ -178,7 +178,7 @@ impl CloneArgs {
         let curr = current();
         let old_proc_data = &curr.as_thread().proc_data;
 
-        let mut new_task = new_user_task(&curr.name(), new_uctx, set_child_tid);
+        let mut new_task = curr.with_name(|name| new_user_task(name, new_uctx, set_child_tid));
         if curr.sched_reset_on_fork() && !flags.contains(CloneFlags::THREAD) {
             new_task.set_sched_param(axtask::SCHED_OTHER, 0);
             new_task.set_sched_reset_on_fork(false);
@@ -289,7 +289,11 @@ impl CloneArgs {
         *new_task.task_ext_mut() = Some(AxTaskExt::from_impl(thr));
 
         let task = spawn_task(new_task);
-        add_task_to_table(&task);
+        if flags.contains(CloneFlags::THREAD) {
+            add_thread_to_table(&task);
+        } else {
+            add_task_to_table(&task);
+        }
 
         Ok(tid as _)
     }

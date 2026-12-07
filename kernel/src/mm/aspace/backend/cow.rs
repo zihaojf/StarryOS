@@ -1,5 +1,8 @@
 use alloc::{collections::BTreeMap, sync::Arc};
-use core::slice;
+use core::{
+    slice,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use axerrno::{AxError, AxResult};
 use axfs::FileBackend;
@@ -12,31 +15,77 @@ use kspin::SpinNoIrq;
 use memory_addr::{PhysAddr, VirtAddr, VirtAddrRange};
 
 use super::{
-    AddrSpace, Backend, BackendOps, PopulateCallback, alloc_frame, dealloc_frame, pages_in,
+    AddrSpace, Backend, BackendOps, PopulateCallback, alloc_frame, dealloc_frame,
+    dealloc_frames_4k_batch, pages_in,
 };
 
 /// A private mapping owns its frame outright until fork shares it. Only
 /// additional mappings need an entry. The owning address-space lock pins
 /// the caller's mapping throughout a fault, fork, or unmap.
 static EXTRA_REFS: SpinNoIrq<BTreeMap<PhysAddr, u32>> = SpinNoIrq::new(BTreeMap::new());
+static EXTRA_REFS_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn has_extra_refs() -> bool {
+    EXTRA_REFS_NONEMPTY.load(Ordering::Acquire)
+}
 
 fn share_frame(frame: PhysAddr) -> AxResult {
     let mut refs = EXTRA_REFS.lock();
     let extra = refs.entry(frame).or_insert(0);
     *extra = extra.checked_add(1).ok_or(AxError::NoMemory)?;
+    EXTRA_REFS_NONEMPTY.store(true, Ordering::Release);
     Ok(())
 }
 
 fn release_frame(frame: PhysAddr, size: PageSize) {
-    let mut refs = EXTRA_REFS.lock();
-    if let Some(extra) = refs.get_mut(&frame) {
-        *extra -= 1;
-        if *extra == 0 {
-            refs.remove(&frame);
+    if has_extra_refs() {
+        let mut refs = EXTRA_REFS.lock();
+        if let Some(extra) = refs.get_mut(&frame) {
+            *extra -= 1;
+            if *extra == 0 {
+                refs.remove(&frame);
+                if refs.is_empty() {
+                    EXTRA_REFS_NONEMPTY.store(false, Ordering::Release);
+                }
+            }
+            return;
         }
-    } else {
-        drop(refs);
-        dealloc_frame(frame, size);
+    }
+    dealloc_frame(frame, size);
+}
+
+fn release_frames_4k(frames: &[PhysAddr]) {
+    if frames.is_empty() {
+        return;
+    }
+    if !has_extra_refs() {
+        dealloc_frames_4k_batch(frames);
+        return;
+    }
+    let mut to_free = [PhysAddr::from(0); 64];
+    for chunk in frames.chunks(to_free.len()) {
+        let mut free_len = 0;
+        {
+            let mut refs = EXTRA_REFS.lock();
+            for &frame in chunk {
+                if let Some(extra) = refs.get_mut(&frame) {
+                    *extra -= 1;
+                    if *extra == 0 {
+                        refs.remove(&frame);
+                        if refs.is_empty() {
+                            EXTRA_REFS_NONEMPTY.store(false, Ordering::Release);
+                        }
+                    }
+                } else {
+                    to_free[free_len] = frame;
+                    free_len += 1;
+                }
+            }
+        }
+        if free_len > 0 {
+            dealloc_frames_4k_batch(&to_free[..free_len]);
+        }
     }
 }
 
@@ -87,6 +136,12 @@ impl Drop for ElfEntryPage {
     }
 }
 
+struct CowFile {
+    file: FileBackend,
+    file_start: u64,
+    file_end: Option<u64>,
+}
+
 /// Copy-on-write mapping backend.
 ///
 /// This corresponds to the `MAP_PRIVATE` flag.
@@ -94,10 +149,53 @@ impl Drop for ElfEntryPage {
 pub struct CowBackend {
     start: VirtAddr,
     size: PageSize,
-    file: Option<(FileBackend, u64, Option<u64>)>,
+    file: Option<Arc<CowFile>>,
 }
 
 impl CowBackend {
+    pub fn is_anonymous(&self) -> bool {
+        self.file.is_none()
+    }
+
+    pub(crate) fn populate_anon_batch(
+        &self,
+        vaddr: VirtAddr,
+        max_pages: usize,
+        flags: MappingFlags,
+        access_flags: MappingFlags,
+        pt: &mut PageTableCursor,
+    ) -> AxResult<usize> {
+        debug_assert!(self.file.is_none());
+        debug_assert_eq!(self.size, PageSize::Size4K);
+        match pt.map_4k_run(vaddr, max_pages, flags, || {
+            alloc_frame(true, PageSize::Size4K).ok()
+        }) {
+            Ok(mapped) => {
+                for _ in 0..mapped {
+                    crate::profile::inc_pf_anon();
+                }
+                Ok(mapped)
+            }
+            Err(PagingError::AlreadyMapped) => {
+                let (paddr, page_flags, page_size) = pt.query(vaddr)?;
+                assert_eq!(self.size, page_size);
+                if access_flags.contains(MappingFlags::WRITE)
+                    && !page_flags.contains(MappingFlags::WRITE)
+                {
+                    self.handle_cow_fault(vaddr, paddr, flags, pt)?;
+                    crate::profile::inc_pf_cow();
+                    Ok(1)
+                } else if page_flags.contains(access_flags) {
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            }
+            Err(PagingError::NoMemory) => Err(AxError::NoMemory),
+            Err(_) => Err(AxError::BadAddress),
+        }
+    }
+
     fn visit_allocated(
         &self,
         range: VirtAddrRange,
@@ -124,7 +222,7 @@ impl CowBackend {
     ) -> AxResult {
         let frame = alloc_frame(true, self.size)?;
 
-        if let Some((file, file_start, file_end)) = &self.file {
+        if let Some(backing) = &self.file {
             let buf = unsafe {
                 slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr(), self.size as _)
             };
@@ -133,13 +231,17 @@ impl CowBackend {
             let start = self.start.as_usize().saturating_sub(vaddr.as_usize());
             assert!(start < self.size as _);
 
-            let file_start =
-                *file_start + vaddr.as_usize().saturating_sub(self.start.as_usize()) as u64;
-            let max_read = file_end
+            let file_start = backing.file_start
+                + vaddr.as_usize().saturating_sub(self.start.as_usize()) as u64;
+            let max_read = backing
+                .file_end
                 .map_or(u64::MAX, |end| end.saturating_sub(file_start))
                 .min((buf.len() - start) as u64) as usize;
 
-            if let Err(err) = file.read_at(&mut &mut buf[start..start + max_read], file_start) {
+            if let Err(err) = backing
+                .file
+                .read_at(&mut &mut buf[start..start + max_read], file_start)
+            {
                 dealloc_frame(frame, self.size);
                 return Err(err);
             }
@@ -187,7 +289,7 @@ impl CowBackend {
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> AxResult {
-        if !EXTRA_REFS.lock().contains_key(&paddr) {
+        if !has_extra_refs() || !EXTRA_REFS.lock().contains_key(&paddr) {
             pt.protect(vaddr, flags)?;
             return Ok(());
         }
@@ -226,6 +328,27 @@ impl BackendOps for CowBackend {
 
     fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
         debug!("Cow::unmap: {range:?}");
+        if self.size == PageSize::Size4K {
+            let _ = pages_in(range, PageSize::Size4K)?;
+            let mut next = range.start;
+            let mut freed = [PhysAddr::from(0); 64];
+            while let Some((first, end)) = pt.next_occupied_run(next, range.end) {
+                let mut cur = first;
+                while cur < end {
+                    let remaining_pages = (end.as_usize() - cur.as_usize()) >> 12;
+                    let batch = remaining_pages.min(freed.len());
+                    let mut freed_len = 0;
+                    let scanned = pt.unmap_4k_run(cur, batch, |paddr| {
+                        freed[freed_len] = paddr;
+                        freed_len += 1;
+                    })?;
+                    release_frames_4k(&freed[..freed_len]);
+                    cur += scanned << 12;
+                }
+                next = end;
+            }
+            return Ok(());
+        }
         self.visit_allocated(range, pt, |addr, pt| {
             if let Ok((frame, _flags, page_size)) = pt.unmap(addr) {
                 assert_eq!(page_size, self.size);
@@ -241,25 +364,21 @@ impl BackendOps for CowBackend {
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> AxResult {
-        if !flags.contains(MappingFlags::WRITE) {
+        if !flags.contains(MappingFlags::WRITE) || !has_extra_refs() {
             return Ok(pt.protect_region(range.start, range.size(), flags)?);
         }
-        for addr in pages_in(range, self.size)? {
-            match pt.query(addr) {
-                Ok((frame, _, _)) => {
-                    let writable = !EXTRA_REFS.lock().contains_key(&frame);
-                    let pte_flags = if writable {
-                        flags
-                    } else {
-                        flags - MappingFlags::WRITE
-                    };
-                    pt.protect(addr, pte_flags)?;
-                }
-                Err(PagingError::NotMapped) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
+        self.visit_allocated(range, pt, |addr, pt| {
+            let (frame, _, page_size) = pt.query(addr)?;
+            assert_eq!(page_size, self.size);
+            let writable = !EXTRA_REFS.lock().contains_key(&frame);
+            let pte_flags = if writable {
+                flags
+            } else {
+                flags - MappingFlags::WRITE
+            };
+            pt.protect(addr, pte_flags)?;
+            Ok(())
+        })
     }
 
     fn populate(
@@ -329,7 +448,11 @@ impl Backend {
         Self::Cow(CowBackend {
             start,
             size,
-            file: Some((file, file_start, file_end)),
+            file: Some(Arc::new(CowFile {
+                file,
+                file_start,
+                file_end,
+            })),
         })
     }
 

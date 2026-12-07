@@ -5,12 +5,16 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{ops::Deref, sync::atomic::AtomicBool, time::Duration};
+use core::{
+    ops::Deref,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
 
-use axerrno::AxResult;
+use axerrno::{AxError, AxResult};
 use axsync::Mutex;
 use axtask::{
-    current,
+    WeakAxTaskRef, current,
     future::{self, block_on, interruptible},
 };
 use event_listener::Event;
@@ -23,10 +27,37 @@ use crate::{
     task::AsThread,
 };
 
+enum WaiterEntry {
+    Direct {
+        task: WeakAxTaskRef,
+        seq: u64,
+        bitset: u32,
+    },
+    Event(Weak<Event>, u32),
+}
+
+impl WaiterEntry {
+    #[inline]
+    fn bitset(&self) -> u32 {
+        match self {
+            Self::Direct { bitset, .. } | Self::Event(_, bitset) => *bitset,
+        }
+    }
+
+    #[inline]
+    fn is_live(&self) -> bool {
+        match self {
+            Self::Direct { task, .. } => task.strong_count() != 0,
+            Self::Event(event, _) => event.strong_count() != 0,
+        }
+    }
+}
+
 /// Wait queue used by futex.
 #[derive(Default)]
 pub struct WaitQueue {
-    queue: SpinNoIrq<VecDeque<(Weak<Event>, u32)>>,
+    queue: SpinNoIrq<VecDeque<WaiterEntry>>,
+    waiter_count: AtomicUsize,
 }
 impl WaitQueue {
     /// Creates a new `WaitQueue`.
@@ -44,6 +75,52 @@ impl WaitQueue {
         deadline: Option<Duration>,
         condition: impl FnOnce() -> bool,
     ) -> AxResult<bool> {
+        if deadline.is_none() {
+            let mut cond_ok = true;
+            let mut interrupted = false;
+            let mut seq = 0;
+            let parked = axtask::park_with(&self.queue, |curr, queue| {
+                if !condition() {
+                    cond_ok = false;
+                    return false;
+                }
+                if curr.take_interrupt() {
+                    interrupted = true;
+                    return false;
+                }
+                seq = curr.begin_park();
+                queue.retain(WaiterEntry::is_live);
+                queue.push_back(WaiterEntry::Direct {
+                    task: curr.weak_ref(),
+                    seq,
+                    bitset,
+                });
+                self.waiter_count.store(queue.len(), Ordering::Release);
+                true
+            });
+            if !cond_ok {
+                return Ok(false);
+            }
+            if interrupted {
+                return Err(AxError::Interrupted);
+            }
+            let curr = current();
+            if !parked || (!curr.is_park_woken(seq) && curr.cancel_park(seq)) {
+                {
+                    let mut queue = self.queue.lock();
+                    queue.retain(|entry| {
+                        !matches!(entry, WaiterEntry::Direct { seq: s, .. } if *s == seq)
+                            && entry.is_live()
+                    });
+                    self.waiter_count.store(queue.len(), Ordering::Release);
+                }
+                if curr.take_interrupt() {
+                    return Err(AxError::Interrupted);
+                }
+            }
+            return Ok(true);
+        }
+
         let event = Arc::new(Event::new());
         let listener = {
             let mut queue = self.queue.lock();
@@ -52,51 +129,99 @@ impl WaitQueue {
             }
             // Register before releasing the lock so an early wake is retained.
             let listener = event.listen();
-            queue.retain(|(entry, _)| entry.strong_count() != 0);
-            queue.push_back((Arc::downgrade(&event), bitset));
+            queue.retain(WaiterEntry::is_live);
+            queue.push_back(WaiterEntry::Event(Arc::downgrade(&event), bitset));
+            self.waiter_count.store(queue.len(), Ordering::Release);
             listener
         };
-        block_on(interruptible(future::timeout_at(deadline, listener)))??;
+        let res = block_on(interruptible(future::timeout_at(deadline, listener)));
+        if res.is_err() || res.as_ref().is_ok_and(|inner| inner.is_err()) {
+            let mut queue = self.queue.lock();
+            let weak_ptr = Arc::as_ptr(&event);
+            queue.retain(|entry| {
+                !matches!(entry, WaiterEntry::Event(w, _) if Weak::as_ptr(w) == weak_ptr)
+                    && entry.is_live()
+            });
+            self.waiter_count.store(queue.len(), Ordering::Release);
+        }
+        res??;
         Ok(true)
     }
 
     /// Wakes up at most `count` tasks whose bitset intersects with the given
     /// bitmask.
     pub fn wake(&self, count: usize, mask: u32) -> usize {
+        if count == 0 || self.is_empty() {
+            return 0;
+        }
+        let mut to_unblock = [const { None }; 8];
+        let mut overflow = Vec::new();
+        let mut inline_len = 0;
         let mut woke = 0;
-        self.queue.lock().retain(|(entry, bitset)| {
-            let Some(event) = entry.upgrade() else {
-                return false;
-            };
-            if woke >= count || (bitset & mask) == 0 {
-                true
-            } else {
-                woke += event.notify(1);
-                false
+        {
+            let mut queue = self.queue.lock();
+            queue.retain(|entry| {
+                if woke >= count || (entry.bitset() & mask) == 0 {
+                    return entry.is_live();
+                }
+                match entry {
+                    WaiterEntry::Direct { task, seq, .. } => {
+                        let Some(task) = task.upgrade() else {
+                            return false;
+                        };
+                        if task.complete_park(*seq) {
+                            woke += 1;
+                            if inline_len < to_unblock.len() {
+                                to_unblock[inline_len] = Some(task);
+                                inline_len += 1;
+                            } else {
+                                overflow.push(task);
+                            }
+                        }
+                        false
+                    }
+                    WaiterEntry::Event(event, _) => {
+                        let Some(event) = event.upgrade() else {
+                            return false;
+                        };
+                        woke += event.notify(1);
+                        false
+                    }
+                }
+            });
+            self.waiter_count.store(queue.len(), Ordering::Release);
+        }
+        for slot in &mut to_unblock[..inline_len] {
+            if let Some(task) = slot.take() {
+                axtask::unblock_task(&task);
             }
-        });
+        }
+        for task in overflow {
+            axtask::unblock_task(&task);
+        }
         woke
     }
 
     /// Checks if the wait queue is empty.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.queue
-            .lock()
-            .iter()
-            .all(|(entry, _)| entry.strong_count() == 0)
+        self.waiter_count.load(Ordering::Acquire) == 0
     }
 
     /// Requeue at most `count` tasks to the target wait queue.
     pub fn requeue(&self, mut count: usize, target: &WaitQueue) -> usize {
         let tasks: Vec<_> = {
             let mut wq = self.queue.lock();
-            wq.retain(|(entry, _)| entry.strong_count() != 0);
+            wq.retain(WaiterEntry::is_live);
             count = count.min(wq.len());
-            wq.drain(..count).collect()
+            let drained: Vec<_> = wq.drain(..count).collect();
+            self.waiter_count.store(wq.len(), Ordering::Release);
+            drained
         };
         if !tasks.is_empty() {
             let mut wq = target.queue.lock();
             wq.extend(tasks);
+            target.waiter_count.store(wq.len(), Ordering::Release);
         }
         count
     }
@@ -175,23 +300,29 @@ impl FutexEntry {
 
 /// A table mapping memory addresses to futex wait queues.
 #[derive(Default)]
-pub struct FutexTable(Mutex<HashMap<usize, Arc<FutexEntry>>>);
+pub struct FutexTable {
+    map: SpinNoIrq<HashMap<usize, Arc<FutexEntry>>>,
+    len: AtomicUsize,
+}
 
 impl FutexTable {
     /// Creates a new `FutexTable`.
     pub fn new() -> Self {
-        Self(Mutex::new(HashMap::new()))
+        Self::default()
     }
 
     /// Checks if the futex table is empty.
     pub fn is_empty(&self) -> bool {
-        self.0.lock().is_empty()
+        self.len.load(Ordering::Acquire) == 0 && self.map.lock().is_empty()
     }
 
     /// Gets the wait queue associated with the given address.
     pub fn get(&self, key: &FutexKey) -> Option<FutexGuard<'_>> {
+        if self.len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let key = key.as_usize();
-        let entry = self.0.lock().get(&key).cloned()?;
+        let entry = self.map.lock().get(&key).cloned()?;
         Some(FutexGuard {
             table: self,
             key,
@@ -203,14 +334,16 @@ impl FutexTable {
     /// new one if it doesn't exist.
     pub fn get_or_insert(&self, key: &FutexKey) -> FutexGuard<'_> {
         let key = key.as_usize();
-        let mut table = self.0.lock();
+        let mut table = self.map.lock();
         let entry = table
             .entry(key)
-            .or_insert_with(|| Arc::new(FutexEntry::new()));
+            .or_insert_with(|| Arc::new(FutexEntry::new()))
+            .clone();
+        self.len.store(table.len(), Ordering::Release);
         FutexGuard {
             table: self,
             key,
-            inner: entry.clone(),
+            inner: entry,
         }
     }
 }
@@ -232,11 +365,18 @@ impl Deref for FutexGuard<'_> {
 
 impl Drop for FutexGuard<'_> {
     fn drop(&mut self) {
-        let mut table = self.table.0.lock();
-        // Lookups clone the entry under this same lock. Keep its identity
-        // stable until the last caller and any requeued waiters are gone.
-        if Arc::strong_count(&self.inner) == 2 && self.inner.wq.is_empty() {
-            table.remove(&self.key);
+        if Arc::strong_count(&self.inner) <= 2
+            && self.inner.wq.is_empty()
+            && (self.table.len.load(Ordering::Relaxed) > 64
+                || self.inner.owner_dead.load(Ordering::Relaxed))
+        {
+            let mut table = self.table.map.lock();
+            // Lookups clone the entry under this same lock. Keep its identity
+            // stable until the last caller and any requeued waiters are gone.
+            if Arc::strong_count(&self.inner) == 2 && self.inner.wq.is_empty() {
+                table.remove(&self.key);
+                self.table.len.store(table.len(), Ordering::Release);
+            }
         }
     }
 }

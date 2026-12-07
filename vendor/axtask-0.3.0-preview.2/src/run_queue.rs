@@ -526,6 +526,28 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         self.inner.resched();
     }
 
+    /// Blocks the current task atomically with a `SpinNoIrq` wait-queue guard,
+    /// aborting if an interrupt became pending before blocking took effect.
+    pub fn blocked_resched_guard<T>(&mut self, guard: SpinNoIrqGuard<'_, T>) -> bool {
+        let curr = &self.current_task;
+        assert!(curr.is_running());
+        assert!(!curr.is_idle());
+        #[cfg(feature = "preempt")]
+        assert!(curr.can_preempt(2));
+
+        curr.state_seqcst_block();
+        if curr.is_interrupted_seqcst() {
+            curr.set_state(TaskState::Running);
+            drop(guard);
+            return false;
+        }
+        drop(guard);
+
+        debug!("task block: {}", curr.id_name());
+        self.inner.resched();
+        true
+    }
+
     pub fn set_current_priority(&mut self, prio: isize) -> bool {
         self.inner
             .scheduler

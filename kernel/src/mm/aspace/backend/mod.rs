@@ -26,13 +26,71 @@ fn divide_page(size: usize, page_size: PageSize) -> usize {
     size >> (page_size as usize).trailing_zeros()
 }
 
+#[inline]
+unsafe fn zero_page_4k(ptr: *mut u8) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let p = ptr as usize;
+        let end = p + PAGE_SIZE_4K;
+        unsafe {
+            core::arch::asm!(
+                "1:",
+                "sd zero, 0({p})",
+                "sd zero, 8({p})",
+                "sd zero, 16({p})",
+                "sd zero, 24({p})",
+                "sd zero, 32({p})",
+                "sd zero, 40({p})",
+                "sd zero, 48({p})",
+                "sd zero, 56({p})",
+                "addi {p}, {p}, 64",
+                "bltu {p}, {end}, 1b",
+                p = inout(reg) p => _,
+                end = in(reg) end,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        let p = ptr as usize;
+        let end = p + PAGE_SIZE_4K;
+        unsafe {
+            core::arch::asm!(
+                "1:",
+                "st.d $r0, {p}, 0",
+                "st.d $r0, {p}, 8",
+                "st.d $r0, {p}, 16",
+                "st.d $r0, {p}, 24",
+                "st.d $r0, {p}, 32",
+                "st.d $r0, {p}, 40",
+                "st.d $r0, {p}, 48",
+                "st.d $r0, {p}, 56",
+                "addi.d {p}, {p}, 64",
+                "bltu {p}, {end}, 1b",
+                p = inout(reg) p => _,
+                end = in(reg) end,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    unsafe {
+        core::ptr::write_bytes(ptr, 0, PAGE_SIZE_4K);
+    }
+}
+
 fn alloc_frame(zeroed: bool, size: PageSize) -> AxResult<PhysAddr> {
     let page_size = size as usize;
     let num_pages = page_size / PAGE_SIZE_4K;
     let vaddr =
         VirtAddr::from(global_allocator().alloc_pages(num_pages, page_size, UsageKind::VirtMem)?);
     if zeroed {
-        unsafe { core::ptr::write_bytes(vaddr.as_mut_ptr(), 0, page_size) };
+        if page_size == PAGE_SIZE_4K {
+            unsafe { zero_page_4k(vaddr.as_mut_ptr()) };
+        } else {
+            unsafe { core::ptr::write_bytes(vaddr.as_mut_ptr(), 0, page_size) };
+        }
     }
     let paddr = virt_to_phys(vaddr);
 
@@ -44,6 +102,16 @@ fn dealloc_frame(frame: PhysAddr, align: PageSize) {
     let page_size: usize = align.into();
     let num_pages = page_size / PAGE_SIZE_4K;
     global_allocator().dealloc_pages(vaddr.as_usize(), num_pages, UsageKind::VirtMem);
+}
+
+fn dealloc_frames_4k_batch(frames: &[PhysAddr]) {
+    let mut vaddrs = [0usize; 64];
+    for chunk in frames.chunks(vaddrs.len()) {
+        for (dst, &frame) in vaddrs.iter_mut().zip(chunk.iter()) {
+            *dst = phys_to_virt(frame).as_usize();
+        }
+        global_allocator().dealloc_pages_4k_batch(&vaddrs[..chunk.len()], UsageKind::VirtMem);
+    }
 }
 
 fn pages_in(range: VirtAddrRange, align: PageSize) -> AxResult<DynPageIter<VirtAddr>> {

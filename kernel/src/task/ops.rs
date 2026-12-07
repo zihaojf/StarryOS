@@ -38,6 +38,13 @@ pub fn cleanup_task_tables() {
     SESSION_TABLE.write().cleanup();
 }
 
+/// Register a newly spawned thread in `TASK_TABLE` when its process, group,
+/// and session are already registered and live.
+pub fn add_thread_to_table(task: &AxTaskRef) {
+    let tid = task.id().as_u64() as Pid;
+    TASK_TABLE.write().insert(tid, task);
+}
+
 /// Add the task, the thread and possibly its process, process group and session
 /// to the corresponding tables.
 pub fn add_task_to_table(task: &AxTaskRef) {

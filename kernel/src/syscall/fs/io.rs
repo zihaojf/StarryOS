@@ -55,6 +55,15 @@ pub fn sys_read(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
 pub fn sys_readv(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
     debug!("sys_readv <= fd: {fd}, iovcnt: {iovcnt}");
     let f = get_file_like(fd)?;
+    if iovcnt == 1 {
+        let vec = iov.vm_read()?;
+        if vec.iov_len < 0 {
+            return Err(AxError::InvalidInput);
+        }
+        return f
+            .read(&mut VmBytesMut::new(vec.iov_base, vec.iov_len as usize))
+            .map(|n| n as _);
+    }
     f.read(&mut IoVectorBuf::new(iov, iovcnt)?.into_io())
         .map(|n| n as _)
 }
@@ -70,6 +79,15 @@ pub fn sys_write(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
 pub fn sys_writev(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
     debug!("sys_writev <= fd: {fd}, iovcnt: {iovcnt}");
     let f = get_file_like(fd)?;
+    if iovcnt == 1 {
+        let vec = iov.vm_read()?;
+        if vec.iov_len < 0 {
+            return Err(AxError::InvalidInput);
+        }
+        return f
+            .write(&mut VmBytes::new(vec.iov_base, vec.iov_len as usize))
+            .map(|n| n as _);
+    }
     f.write(&mut IoVectorBuf::new(iov, iovcnt)?.into_io())
         .map(|n| n as _)
 }

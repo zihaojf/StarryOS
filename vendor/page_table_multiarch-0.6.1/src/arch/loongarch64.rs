@@ -75,6 +75,39 @@ impl PagingMetaData for LA64MetaData {
         }
     }
 
+    fn flush_root_batch(root: PhysAddr, addrs: &[VirtAddr]) {
+        if addrs.is_empty() {
+            return;
+        }
+        if !local_asid::enabled() {
+            for vaddr in addrs {
+                Self::flush_tlb(Some(*vaddr));
+            }
+            return;
+        }
+        if root.as_usize() == 0 {
+            Self::flush_tlb(None);
+            return;
+        }
+        let tag = local_asid::tag(root);
+        for vaddr in addrs {
+            if vaddr.as_usize() < (1usize << 47) {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_flush_page();
+                unsafe {
+                    asm!(
+                        "dbar 0; invtlb 0x06, {tag}, {va}",
+                        tag = in(reg) tag,
+                        va = in(reg) vaddr.as_usize(),
+                    );
+                }
+            } else {
+                Self::flush_tlb(None);
+                return;
+            }
+        }
+    }
+
     #[inline]
     fn flush_tlb(vaddr: Option<VirtAddr>) {
         unsafe {

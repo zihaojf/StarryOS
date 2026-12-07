@@ -81,8 +81,9 @@ pub enum UsageKind {
 
 /// Statistics of memory usages.
 #[derive(Clone, Copy)]
-pub struct Usages([usize; UsageKind::VARIANTS.len()]);
+pub struct Usages(pub(crate) [usize; UsageKind::VARIANTS.len()]);
 
+#[allow(dead_code)]
 impl Usages {
     const fn new() -> Self {
         Self([0; UsageKind::VARIANTS.len()])

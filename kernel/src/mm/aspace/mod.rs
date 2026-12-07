@@ -4,7 +4,7 @@ use core::{fmt, ops::DerefMut};
 use axerrno::{AxError, AxResult, ax_bail};
 use axhal::{
     mem::phys_to_virt,
-    paging::{MappingFlags, PageTable},
+    paging::{MappingFlags, PageSize, PageTable},
     trap::PageFaultFlags,
 };
 use axsync::Mutex;
@@ -23,6 +23,8 @@ pub struct AddrSpace {
     areas: MemorySet<Backend>,
     mmap_hint: VirtAddr,
     pt: PageTable,
+    last_anon_fault: VirtAddr,
+    anon_fault_streak: u8,
 }
 
 impl AddrSpace {
@@ -68,6 +70,8 @@ impl AddrSpace {
             areas: MemorySet::new(),
             mmap_hint: base,
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
+            last_anon_fault: VirtAddr::from(0),
+            anon_fault_streak: 0,
         })
     }
 
@@ -167,6 +171,26 @@ impl AddrSpace {
         Ok(())
     }
 
+    /// Expand an anonymous 4K heap mapping, extending the adjacent heap VMA
+    /// in-place when flags match to avoid VMA fragmentation across `brk` calls.
+    pub fn map_brk(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
+        self.validate_region(start, size)?;
+
+        if self.areas.try_extend_prev(start, size, |prev| {
+            prev.flags() == flags
+                && matches!(
+                    prev.backend(),
+                    Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K
+                )
+        })? {
+            return Ok(());
+        }
+
+        let area = MemoryArea::new(start, size, flags, Backend::new_alloc(start, PageSize::Size4K));
+        self.areas.map(area, &mut self.pt, false)?;
+        Ok(())
+    }
+
     /// Populates the area with physical frames, returning false if the area
     /// contains unmapped area.
     pub fn populate_area(
@@ -207,6 +231,10 @@ impl AddrSpace {
 
         self.areas.unmap(start, size, &mut self.pt)?;
         self.mmap_hint = self.mmap_hint.min(start);
+        if self.last_anon_fault >= start && self.last_anon_fault < start + size {
+            self.last_anon_fault = VirtAddr::from(0);
+            self.anon_fault_streak = 0;
+        }
         Ok(())
     }
 
@@ -276,7 +304,7 @@ impl AddrSpace {
         self.validate_region(start, size)?;
 
         self.areas
-            .protect(start, size, |_| Some(flags), &mut self.pt)?;
+            .protect(start, size, |old| (old != flags).then_some(flags), &mut self.pt)?;
 
         Ok(())
     }
@@ -285,6 +313,8 @@ impl AddrSpace {
     pub fn clear(&mut self) {
         self.areas.clear(&mut self.pt).unwrap();
         self.mmap_hint = self.base();
+        self.last_anon_fault = VirtAddr::from(0);
+        self.anon_fault_streak = 0;
     }
 
     /// Checks whether an access to the specified memory region is valid.
@@ -300,10 +330,10 @@ impl AddrSpace {
         let Some(mut range) = VirtAddrRange::try_from_start_size(start, size) else {
             return false;
         };
-        for area in self.areas.iter() {
-            if area.end() <= range.start {
-                continue;
-            }
+        let Some(first) = self.areas.find(range.start) else {
+            return false;
+        };
+        for area in self.areas.iter_from(first.start()) {
             if area.start() > range.start {
                 return false;
             }
@@ -335,6 +365,50 @@ impl AddrSpace {
         if let Some(area) = self.areas.find(vaddr) {
             let flags = area.flags();
             if flags.contains(access_flags) {
+                if let Backend::Cow(cow) = area.backend()
+                    && cow.is_anonymous()
+                    && cow.page_size() == PageSize::Size4K
+                {
+                    let fault_page = vaddr.align_down_4k();
+                    let sequential = self.last_anon_fault.as_usize() != 0
+                        && fault_page == self.last_anon_fault + PAGE_SIZE_4K;
+                    let max_pages = if sequential {
+                        let avail_pages = (area.end() - fault_page) / PAGE_SIZE_4K;
+                        let target = match self.anon_fault_streak {
+                            0 => 4,
+                            1 => 8,
+                            _ => 16,
+                        };
+                        avail_pages.clamp(1, target)
+                    } else {
+                        1
+                    };
+                    return match cow.populate_anon_batch(
+                        fault_page,
+                        max_pages,
+                        flags,
+                        access_flags,
+                        &mut self.pt.cursor(),
+                    ) {
+                        Ok(0) => {
+                            warn!("No pages populated for {vaddr:?} ({flags:?})");
+                            false
+                        }
+                        Ok(n) => {
+                            self.last_anon_fault = fault_page + (n - 1) * PAGE_SIZE_4K;
+                            self.anon_fault_streak = if sequential && n > 1 {
+                                self.anon_fault_streak.saturating_add(1)
+                            } else {
+                                0
+                            };
+                            true
+                        }
+                        Err(err) => {
+                            warn!("Failed to populate pages for {vaddr:?} ({flags:?}): {err}");
+                            false
+                        }
+                    };
+                }
                 let page_size = area.backend().page_size();
                 let populate_result = area.backend().populate(
                     VirtAddrRange::from_start_size(vaddr.align_down(page_size), page_size as _),

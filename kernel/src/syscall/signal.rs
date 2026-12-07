@@ -60,7 +60,9 @@ pub fn sys_rt_sigprocmask(
         };
 
         debug!("sys_rt_sigprocmask <= {set:?}");
-        sig.set_blocked(set);
+        if set != old {
+            sig.set_blocked(set);
+        }
     }
 
     Ok(0)

@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use core::{
     alloc::Layout,
     mem::offset_of,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use axcpu::uspace::UserContext;
@@ -29,10 +29,11 @@ pub struct ThreadSignalManager {
     /// The pending signals
     pending: SpinNoIrq<PendingSignals>,
     /// The set of signals currently blocked from delivery.
-    blocked: SpinNoIrq<SignalSet>,
+    blocked: AtomicU64,
     /// The stack used by signal handlers
     stack: SpinNoIrq<SignalStack>,
 
+    has_pending_local: AtomicBool,
     possibly_has_signal: AtomicBool,
 }
 
@@ -42,22 +43,33 @@ impl ThreadSignalManager {
             proc: proc.clone(),
 
             pending: SpinNoIrq::new(PendingSignals::default()),
-            blocked: SpinNoIrq::new(SignalSet::default()),
+            blocked: AtomicU64::new(0),
             stack: SpinNoIrq::new(SignalStack::default()),
 
+            has_pending_local: AtomicBool::new(false),
             possibly_has_signal: AtomicBool::new(false),
         });
-        proc.children.lock().push((tid, Arc::downgrade(&this)));
+        let mut children = proc.children.lock();
+        if children.len() >= 16 && children.len() == children.capacity() {
+            children.retain(|(_, w)| w.strong_count() > 0);
+        }
+        children.push((tid, Arc::downgrade(&this)));
         this
     }
 
     /// Dequeues a signal from the thread's pending signals.
     #[must_use]
     pub fn dequeue_signal(&self, mask: &SignalSet) -> Option<SignalInfo> {
-        self.pending
-            .lock()
-            .dequeue_signal(mask)
-            .or_else(|| self.proc.dequeue_signal(mask))
+        let res = {
+            let mut guard = self.pending.lock();
+            let res = guard.dequeue_signal(mask);
+            if guard.set.is_empty() {
+                self.has_pending_local.store(false, Ordering::Release);
+                self.possibly_has_signal.store(false, Ordering::Release);
+            }
+            res
+        };
+        res.or_else(|| self.proc.dequeue_signal(mask))
     }
 
     pub fn process(&self) -> &Arc<ProcessSignalManager> {
@@ -134,7 +146,7 @@ impl ThreadSignalManager {
                 if action.flags.contains(SignalActionFlags::RESETHAND) {
                     self.proc.actions.lock()[signo] = SignalAction::default();
                 }
-                *self.blocked.lock() |= add_blocked;
+                self.blocked.fetch_or(add_blocked.as_u64(), Ordering::AcqRel);
                 Some(SignalOSAction::Handler)
             }
         }
@@ -146,17 +158,29 @@ impl ThreadSignalManager {
         uctx: &mut UserContext,
         restore_blocked: Option<SignalSet>,
     ) -> Option<(SignalInfo, SignalOSAction)> {
-        let blocked = self.blocked.lock();
-        let mask = !*blocked;
-        let restore_blocked = restore_blocked.unwrap_or_else(|| *blocked);
-        drop(blocked);
+        let blocked = self.blocked();
+        let mask = !blocked;
+        let restore_blocked = restore_blocked.unwrap_or(blocked);
 
         loop {
-            let sig = match self.pending.lock().dequeue_signal(&mask) {
-                Some(sig) => Some(sig),
-                None => {
-                    self.possibly_has_signal.store(false, Ordering::Release);
-                    self.proc.dequeue_signal(&mask)
+            let sig = {
+                let mut guard = self.pending.lock();
+                match guard.dequeue_signal(&mask) {
+                    Some(sig) => {
+                        if guard.set.is_empty() {
+                            self.has_pending_local.store(false, Ordering::Release);
+                            self.possibly_has_signal.store(false, Ordering::Release);
+                        }
+                        Some(sig)
+                    }
+                    None => {
+                        if guard.set.is_empty() {
+                            self.has_pending_local.store(false, Ordering::Release);
+                        }
+                        self.possibly_has_signal.store(false, Ordering::Release);
+                        drop(guard);
+                        self.proc.dequeue_signal(&mask)
+                    }
                 }
             }?;
             let action = self.proc.actions.lock()[sig.signo()].clone();
@@ -193,8 +217,14 @@ impl ThreadSignalManager {
         *uctx = frame.uctx;
         frame.ucontext.mcontext.restore(uctx);
 
-        *self.blocked.lock() = frame.ucontext.sigmask;
-        self.possibly_has_signal.store(true, Ordering::Release);
+        let old = self
+            .blocked
+            .swap(frame.ucontext.sigmask.as_u64(), Ordering::AcqRel);
+        if (old & !frame.ucontext.sigmask.as_u64()) != 0
+            && self.has_pending_local.load(Ordering::Acquire)
+        {
+            self.possibly_has_signal.store(true, Ordering::Release);
+        }
     }
 
     /// Sends a signal to the thread.
@@ -211,6 +241,7 @@ impl ThreadSignalManager {
         }
 
         if self.pending.lock().put_signal(sig) {
+            self.has_pending_local.store(true, Ordering::Release);
             self.possibly_has_signal.store(true, Ordering::Release);
         }
         !self.signal_blocked(signo)
@@ -229,24 +260,29 @@ impl ThreadSignalManager {
     }
 
     /// Gets the blocked signals.
+    #[inline]
     pub fn blocked(&self) -> SignalSet {
-        *self.blocked.lock()
+        SignalSet::from_u64(self.blocked.load(Ordering::Acquire))
     }
 
     /// Sets the blocked signals. Return the old value.
+    #[inline]
     pub fn set_blocked(&self, mut set: SignalSet) -> SignalSet {
         set.remove(Signo::SIGKILL);
         set.remove(Signo::SIGSTOP);
-        self.possibly_has_signal.store(true, Ordering::Release);
-        let mut guard = self.blocked.lock();
-        let old = *guard;
-        *guard = set;
+        let old = SignalSet::from_u64(self.blocked.swap(set.as_u64(), Ordering::AcqRel));
+        if (old.as_u64() & !set.as_u64()) != 0
+            && self.has_pending_local.load(Ordering::Acquire)
+        {
+            self.possibly_has_signal.store(true, Ordering::Release);
+        }
         old
     }
 
     /// Checks if a signal is blocked.
+    #[inline]
     pub fn signal_blocked(&self, signo: Signo) -> bool {
-        self.blocked.lock().has(signo)
+        self.blocked().has(signo)
     }
 
     /// Gets the signal stack.

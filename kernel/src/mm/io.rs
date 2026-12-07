@@ -12,11 +12,27 @@ pub struct IoVec {
     pub iov_len: isize,
 }
 
-#[derive(Default)]
+const INLINE_IOVS: usize = 4;
+
 pub struct IoVectorBuf {
     iovs: *const IoVec,
     iovcnt: usize,
     len: usize,
+    inline: [IoVec; INLINE_IOVS],
+}
+
+impl Default for IoVectorBuf {
+    fn default() -> Self {
+        Self {
+            iovs: core::ptr::null(),
+            iovcnt: 0,
+            len: 0,
+            inline: [IoVec {
+                iov_base: core::ptr::null_mut(),
+                iov_len: 0,
+            }; INLINE_IOVS],
+        }
+    }
 }
 
 impl IoVectorBuf {
@@ -25,14 +41,48 @@ impl IoVectorBuf {
             return Err(AxError::InvalidInput);
         }
         let mut len = 0;
-        for i in 0..iovcnt {
-            let iov = iovs.wrapping_add(i).vm_read()?;
-            if iov.iov_len < 0 {
-                return Err(AxError::InvalidInput);
+        let mut inline = [IoVec {
+            iov_base: core::ptr::null_mut(),
+            iov_len: 0,
+        }; INLINE_IOVS];
+        if iovcnt <= INLINE_IOVS {
+            let mut tmp = [MaybeUninit::<IoVec>::uninit(); INLINE_IOVS];
+            if iovcnt > 0 {
+                vm_read_slice(iovs, &mut tmp[..iovcnt])?;
+                for i in 0..iovcnt {
+                    // SAFETY: `vm_read_slice` initialized `tmp[..iovcnt]`, and `IoVec` is `AnyBitPattern`.
+                    let iov = unsafe { tmp[i].assume_init() };
+                    if iov.iov_len < 0 {
+                        return Err(AxError::InvalidInput);
+                    }
+                    len += iov.iov_len as usize;
+                    inline[i] = iov;
+                }
             }
-            len += iov.iov_len as usize;
+        } else {
+            for i in 0..iovcnt {
+                let iov = iovs.wrapping_add(i).vm_read()?;
+                if iov.iov_len < 0 {
+                    return Err(AxError::InvalidInput);
+                }
+                len += iov.iov_len as usize;
+            }
         }
-        Ok(Self { iovs, iovcnt, len })
+        Ok(Self {
+            iovs,
+            iovcnt,
+            len,
+            inline,
+        })
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> AxResult<IoVec> {
+        if self.iovcnt <= INLINE_IOVS {
+            Ok(self.inline[idx])
+        } else {
+            Ok(self.iovs.wrapping_add(idx).vm_read()?)
+        }
     }
 
     pub fn read_with(
@@ -41,7 +91,7 @@ impl IoVectorBuf {
     ) -> AxResult<usize> {
         let mut count = 0;
         for i in 0..self.iovcnt {
-            let iov = self.iovs.wrapping_add(i).vm_read()?;
+            let iov = self.get(i)?;
             if iov.iov_len == 0 {
                 continue;
             }
@@ -60,7 +110,7 @@ impl IoVectorBuf {
     ) -> AxResult<usize> {
         let mut count = 0;
         for i in 0..self.iovcnt {
-            let iov = self.iovs.wrapping_add(i).vm_read()?;
+            let iov = self.get(i)?;
             if iov.iov_len == 0 {
                 continue;
             }
@@ -91,7 +141,7 @@ pub struct IoVectorBufIo {
 impl IoVectorBufIo {
     fn skip_empty(&mut self) -> AxResult<()> {
         while self.start < self.inner.iovcnt {
-            let iov = self.inner.iovs.wrapping_add(self.start).vm_read()?;
+            let iov = self.inner.get(self.start)?;
             if iov.iov_len as usize > self.offset {
                 break;
             }
@@ -110,7 +160,7 @@ impl Read for IoVectorBufIo {
             if self.start >= self.inner.iovcnt {
                 break;
             }
-            let iov = self.inner.iovs.wrapping_add(self.start).vm_read()?;
+            let iov = self.inner.get(self.start)?;
             let len = (iov.iov_len as usize - self.offset).min(buf.len() - count);
             if len == 0 {
                 break;
@@ -134,7 +184,7 @@ impl Write for IoVectorBufIo {
             if self.start >= self.inner.iovcnt {
                 break;
             }
-            let iov = self.inner.iovs.wrapping_add(self.start).vm_read()?;
+            let iov = self.inner.get(self.start)?;
             let len = (iov.iov_len as usize - self.offset).min(buf.len() - count);
             if len == 0 {
                 break;

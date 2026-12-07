@@ -136,7 +136,10 @@ impl FileLike for File {
 
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         let inner = self.inner();
-        if likely(self.node_flags.contains(NodeFlags::BLOCKING)) {
+        if likely(
+            self.node_flags
+                .intersects(NodeFlags::BLOCKING | NodeFlags::POLL_ALWAYS_READY),
+        ) {
             inner.read(dst)
         } else {
             blocking_io(self, IoEvents::IN, self.nonblocking(), || {
@@ -147,7 +150,10 @@ impl FileLike for File {
 
     fn write(&self, src: &mut IoSrc) -> AxResult<usize> {
         let inner = self.inner();
-        if likely(self.node_flags.contains(NodeFlags::BLOCKING)) {
+        if likely(
+            self.node_flags
+                .intersects(NodeFlags::BLOCKING | NodeFlags::POLL_ALWAYS_READY),
+        ) {
             inner.write(src)
         } else {
             blocking_io(self, IoEvents::OUT, self.nonblocking(), || {

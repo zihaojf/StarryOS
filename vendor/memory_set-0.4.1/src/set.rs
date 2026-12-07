@@ -35,6 +35,11 @@ impl<B: MappingBackend> MemorySet<B> {
         self.areas.values()
     }
 
+    /// Returns an iterator over memory areas whose start address is `>= start`.
+    pub fn iter_from(&self, start: B::Addr) -> impl Iterator<Item = &MemoryArea<B>> {
+        self.areas.range(start..).map(|(_, a)| a)
+    }
+
     /// Returns whether the given address range overlaps with any existing area.
     pub fn overlaps(&self, range: AddrRange<B::Addr>) -> bool {
         if let Some((_, before)) = self.areas.range(..range.start).last() {
@@ -133,6 +138,34 @@ impl<B: MappingBackend> MemorySet<B> {
         Ok(())
     }
 
+    /// Extends the immediately preceding area in-place if it ends at `start`,
+    /// satisfies `can_extend(prev)`, and `[start, start + size)` does not overlap
+    /// any following area. Returns `Ok(true)` if extended, `Ok(false)` if not
+    /// extendable (caller can fall back to [`Self::map`]).
+    pub fn try_extend_prev(
+        &mut self,
+        start: B::Addr,
+        size: usize,
+        can_extend: impl FnOnce(&MemoryArea<B>) -> bool,
+    ) -> MappingResult<bool> {
+        let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
+        if size == 0 {
+            return Err(MappingError::InvalidParam);
+        }
+        if let Some((&next_start, _)) = self.areas.range(start..).next() {
+            if next_start < end {
+                return Err(MappingError::AlreadyExists);
+            }
+        }
+        if let Some((_, prev)) = self.areas.range_mut(..start).last() {
+            if prev.end() == start && can_extend(prev) {
+                prev.set_end(end);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Remove memory mappings within the given address range.
     ///
     /// All memory areas that are fully contained in the range will be removed
@@ -153,15 +186,18 @@ impl<B: MappingBackend> MemorySet<B> {
 
         let end = range.end;
 
-        // Unmap entire areas that are contained by the range.
-        self.areas.retain(|_, area| {
-            if area.va_range().contained_in(range) {
-                area.unmap_area(page_table).unwrap();
-                false
+        // Unmap entire areas contained in [start, end) in O(log N + k).
+        let mut cursor = start;
+        while let Some((&area_start, area)) = self.areas.range(cursor..end).next() {
+            let area_end = area.end();
+            if area_end <= end {
+                area.unmap_area(page_table)?;
+                self.areas.remove(&area_start);
+                cursor = area_end;
             } else {
-                true
+                break;
             }
-        });
+        }
 
         // Shrink right if the area intersects with the left boundary.
         if let Some((&before_start, before)) = self.areas.range_mut(..start).last() {
@@ -204,6 +240,61 @@ impl<B: MappingBackend> MemorySet<B> {
         Ok(())
     }
 
+    fn protect_area_entry(
+        area_start: B::Addr,
+        area: &mut MemoryArea<B>,
+        start: B::Addr,
+        end: B::Addr,
+        size: usize,
+        update_flags: &impl Fn(B::Flags) -> Option<B::Flags>,
+        page_table: &mut B::PageTable,
+        to_insert: &mut Vec<(B::Addr, MemoryArea<B>)>,
+    ) -> MappingResult {
+        let area_end = area.end();
+        if area_end <= start || area_start >= end {
+            return Ok(());
+        }
+        let Some(new_flags) = update_flags(area.flags()) else {
+            return Ok(());
+        };
+        if area_start >= start && area_end <= end {
+            // [   prot   ]
+            //   [ area ]
+            area.protect_area(new_flags, page_table)?;
+            area.set_flags(new_flags);
+        } else if area_start < start && area_end > end {
+            //        [ prot ]
+            // [ left | area | right ]
+            let right_part = area.split(end).unwrap();
+            area.set_end(start);
+
+            let mut middle_part =
+                MemoryArea::new(start, size, area.flags(), area.backend().clone());
+            middle_part.protect_area(new_flags, page_table)?;
+            middle_part.set_flags(new_flags);
+
+            to_insert.push((right_part.start(), right_part));
+            to_insert.push((middle_part.start(), middle_part));
+        } else if area_end > end {
+            // [    prot ]
+            //   [  area | right ]
+            let right_part = area.split(end).unwrap();
+            area.protect_area(new_flags, page_table)?;
+            area.set_flags(new_flags);
+
+            to_insert.push((right_part.start(), right_part));
+        } else {
+            //        [ prot    ]
+            // [ left |  area ]
+            let mut right_part = area.split(start).unwrap();
+            right_part.protect_area(new_flags, page_table)?;
+            right_part.set_flags(new_flags);
+
+            to_insert.push((right_part.start(), right_part));
+        }
+        Ok(())
+    }
+
     /// Change the flags of memory mappings within the given address range.
     ///
     /// `update_flags` is a function that receives old flags and processes
@@ -221,57 +312,39 @@ impl<B: MappingBackend> MemorySet<B> {
         page_table: &mut B::PageTable,
     ) -> MappingResult {
         let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
+        if size == 0 {
+            return Ok(());
+        }
         let mut to_insert = Vec::new();
-        for (&area_start, area) in self.areas.iter_mut() {
-            let area_end = area.end();
-
-            if let Some(new_flags) = update_flags(area.flags()) {
-                if area_start >= end {
-                    // [ prot ]
-                    //          [ area ]
-                    break;
-                } else if area_end <= start {
-                    //          [ prot ]
-                    // [ area ]
-                    // Do nothing
-                } else if area_start >= start && area_end <= end {
-                    // [   prot   ]
-                    //   [ area ]
-                    area.protect_area(new_flags, page_table)?;
-                    area.set_flags(new_flags);
-                } else if area_start < start && area_end > end {
-                    //        [ prot ]
-                    // [ left | area | right ]
-                    let right_part = area.split(end).unwrap();
-                    area.set_end(start);
-
-                    let mut middle_part =
-                        MemoryArea::new(start, size, area.flags(), area.backend().clone());
-                    middle_part.protect_area(new_flags, page_table)?;
-                    middle_part.set_flags(new_flags);
-
-                    to_insert.push((right_part.start(), right_part));
-                    to_insert.push((middle_part.start(), middle_part));
-                } else if area_end > end {
-                    // [    prot ]
-                    //   [  area | right ]
-                    let right_part = area.split(end).unwrap();
-                    area.protect_area(new_flags, page_table)?;
-                    area.set_flags(new_flags);
-
-                    to_insert.push((right_part.start(), right_part));
-                } else {
-                    //        [ prot    ]
-                    // [ left |  area ]
-                    let mut right_part = area.split(start).unwrap();
-                    right_part.protect_area(new_flags, page_table)?;
-                    right_part.set_flags(new_flags);
-
-                    to_insert.push((right_part.start(), right_part));
-                }
+        if let Some((&area_start, area)) = self.areas.range_mut(..start).last() {
+            if area.end() > start {
+                Self::protect_area_entry(
+                    area_start,
+                    area,
+                    start,
+                    end,
+                    size,
+                    &update_flags,
+                    page_table,
+                    &mut to_insert,
+                )?;
             }
         }
-        self.areas.extend(to_insert);
+        for (&area_start, area) in self.areas.range_mut(start..end) {
+            Self::protect_area_entry(
+                area_start,
+                area,
+                start,
+                end,
+                size,
+                &update_flags,
+                page_table,
+                &mut to_insert,
+            )?;
+        }
+        if !to_insert.is_empty() {
+            self.areas.extend(to_insert);
+        }
         Ok(())
     }
 }

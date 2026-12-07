@@ -1,4 +1,8 @@
-use alloc::{boxed::Box, string::String, sync::Arc};
+use alloc::{
+    boxed::Box,
+    string::String,
+    sync::{Arc, Weak},
+};
 #[cfg(feature = "preempt")]
 use core::sync::atomic::AtomicUsize;
 use core::{
@@ -94,6 +98,9 @@ pub struct TaskInner {
 
     interrupted: AtomicBool,
     interrupt_waker: AtomicWaker,
+    direct_parked: AtomicBool,
+    park_state: AtomicU64,
+    self_weak: UnsafeCell<Option<Weak<crate::AxTask>>>,
 
     exit_code: AtomicI32,
     wait_for_exit: AtomicWaker,
@@ -142,6 +149,7 @@ impl TaskInner {
     where
         F: FnOnce() + Send + 'static,
     {
+        let is_idle = name == "idle";
         let mut t = Self::new_common(TaskId::new(), name);
         debug!("new task: {}", t.id_name());
         let kstack = TaskStack::alloc(align_up_4k(stack_size));
@@ -155,7 +163,7 @@ impl TaskInner {
         t.ctx_mut()
             .init(task_entry as *const () as usize, kstack.top(), tls);
         t.kstack = Some(kstack);
-        if t.name() == "idle" {
+        if is_idle {
             t.is_idle = true;
         }
         t
@@ -164,6 +172,11 @@ impl TaskInner {
     /// Gets the ID of the task.
     pub const fn id(&self) -> TaskId {
         self.id
+    }
+
+    /// Visits the task name without allocating a temporary `String`.
+    pub fn with_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        f(&self.name.lock())
     }
 
     /// Gets the name of the task.
@@ -261,8 +274,59 @@ impl TaskInner {
         }
     }
 
-    pub(crate) fn take_interrupt(&self) -> bool {
+    #[inline]
+    pub fn take_interrupt(&self) -> bool {
         self.interrupted.load(Ordering::Acquire) && self.interrupted.swap(false, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(crate) fn is_interrupted_seqcst(&self) -> bool {
+        self.interrupted.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub fn weak_ref(&self) -> Weak<crate::AxTask> {
+        unsafe { &*self.self_weak.get() }
+            .as_ref()
+            .expect("TaskInner not yet in Arc")
+            .clone()
+    }
+
+    #[inline]
+    pub fn begin_park(&self) -> u64 {
+        let cur = self.park_state.load(Ordering::Relaxed);
+        let next_seq = (cur >> 1).wrapping_add(1);
+        self.park_state.store(next_seq << 1, Ordering::Release);
+        next_seq
+    }
+
+    #[inline]
+    pub fn complete_park(&self, seq: u64) -> bool {
+        self.park_state
+            .compare_exchange(seq << 1, (seq << 1) | 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    #[inline]
+    pub fn cancel_park(&self, seq: u64) -> bool {
+        self.park_state
+            .compare_exchange(
+                seq << 1,
+                seq.wrapping_add(1) << 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    #[inline]
+    pub fn is_park_woken(&self, seq: u64) -> bool {
+        self.park_state.load(Ordering::Acquire) == ((seq << 1) | 1)
+    }
+
+    #[inline]
+    pub(crate) fn set_direct_parked(&self, parked: bool) {
+        self.direct_parked.store(parked, Ordering::Release);
     }
 
     /// Clears the interrupt state of the task.
@@ -274,7 +338,13 @@ impl TaskInner {
     /// Interrupts the task.
     #[inline]
     pub fn interrupt(&self) {
-        self.interrupted.store(true, Ordering::Release);
+        self.interrupted.store(true, Ordering::SeqCst);
+        if self.direct_parked.load(Ordering::Acquire)
+            && let Some(weak) = unsafe { &*self.self_weak.get() }
+            && let Some(task) = weak.upgrade()
+        {
+            crate::api::unblock_task(&task);
+        }
         self.interrupt_waker.wake();
     }
 }
@@ -304,6 +374,9 @@ impl TaskInner {
             preempt_disable_count: AtomicUsize::new(0),
             interrupted: AtomicBool::new(false),
             interrupt_waker: AtomicWaker::new(),
+            direct_parked: AtomicBool::new(false),
+            park_state: AtomicU64::new(0),
+            self_weak: UnsafeCell::new(None),
             exit_code: AtomicI32::new(0),
             wait_for_exit: AtomicWaker::new(),
             kstack: None,
@@ -324,18 +397,26 @@ impl TaskInner {
     /// And there is no need to set the `entry`, `kstack` or `tls` fields, as
     /// they will be filled automatically when the task is switches out.
     pub(crate) fn new_init(name: String) -> Self {
+        let is_idle = name == "idle";
         let mut t = Self::new_common(TaskId::new(), name);
         t.is_init = true;
         #[cfg(feature = "smp")]
         t.set_on_cpu(true);
-        if t.name() == "idle" {
+        if is_idle {
             t.is_idle = true;
         }
         t
     }
 
     pub(crate) fn into_arc(self) -> AxTaskRef {
-        Arc::new(AxTask::new(self))
+        Arc::new_cyclic(|weak| {
+            // SAFETY: `self` is uniquely owned here and `self_weak` is only
+            // read after `into_arc` finishes constructing the `Arc`.
+            unsafe {
+                *self.self_weak.get() = Some(weak.clone());
+            }
+            AxTask::new(self)
+        })
     }
 
     /// Returns the current state of the task.
@@ -347,6 +428,11 @@ impl TaskInner {
     #[inline]
     pub(crate) fn set_state(&self, state: TaskState) {
         self.state.store(state as u8, Ordering::Release)
+    }
+
+    #[inline]
+    pub(crate) fn state_seqcst_block(&self) {
+        self.state.store(TaskState::Blocked as u8, Ordering::SeqCst);
     }
 
     /// Transition the task state from `current_state` to `new_state`,
@@ -436,6 +522,12 @@ impl TaskInner {
 
     #[inline]
     #[cfg(feature = "preempt")]
+    pub(crate) fn is_need_resched(&self) -> bool {
+        self.need_resched.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[cfg(feature = "preempt")]
     pub(crate) fn set_preempt_pending(&self, pending: bool) {
         self.need_resched.store(pending, Ordering::Release)
     }
@@ -452,17 +544,22 @@ impl TaskInner {
         self.preempt_disable_count.fetch_add(1, Ordering::Release);
     }
 
-    #[inline]
+    #[inline(always)]
     #[cfg(feature = "preempt")]
     pub(crate) fn enable_preempt(&self, resched: bool) {
-        if self.preempt_disable_count.fetch_sub(1, Ordering::Release) == 1 && resched {
+        if self.preempt_disable_count.fetch_sub(1, Ordering::Release) == 1
+            && resched
+            && self.need_resched.load(Ordering::Acquire)
+        {
             // If current task is pending to be preempted, do rescheduling.
             Self::current_check_preempt_pending();
         }
     }
 
     #[cfg(feature = "preempt")]
-    fn current_check_preempt_pending() {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn current_check_preempt_pending() {
         use kernel_guard::NoPreemptIrqSave;
         let curr = crate::current();
         if curr.need_resched.load(Ordering::Acquire) && curr.can_preempt(0) {
@@ -530,6 +627,26 @@ impl Drop for TaskInner {
     }
 }
 
+const KSTACK_POOL_CAP: usize = 32;
+
+struct KstackPool {
+    size: usize,
+    stacks: [usize; KSTACK_POOL_CAP],
+    len: usize,
+}
+
+impl KstackPool {
+    const fn new() -> Self {
+        Self {
+            size: 0,
+            stacks: [0; KSTACK_POOL_CAP],
+            len: 0,
+        }
+    }
+}
+
+static KSTACK_POOL: SpinNoIrq<KstackPool> = SpinNoIrq::new(KstackPool::new());
+
 struct TaskStack {
     ptr: NonNull<u8>,
     layout: Layout,
@@ -538,6 +655,17 @@ struct TaskStack {
 impl TaskStack {
     pub fn alloc(size: usize) -> Self {
         let layout = Layout::from_size_align(size, 16).unwrap();
+        {
+            let mut pool = KSTACK_POOL.lock();
+            if pool.size == size && pool.len > 0 {
+                pool.len -= 1;
+                let addr = pool.stacks[pool.len];
+                return Self {
+                    ptr: unsafe { NonNull::new_unchecked(addr as *mut u8) },
+                    layout,
+                };
+            }
+        }
         Self {
             ptr: NonNull::new(unsafe { alloc::alloc::alloc(layout) }).unwrap(),
             layout,
@@ -551,6 +679,19 @@ impl TaskStack {
 
 impl Drop for TaskStack {
     fn drop(&mut self) {
+        let size = self.layout.size();
+        {
+            let mut pool = KSTACK_POOL.lock();
+            if pool.len == 0 {
+                pool.size = size;
+            }
+            if pool.size == size && pool.len < KSTACK_POOL_CAP {
+                let idx = pool.len;
+                pool.stacks[idx] = self.ptr.as_ptr() as usize;
+                pool.len = idx + 1;
+                return;
+            }
+        }
         unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
     }
 }

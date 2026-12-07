@@ -131,12 +131,22 @@ pub trait PagingMetaData: Sync + Send {
     /// TLB entry at the given virtual address.
     fn flush_tlb(vaddr: Option<Self::VirtAddr>);
 
+    /// Whether mapping a previously unused PTE requires a TLB flush.
+    const FLUSH_ON_MAP: bool = true;
+
     /// A freshly allocated root can reuse the physical frame of an older table.
     fn root_allocated(_root: PhysAddr) {}
 
     /// Invalidate entries belonging to a specified page table.
     fn flush_root(_root: PhysAddr, vaddr: Option<Self::VirtAddr>) {
         Self::flush_tlb(vaddr);
+    }
+
+    /// Invalidate a batch of virtual addresses belonging to a specified page table.
+    fn flush_root_batch(root: PhysAddr, addrs: &[Self::VirtAddr]) {
+        for vaddr in addrs {
+            Self::flush_root(root, Some(*vaddr));
+        }
     }
 }
 

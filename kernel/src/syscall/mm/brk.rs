@@ -1,11 +1,10 @@
 use axerrno::AxResult;
-use axhal::paging::{MappingFlags, PageSize};
+use axhal::paging::MappingFlags;
 use axtask::current;
 use memory_addr::{VirtAddr, align_up_4k};
 
 use crate::{
     config::{USER_HEAP_BASE, USER_HEAP_SIZE, USER_HEAP_SIZE_MAX},
-    mm::Backend,
     task::AsThread,
 };
 
@@ -38,12 +37,10 @@ pub fn sys_brk(addr: usize) -> AxResult<isize> {
             && proc_data
                 .aspace
                 .lock()
-                .map(
+                .map_brk(
                     expand_start,
                     expand_size,
                     MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
-                    false,
-                    Backend::new_alloc(expand_start, PageSize::Size4K),
                 )
                 .is_err()
         {

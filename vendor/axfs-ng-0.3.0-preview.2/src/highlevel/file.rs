@@ -713,17 +713,14 @@ impl CachedFile {
             return Ok(0);
         }
         let file = self.inner.entry().as_file()?;
-        {
-            let _cache = self.shared.page_cache.lock();
-            file.ensure_len(end)?;
-        }
+        let mut cache = self.shared.page_cache.lock();
+        file.ensure_len(end)?;
         let mut written = 0;
         while buf.remaining() != 0 {
             let pos = offset + written as u64;
             let pn = (pos / PAGE_SIZE as u64) as u32;
             let start = (pos % PAGE_SIZE as u64) as usize;
             let count = buf.remaining().min(PAGE_SIZE - start);
-            let mut cache = self.shared.page_cache.lock();
             if count == PAGE_SIZE && !cache.contains(&pn) {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_page_cache_miss();

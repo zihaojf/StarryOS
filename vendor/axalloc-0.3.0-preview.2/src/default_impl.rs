@@ -9,10 +9,12 @@
 use core::{
     alloc::{GlobalAlloc, Layout},
     ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use axallocator::{AllocResult, BaseAllocator, BitmapPageAllocator, ByteAllocator, PageAllocator};
 use kspin::SpinNoIrq;
+use strum::VariantArray;
 
 use super::{UsageKind, Usages};
 
@@ -22,6 +24,55 @@ static GLOBAL_ALLOCATOR: GlobalAllocator = GlobalAllocator::new();
 
 const PAGE_SIZE: usize = 0x1000;
 const MIN_HEAP_SIZE: usize = 0x8000; // 32 K
+#[cfg(not(feature = "level-1"))]
+const PAGE_CACHE_CAP: usize = 2048;
+#[cfg(not(feature = "level-1"))]
+const PAGE_CACHE_REFILL: usize = 16;
+
+#[cfg(not(feature = "level-1"))]
+struct PageCache4K {
+    pages: [usize; PAGE_CACHE_CAP],
+    len: usize,
+}
+
+#[cfg(not(feature = "level-1"))]
+impl PageCache4K {
+    const fn new() -> Self {
+        Self {
+            pages: [0; PAGE_CACHE_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<usize> {
+        if self.len > 0 {
+            self.len -= 1;
+            Some(self.pages[self.len])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn try_push(&mut self, addr: usize) -> bool {
+        if self.len < PAGE_CACHE_CAP {
+            self.pages[self.len] = addr;
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_to(&mut self, palloc: &mut BitmapPageAllocator<PAGE_SIZE>, count: usize) {
+        let n = count.min(self.len);
+        for _ in 0..n {
+            self.len -= 1;
+            palloc.dealloc_pages(self.pages[self.len], 1);
+        }
+    }
+}
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "slab")] {
@@ -46,7 +97,9 @@ pub struct GlobalAllocator {
     balloc: SpinNoIrq<DefaultByteAllocator>,
     #[cfg(not(feature = "level-1"))]
     palloc: SpinNoIrq<BitmapPageAllocator<PAGE_SIZE>>,
-    usages: SpinNoIrq<Usages>,
+    #[cfg(not(feature = "level-1"))]
+    page_cache_4k: SpinNoIrq<PageCache4K>,
+    usages: [AtomicUsize; UsageKind::VARIANTS.len()],
 }
 
 impl Default for GlobalAllocator {
@@ -62,8 +115,20 @@ impl GlobalAllocator {
             balloc: SpinNoIrq::new(DefaultByteAllocator::new()),
             #[cfg(not(feature = "level-1"))]
             palloc: SpinNoIrq::new(BitmapPageAllocator::new()),
-            usages: SpinNoIrq::new(Usages::new()),
+            #[cfg(not(feature = "level-1"))]
+            page_cache_4k: SpinNoIrq::new(PageCache4K::new()),
+            usages: [const { AtomicUsize::new(0) }; UsageKind::VARIANTS.len()],
         }
+    }
+
+    #[inline(always)]
+    fn record_usage_alloc(&self, kind: UsageKind, size: usize) {
+        self.usages[kind as usize].fetch_add(size, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    fn record_usage_dealloc(&self, kind: UsageKind, size: usize) {
+        self.usages[kind as usize].fetch_sub(size, Ordering::Relaxed);
     }
 
     /// Returns the name of the allocator.
@@ -133,7 +198,7 @@ impl GlobalAllocator {
         // single-level allocator: only use the byte allocator.
         let mut balloc = self.balloc.lock();
         let ptr = balloc.alloc(layout)?;
-        self.usages.lock().alloc(UsageKind::RustHeap, layout.size());
+        self.record_usage_alloc(UsageKind::RustHeap, layout.size());
         Ok(ptr)
     }
 
@@ -143,7 +208,7 @@ impl GlobalAllocator {
         let mut balloc = self.balloc.lock();
         loop {
             if let Ok(ptr) = balloc.alloc(layout) {
-                self.usages.lock().alloc(UsageKind::RustHeap, layout.size());
+                self.record_usage_alloc(UsageKind::RustHeap, layout.size());
                 return Ok(ptr);
             } else {
                 let old_size = balloc.total_bytes();
@@ -187,9 +252,7 @@ impl GlobalAllocator {
     /// the same as the one used in [`alloc`]. Otherwise, the behavior is
     /// undefined.
     pub fn dealloc(&self, pos: NonNull<u8>, layout: Layout) {
-        self.usages
-            .lock()
-            .dealloc(UsageKind::RustHeap, layout.size());
+        self.record_usage_dealloc(UsageKind::RustHeap, layout.size());
         self.balloc.lock().dealloc(pos, layout)
     }
 
@@ -211,16 +274,62 @@ impl GlobalAllocator {
             let mut balloc = self.balloc.lock();
             let layout = Layout::from_size_align(num_pages * PAGE_SIZE, align_pow2).unwrap();
             let ptr = balloc.alloc(layout)?;
-            self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
+            self.record_usage_alloc(kind, num_pages * PAGE_SIZE);
             #[cfg(feature = "profile")]
             crate::profile::record_alloc(kind, num_pages);
             Ok(ptr.as_ptr() as usize)
         }
         #[cfg(not(feature = "level-1"))]
         {
-            let addr = self.palloc.lock().alloc_pages(num_pages, align_pow2)?;
+            let addr = if num_pages == 1 && align_pow2 <= PAGE_SIZE {
+                let mut cache = self.page_cache_4k.lock();
+                if let Some(cached) = cache.pop() {
+                    cached
+                } else {
+                    drop(cache);
+                    let mut palloc = self.palloc.lock();
+                    let first = palloc.alloc_pages(1, align_pow2)?;
+                    let mut batch = [0usize; PAGE_CACHE_REFILL - 1];
+                    let mut got = 0;
+                    for slot in &mut batch {
+                        if let Ok(p) = palloc.alloc_pages(1, PAGE_SIZE) {
+                            *slot = p;
+                            got += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    drop(palloc);
+                    if got > 0 {
+                        let mut cache = self.page_cache_4k.lock();
+                        for (idx, &p) in batch[..got].iter().enumerate() {
+                            if !cache.try_push(p) {
+                                drop(cache);
+                                let mut palloc = self.palloc.lock();
+                                for &rem in &batch[idx..got] {
+                                    palloc.dealloc_pages(rem, 1);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    first
+                }
+            } else {
+                let res = self.palloc.lock().alloc_pages(num_pages, align_pow2);
+                match res {
+                    Ok(addr) => addr,
+                    Err(_) => {
+                        let mut cache = self.page_cache_4k.lock();
+                        let mut palloc = self.palloc.lock();
+                        let len = cache.len;
+                        cache.drain_to(&mut palloc, len);
+                        palloc.alloc_pages(num_pages, align_pow2)?
+                    }
+                }
+            };
             if !matches!(kind, UsageKind::RustHeap) {
-                self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
+                self.record_usage_alloc(kind, num_pages * PAGE_SIZE);
             }
             #[cfg(feature = "profile")]
             crate::profile::record_alloc(kind, num_pages);
@@ -249,12 +358,22 @@ impl GlobalAllocator {
         }
         #[cfg(not(feature = "level-1"))]
         {
-            let addr = self
+            let addr = match self
                 .palloc
                 .lock()
-                .alloc_pages_at(start, num_pages, align_pow2)?;
+                .alloc_pages_at(start, num_pages, align_pow2)
+            {
+                Ok(addr) => addr,
+                Err(_) => {
+                    let mut cache = self.page_cache_4k.lock();
+                    let mut palloc = self.palloc.lock();
+                    let len = cache.len;
+                    cache.drain_to(&mut palloc, len);
+                    palloc.alloc_pages_at(start, num_pages, align_pow2)?
+                }
+            };
             if !matches!(kind, UsageKind::RustHeap) {
-                self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
+                self.record_usage_alloc(kind, num_pages * PAGE_SIZE);
             }
             #[cfg(feature = "profile")]
             crate::profile::record_alloc(kind, num_pages);
@@ -268,7 +387,7 @@ impl GlobalAllocator {
     /// should be the same as the one used in [`alloc_pages`]. Otherwise, the
     /// behavior is undefined.
     pub fn dealloc_pages(&self, pos: usize, num_pages: usize, kind: UsageKind) {
-        self.usages.lock().dealloc(kind, num_pages * PAGE_SIZE);
+        self.record_usage_dealloc(kind, num_pages * PAGE_SIZE);
         #[cfg(feature = "profile")]
         crate::profile::record_dealloc(kind, num_pages);
         #[cfg(feature = "level-1")]
@@ -280,7 +399,52 @@ impl GlobalAllocator {
             balloc.dealloc(ptr, layout);
         }
         #[cfg(not(feature = "level-1"))]
-        self.palloc.lock().dealloc_pages(pos, num_pages);
+        {
+            if num_pages == 1 {
+                let mut cache = self.page_cache_4k.lock();
+                if cache.try_push(pos) {
+                    return;
+                }
+                let mut palloc = self.palloc.lock();
+                cache.drain_to(&mut palloc, PAGE_CACHE_CAP / 2);
+                let pushed = cache.try_push(pos);
+                debug_assert!(pushed);
+            } else {
+                self.palloc.lock().dealloc_pages(pos, num_pages);
+            }
+        }
+    }
+
+    /// Returns a batch of single 4K pages back to the allocator under one cache lock.
+    pub fn dealloc_pages_4k_batch(&self, addrs: &[usize], kind: UsageKind) {
+        let num_pages = addrs.len();
+        if num_pages == 0 {
+            return;
+        }
+        self.record_usage_dealloc(kind, num_pages * PAGE_SIZE);
+        #[cfg(feature = "profile")]
+        crate::profile::record_dealloc(kind, num_pages);
+        #[cfg(feature = "level-1")]
+        {
+            let mut balloc = self.balloc.lock();
+            let layout = Layout::from_size_align(PAGE_SIZE, PAGE_SIZE).unwrap();
+            for &pos in addrs {
+                let ptr = NonNull::new(pos as *mut u8).unwrap();
+                balloc.dealloc(ptr, layout);
+            }
+        }
+        #[cfg(not(feature = "level-1"))]
+        {
+            let mut cache = self.page_cache_4k.lock();
+            for &pos in addrs {
+                if !cache.try_push(pos) {
+                    let mut palloc = self.palloc.lock();
+                    cache.drain_to(&mut palloc, PAGE_CACHE_CAP / 2);
+                    let pushed = cache.try_push(pos);
+                    debug_assert!(pushed);
+                }
+            }
+        }
     }
 
     /// Returns the number of allocated bytes in the byte allocator.
@@ -312,12 +476,18 @@ impl GlobalAllocator {
             self.available_bytes().div_ceil(PAGE_SIZE)
         }
         #[cfg(not(feature = "level-1"))]
-        self.palloc.lock().available_pages()
+        {
+            self.palloc.lock().available_pages() + self.page_cache_4k.lock().len
+        }
     }
 
     /// Returns the usage statistics of the allocator.
     pub fn usages(&self) -> Usages {
-        *self.usages.lock()
+        let mut counts = [0; UsageKind::VARIANTS.len()];
+        for (dst, src) in counts.iter_mut().zip(self.usages.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
+        Usages(counts)
     }
 }
 

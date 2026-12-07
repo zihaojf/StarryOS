@@ -152,12 +152,66 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     }
 }
 
+#[inline]
+unsafe fn zero_page_4k(ptr: *mut u8) {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let p = ptr as usize;
+        let end = p + PAGE_SIZE_4K;
+        unsafe {
+            core::arch::asm!(
+                "1:",
+                "sd zero, 0({p})",
+                "sd zero, 8({p})",
+                "sd zero, 16({p})",
+                "sd zero, 24({p})",
+                "sd zero, 32({p})",
+                "sd zero, 40({p})",
+                "sd zero, 48({p})",
+                "sd zero, 56({p})",
+                "addi {p}, {p}, 64",
+                "bltu {p}, {end}, 1b",
+                p = inout(reg) p => _,
+                end = in(reg) end,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        let p = ptr as usize;
+        let end = p + PAGE_SIZE_4K;
+        unsafe {
+            core::arch::asm!(
+                "1:",
+                "st.d $r0, {p}, 0",
+                "st.d $r0, {p}, 8",
+                "st.d $r0, {p}, 16",
+                "st.d $r0, {p}, 24",
+                "st.d $r0, {p}, 32",
+                "st.d $r0, {p}, 40",
+                "st.d $r0, {p}, 48",
+                "st.d $r0, {p}, 56",
+                "addi.d {p}, {p}, 64",
+                "bltu {p}, {end}, 1b",
+                p = inout(reg) p => _,
+                end = in(reg) end,
+                options(nostack),
+            );
+        }
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    unsafe {
+        core::ptr::write_bytes(ptr, 0, PAGE_SIZE_4K);
+    }
+}
+
 // Private implements.
 impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H> {
     fn alloc_table() -> PagingResult<PhysAddr> {
         if let Some(paddr) = H::alloc_frame() {
             let ptr = H::phys_to_virt(paddr).as_mut_ptr();
-            unsafe { core::ptr::write_bytes(ptr, 0, PAGE_SIZE_4K) };
+            unsafe { zero_page_4k(ptr) };
             Ok(paddr)
         } else {
             Err(PagingError::NoMemory)
@@ -420,8 +474,62 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             return Err(PagingError::AlreadyMapped);
         }
         *entry = GenericPTE::new_page(target.align_down(page_size), flags, page_size.is_huge());
-        self.push(vaddr);
+        if M::FLUSH_ON_MAP {
+            self.push(vaddr);
+        }
         Ok(())
+    }
+
+    /// Maps up to `max_pages` contiguous 4K pages starting at `vaddr` within
+    /// a single leaf page table, stopping before any already-mapped entry.
+    pub fn map_4k_run(
+        &mut self,
+        vaddr: M::VirtAddr,
+        max_pages: usize,
+        flags: MappingFlags,
+        mut alloc_zeroed_frame: impl FnMut() -> Option<PhysAddr>,
+    ) -> PagingResult<usize> {
+        let vaddr_usize: usize = vaddr.into();
+        if max_pages == 0 || !PageSize::Size4K.is_aligned(vaddr_usize) {
+            return Err(PagingError::NotAligned);
+        }
+        let p3 = if M::LEVELS == 3 {
+            self.inner.table_of_mut(self.inner.root_paddr())
+        } else if M::LEVELS == 4 {
+            let p4 = self.inner.table_of_mut(self.inner.root_paddr());
+            let p4e = &mut p4[p4_index(vaddr_usize)];
+            self.inner.next_table_mut_or_create(p4e)?
+        } else {
+            unreachable!()
+        };
+        let p3e = &mut p3[p3_index(vaddr_usize)];
+        let p2 = self.inner.next_table_mut_or_create(p3e)?;
+        let p2e = &mut p2[p2_index(vaddr_usize)];
+        let p1 = self.inner.next_table_mut_or_create(p2e)?;
+
+        let idx = p1_index(vaddr_usize);
+        let avail = (ENTRY_COUNT - idx).min(max_pages);
+        let mut mapped = 0;
+        for (i, entry) in p1[idx..idx + avail].iter_mut().enumerate() {
+            if !entry.is_unused() {
+                if i == 0 {
+                    return Err(PagingError::AlreadyMapped);
+                }
+                break;
+            }
+            let Some(frame) = alloc_zeroed_frame() else {
+                if i == 0 {
+                    return Err(PagingError::NoMemory);
+                }
+                break;
+            };
+            *entry = GenericPTE::new_page(frame.align_down(PageSize::Size4K), flags, false);
+            if M::FLUSH_ON_MAP {
+                self.push((vaddr_usize + i * PAGE_SIZE_4K).into());
+            }
+            mapped += 1;
+        }
+        Ok(mapped)
     }
 
     /// Remaps the mapping starting at `vaddr`, updates both the physical
@@ -458,6 +566,50 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         entry.set_flags(flags, size.is_huge());
         self.push(vaddr);
         Ok(size)
+    }
+
+    /// Unmaps up to `max_pages` contiguous 4K slots starting at `vaddr` within
+    /// a single leaf page table, calling `on_unmap` with each present physical frame.
+    pub fn unmap_4k_run(
+        &mut self,
+        vaddr: M::VirtAddr,
+        max_pages: usize,
+        mut on_unmap: impl FnMut(PhysAddr),
+    ) -> PagingResult<usize> {
+        let vaddr_usize: usize = vaddr.into();
+        if max_pages == 0 || !PageSize::Size4K.is_aligned(vaddr_usize) {
+            return Err(PagingError::NotAligned);
+        }
+        let p3 = if M::LEVELS == 3 {
+            self.inner.table_of_mut(self.inner.root_paddr())
+        } else if M::LEVELS == 4 {
+            let p4 = self.inner.table_of_mut(self.inner.root_paddr());
+            let p4e = &p4[p4_index(vaddr_usize)];
+            self.inner.next_table_mut(p4e)?
+        } else {
+            unreachable!()
+        };
+        let p3e = &p3[p3_index(vaddr_usize)];
+        let p2 = self.inner.next_table_mut(p3e)?;
+        let p2e = &p2[p2_index(vaddr_usize)];
+        let p1 = self.inner.next_table_mut(p2e)?;
+
+        let idx = p1_index(vaddr_usize);
+        let avail = (ENTRY_COUNT - idx).min(max_pages);
+        let mut need_push = !matches!(self.flusher, TlbFlusher::Full);
+        for (i, entry) in p1[idx..idx + avail].iter_mut().enumerate() {
+            if entry.is_present() {
+                on_unmap(entry.paddr());
+                entry.clear();
+                if need_push {
+                    self.push((vaddr_usize + i * PAGE_SIZE_4K).into());
+                    need_push = !matches!(self.flusher, TlbFlusher::Full);
+                }
+            } else if !entry.is_unused() {
+                entry.clear();
+            }
+        }
+        Ok(avail)
     }
 
     /// Unmaps the mapping starting at `vaddr`.
@@ -581,38 +733,35 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         size: usize,
         flags: MappingFlags,
     ) -> PagingResult {
-        let mut vaddr_usize: usize = vaddr.into();
-        let mut size = size;
+        let vaddr_usize: usize = vaddr.into();
+        if !PageSize::Size4K.is_aligned(vaddr_usize) || !PageSize::Size4K.is_aligned(size) {
+            return Err(PagingError::NotAligned);
+        }
+        let end_usize = vaddr_usize.checked_add(size).ok_or(PagingError::NotAligned)?;
         trace!(
             "protect_region({:#x}) [{:#x}, {:#x}) {:?}",
             self.root_paddr(),
             vaddr_usize,
-            vaddr_usize + size,
+            end_usize,
             flags,
         );
-        while size > 0 {
-            let vaddr = vaddr_usize.into();
-            let page_size = match self.inner.get_entry_mut(vaddr) {
-                Ok((entry, page_size)) => {
-                    if entry.is_present() {
-                        entry.set_flags(flags, page_size.is_huge());
-                        self.push(vaddr);
-                    }
-                    // ignore if not present
-
-                    page_size
+        let end: M::VirtAddr = end_usize.into();
+        let mut next: M::VirtAddr = vaddr_usize.into();
+        while let Some((first, run_end)) = self.inner.next_occupied_run(next, end) {
+            let mut cur: usize = first.into();
+            let run_end_usize: usize = run_end.into();
+            while cur < run_end_usize {
+                let page_vaddr: M::VirtAddr = cur.into();
+                let (entry, page_size) = self.inner.get_entry_mut(page_vaddr)?;
+                assert!(page_size.is_aligned(cur));
+                assert!(cur + page_size as usize <= end_usize);
+                if entry.is_present() {
+                    entry.set_flags(flags, page_size.is_huge());
+                    self.push(page_vaddr);
                 }
-                Err(PagingError::NotMapped) => PageSize::Size4K,
-                Err(e) => {
-                    error!("failed to protect page: {vaddr_usize:#x?}, {e:?}");
-                    return Err(e);
-                }
-            };
-
-            assert!(page_size.is_aligned(vaddr_usize));
-            assert!(page_size as usize <= size);
-            vaddr_usize += page_size as usize;
-            size -= page_size as usize;
+                cur += page_size as usize;
+            }
+            next = cur.into();
         }
         Ok(())
     }
@@ -654,9 +803,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         match &self.flusher {
             TlbFlusher::None => {}
             TlbFlusher::Array(addrs) => {
-                for vaddr in addrs.iter() {
-                    M::flush_root(self.inner.root_paddr, Some(*vaddr));
-                }
+                M::flush_root_batch(self.inner.root_paddr, addrs);
             }
             TlbFlusher::Full => {
                 M::flush_root(self.inner.root_paddr, None);

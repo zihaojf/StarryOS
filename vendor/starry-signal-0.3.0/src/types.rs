@@ -120,11 +120,21 @@ impl Signo {
 }
 
 /// Signal set. Compatible with `struct sigset_t` in libc.
-#[derive(Default, Clone, Copy, Not, BitOr, BitOrAssign, BitAnd, BitAndAssign)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Not, BitOr, BitOrAssign, BitAnd, BitAndAssign)]
 #[repr(transparent)]
 pub struct SignalSet(u64);
 
 impl SignalSet {
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn from_u64(bits: u64) -> Self {
+        Self(bits)
+    }
+
     fn signo_bit(signo: Signo) -> u64 {
         1 << (signo as u8 - 1)
     }

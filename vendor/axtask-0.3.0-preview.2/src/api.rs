@@ -108,6 +108,48 @@ pub fn init_scheduler_secondary() {
     crate::run_queue::init_secondary();
 }
 
+/// Checks whether the current task should be preempted without modifying
+/// the preempt disable counter when no reschedule is pending.
+#[inline]
+pub fn check_preempt_pending() {
+    #[cfg(feature = "preempt")]
+    if let Some(curr) = current_may_uninit()
+        && curr.can_preempt(0)
+        && curr.is_need_resched()
+    {
+        TaskInner::current_check_preempt_pending();
+    }
+}
+
+/// Atomically runs `prepare(&curr, &mut *lock)` under the current run queue lock
+/// and parks the current task if `prepare` returns `true`. Returns `false` if
+/// `prepare` returned `false` or an interrupt prevented parking.
+pub fn park_with<T>(
+    lock: &kspin::SpinNoIrq<T>,
+    prepare: impl FnOnce(&AxTaskRef, &mut T) -> bool,
+) -> bool {
+    let curr = current();
+    // Keep a strong reference on the waiter's stack so `strong_count > 1` holds across `switch_to`.
+    let _task_pin = curr.clone();
+    let mut rq = current_run_queue::<NoPreemptIrqSave>();
+    let mut guard = lock.lock();
+    curr.set_direct_parked(true);
+    if !prepare(&curr, &mut guard) {
+        curr.set_direct_parked(false);
+        return false;
+    }
+    let parked = rq.blocked_resched_guard(guard);
+    curr.set_direct_parked(false);
+    parked
+}
+
+/// Unblocks a blocked task and places it back into its run queue.
+pub fn unblock_task(task: &AxTaskRef) {
+    let mut rq = select_run_queue::<NoPreemptIrqSave>(task);
+    let preempt = task.should_preempt_current();
+    rq.unblock_task(task.clone(), preempt);
+}
+
 /// Handles periodic timer ticks for the task manager.
 ///
 /// For example, advance scheduler states, checks timed events, etc.
