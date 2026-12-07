@@ -1,7 +1,7 @@
 use alloc::{borrow::Cow, format, sync::Arc};
 use core::{
     mem,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -35,6 +35,24 @@ struct Shared {
     poll_tx: PollSet,
     poll_close: PollSet,
     endpoint_closed: AtomicBool,
+    read_generation: AtomicUsize,
+    sleeping_reader: kspin::SpinNoIrq<Option<axtask::AxTaskRef>>,
+}
+
+impl Shared {
+    fn notify_readers(&self) {
+        // Pair publication and enrollment under one lock. A reader that
+        // observed an empty pipe before this event must retry before sleeping.
+        let reader = {
+            let mut slot = self.sleeping_reader.lock();
+            self.read_generation.fetch_add(1, Ordering::Release);
+            slot.take()
+        };
+        if let Some(task) = reader {
+            axtask::unblock_task(&task);
+        }
+        self.poll_rx.wake();
+    }
 }
 
 pub struct Pipe {
@@ -47,7 +65,7 @@ impl Drop for Pipe {
         // Publish EOF/EPIPE before a woken peer can poll again. The Shared
         // reference count still includes this endpoint during its destructor.
         self.shared.endpoint_closed.store(true, Ordering::Release);
-        self.shared.poll_rx.wake();
+        self.shared.notify_readers();
         self.shared.poll_tx.wake();
         self.shared.poll_close.wake();
     }
@@ -77,6 +95,8 @@ impl Pipe {
             poll_tx: PollSet::new(),
             poll_close: PollSet::new(),
             endpoint_closed: AtomicBool::new(false),
+            read_generation: AtomicUsize::new(0),
+            sleeping_reader: kspin::SpinNoIrq::new(None),
         });
         let read_end = Pipe {
             read_side: true,
@@ -140,6 +160,36 @@ fn raise_pipe() {
     .expect("Failed to send SIGPIPE");
 }
 
+impl Pipe {
+    fn try_read(&self, dst: &mut IoDst, waiter: Option<&Waker>) -> AxResult<usize> {
+        let cons = self.shared.buffer.lock();
+        let (left, right) = cons.as_slices();
+        if left.is_empty() && right.is_empty() {
+            // The buffer lock excludes producers until registration is visible.
+            // Close can race independently, so check it after registering.
+            if let Some(w) = waiter {
+                self.shared.poll_rx.register(w);
+            }
+            return if self.closed() {
+                Ok(0)
+            } else {
+                Err(AxError::WouldBlock)
+            };
+        }
+        let was_full = cons.is_full();
+        let mut count = dst.write(left)?;
+        if count == left.len() && !right.is_empty() && !dst.is_full() {
+            count += dst.write(right)?;
+        }
+        unsafe { cons.advance_read_index(count) };
+        drop(cons);
+        if was_full && count != 0 {
+            self.shared.poll_tx.wake();
+        }
+        Ok(count)
+    }
+}
+
 impl FileLike for Pipe {
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         if !self.is_read() {
@@ -148,34 +198,43 @@ impl FileLike for Pipe {
         if dst.is_full() {
             return Ok(0);
         }
+        let curr = current();
+        loop {
+            if curr.take_interrupt() {
+                return Err(AxError::Interrupted);
+            }
+            let observed = self.shared.read_generation.load(Ordering::Acquire);
+            match self.try_read(dst, None) {
+                Err(AxError::WouldBlock) if !self.nonblocking() => {}
+                result => return result,
+            }
 
-        self.blocking_io(IoEvents::IN, |waiter| {
-            let cons = self.shared.buffer.lock();
-            let (left, right) = cons.as_slices();
-            if left.is_empty() && right.is_empty() {
-                // The buffer lock excludes producers until registration is visible.
-                // Close can race independently, so check it after registering.
-                if let Some(w) = waiter {
-                    self.shared.poll_rx.register(w);
+            let mut occupied = false;
+            let mut enrolled = false;
+            axtask::park_with(&self.shared.sleeping_reader, |task, slot| {
+                if self.shared.read_generation.load(Ordering::Relaxed) != observed || self.closed() {
+                    return false;
                 }
-                return if self.closed() {
-                    Ok(0)
-                } else {
-                    Err(AxError::WouldBlock)
-                };
+                occupied = slot.is_some();
+                if occupied {
+                    return false;
+                }
+                *slot = Some(task.clone());
+                enrolled = true;
+                true
+            });
+            if occupied {
+                // Additional readers use the same queue as poll/select.
+                return self.blocking_io(IoEvents::IN, |w| self.try_read(dst, w));
             }
-            let was_full = cons.is_full();
-            let mut count = dst.write(left)?;
-            if count == left.len() && !right.is_empty() && !dst.is_full() {
-                count += dst.write(right)?;
+            if enrolled {
+                // A signal can resume the task without consuming its slot.
+                let mut slot = self.shared.sleeping_reader.lock();
+                if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
+                    slot.take();
+                }
             }
-            unsafe { cons.advance_read_index(count) };
-            drop(cons);
-            if was_full && count != 0 {
-                self.shared.poll_tx.wake();
-            }
-            Ok(count)
-        })
+        }
     }
 
     fn write(&self, src: &mut IoSrc) -> AxResult<usize> {
@@ -242,7 +301,7 @@ impl FileLike for Pipe {
             }
             if written > 0 {
                 if was_empty {
-                    self.shared.poll_rx.wake();
+                    self.shared.notify_readers();
                 }
                 total_written += written;
                 if total_written == size || self.nonblocking() {
