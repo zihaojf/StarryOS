@@ -1,3 +1,5 @@
+use alloc::sync::Arc;
+
 use axhal::uspace::{ExceptionKind, ReturnReason, UserContext};
 use axtask::TaskInner;
 use starry_process::Pid;
@@ -10,8 +12,17 @@ use super::{
 use crate::syscall::handle_syscall;
 
 /// Create a new user task.
-pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) -> TaskInner {
-    TaskInner::new(
+pub fn new_user_task(name: &str, uctx: UserContext, set_child_tid: usize) -> TaskInner {
+    new_user_task_shared(Arc::from(name), uctx, set_child_tid)
+}
+
+/// Create a new user task reusing a shared task name handle.
+pub fn new_user_task_shared(
+    name: Arc<str>,
+    mut uctx: UserContext,
+    set_child_tid: usize,
+) -> TaskInner {
+    TaskInner::new_shared(
         move || {
             let curr = axtask::current();
 
@@ -80,7 +91,7 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                 curr.clear_interrupt();
             }
         },
-        name.into(),
+        name,
         crate::config::KERNEL_STACK_SIZE,
     )
 }

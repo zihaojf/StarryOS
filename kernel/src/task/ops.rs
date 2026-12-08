@@ -7,19 +7,22 @@ use core::{ffi::c_long, sync::atomic::Ordering};
 use axerrno::{AxError, AxResult};
 use axtask::{AxTaskRef, TaskInner, WeakAxTaskRef, current};
 use bytemuck::AnyBitPattern;
+use hashbrown::HashMap;
 use linux_raw_sys::general::ROBUST_LIST_LIMIT;
-use spin::RwLock;
+use spin::{Lazy, RwLock};
 use starry_process::{Pid, ProcessGroup, Session};
 use starry_signal::{SignalInfo, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
 use weak_map::WeakMap;
 
 use super::{
-    AsThread, FutexKey, ProcessData, Thread, TimerState, futex_table_for, send_signal_thread_inner,
+    AsThread, FutexKey, ProcessData, Thread, TimerState, futex_table_for,
+    has_shared_futex_tables, send_signal_thread_inner,
     send_signal_to_process, send_signal_to_thread,
 };
 
-static TASK_TABLE: RwLock<WeakMap<Pid, WeakAxTaskRef>> = RwLock::new(WeakMap::new());
+static TASK_TABLE: Lazy<RwLock<HashMap<Pid, WeakAxTaskRef>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
 static PROCESS_TABLE: RwLock<WeakMap<Pid, Weak<ProcessData>>> = RwLock::new(WeakMap::new());
 
@@ -32,7 +35,7 @@ static SESSION_TABLE: RwLock<WeakMap<Pid, Weak<Session>>> = RwLock::new(WeakMap:
 /// This function is intended to be used during memory leak analysis to remove
 /// possible noise caused by expired entries in the [`WeakMap`].
 pub fn cleanup_task_tables() {
-    TASK_TABLE.write().cleanup();
+    TASK_TABLE.write().retain(|_, v| v.strong_count() > 0);
     PROCESS_TABLE.write().cleanup();
     PROCESS_GROUP_TABLE.write().cleanup();
     SESSION_TABLE.write().cleanup();
@@ -42,7 +45,7 @@ pub fn cleanup_task_tables() {
 /// and session are already registered and live.
 pub fn add_thread_to_table(task: &AxTaskRef) {
     let tid = task.id().as_u64() as Pid;
-    TASK_TABLE.write().insert(tid, task);
+    TASK_TABLE.write().insert(tid, task.weak_ref());
 }
 
 /// Add the task, the thread and possibly its process, process group and session
@@ -51,7 +54,7 @@ pub fn add_task_to_table(task: &AxTaskRef) {
     let tid = task.id().as_u64() as Pid;
 
     let mut task_table = TASK_TABLE.write();
-    task_table.insert(tid, task);
+    task_table.insert(tid, task.weak_ref());
 
     let proc_data = &task.as_thread().proc_data;
     let proc = &proc_data.proc;
@@ -79,7 +82,11 @@ pub fn add_task_to_table(task: &AxTaskRef) {
 
 /// Lists all tasks.
 pub fn tasks() -> Vec<AxTaskRef> {
-    TASK_TABLE.read().values().collect()
+    TASK_TABLE
+        .read()
+        .values()
+        .filter_map(Weak::upgrade)
+        .collect()
 }
 
 /// Finds the task with the given TID.
@@ -87,7 +94,11 @@ pub fn get_task(tid: Pid) -> AxResult<AxTaskRef> {
     if tid == 0 {
         return Ok(current().clone());
     }
-    TASK_TABLE.read().get(&tid).ok_or(AxError::NoSuchProcess)
+    TASK_TABLE
+        .read()
+        .get(&tid)
+        .and_then(Weak::upgrade)
+        .ok_or(AxError::NoSuchProcess)
 }
 
 /// Lists all processes.
@@ -209,14 +220,18 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
 
     let clear_child_tid = thr.clear_child_tid() as *mut u32;
     if !clear_child_tid.is_null() && clear_child_tid.vm_write(0).is_ok() {
-        let key = FutexKey::new_current(clear_child_tid as usize);
-        let table = futex_table_for(&key);
-        let guard = table.get(&key);
-        if let Some(futex) = guard {
-            futex.wq.wake(1, u32::MAX);
+        let addr = clear_child_tid as usize;
+        if !has_shared_futex_tables() {
+            if let Some(futex) = thr.proc_data.futex_table.get_addr(addr) {
+                futex.wq.wake(1, u32::MAX);
+            }
+        } else {
+            let key = FutexKey::new_current(addr);
+            let table = futex_table_for(&key);
+            if let Some(futex) = table.get(&key) {
+                futex.wq.wake(1, u32::MAX);
+            }
         }
-        // Finish publishing exit before scheduling a woken joiner. There is
-        // no reason to yield when no thread is waiting on clear_child_tid.
     }
     let head = thr.robust_list_head() as *const RobustListHead;
     if !head.is_null()
@@ -252,4 +267,5 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         }
     }
     thr.set_exit();
+    TASK_TABLE.write().remove(&(curr.id().as_u64() as Pid));
 }

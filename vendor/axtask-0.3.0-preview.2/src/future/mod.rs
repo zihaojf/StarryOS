@@ -73,14 +73,20 @@ pub fn block_on<F: IntoFuture>(f: F) -> F::Output {
         *woke.lock() = false;
         match fut.as_mut().poll(&mut cx) {
             Poll::Pending => {
-                let mut rq = current_run_queue::<NoPreemptIrqSave>();
-                let woke = woke.lock();
-                if !*woke {
-                    rq.blocked_resched(woke);
-                } else {
-                    // Immediately woken
-                    drop(woke);
+                let pending_yield = {
+                    let mut rq = current_run_queue::<NoPreemptIrqSave>();
+                    let woke = woke.lock();
+                    if !*woke {
+                        rq.blocked_resched(woke);
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if pending_yield {
                     crate::yield_now();
+                } else {
+                    crate::run_queue::reap_exited_tasks();
                 }
             }
             Poll::Ready(output) => break output,

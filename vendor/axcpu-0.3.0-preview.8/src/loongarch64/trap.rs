@@ -18,8 +18,16 @@ fn handle_breakpoint(era: &mut usize) {
     *era += 4;
 }
 
-fn handle_page_fault(tf: &mut TrapFrame, access_flags: PageFaultFlags) {
+fn handle_page_fault(
+    tf: &mut TrapFrame,
+    access_flags: PageFaultFlags,
+    may_have_invalid_tlb: bool,
+) {
     let vaddr = va!(badv::read().vaddr());
+    if may_have_invalid_tlb {
+        let asid = loongArch64::register::asid::read().asid();
+        page_table_multiarch::loongarch64::LA64MetaData::flush_invalid_user_page(asid, vaddr);
+    }
     if handle_trap!(PAGE_FAULT, vaddr, access_flags) {
         return;
     }
@@ -75,17 +83,23 @@ fn loongarch64_trap_handler(tf: &mut TrapFrame) {
     let estat = estat::read();
 
     match estat.cause() {
-        Trap::Exception(Exception::LoadPageFault)
-        | Trap::Exception(Exception::PageNonReadableFault) => {
-            handle_page_fault(tf, PageFaultFlags::READ)
+        Trap::Exception(Exception::LoadPageFault) => {
+            handle_page_fault(tf, PageFaultFlags::READ, true)
         }
-        Trap::Exception(Exception::StorePageFault)
-        | Trap::Exception(Exception::PageModifyFault) => {
-            handle_page_fault(tf, PageFaultFlags::WRITE)
+        Trap::Exception(Exception::PageNonReadableFault) => {
+            handle_page_fault(tf, PageFaultFlags::READ, false)
         }
-        Trap::Exception(Exception::FetchPageFault)
-        | Trap::Exception(Exception::PageNonExecutableFault) => {
-            handle_page_fault(tf, PageFaultFlags::EXECUTE);
+        Trap::Exception(Exception::StorePageFault) => {
+            handle_page_fault(tf, PageFaultFlags::WRITE, true)
+        }
+        Trap::Exception(Exception::PageModifyFault) => {
+            handle_page_fault(tf, PageFaultFlags::WRITE, false)
+        }
+        Trap::Exception(Exception::FetchPageFault) => {
+            handle_page_fault(tf, PageFaultFlags::EXECUTE, true)
+        }
+        Trap::Exception(Exception::PageNonExecutableFault) => {
+            handle_page_fault(tf, PageFaultFlags::EXECUTE, false)
         }
         Trap::Exception(Exception::Breakpoint) => handle_breakpoint(&mut tf.era),
         Trap::Exception(Exception::AddressNotAligned) => unsafe {

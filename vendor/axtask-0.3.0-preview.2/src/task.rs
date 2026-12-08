@@ -68,7 +68,7 @@ pub const SCHED_RR: u8 = 2;
 
 pub struct TaskInner {
     id: TaskId,
-    name: SpinNoIrq<String>,
+    name: SpinNoIrq<Arc<str>>,
     is_idle: bool,
     is_init: bool,
 
@@ -149,9 +149,19 @@ impl TaskInner {
     where
         F: FnOnce() + Send + 'static,
     {
-        let is_idle = name == "idle";
+        Self::new_shared(entry, Arc::from(name.as_str()), stack_size)
+    }
+
+    /// Create a new task with a shared name reference, avoiding heap copies
+    /// when cloning threads.
+    pub fn new_shared<F>(entry: F, name: Arc<str>, stack_size: usize) -> Self
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let is_idle = &*name == "idle";
         let mut t = Self::new_common(TaskId::new(), name);
         debug!("new task: {}", t.id_name());
+        crate::run_queue::reap_exited_tasks();
         let kstack = TaskStack::alloc(align_up_4k(stack_size));
 
         #[cfg(feature = "tls")]
@@ -174,6 +184,12 @@ impl TaskInner {
         self.id
     }
 
+    /// Clones the shared task name handle without allocating a `String`.
+    #[inline]
+    pub fn clone_name(&self) -> Arc<str> {
+        self.name.lock().clone()
+    }
+
     /// Visits the task name without allocating a temporary `String`.
     pub fn with_name<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         f(&self.name.lock())
@@ -181,12 +197,12 @@ impl TaskInner {
 
     /// Gets the name of the task.
     pub fn name(&self) -> String {
-        self.name.lock().clone()
+        String::from(&**self.name.lock())
     }
 
     /// Set the name of the task.
     pub fn set_name(&self, name: &str) {
-        *self.name.lock() = String::from(name);
+        *self.name.lock() = Arc::from(name);
     }
 
     /// Get a combined string of the task ID and name.
@@ -351,7 +367,7 @@ impl TaskInner {
 
 // private methods
 impl TaskInner {
-    fn new_common(id: TaskId, name: String) -> Self {
+    fn new_common(id: TaskId, name: Arc<str>) -> Self {
         Self {
             id,
             name: SpinNoIrq::new(name),
@@ -398,7 +414,7 @@ impl TaskInner {
     /// they will be filled automatically when the task is switches out.
     pub(crate) fn new_init(name: String) -> Self {
         let is_idle = name == "idle";
-        let mut t = Self::new_common(TaskId::new(), name);
+        let mut t = Self::new_common(TaskId::new(), Arc::from(name.as_str()));
         t.is_init = true;
         #[cfg(feature = "smp")]
         t.set_on_cpu(true);
@@ -565,10 +581,13 @@ impl TaskInner {
         if curr.need_resched.load(Ordering::Acquire) && curr.can_preempt(0) {
             // Note: if we want to print log msg during `preempt_resched`, we have to
             // disable preemption here, because the axlog may cause preemption.
-            let mut rq = crate::current_run_queue::<NoPreemptIrqSave>();
-            if curr.need_resched.load(Ordering::Acquire) {
-                rq.preempt_resched()
+            {
+                let mut rq = crate::current_run_queue::<NoPreemptIrqSave>();
+                if curr.need_resched.load(Ordering::Acquire) {
+                    rq.preempt_resched()
+                }
             }
+            crate::run_queue::reap_exited_tasks();
         }
     }
 
@@ -765,6 +784,7 @@ extern "C" fn task_entry() -> ! {
     // Enable irq (if feature "irq" is enabled) before running the task entry function.
     #[cfg(feature = "irq")]
     axhal::asm::enable_irqs();
+    crate::run_queue::reap_exited_tasks();
     let task = crate::current();
     if let Some(entry) = task.entry.take() {
         entry()

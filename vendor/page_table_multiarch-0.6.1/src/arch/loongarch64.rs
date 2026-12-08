@@ -48,6 +48,7 @@ impl PagingMetaData for LA64MetaData {
     const LEVELS: usize = 4;
     const PA_MAX_BITS: usize = 48;
     const VA_MAX_BITS: usize = 48;
+    const FLUSH_ON_MAP: bool = false;
 
     type VirtAddr = VirtAddr;
 
@@ -90,13 +91,18 @@ impl PagingMetaData for LA64MetaData {
             return;
         }
         let tag = local_asid::tag(root);
+        let mut flushed_any = false;
         for vaddr in addrs {
             if vaddr.as_usize() < (1usize << 47) {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_flush_page();
+                if !flushed_any {
+                    unsafe { asm!("dbar 0") };
+                    flushed_any = true;
+                }
                 unsafe {
                     asm!(
-                        "dbar 0; invtlb 0x06, {tag}, {va}",
+                        "invtlb 0x06, {tag}, {va}",
                         tag = in(reg) tag,
                         va = in(reg) vaddr.as_usize(),
                     );
@@ -133,6 +139,32 @@ impl PagingMetaData for LA64MetaData {
                 crate::profile::inc_flush_all();
                 // op 0x0: Clear all page table entries
                 asm!("dbar 0; invtlb 0x00, $r0, $r0");
+            }
+        }
+    }
+}
+
+impl LA64MetaData {
+    /// Invalidates a stale invalid (`V=0`) user-space TLB entry filled by the
+    /// software TLB refill handler before a page fault.
+    #[inline]
+    pub fn flush_invalid_user_page(asid: usize, vaddr: VirtAddr) {
+        if vaddr.as_usize() < (1usize << 47) {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_flush_page();
+            unsafe {
+                if local_asid::enabled() {
+                    asm!(
+                        "dbar 0; invtlb 0x05, {asid}, {va}",
+                        asid = in(reg) asid,
+                        va = in(reg) vaddr.as_usize(),
+                    );
+                } else {
+                    asm!(
+                        "dbar 0; invtlb 0x06, $r0, {va}",
+                        va = in(reg) vaddr.as_usize(),
+                    );
+                }
             }
         }
     }

@@ -4,6 +4,7 @@ use alloc::{collections::VecDeque, sync::Arc};
 use core::{
     future::poll_fn,
     mem::MaybeUninit,
+    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll},
 };
 
@@ -43,7 +44,9 @@ percpu_static! {
     PREV_TASK: Weak<crate::AxTask> = Weak::new(),
 }
 
-/// An array of references to run queues, one for each CPU, indexed by cpu_id.
+static EXITED_PENDING: AtomicUsize = AtomicUsize::new(0);
+
+const GC_WAKE_THRESHOLD: usize = 16;
 ///
 /// This static variable holds references to the run queues for each CPU in the system.
 ///
@@ -474,7 +477,9 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
             // Safety: it is called from `current_run_queue::<NoPreemptIrqSave>().exit_current(exit_code)`,
             // which disabled IRQs and preemption.
             unsafe {
-                EXITED_TASKS.current_ref_mut_raw().clear();
+                let exited = EXITED_TASKS.current_ref_mut_raw();
+                EXITED_PENDING.fetch_sub(exited.len(), Ordering::Release);
+                exited.clear();
             }
             axhal::power::system_off();
         } else {
@@ -484,10 +489,13 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
             // Safety: it is called from `current_run_queue::<NoPreemptIrqSave>().exit_current(exit_code)`,
             // which disabled IRQs and preemption.
             unsafe {
-                // Push current task to the `EXITED_TASKS` list, which will be consumed by the GC task.
-                EXITED_TASKS.current_ref_mut_raw().push_back(curr.clone());
-                // Wake up the GC task to drop the exited tasks.
-                WAIT_FOR_EXIT.current_ref_mut_raw().wake();
+                let exited = EXITED_TASKS.current_ref_mut_raw();
+                exited.push_back(curr.clone());
+                EXITED_PENDING.fetch_add(1, Ordering::Release);
+                // Fallback wake for the GC task if exited tasks accumulate.
+                if exited.len() >= GC_WAKE_THRESHOLD {
+                    WAIT_FOR_EXIT.current_ref_mut_raw().wake();
+                }
             }
 
             // Schedule to next task.
@@ -723,28 +731,41 @@ impl AxRunQueue {
     }
 }
 
-fn poll_gc(cx: &mut Context<'_>) -> Poll<()> {
-    loop {
-        // Drop all exited tasks and recycle resources.
-        let n = EXITED_TASKS.with_current(|exited_tasks| exited_tasks.len());
-        for _ in 0..n {
-            // Do not do the slow drops in the critical section.
-            let Some(task) = EXITED_TASKS.with_current(|exited_tasks| exited_tasks.pop_front())
-            else {
-                continue;
-            };
-            match Arc::try_unwrap(task) {
-                Ok(task) => {
-                    // If I'm the last holder of the task, drop it immediately.
-                    drop(task);
-                }
-                Err(task) => {
-                    // Otherwise (e.g, `switch_to` is not compeleted, held by the
-                    // joiner, etc), push it back and wait for them to drop first.
-                    EXITED_TASKS.with_current(|exited_tasks| exited_tasks.push_back(task));
-                }
+/// Reaps exited tasks on the current CPU when IRQs and preemption are enabled.
+#[inline]
+pub(crate) fn reap_exited_tasks() {
+    if EXITED_PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    reap_exited_tasks_slow();
+}
+
+#[inline(never)]
+fn reap_exited_tasks_slow() {
+    let n = EXITED_TASKS.with_current(|exited_tasks| exited_tasks.len());
+    for _ in 0..n {
+        // Do not do the slow drops in the critical section.
+        let Some(task) = EXITED_TASKS.with_current(|exited_tasks| exited_tasks.pop_front()) else {
+            break;
+        };
+        match Arc::try_unwrap(task) {
+            Ok(task) => {
+                EXITED_PENDING.fetch_sub(1, Ordering::Release);
+                // If I'm the last holder of the task, drop it immediately.
+                drop(task);
+            }
+            Err(task) => {
+                // Otherwise (e.g, `switch_to` is not completed, held by the
+                // joiner, etc), push it back and wait for them to drop first.
+                EXITED_TASKS.with_current(|exited_tasks| exited_tasks.push_back(task));
             }
         }
+    }
+}
+
+fn poll_gc(cx: &mut Context<'_>) -> Poll<()> {
+    loop {
+        reap_exited_tasks_slow();
         // Note: we cannot block current task with preemption disabled,
         // use `current_ref_raw` to get the `WAIT_FOR_EXIT`'s reference here to avoid
         // the use of `NoPreemptGuard`. Since gc task is pinned to the current

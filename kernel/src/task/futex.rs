@@ -89,7 +89,9 @@ impl WaitQueue {
                     return false;
                 }
                 seq = curr.begin_park();
-                queue.retain(WaiterEntry::is_live);
+                if queue.len() >= 16 {
+                    queue.retain(WaiterEntry::is_live);
+                }
                 queue.push_back(WaiterEntry::Direct {
                     task: curr.weak_ref(),
                     seq,
@@ -316,12 +318,13 @@ impl FutexTable {
         self.len.load(Ordering::Acquire) == 0 && self.map.lock().is_empty()
     }
 
-    /// Gets the wait queue associated with the given address.
-    pub fn get(&self, key: &FutexKey) -> Option<FutexGuard<'_>> {
+    /// Gets the wait queue associated with a raw key address, without allocating
+    /// or converting a `FutexKey`.
+    #[inline]
+    pub fn get_addr(&self, key: usize) -> Option<FutexGuard<'_>> {
         if self.len.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let key = key.as_usize();
         let entry = self.map.lock().get(&key).cloned()?;
         Some(FutexGuard {
             table: self,
@@ -330,10 +333,16 @@ impl FutexTable {
         })
     }
 
-    /// Gets the wait queue associated with the given address, or inserts a a
-    /// new one if it doesn't exist.
-    pub fn get_or_insert(&self, key: &FutexKey) -> FutexGuard<'_> {
-        let key = key.as_usize();
+    /// Gets the wait queue associated with the given address.
+    #[inline]
+    pub fn get(&self, key: &FutexKey) -> Option<FutexGuard<'_>> {
+        self.get_addr(key.as_usize())
+    }
+
+    /// Gets the wait queue associated with a raw key address, or inserts a new
+    /// one if it doesn't exist.
+    #[inline]
+    pub fn get_or_insert_addr(&self, key: usize) -> FutexGuard<'_> {
         let mut table = self.map.lock();
         let entry = table
             .entry(key)
@@ -345,6 +354,13 @@ impl FutexTable {
             key,
             inner: entry,
         }
+    }
+
+    /// Gets the wait queue associated with the given address, or inserts a
+    /// new one if it doesn't exist.
+    #[inline]
+    pub fn get_or_insert(&self, key: &FutexKey) -> FutexGuard<'_> {
+        self.get_or_insert_addr(key.as_usize())
     }
 }
 
@@ -385,6 +401,8 @@ struct FutexTables {
     map: BTreeMap<usize, Arc<FutexTable>>,
     operations: usize,
 }
+static SHARED_FUTEX_TABLES_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
 impl FutexTables {
     const fn new() -> Self {
         Self {
@@ -400,14 +418,23 @@ impl FutexTables {
             self.map
                 .retain(|_, table| Arc::strong_count(table) > 1 || !table.is_empty());
         }
-        self.map
+        let entry = self
+            .map
             .entry(key)
             .or_insert_with(|| Arc::new(FutexTable::new()))
-            .clone()
+            .clone();
+        SHARED_FUTEX_TABLES_NONEMPTY.store(!self.map.is_empty(), Ordering::Release);
+        entry
     }
 }
 
 static SHARED_FUTEX_TABLES: Mutex<FutexTables> = Mutex::new(FutexTables::new());
+
+/// Returns whether any shared (cross-process) futex tables currently exist.
+#[inline]
+pub fn has_shared_futex_tables() -> bool {
+    SHARED_FUTEX_TABLES_NONEMPTY.load(Ordering::Acquire)
+}
 
 /// Returns the futex table for the given key.
 pub fn futex_table_for(key: &FutexKey) -> Arc<FutexTable> {

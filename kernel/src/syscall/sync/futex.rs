@@ -10,9 +10,32 @@ use linux_raw_sys::general::{
 use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
-    task::{AsThread, FutexKey, futex_table_for, get_task},
+    task::{
+        AsThread, FutexEntry, FutexKey, futex_table_for, get_task, has_shared_futex_tables,
+    },
     time::TimeValueLike,
 };
+
+fn wait_futex(
+    futex: &FutexEntry,
+    uaddr: *const u32,
+    value: u32,
+    bitset: u32,
+    deadline: Option<TimeValue>,
+) -> AxResult<isize> {
+    if !futex
+        .wq
+        .wait_if(bitset, deadline, || uaddr.vm_read() == Ok(value))?
+    {
+        return Err(AxError::WouldBlock);
+    }
+
+    if futex.owner_dead.swap(false, Ordering::SeqCst) {
+        Err(AxError::from(LinuxError::EOWNERDEAD))
+    } else {
+        Ok(0)
+    }
+}
 
 fn assert_unsigned(value: u32) -> AxResult<u32> {
     if (value as i32) < 0 {
@@ -74,31 +97,36 @@ pub fn sys_futex(
                 return Err(AxError::WouldBlock);
             }
 
-            let key = key_for(uaddr.addr());
-            let futex_table = futex_table_for(&key);
-            let futex = futex_table.get_or_insert(&key);
-
-            if !futex
-                .wq
-                .wait_if(bitset, deadline, || uaddr.vm_read() == Ok(value))?
-            {
-                return Err(AxError::WouldBlock);
-            }
-
-            if futex.owner_dead.swap(false, Ordering::SeqCst) {
-                Err(AxError::from(LinuxError::EOWNERDEAD))
+            if futex_op & FUTEX_PRIVATE_FLAG != 0 {
+                let curr = current();
+                let futex = curr
+                    .as_thread()
+                    .proc_data
+                    .futex_table
+                    .get_or_insert_addr(uaddr.addr());
+                wait_futex(&futex, uaddr, value, bitset, deadline)
             } else {
-                Ok(0)
+                let key = key_for(uaddr.addr());
+                let futex_table = futex_table_for(&key);
+                let futex = futex_table.get_or_insert(&key);
+                wait_futex(&futex, uaddr, value, bitset, deadline)
             }
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
-            let key = key_for(uaddr.addr());
-            let futex_table = futex_table_for(&key);
-            let futex = futex_table.get(&key);
-            let mut count = 0;
-            if let Some(futex) = futex {
-                count = futex.wq.wake(value as _, bitset);
-            }
+            let count = if (futex_op & FUTEX_PRIVATE_FLAG != 0) || !has_shared_futex_tables() {
+                current()
+                    .as_thread()
+                    .proc_data
+                    .futex_table
+                    .get_addr(uaddr.addr())
+                    .map_or(0, |futex| futex.wq.wake(value as _, bitset))
+            } else {
+                let key = key_for(uaddr.addr());
+                let futex_table = futex_table_for(&key);
+                futex_table
+                    .get(&key)
+                    .map_or(0, |futex| futex.wq.wake(value as _, bitset))
+            };
             // Only a successful wake has a peer to hand the CPU to.
             if count != 0 {
                 axtask::yield_now();

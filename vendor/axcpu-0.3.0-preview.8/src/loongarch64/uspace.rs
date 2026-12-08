@@ -56,16 +56,31 @@ impl UserContext {
                 self.era += 4;
                 ReturnReason::Syscall
             }
-            Trap::Exception(Exception::LoadPageFault)
-            | Trap::Exception(Exception::PageNonReadableFault) => {
+            Trap::Exception(Exception::LoadPageFault) => {
+                let vaddr = va!(badv::read().vaddr());
+                let asid = loongArch64::register::asid::read().asid();
+                page_table_multiarch::loongarch64::LA64MetaData::flush_invalid_user_page(asid, vaddr);
+                ReturnReason::PageFault(vaddr, PageFaultFlags::READ | PageFaultFlags::USER)
+            }
+            Trap::Exception(Exception::PageNonReadableFault) => {
                 ReturnReason::PageFault(va!(badv::read().vaddr()), PageFaultFlags::READ | PageFaultFlags::USER)
             }
-            Trap::Exception(Exception::StorePageFault)
-            | Trap::Exception(Exception::PageModifyFault) => {
+            Trap::Exception(Exception::StorePageFault) => {
+                let vaddr = va!(badv::read().vaddr());
+                let asid = loongArch64::register::asid::read().asid();
+                page_table_multiarch::loongarch64::LA64MetaData::flush_invalid_user_page(asid, vaddr);
+                ReturnReason::PageFault(vaddr, PageFaultFlags::WRITE | PageFaultFlags::USER)
+            }
+            Trap::Exception(Exception::PageModifyFault) => {
                 ReturnReason::PageFault(va!(badv::read().vaddr()), PageFaultFlags::WRITE | PageFaultFlags::USER)
             }
-            Trap::Exception(Exception::FetchPageFault)
-            | Trap::Exception(Exception::PageNonExecutableFault) => {
+            Trap::Exception(Exception::FetchPageFault) => {
+                let vaddr = va!(badv::read().vaddr());
+                let asid = loongArch64::register::asid::read().asid();
+                page_table_multiarch::loongarch64::LA64MetaData::flush_invalid_user_page(asid, vaddr);
+                ReturnReason::PageFault(vaddr, PageFaultFlags::EXECUTE | PageFaultFlags::USER)
+            }
+            Trap::Exception(Exception::PageNonExecutableFault) => {
                 ReturnReason::PageFault(va!(badv::read().vaddr()), PageFaultFlags::EXECUTE | PageFaultFlags::USER)
             }
             Trap::Exception(e) => ReturnReason::Exception(ExceptionInfo {

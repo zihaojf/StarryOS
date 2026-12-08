@@ -131,15 +131,19 @@ pub fn park_with<T>(
     let curr = current();
     // Keep a strong reference on the waiter's stack so `strong_count > 1` holds across `switch_to`.
     let _task_pin = curr.clone();
-    let mut rq = current_run_queue::<NoPreemptIrqSave>();
-    let mut guard = lock.lock();
-    curr.set_direct_parked(true);
-    if !prepare(&curr, &mut guard) {
+    let parked = {
+        let mut rq = current_run_queue::<NoPreemptIrqSave>();
+        let mut guard = lock.lock();
+        curr.set_direct_parked(true);
+        if !prepare(&curr, &mut guard) {
+            curr.set_direct_parked(false);
+            return false;
+        }
+        let parked = rq.blocked_resched_guard(guard);
         curr.set_direct_parked(false);
-        return false;
-    }
-    let parked = rq.blocked_resched_guard(guard);
-    curr.set_direct_parked(false);
+        parked
+    };
+    crate::run_queue::reap_exited_tasks();
     parked
 }
 
@@ -283,7 +287,8 @@ pub fn set_current_affinity(cpumask: AxCpuMask) -> bool {
 pub fn yield_now() {
     #[cfg(feature = "profile")]
     crate::profile::inc_task_yield();
-    current_run_queue::<NoPreemptIrqSave>().yield_current()
+    current_run_queue::<NoPreemptIrqSave>().yield_current();
+    crate::run_queue::reap_exited_tasks();
 }
 
 /// Current task is going to sleep for the given duration.
