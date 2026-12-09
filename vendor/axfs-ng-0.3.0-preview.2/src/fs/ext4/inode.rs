@@ -36,9 +36,34 @@ impl Inode {
     }
 
     pub(crate) fn write_on_close(&self, data: &[u8], offset: u64) -> VfsResult<usize> {
-        let mut fs = self.fs.lock_for_update();
-        self.fs.invalidate_pages(self.ino);
-        fs.write_on_close(self.ino, data, offset).map_err(into_vfs_err)
+        self.fs.write_bytes_on_close(self.ino, data, offset)
+    }
+
+    pub(crate) fn set_pending_size(&self, size: u64) {
+        self.fs.set_pending_size(self.ino, size);
+    }
+
+    pub(crate) fn clear_pending_size(&self) {
+        self.fs.clear_pending_size(self.ino);
+    }
+
+    pub(crate) fn get_retained(&self) -> Option<Arc<crate::highlevel::CachedFileShared>> {
+        self.fs.get_retained(self.ino)
+    }
+
+    pub(crate) fn retain_shared(&self, shared: Arc<crate::highlevel::CachedFileShared>) {
+        for (ev_ino, ev_shared) in self.fs.retain_shared(self.ino, shared) {
+            if let Err(err) = self.fs.flush_retained_shared(ev_ino, &ev_shared) {
+                log::warn!("Failed to flush evicted cached file {ev_ino}: {err:?}");
+            }
+        }
+    }
+
+    pub(crate) fn flush_and_evict_retained(&self) -> VfsResult<()> {
+        if let Some(shared) = self.fs.pop_retained(self.ino) {
+            self.fs.flush_retained_shared(self.ino, &shared)?;
+        }
+        Ok(())
     }
 
     fn pinned(&self, fs: &mut LwExt4Filesystem, ino: u32) -> Arc<Self> {
@@ -92,7 +117,7 @@ impl NodeOps for Inode {
         let mut fs = self.fs.lock();
         let mut attr = FileAttr::default();
         fs.get_attr(self.ino, &mut attr).map_err(into_vfs_err)?;
-        let metadata = Metadata {
+        let mut metadata = Metadata {
             inode: self.ino as _,
             device: attr.device,
             nlink: attr.nlink,
@@ -108,12 +133,18 @@ impl NodeOps for Inode {
             mtime: attr.mtime,
             ctime: attr.ctime,
         };
+        if let Some(pending) = self.fs.pending_size(self.ino)
+            && pending > metadata.size
+        {
+            metadata.size = pending;
+        }
         self.fs.cache_metadata(self.ino, &metadata);
         Ok(metadata)
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_metadata_inode(self.ino);
         fs.update_attrs(self.ino, update.mode.map(|m| m.bits() as u32),
                         update.owner, update.atime, update.mtime)
         .map_err(into_vfs_err)?;
@@ -155,6 +186,7 @@ impl FileNodeOps for Inode {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_pages(self.ino);
         fs.write_at(self.ino, buf, offset)
             .map_err(into_vfs_err)
@@ -162,6 +194,7 @@ impl FileNodeOps for Inode {
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
         let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_pages(self.ino);
         let length = fs
             .length(self.ino)
@@ -171,14 +204,13 @@ impl FileNodeOps for Inode {
     }
 
     fn ensure_len(&self, end: u64) -> VfsResult<()> {
-        self.fs.lock().ensure_len(self.ino, end, || {
-            self.fs.invalidate_metadata();
-            self.fs.invalidate_pages(self.ino);
-        }).map_err(into_vfs_err)
+        self.fs.ensure_len_raw(self.ino, end)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let mut fs = self.fs.lock_for_update();
+        self.fs.clear_pending_size(self.ino);
+        self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_pages(self.ino);
         fs.set_len(self.ino, len)
             .map_err(into_vfs_err)
@@ -186,6 +218,7 @@ impl FileNodeOps for Inode {
 
     fn set_symlink(&self, target: &str) -> VfsResult<()> {
         let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_pages(self.ino);
         fs.set_symlink(self.ino, target.as_bytes())
             .map_err(into_vfs_err)
@@ -261,6 +294,9 @@ impl DirNodeOps for Inode {
         let ino = fs
             .create_with_owner(self.ino, name, inode_type, permission.bits() as _, owner)
             .map_err(into_vfs_err)?;
+        self.fs.invalidate_metadata_inode(self.ino);
+        self.fs.invalidate_metadata_inode(ino);
+        self.fs.clear_pending_size(ino);
         self.fs.invalidate_pages(ino);
 
         let reference = Reference::new(
@@ -283,21 +319,54 @@ impl DirNodeOps for Inode {
 
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
         let mut fs = self.fs.lock_for_update();
-        fs.link(self.ino, name, node.inode() as _)
+        let target_ino = node.inode() as u32;
+        fs.link(self.ino, name, target_ino)
             .map_err(into_vfs_err)?;
-        self.update_ctime_locked(&mut fs, node.inode() as _)?;
+        self.update_ctime_locked(&mut fs, target_ino)?;
+        self.fs.invalidate_metadata_inode(self.ino);
+        self.fs.invalidate_metadata_inode(target_ino);
         self.lookup_locked(&mut fs, name)
     }
 
     fn unlink(&self, name: &str) -> VfsResult<()> {
-        let mut fs = self.fs.lock_for_update();
-        fs.unlink_with(self.ino, name, |child| self.fs.invalidate_pages(child))
-            .map_err(into_vfs_err)
+        let mut unlinked_ino = None;
+        let discarded = {
+            let mut fs = self.fs.lock_for_update();
+            fs.unlink_with(self.ino, name, |child| {
+                unlinked_ino = Some(child);
+                self.fs.invalidate_pages(child);
+            })
+            .map_err(into_vfs_err)?;
+            self.fs.invalidate_metadata_inode(self.ino);
+            if let Some(child) = unlinked_ino {
+                self.fs.invalidate_metadata_inode(child);
+                let mut attr = FileAttr::default();
+                let still_linked = fs.get_attr(child, &mut attr).is_ok() && attr.nlink > 0;
+                if !still_linked {
+                    self.fs.clear_pending_size(child);
+                    self.fs.pop_retained(child)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(shared) = discarded {
+            shared.discard_dirty();
+        }
+        Ok(())
     }
 
     fn rename(&self, src_name: &str, dst_dir: &DirNode, dst_name: &str) -> VfsResult<()> {
         let dst_dir: Arc<Self> = dst_dir.downcast().map_err(|_| VfsError::InvalidInput)?;
+        // Flush any retained dirty caches outside the filesystem lock so an
+        // overwritten destination inode cannot keep stale dirty pages.
+        for (ino, shared) in self.fs.drain_retained() {
+            self.fs.flush_retained_shared(ino, &shared)?;
+        }
         let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_all_metadata();
         self.fs.invalidate_namespace_pages();
         fs.rename(self.ino, src_name, dst_dir.ino, dst_name)
             .map_err(into_vfs_err)

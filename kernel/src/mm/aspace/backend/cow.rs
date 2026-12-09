@@ -242,7 +242,7 @@ impl CowBackend {
                 return Ok(());
             }
         }
-        let frame = alloc_frame(true, self.size)?;
+        let frame = alloc_frame(self.file.is_none(), self.size)?;
 
         if let Some(backing) = &self.file {
             let buf = unsafe {
@@ -252,6 +252,9 @@ impl CowBackend {
             // non-aligned mappings, we need to keep the gap clean.
             let start = self.start.as_usize().saturating_sub(vaddr.as_usize());
             assert!(start < self.size as _);
+            if start > 0 {
+                buf[..start].fill(0);
+            }
 
             let file_start = backing.file_start
                 + vaddr.as_usize().saturating_sub(self.start.as_usize()) as u64;
@@ -260,12 +263,22 @@ impl CowBackend {
                 .map_or(u64::MAX, |end| end.saturating_sub(file_start))
                 .min((buf.len() - start) as u64) as usize;
 
-            if let Err(err) = backing
-                .file
-                .read_at(&mut &mut buf[start..start + max_read], file_start)
-            {
-                dealloc_frame(frame, self.size);
-                return Err(err);
+            let read = if max_read > 0 {
+                match backing
+                    .file
+                    .read_at(&mut &mut buf[start..start + max_read], file_start)
+                {
+                    Ok(n) => n,
+                    Err(err) => {
+                        dealloc_frame(frame, self.size);
+                        return Err(err);
+                    }
+                }
+            } else {
+                0
+            };
+            if start + read < buf.len() {
+                buf[start + read..].fill(0);
             }
         }
         if let Err(err) = pt.map(vaddr, frame, self.size, flags) {
@@ -278,6 +291,70 @@ impl CowBackend {
             crate::profile::inc_pf_anon();
         }
         Ok(())
+    }
+
+    pub(crate) fn map_ro_file_followers(
+        &self,
+        first: VirtAddr,
+        max_pages: usize,
+        flags: MappingFlags,
+        pt: &mut PageTableCursor,
+    ) -> usize {
+        if max_pages == 0
+            || self.size != PageSize::Size4K
+            || flags.contains(MappingFlags::WRITE)
+        {
+            return 0;
+        }
+        let Some(backing) = &self.file else {
+            return 0;
+        };
+        let FileBackend::Cached(cache) = &backing.file else {
+            return 0;
+        };
+        let mut mapped = 0;
+        for i in 0..max_pages {
+            let vaddr = first + i * (PageSize::Size4K as usize);
+            if vaddr < self.start || pt.query(vaddr).is_ok() {
+                break;
+            }
+            let Some(offset) = backing.file_start.checked_add((vaddr - self.start) as u64) else {
+                break;
+            };
+            if backing
+                .file_end
+                .is_some_and(|end| end.saturating_sub(offset) < 4096)
+            {
+                break;
+            }
+            let mut ok = false;
+            cache.with_resident_bytes(offset, 4096, |bytes| {
+                if let Some(pages) = &backing.elf_pages {
+                    let mut pages = pages.lock();
+                    let slot = pages.entry((offset as usize / 4096) % 64).or_default();
+                    ok = ElfEntryPage::install(slot, bytes, 0, vaddr, flags, pt).is_ok();
+                } else if let Ok(frame) = alloc_frame(false, PageSize::Size4K) {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            phys_to_virt(frame).as_mut_ptr(),
+                            4096,
+                        );
+                    }
+                    if pt.map(vaddr, frame, PageSize::Size4K, flags).is_ok() {
+                        ok = true;
+                    } else {
+                        dealloc_frame(frame, PageSize::Size4K);
+                    }
+                }
+            });
+            if !ok {
+                break;
+            }
+            crate::profile::inc_pf_file();
+            mapped += 1;
+        }
+        mapped
     }
 
     fn share_page(

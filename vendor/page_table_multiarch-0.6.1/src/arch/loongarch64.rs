@@ -60,16 +60,32 @@ impl PagingMetaData for LA64MetaData {
         if !local_asid::enabled() {
             return Self::flush_tlb(vaddr);
         }
+        if root.as_usize() == 0 {
+            return Self::flush_tlb(None);
+        }
+        let tag = local_asid::tag(root);
         // Rootless/kernel changes and shared kernel mappings need a full flush.
-        // A low user VA must instead invalidate the tag of its *own* table,
-        // including when COW or unmap modifies an inactive address space.
+        // A low user VA must instead invalidate the tag of its *own* table;
+        // an unclaimed root (tag == 0) has no active translations in hardware.
         match vaddr {
-            Some(va) if va.as_usize() < (1usize << 47) && root.as_usize() != 0 => {
+            Some(va) if va.as_usize() < (1usize << 47) => {
+                if tag == 0 {
+                    return;
+                }
                 #[cfg(feature = "profile")]
                 crate::profile::inc_flush_page();
-                let tag = local_asid::tag(root);
                 unsafe {
                     asm!("dbar 0; invtlb 0x06, {tag}, {va}", tag=in(reg) tag, va=in(reg) va.as_usize());
+                }
+            }
+            None => {
+                if tag == 0 {
+                    return;
+                }
+                #[cfg(feature = "profile")]
+                crate::profile::inc_flush_page();
+                unsafe {
+                    asm!("dbar 0; invtlb 0x04, {tag}, $r0", tag=in(reg) tag);
                 }
             }
             _ => Self::flush_tlb(None),
@@ -91,6 +107,15 @@ impl PagingMetaData for LA64MetaData {
             return;
         }
         let tag = local_asid::tag(root);
+        if tag == 0 {
+            for vaddr in addrs {
+                if vaddr.as_usize() >= (1usize << 47) {
+                    Self::flush_tlb(None);
+                    return;
+                }
+            }
+            return;
+        }
         let mut flushed_any = false;
         for vaddr in addrs {
             if vaddr.as_usize() < (1usize << 47) {

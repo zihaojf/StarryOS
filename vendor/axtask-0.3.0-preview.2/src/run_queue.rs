@@ -4,7 +4,7 @@ use alloc::{collections::VecDeque, sync::Arc};
 use core::{
     future::poll_fn,
     mem::MaybeUninit,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll},
 };
 
@@ -197,6 +197,8 @@ pub(crate) struct AxRunQueue {
     /// Ready real-time tasks, bucketed by priority. A task in a higher bucket is
     /// always picked before the normal scheduler is consulted.
     rt: SpinRaw<RtReadyQueue>,
+    /// Fast-path hint indicating whether any real-time task is currently queued.
+    rt_occupied: AtomicBool,
 }
 
 struct RtReadyQueue {
@@ -291,7 +293,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         assert!(task.is_ready());
         let should_preempt = task.should_preempt_current() && self.inner.cpu_id == this_cpu_id();
         if task.is_realtime() {
-            self.inner.rt.lock().push(task);
+            self.inner.rt_push(task);
         } else {
             self.inner.scheduler.lock().add_task(task);
         }
@@ -313,7 +315,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         let was_ready = task.is_ready();
         let removed = if was_ready {
             if task.is_realtime() {
-                self.inner.rt.lock().remove(task)
+                self.inner.rt_remove(task)
             } else {
                 self.inner.scheduler.lock().remove_task(task).is_some()
             }
@@ -326,7 +328,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
 
         if was_ready && removed && !task.is_idle() {
             if task.is_realtime() {
-                self.inner.rt.lock().push(task.clone());
+                self.inner.rt_push(task.clone());
             } else {
                 self.inner.scheduler.lock().add_task(task.clone());
             }
@@ -586,7 +588,35 @@ impl AxRunQueue {
                 buckets: [const { VecDeque::new() }; RT_PRIO_LEVELS],
                 occupied: 0,
             }),
+            rt_occupied: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn rt_push(&self, task: AxTaskRef) {
+        let mut rt = self.rt.lock();
+        rt.push(task);
+        self.rt_occupied.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn rt_pop(&self) -> Option<AxTaskRef> {
+        let mut rt = self.rt.lock();
+        let task = rt.pop();
+        if rt.occupied == 0 {
+            self.rt_occupied.store(false, Ordering::Release);
+        }
+        task
+    }
+
+    #[inline]
+    fn rt_remove(&self, task: &AxTaskRef) -> bool {
+        let mut rt = self.rt.lock();
+        let removed = rt.remove(task);
+        if rt.occupied == 0 {
+            self.rt_occupied.store(false, Ordering::Release);
+        }
+        removed
     }
 
     /// Puts target task into current run queue with `Ready` state
@@ -630,7 +660,7 @@ impl AxRunQueue {
                 // Real-time tasks never enter the round-robin queue, they are
                 // re-inserted by priority so that `resched()` picks them ahead
                 // of every normal task.
-                self.rt.lock().push(task);
+                self.rt_push(task);
             } else {
                 self.scheduler.lock().put_prev_task(task, preempt);
             }
@@ -645,7 +675,11 @@ impl AxRunQueue {
     fn resched(&mut self) {
         // Real-time tasks always win, the normal scheduler is consulted only
         // when no real-time task is ready.
-        let rt_task = self.rt.lock().pop();
+        let rt_task = if self.rt_occupied.load(Ordering::Acquire) {
+            self.rt_pop()
+        } else {
+            None
+        };
         let next = if let Some(task) = rt_task {
             task
         } else {
@@ -657,7 +691,7 @@ impl AxRunQueue {
                     IDLE_TASK.current_ref_raw().get_unchecked().clone()
                 })
         };
-        assert!(
+        debug_assert!(
             next.is_ready(),
             "next {} is not ready: {:?}",
             next.id_name(),
@@ -669,7 +703,7 @@ impl AxRunQueue {
     fn switch_to(&mut self, prev_task: CurrentTask, next_task: AxTaskRef) {
         // Make sure that IRQs are disabled by kernel guard or other means.
         #[cfg(all(target_os = "none", feature = "irq"))] // Note: irq is faked under unit tests.
-        assert!(
+        debug_assert!(
             !axhal::asm::irqs_enabled(),
             "IRQs must be disabled during scheduling"
         );

@@ -56,41 +56,93 @@ impl UserContext {
         }
 
         crate::asm::disable_irqs();
-        // Returning with FS=Initial must not relabel a previous image's
-        // dirty registers as pristine (in particular after exec).
-        #[cfg(feature = "fp-simd")]
-        if self.sstatus.fs() == FS::Initial && riscv::register::sstatus::read().fs() != FS::Initial {
-            unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
-            crate::FpState::clear();
-        }
-        unsafe { enter_user(self) };
+        let ret = loop {
+            #[cfg(feature = "fp-simd")]
+            let entered_lazy = {
+                let pending = super::context::pending_fp_restore();
+                if pending != 0 {
+                    // After execve, UserContext::new() sets FS=Initial; ensure a
+                    // subsequent FP trap clears registers instead of restoring
+                    // the pre-exec image.
+                    if self.sstatus.fs() == FS::Initial {
+                        super::context::set_pending_fp_clear();
+                    }
+                    self.sstatus.set_fs(FS::Off);
+                    true
+                } else {
+                    if self.sstatus.fs() == FS::Initial
+                        && riscv::register::sstatus::read().fs() != FS::Initial
+                    {
+                        // Returning with FS=Initial must not relabel a previous image's
+                        // dirty registers as pristine (in particular after exec).
+                        unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                        crate::FpState::clear();
+                        unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                    }
+                    false
+                }
+            };
+            unsafe { enter_user(self) };
 
-        let scause = scause::read();
-        let ret = if let Ok(cause) = scause.cause().try_into::<I, E>() {
-            match cause {
-                Trap::Interrupt(_) => {
-                    handle_trap!(IRQ, scause.bits());
-                    ReturnReason::Interrupt
+            let scause = scause::read();
+            if let Ok(cause) = scause.cause().try_into::<I, E>() {
+                #[cfg(feature = "fp-simd")]
+                if matches!(cause, Trap::Exception(E::IllegalInstruction)) {
+                    let pending = super::context::take_pending_fp_restore();
+                    if pending != 0 {
+                        unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                        if pending == super::context::LAZY_FP_CLEAR_SENTINEL {
+                            crate::FpState::clear();
+                            unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                            self.sstatus.set_fs(FS::Initial);
+                        } else {
+                            let fp = unsafe { &*(pending as *const crate::FpState) };
+                            fp.restore();
+                            unsafe { riscv::register::sstatus::set_fs(FS::Clean) };
+                            self.sstatus.set_fs(FS::Clean);
+                        }
+                        continue;
+                    }
                 }
-                Trap::Exception(E::UserEnvCall) => {
-                    self.sepc += 4;
-                    ReturnReason::Syscall
+                // Restore logical FS in TrapFrame while in kernel mode so
+                // signal frames (handle_signal / rt_sigreturn) never capture FS::Off.
+                #[cfg(feature = "fp-simd")]
+                if entered_lazy {
+                    let pending = super::context::pending_fp_restore();
+                    if pending == super::context::LAZY_FP_CLEAR_SENTINEL {
+                        self.sstatus.set_fs(FS::Initial);
+                    } else if pending != 0 {
+                        self.sstatus.set_fs(FS::Clean);
+                    }
                 }
-                Trap::Exception(E::LoadPageFault) => {
-                    ReturnReason::PageFault(va!(stval::read()), PageFaultFlags::READ | PageFaultFlags::USER)
-                }
-                Trap::Exception(E::StorePageFault) => ReturnReason::PageFault(
-                    va!(stval::read()),
-                    PageFaultFlags::WRITE | PageFaultFlags::USER,
-                ),
-                Trap::Exception(E::InstructionPageFault) => ReturnReason::PageFault(
-                    va!(stval::read()),
-                    PageFaultFlags::EXECUTE | PageFaultFlags::USER,
-                ),
-                Trap::Exception(e) => ReturnReason::Exception(ExceptionInfo { e, stval: stval::read() }),
+                break match cause {
+                    Trap::Interrupt(_) => {
+                        handle_trap!(IRQ, scause.bits());
+                        ReturnReason::Interrupt
+                    }
+                    Trap::Exception(E::UserEnvCall) => {
+                        self.sepc += 4;
+                        ReturnReason::Syscall
+                    }
+                    Trap::Exception(E::LoadPageFault) => ReturnReason::PageFault(
+                        va!(stval::read()),
+                        PageFaultFlags::READ | PageFaultFlags::USER,
+                    ),
+                    Trap::Exception(E::StorePageFault) => ReturnReason::PageFault(
+                        va!(stval::read()),
+                        PageFaultFlags::WRITE | PageFaultFlags::USER,
+                    ),
+                    Trap::Exception(E::InstructionPageFault) => ReturnReason::PageFault(
+                        va!(stval::read()),
+                        PageFaultFlags::EXECUTE | PageFaultFlags::USER,
+                    ),
+                    Trap::Exception(e) => {
+                        ReturnReason::Exception(ExceptionInfo { e, stval: stval::read() })
+                    }
+                };
+            } else {
+                break ReturnReason::Unknown;
             }
-        } else {
-            ReturnReason::Unknown
         };
 
         crate::asm::enable_irqs();

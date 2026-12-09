@@ -34,6 +34,8 @@ struct Shared {
     poll_rx: PollSet,
     poll_tx: PollSet,
     poll_close: PollSet,
+    poll_rx_waiters: AtomicBool,
+    poll_tx_waiters: AtomicBool,
     endpoint_closed: AtomicBool,
     read_generation: AtomicUsize,
     write_generation: AtomicUsize,
@@ -42,14 +44,32 @@ struct Shared {
 }
 
 impl Shared {
+    #[inline]
+    fn register_poll_rx(&self, waker: &Waker) {
+        self.poll_rx.register(waker);
+        self.poll_rx_waiters.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn register_poll_tx(&self, waker: &Waker) {
+        self.poll_tx.register(waker);
+        self.poll_tx_waiters.store(true, Ordering::Release);
+    }
+
     fn notify_writers(&self) {
         let writer = {
             let mut slot = self.sleeping_writer.lock();
             self.write_generation.fetch_add(1, Ordering::Release);
             slot.take()
         };
-        if let Some(task) = writer { axtask::unblock_task(&task); }
-        self.poll_tx.wake();
+        if let Some(task) = writer {
+            axtask::unblock_task(&task);
+        }
+        if self.poll_tx_waiters.load(Ordering::Acquire)
+            && self.poll_tx_waiters.swap(false, Ordering::AcqRel)
+        {
+            self.poll_tx.wake();
+        }
     }
 
     fn notify_readers(&self) {
@@ -68,7 +88,11 @@ impl Shared {
         if let Some(task) = reader {
             axtask::unblock_task(&task);
         }
-        self.poll_rx.wake();
+        if self.poll_rx_waiters.load(Ordering::Acquire)
+            && self.poll_rx_waiters.swap(false, Ordering::AcqRel)
+        {
+            self.poll_rx.wake();
+        }
     }
 }
 
@@ -111,6 +135,8 @@ impl Pipe {
             poll_rx: PollSet::new(),
             poll_tx: PollSet::new(),
             poll_close: PollSet::new(),
+            poll_rx_waiters: AtomicBool::new(false),
+            poll_tx_waiters: AtomicBool::new(false),
             endpoint_closed: AtomicBool::new(false),
             read_generation: AtomicUsize::new(0),
             write_generation: AtomicUsize::new(0),
@@ -187,7 +213,7 @@ impl Pipe {
             // The buffer lock excludes producers until registration is visible.
             // Close can race independently, so check it after registering.
             if let Some(w) = waiter {
-                self.shared.poll_rx.register(w);
+                self.shared.register_poll_rx(w);
             }
             return if self.closed() {
                 Ok(0)
@@ -277,7 +303,7 @@ impl FileLike for Pipe {
                 let mut prod = self.shared.buffer.lock();
                 if prod.vacant_len() == 0 {
                     if let Some(w) = waiter {
-                        self.shared.poll_tx.register(w);
+                        self.shared.register_poll_tx(w);
                         if self.closed() {
                             drop(prod);
                             raise_pipe();
@@ -307,7 +333,7 @@ impl FileLike for Pipe {
                     && let Some(w) = waiter
                 {
                     if prod.vacant_len() == 0 {
-                        self.shared.poll_tx.register(w);
+                        self.shared.register_poll_tx(w);
                         retry = self.closed();
                     } else {
                         retry = count != 0;
@@ -412,10 +438,10 @@ impl Pollable for Pipe {
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         if events.contains(IoEvents::IN) {
-            self.shared.poll_rx.register(context.waker());
+            self.shared.register_poll_rx(context.waker());
         }
         if events.contains(IoEvents::OUT) {
-            self.shared.poll_tx.register(context.waker());
+            self.shared.register_poll_tx(context.waker());
         }
         // Endpoint closure wakes both data queues as well.
         if !events.intersects(IoEvents::IN | IoEvents::OUT) {

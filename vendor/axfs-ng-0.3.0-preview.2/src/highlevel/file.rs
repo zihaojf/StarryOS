@@ -1,11 +1,16 @@
 use alloc::{
     boxed::Box,
+    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
 #[cfg(feature = "times")]
-use core::sync::atomic::{AtomicU8, Ordering};
-use core::{num::NonZeroUsize, ops::Range, task::Context};
+use core::sync::atomic::AtomicU8;
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering},
+    task::Context,
+};
 
 use axalloc::{UsageKind, global_allocator};
 use axfs_ng_vfs::{
@@ -16,7 +21,6 @@ use axio::{SeekFrom, prelude::*};
 use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
 use intrusive_collections::{LinkedList, LinkedListAtomicLink, intrusive_adapter};
-use lru::LruCache;
 use spin::RwLock;
 
 use super::FsContext;
@@ -203,30 +207,45 @@ impl OpenOptions {
             }
             loc.check_is_dir()?;
         }
-        if self.truncate {
-            loc.entry().as_file()?.set_len(0)?;
+        if loc.is_dir() {
+            return Ok(OpenResult::Dir(loc));
         }
 
-        Ok(if loc.is_dir() {
-            OpenResult::Dir(loc)
-        } else {
-            // TODO(mivik): is this correct?
-            let non_cacheable_type = matches!(
-                loc.node_type(),
-                NodeType::CharacterDevice | NodeType::Fifo | NodeType::Socket
-            );
+        // TODO(mivik): is this correct?
+        let non_cacheable_type = matches!(
+            loc.node_type(),
+            NodeType::CharacterDevice | NodeType::Fifo | NodeType::Socket
+        );
 
-            let direct = non_cacheable_type
-                || self.path
-                || self.direct
-                || loc.flags().contains(NodeFlags::NON_CACHEABLE);
-            let backend = if !direct || loc.flags().contains(NodeFlags::ALWAYS_CACHE) {
-                FileBackend::new_cached(loc)
+        let direct = non_cacheable_type
+            || self.path
+            || self.direct
+            || loc.flags().contains(NodeFlags::NON_CACHEABLE);
+        let use_cache = !direct || loc.flags().contains(NodeFlags::ALWAYS_CACHE);
+
+        if self.truncate {
+            if use_cache {
+                CachedFile::get_or_create(loc.clone()).set_len(0)?;
             } else {
-                FileBackend::new_direct(loc)
-            };
-            OpenResult::File(File::new(backend, flags))
-        })
+                #[cfg(feature = "ext4")]
+                if let Ok(inode) = loc.entry().downcast::<crate::fs::ext4::Inode>() {
+                    inode.flush_and_evict_retained()?;
+                }
+                loc.entry().as_file()?.set_len(0)?;
+            }
+        } else if !use_cache {
+            #[cfg(feature = "ext4")]
+            if let Ok(inode) = loc.entry().downcast::<crate::fs::ext4::Inode>() {
+                inode.flush_and_evict_retained()?;
+            }
+        }
+
+        let backend = if use_cache {
+            FileBackend::new_cached(loc)
+        } else {
+            FileBackend::new_direct(loc)
+        };
+        Ok(OpenResult::File(File::new(backend, flags)))
     }
 
     /// Opens a file at the given [`Location`] using these options.
@@ -382,10 +401,187 @@ struct EvictListener {
 
 intrusive_adapter!(EvictListenerAdapter = Box<EvictListener>: EvictListener { link: LinkedListAtomicLink });
 
+const DIRECT_PAGES: usize = 512;
+const LEN_UNKNOWN: u64 = u64::MAX;
+
+/// Flat direct-indexed page map for the first 2 MiB (`pn < 512`) with a
+/// `BTreeMap` overflow for larger offsets. Eliminates hashing and LRU list
+/// splicing on the hot 1 KiB–4 KiB read/write path.
+pub(crate) struct PageMap {
+    direct: Vec<Option<PageCache>>,
+    overflow: BTreeMap<u32, PageCache>,
+    count: usize,
+    cap: Option<usize>,
+    evict_cursor: usize,
+}
+
+impl PageMap {
+    fn new(cap: usize) -> Self {
+        Self {
+            direct: Vec::new(),
+            overflow: BTreeMap::new(),
+            count: 0,
+            cap: Some(cap),
+            evict_cursor: 0,
+        }
+    }
+
+    fn new_unbounded() -> Self {
+        Self {
+            direct: Vec::new(),
+            overflow: BTreeMap::new(),
+            count: 0,
+            cap: None,
+            evict_cursor: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.cap.is_some_and(|c| self.count >= c)
+    }
+
+    #[inline]
+    fn contains(&self, pn: u32) -> bool {
+        let idx = pn as usize;
+        if idx < DIRECT_PAGES {
+            self.direct.get(idx).is_some_and(Option::is_some)
+        } else {
+            self.overflow.contains_key(&pn)
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, pn: u32) -> Option<&mut PageCache> {
+        let idx = pn as usize;
+        if idx < DIRECT_PAGES {
+            self.direct.get_mut(idx).and_then(Option::as_mut)
+        } else {
+            self.overflow.get_mut(&pn)
+        }
+    }
+
+    fn put(&mut self, pn: u32, page: PageCache) {
+        let idx = pn as usize;
+        if idx < DIRECT_PAGES {
+            if self.direct.len() <= idx {
+                self.direct.resize_with(idx + 1, || None);
+            }
+            if self.direct[idx].replace(page).is_none() {
+                self.count += 1;
+            }
+        } else if self.overflow.insert(pn, page).is_none() {
+            self.count += 1;
+        }
+    }
+
+    fn pop(&mut self, pn: u32) -> Option<PageCache> {
+        let idx = pn as usize;
+        let removed = if idx < DIRECT_PAGES {
+            self.direct.get_mut(idx).and_then(Option::take)
+        } else {
+            self.overflow.remove(&pn)
+        };
+        if removed.is_some() {
+            self.count -= 1;
+        }
+        removed
+    }
+
+    fn peek_victim(&self) -> Option<u32> {
+        if self.count == 0 {
+            return None;
+        }
+        let dlen = self.direct.len();
+        if dlen > 0 {
+            let start = self.evict_cursor % dlen;
+            for off in 0..dlen {
+                let idx = (start + off) % dlen;
+                if self.direct[idx].is_some() {
+                    return Some(idx as u32);
+                }
+            }
+        }
+        self.overflow.keys().next().copied()
+    }
+
+    fn pop_victim(&mut self) -> Option<(u32, PageCache)> {
+        let pn = self.peek_victim()?;
+        if (pn as usize) < DIRECT_PAGES {
+            self.evict_cursor = (pn as usize + 1) % DIRECT_PAGES;
+        }
+        self.pop(pn).map(|page| (pn, page))
+    }
+
+    /// Returns all dirty page numbers in ascending order.
+    fn dirty_pages(&self) -> Vec<u32> {
+        let mut dirty = Vec::new();
+        for (idx, slot) in self.direct.iter().enumerate() {
+            if let Some(page) = slot
+                && page.dirty
+            {
+                dirty.push(idx as u32);
+            }
+        }
+        for (&pn, page) in &self.overflow {
+            if page.dirty {
+                dirty.push(pn);
+            }
+        }
+        dirty
+    }
+
+    fn keys_gt(&self, threshold: u32) -> Vec<u32> {
+        let mut keys = Vec::new();
+        let start = (threshold as usize).saturating_add(1);
+        if start < self.direct.len() {
+            for idx in start..self.direct.len() {
+                if self.direct[idx].is_some() {
+                    keys.push(idx as u32);
+                }
+            }
+        }
+        for &pn in self.overflow.keys() {
+            if pn > threshold {
+                keys.push(pn);
+            }
+        }
+        keys
+    }
+
+    fn clear_dirty_flags(&mut self) {
+        for slot in &mut self.direct {
+            if let Some(page) = slot {
+                page.dirty = false;
+            }
+        }
+        for page in self.overflow.values_mut() {
+            page.dirty = false;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.direct.clear();
+        self.overflow.clear();
+        self.count = 0;
+        self.evict_cursor = 0;
+    }
+}
+
 // Only the mount holds a strong reference while a mapping is active. Removing
 // its slot on mutation prevents an old mapping from returning obsolete pages.
 #[cfg(feature = "ext4")]
-pub(crate) type ClosedMapping = Mutex<Option<LruCache<u32, PageCache>>>;
+pub(crate) type ClosedMapping = Mutex<Option<PageMap>>;
 
 #[cfg(feature = "ext4")]
 #[derive(Default)]
@@ -396,11 +592,13 @@ enum MappingReuse {
     Disabled,
 }
 
-struct CachedFileShared {
+pub(crate) struct CachedFileShared {
     #[cfg(feature = "ext4")]
     mapping_reuse: Mutex<MappingReuse>,
-    page_cache: Mutex<LruCache<u32, PageCache>>,
+    page_cache: Mutex<PageMap>,
     evict_listeners: Mutex<LinkedList<EvictListenerAdapter>>,
+    cached_len: AtomicU64,
+    on_disk_len: AtomicU64,
 }
 
 impl CachedFileShared {
@@ -408,12 +606,10 @@ impl CachedFileShared {
         Self {
             #[cfg(feature = "ext4")]
             mapping_reuse: Mutex::new(MappingReuse::Unused),
-            page_cache: Mutex::new({
-                let mut pages = LruCache::unbounded();
-                pages.resize(NonZeroUsize::new(256).unwrap());
-                pages
-            }),
+            page_cache: Mutex::new(PageMap::new(256)),
             evict_listeners: Mutex::new(LinkedList::default()),
+            cached_len: AtomicU64::new(LEN_UNKNOWN),
+            on_disk_len: AtomicU64::new(LEN_UNKNOWN),
         }
     }
 
@@ -421,9 +617,127 @@ impl CachedFileShared {
         Self {
             #[cfg(feature = "ext4")]
             mapping_reuse: Mutex::new(MappingReuse::Unused),
-            page_cache: Mutex::new(LruCache::unbounded()),
+            page_cache: Mutex::new(PageMap::new_unbounded()),
             evict_listeners: Mutex::new(LinkedList::default()),
+            cached_len: AtomicU64::new(LEN_UNKNOWN),
+            on_disk_len: AtomicU64::new(LEN_UNKNOWN),
         }
+    }
+
+    /// Returns the current number of cached pages in this file.
+    #[cfg(feature = "ext4")]
+    pub(crate) fn page_count(&self) -> usize {
+        self.page_cache.lock().len()
+    }
+
+    /// Discard all cached pages without writing back (used when an inode is unlinked).
+    #[cfg(feature = "ext4")]
+    pub(crate) fn discard_dirty(&self) {
+        let mut guard = self.page_cache.lock();
+        guard.clear_dirty_flags();
+        guard.clear();
+        self.cached_len.store(0, Ordering::Release);
+        self.on_disk_len.store(0, Ordering::Release);
+    }
+
+    /// Flush dirty pages and any deferred length extension to ext4 while
+    /// keeping clean pages resident for subsequent opens/reads.
+    #[cfg(feature = "ext4")]
+    pub(crate) fn flush_dirty_ext4(
+        &self,
+        ext4_fs: &crate::fs::ext4::Ext4Filesystem,
+        ino: u32,
+    ) -> VfsResult<()> {
+        let mut guard = self.page_cache.lock();
+        let dirty = guard.dirty_pages();
+        let cached_len = self.cached_len.load(Ordering::Acquire);
+        let on_disk_len = self.on_disk_len.load(Ordering::Acquire);
+        let needs_extend = cached_len != LEN_UNKNOWN
+            && (on_disk_len == LEN_UNKNOWN || cached_len > on_disk_len);
+        if dirty.is_empty() && !needs_extend {
+            return Ok(());
+        }
+
+        let len = if cached_len != LEN_UNKNOWN {
+            cached_len
+        } else {
+            ext4_fs.lock().length(ino).unwrap_or(0)
+        };
+
+        // Ensure on-disk inode size covers `len` before write_on_close writes
+        // data blocks (lwext4's write_on_close expects the inode to be extended).
+        if needs_extend {
+            ext4_fs.ensure_len_raw(ino, len)?;
+        }
+
+        const MAX_BATCH: usize = 16;
+        let mut buffer = Vec::new();
+        let limit = dirty.len().min(MAX_BATCH);
+        let batch = if limit > 1 && buffer.try_reserve_exact(limit * PAGE_SIZE).is_ok() {
+            limit
+        } else {
+            1
+        };
+
+        let mut max_written_end = if needs_extend {
+            len
+        } else if on_disk_len == LEN_UNKNOWN {
+            0
+        } else {
+            on_disk_len
+        };
+        let mut pending = dirty.as_slice();
+        while let Some((&first, _)) = pending.split_first() {
+            let mut count = 1;
+            while count < pending.len()
+                && count < batch
+                && pending[count] - first == count as u32
+            {
+                count += 1;
+            }
+            let offset = u64::from(first) * PAGE_SIZE as u64;
+            let bytes = len.saturating_sub(offset).min((count * PAGE_SIZE) as u64) as usize;
+            if bytes != 0 {
+                let source = if count == 1 {
+                    guard.get_mut(first).unwrap().data()
+                } else {
+                    buffer.clear();
+                    for &pn in &pending[..count] {
+                        buffer.extend_from_slice(guard.get_mut(pn).unwrap().data());
+                    }
+                    buffer.as_slice()
+                };
+                let written = ext4_fs.write_bytes_on_close(ino, &source[..bytes], offset)?;
+                if written != bytes {
+                    return Err(VfsError::Io);
+                }
+                max_written_end = max_written_end.max(offset + bytes as u64);
+            }
+            pending = &pending[count..];
+        }
+
+        if len > max_written_end {
+            ext4_fs.ensure_len_raw(ino, len)?;
+            max_written_end = len;
+        }
+
+        let listeners = self.evict_listeners.lock();
+        let has_listeners = !listeners.is_empty();
+        for &pn in &dirty {
+            if let Some(page) = guard.get_mut(pn) {
+                if has_listeners {
+                    for listener in listeners.iter() {
+                        (listener.listener)(pn, page);
+                    }
+                }
+                page.dirty = false;
+            }
+        }
+        drop(listeners);
+
+        self.on_disk_len.store(max_written_end.max(len), Ordering::Release);
+        ext4_fs.clear_pending_size(ino);
+        Ok(())
     }
 }
 
@@ -471,7 +785,23 @@ impl CachedFile {
         let shared = if let Some(shared) = guard.get::<FileUserData>().and_then(|it| it.get()) {
             shared
         } else {
-            let (shared, user_data) = if in_memory {
+            #[cfg(feature = "ext4")]
+            let retained = if !in_memory {
+                location
+                    .entry()
+                    .downcast::<crate::fs::ext4::Inode>()
+                    .ok()
+                    .and_then(|inode| inode.get_retained())
+            } else {
+                None
+            };
+            #[cfg(not(feature = "ext4"))]
+            let retained: Option<Arc<CachedFileShared>> = None;
+
+            let (shared, user_data) = if let Some(shared) = retained {
+                let user_data = FileUserData::Weak(Arc::downgrade(&shared));
+                (shared, user_data)
+            } else if in_memory {
                 let shared = Arc::new(CachedFileShared::new_unbounded());
                 (shared.clone(), FileUserData::Strong(shared))
             } else {
@@ -549,17 +879,45 @@ impl CachedFile {
         cursor.remove();
     }
 
+    #[inline]
+    fn ensure_lengths(&self, file: &FileNode) -> VfsResult<(u64, u64)> {
+        let cached = self.shared.cached_len.load(Ordering::Acquire);
+        if cached != LEN_UNKNOWN {
+            let on_disk = self.shared.on_disk_len.load(Ordering::Acquire);
+            return Ok((cached, if on_disk == LEN_UNKNOWN { cached } else { on_disk }));
+        }
+        let len = file.len()?;
+        let _ = self.shared.cached_len.compare_exchange(
+            LEN_UNKNOWN,
+            len,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let _ = self.shared.on_disk_len.compare_exchange(
+            LEN_UNKNOWN,
+            len,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        let cached = self.shared.cached_len.load(Ordering::Acquire);
+        let on_disk = self.shared.on_disk_len.load(Ordering::Acquire);
+        Ok((cached, if on_disk == LEN_UNKNOWN { cached } else { on_disk }))
+    }
+
     fn evict_cache(&self, file: &FileNode, pn: u32, page: &mut PageCache) -> VfsResult<()> {
         for listener in self.shared.evict_listeners.lock().iter() {
             (listener.listener)(pn, page);
         }
         if page.dirty {
             let page_start = pn as u64 * PAGE_SIZE as u64;
-            let len = (file.len()?.saturating_sub(page_start)).min(PAGE_SIZE as u64) as usize;
+            let (cached_len, _) = self.ensure_lengths(file)?;
+            let len = (cached_len.saturating_sub(page_start)).min(PAGE_SIZE as u64) as usize;
             if len > 0 {
                 if file.write_at(&page.data()[..len], page_start)? != len {
                     return Err(VfsError::Io);
                 }
+                let written_end = page_start + len as u64;
+                self.shared.on_disk_len.fetch_max(written_end, Ordering::AcqRel);
             }
             page.dirty = false;
         }
@@ -569,15 +927,13 @@ impl CachedFile {
     fn page_or_insert<'a>(
         &self,
         file: &FileNode,
-        cache: &'a mut LruCache<u32, PageCache>,
+        cache: &'a mut PageMap,
         pn: u32,
     ) -> VfsResult<(&'a mut PageCache, Option<(u32, PageCache)>)> {
-        // TODO: Matching the result of `get_mut` confuses compiler. See
-        // https://users.rust-lang.org/t/return-do-not-release-mutable-borrow/55757.
-        if cache.contains(&pn) {
+        if cache.contains(pn) {
             #[cfg(feature = "profile")]
             crate::profile::inc_page_cache_hit();
-            return Ok((cache.get_mut(&pn).unwrap(), None));
+            return Ok((cache.get_mut(pn).unwrap(), None));
         }
         #[cfg(feature = "profile")]
         crate::profile::inc_page_cache_miss();
@@ -588,31 +944,37 @@ impl CachedFile {
         if self.in_memory {
             page.data().fill(0);
         } else {
-            let read = file.read_page(page.data(), pn as u64 * PAGE_SIZE as u64)?;
-            // File-backed mappings must never expose allocator contents beyond EOF.
-            page.data()[read..].fill(0);
+            let page_start = pn as u64 * PAGE_SIZE as u64;
+            let on_disk = self.shared.on_disk_len.load(Ordering::Acquire);
+            if on_disk != LEN_UNKNOWN && page_start >= on_disk {
+                page.data().fill(0);
+            } else {
+                let read = file.read_page(page.data(), page_start)?;
+                // File-backed mappings must never expose allocator contents beyond EOF.
+                page.data()[read..].fill(0);
+            }
         }
         cache.put(pn, page);
-        Ok((cache.get_mut(&pn).unwrap(), evicted))
+        Ok((cache.get_mut(pn).unwrap(), evicted))
     }
 
     fn evict_lru(
         &self,
         file: &FileNode,
-        cache: &mut LruCache<u32, PageCache>,
+        cache: &mut PageMap,
     ) -> VfsResult<Option<(u32, PageCache)>> {
-        if let Some((&pn, _)) = cache.peek_lru() {
-            self.evict_cache(file, pn, cache.peek_mut(&pn).unwrap())?;
+        if let Some(pn) = cache.peek_victim() {
+            self.evict_cache(file, pn, cache.get_mut(pn).unwrap())?;
         }
-        Ok(cache.pop_lru())
+        Ok(cache.pop_victim())
     }
 
     fn make_room(
         &self,
         file: &FileNode,
-        cache: &mut LruCache<u32, PageCache>,
+        cache: &mut PageMap,
     ) -> VfsResult<Option<(u32, PageCache)>> {
-        if cache.len() == cache.cap().get() {
+        if cache.is_full() {
             self.evict_lru(file, cache)
         } else {
             Ok(None)
@@ -626,9 +988,17 @@ impl CachedFile {
         };
         let start = (offset % PAGE_SIZE as u64) as usize;
         let mut pages = self.shared.page_cache.lock();
-        if let Some(page) = pages.get_mut(&pn)
+        let size = {
+            let cached = self.shared.cached_len.load(Ordering::Acquire);
+            if cached != LEN_UNKNOWN {
+                Some(cached)
+            } else {
+                self.inner.len().ok()
+            }
+        };
+        if let Some(page) = pages.get_mut(pn)
             && len <= PAGE_SIZE - start
-            && self.inner.len().is_ok_and(|size| offset <= size && len as u64 <= size - offset)
+            && size.is_some_and(|size| offset <= size && len as u64 <= size - offset)
         {
             visit(&page.data()[start..start + len]);
         }
@@ -637,7 +1007,7 @@ impl CachedFile {
     /// Invokes `f` with the cached page at `pn`, or `None` if it is not cached.
     pub fn with_page<R>(&self, pn: u32, f: impl FnOnce(Option<&mut PageCache>) -> R) -> R {
         let mut guard = self.shared.page_cache.lock();
-        let page = guard.get_mut(&pn);
+        let page = guard.get_mut(pn);
         #[cfg(feature = "profile")]
         if page.is_some() {
             crate::profile::inc_page_cache_hit();
@@ -672,10 +1042,9 @@ impl CachedFile {
         let start_page = (range.start / PAGE_SIZE as u64) as u32;
         let end_page = range.end.div_ceil(PAGE_SIZE as u64) as u32;
         let mut page_offset = (range.start % PAGE_SIZE as u64) as usize;
+        let mut guard = self.shared.page_cache.lock();
         for pn in start_page..end_page {
             let page_start = pn as u64 * PAGE_SIZE as u64;
-
-            let mut guard = self.shared.page_cache.lock();
             let page = self.page_or_insert(file, &mut guard, pn)?.0;
 
             initial = page_each(
@@ -691,12 +1060,24 @@ impl CachedFile {
 
     /// Reads data from the file at `offset` into `dst`.
     pub fn read_at(&self, mut dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        let len = self.inner.len()?;
+        let file = self.inner.entry().as_file()?;
+        let (len, _) = self.ensure_lengths(file)?;
         let end = (offset + dst.remaining_mut() as u64).min(len);
         if end <= offset {
             return Ok(0);
         }
-        if offset == 0 && !self.in_memory { self.prepare_shared_mapping(FileFlags::READ); }
+        if offset == 0 && !self.in_memory {
+            self.prepare_shared_mapping(FileFlags::READ);
+        }
+        let start_page = (offset / PAGE_SIZE as u64) as u32;
+        let page_offset = (offset % PAGE_SIZE as u64) as usize;
+        let to_read = (end - offset) as usize;
+        if page_offset + to_read <= PAGE_SIZE {
+            let mut guard = self.shared.page_cache.lock();
+            let page = self.page_or_insert(file, &mut guard, start_page)?.0;
+            dst.write(&page.data()[page_offset..page_offset + to_read])?;
+            return Ok(to_read);
+        }
         self.with_pages(
             offset..end,
             |_| Ok(0),
@@ -715,14 +1096,16 @@ impl CachedFile {
         }
         let file = self.inner.entry().as_file()?;
         let mut cache = self.shared.page_cache.lock();
-        file.ensure_len(end)?;
+        let (mut cached_len, _) = self.ensure_lengths(file)?;
         let mut written = 0;
         while buf.remaining() != 0 {
             let pos = offset + written as u64;
             let pn = (pos / PAGE_SIZE as u64) as u32;
             let start = (pos % PAGE_SIZE as u64) as usize;
             let count = buf.remaining().min(PAGE_SIZE - start);
-            if count == PAGE_SIZE && !cache.contains(&pn) {
+            let page_start = pn as u64 * PAGE_SIZE as u64;
+            let on_disk_len = self.shared.on_disk_len.load(Ordering::Acquire);
+            let n = if count == PAGE_SIZE && !cache.contains(pn) {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_page_cache_miss();
                 // The old bytes are all replaced. Publish only after the input
@@ -732,7 +1115,32 @@ impl CachedFile {
                 buf.read_exact(page.data())?;
                 page.dirty = !self.in_memory;
                 cache.put(pn, page);
-                written += count;
+                count
+            } else if !cache.contains(pn)
+                && (self.in_memory || (on_disk_len != LEN_UNKNOWN && page_start >= on_disk_len))
+            {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_page_cache_miss();
+                // Brand-new page past the on-disk EOF: avoid reading zeros from disk.
+                self.make_room(file, &mut cache)?;
+                let mut page = PageCache::new()?;
+                let data = page.data();
+                if start > 0 {
+                    data[..start].fill(0);
+                }
+                if start + count < PAGE_SIZE {
+                    data[start + count..].fill(0);
+                }
+                let n = buf.read(&mut data[start..start + count])?;
+                if n == 0 {
+                    break;
+                }
+                if n < count {
+                    data[start + n..start + count].fill(0);
+                }
+                page.dirty = !self.in_memory;
+                cache.put(pn, page);
+                n
             } else {
                 let page = self.page_or_insert(file, &mut cache, pn)?.0;
                 let n = buf.read(&mut page.data()[start..start + count])?;
@@ -740,7 +1148,27 @@ impl CachedFile {
                     break;
                 }
                 page.dirty |= !self.in_memory;
-                written += n;
+                n
+            };
+            written += n;
+            let new_end = offset + written as u64;
+            if new_end > cached_len {
+                #[cfg(feature = "ext4")]
+                if let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
+                    inode.set_pending_size(new_end);
+                    self.shared.cached_len.store(new_end, Ordering::Release);
+                } else {
+                    file.ensure_len(new_end)?;
+                    self.shared.cached_len.store(new_end, Ordering::Release);
+                    self.shared.on_disk_len.store(new_end, Ordering::Release);
+                }
+                #[cfg(not(feature = "ext4"))]
+                {
+                    file.ensure_len(new_end)?;
+                    self.shared.cached_len.store(new_end, Ordering::Release);
+                    self.shared.on_disk_len.store(new_end, Ordering::Release);
+                }
+                cached_len = new_end;
             }
         }
         Ok(written)
@@ -756,7 +1184,7 @@ impl CachedFile {
     pub fn append(&self, buf: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
         let _guard = self.append_lock.write();
         let file = self.inner.entry().as_file()?;
-        let len = file.len()?;
+        let (len, _) = self.ensure_lengths(file)?;
         self.write_at_locked(buf, len)
             .map(|written| (written, len + written as u64))
     }
@@ -765,34 +1193,45 @@ impl CachedFile {
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
         let file = self.inner.entry().as_file()?;
         let mut guard = self.shared.page_cache.lock();
-        let old_len = file.len()?;
+        let (old_len, _) = self.ensure_lengths(file)?;
         file.set_len(len)?;
+        self.shared.cached_len.store(len, Ordering::Release);
+        self.shared.on_disk_len.store(len, Ordering::Release);
 
         let old_last_page = (old_len / PAGE_SIZE as u64) as u32;
         let new_last_page = (len / PAGE_SIZE as u64) as u32;
         if old_len < len {
-            if let Some(page) = guard.get_mut(&old_last_page) {
+            if let Some(page) = guard.get_mut(old_last_page) {
                 let page_start = old_last_page as u64 * PAGE_SIZE as u64;
                 let old_page_offset = (old_len - page_start) as usize;
                 let new_page_offset = (len - page_start).min(PAGE_SIZE as u64) as usize;
                 page.data()[old_page_offset..new_page_offset].fill(0);
             }
-        } else if old_last_page > new_last_page {
-            // For truncating, we need to remove all pages that are beyond the
-            // new length
-            // TODO(mivik): can this be more efficient?
-            let keys = guard
-                .iter()
-                .map(|(k, _)| *k)
-                .filter(|it| *it > new_last_page)
-                .collect::<Vec<_>>();
-            for pn in keys {
-                if let Some(mut page) = guard.pop(&pn)
-                    && !self.in_memory
-                {
-                    // Don't write back pages since they're discarded
+        } else if len == 0 {
+            while let Some((pn, mut page)) = guard.pop_victim() {
+                if !self.in_memory {
                     page.dirty = false;
                     self.evict_cache(file, pn, &mut page)?;
+                }
+            }
+        } else {
+            if let Some(page) = guard.get_mut(new_last_page) {
+                let page_start = new_last_page as u64 * PAGE_SIZE as u64;
+                let new_page_offset = (len - page_start) as usize;
+                if new_page_offset < PAGE_SIZE {
+                    page.data()[new_page_offset..].fill(0);
+                }
+            }
+            if old_last_page > new_last_page {
+                let keys = guard.keys_gt(new_last_page);
+                for pn in keys {
+                    if let Some(mut page) = guard.pop(pn)
+                        && !self.in_memory
+                    {
+                        // Don't write back pages since they're discarded
+                        page.dirty = false;
+                        self.evict_cache(file, pn, &mut page)?;
+                    }
                 }
             }
         }
@@ -814,36 +1253,66 @@ impl CachedFile {
         // so the next store will fault and mark its page dirty again.
         if !self.shared.evict_listeners.lock().is_empty() {
             while self.evict_lru(file, &mut guard)?.is_some() {}
+            let cached_len = self.shared.cached_len.load(Ordering::Acquire);
+            let on_disk_len = self.shared.on_disk_len.load(Ordering::Acquire);
+            if cached_len != LEN_UNKNOWN && (on_disk_len == LEN_UNKNOWN || cached_len > on_disk_len) {
+                file.ensure_len(cached_len)?;
+                self.shared.on_disk_len.store(cached_len, Ordering::Release);
+            }
+            #[cfg(feature = "ext4")]
+            if let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
+                inode.clear_pending_size();
+            }
             return file.sync(data_only);
         }
-        let mut dirty: Vec<u32> = guard.iter().filter(|(_, p)| p.dirty).map(|(&pn, _)| pn).collect();
-        if dirty.is_empty() {
+        let dirty = guard.dirty_pages();
+        let cached_len = self.shared.cached_len.load(Ordering::Acquire);
+        let on_disk_len = self.shared.on_disk_len.load(Ordering::Acquire);
+        let needs_extend = cached_len != LEN_UNKNOWN
+            && (on_disk_len == LEN_UNKNOWN || cached_len > on_disk_len);
+        if dirty.is_empty() && !needs_extend {
             #[cfg(feature = "ext4")]
             if _closing && !guard.is_empty()
                 && let MappingReuse::ReadOnly(slot) = &*self.shared.mapping_reuse.lock()
                 && let Some(slot) = slot.upgrade()
             {
-                let empty = LruCache::unbounded();
+                let cap = guard.cap;
+                let empty = match cap {
+                    Some(c) => PageMap::new(c),
+                    None => PageMap::new_unbounded(),
+                };
                 let saved = core::mem::replace(&mut *guard, empty);
-                // A concurrent reopen through the node's weak reference may
-                // still use the emptied cache; retain its original capacity.
-                guard.resize(saved.cap());
                 *slot.lock() = Some(saved);
                 return Ok(());
             }
-            guard.clear();
+            if _closing {
+                guard.clear();
+            }
             #[cfg(feature = "ext4")]
             if _closing && self.inner.entry().downcast::<crate::fs::ext4::Inode>().is_ok() {
                 return Ok(());
             }
             return file.sync(data_only);
         }
-        dirty.sort_unstable();
-        let len = file.len()?;
+        let len = if cached_len != LEN_UNKNOWN {
+            cached_len
+        } else {
+            file.len()?
+        };
+        if needs_extend {
+            file.ensure_len(len)?;
+        }
         const MAX_BATCH: usize = 16;
         let mut buffer = Vec::new();
         let limit = dirty.len().min(MAX_BATCH);
         let batch = if limit > 1 && buffer.try_reserve_exact(limit * PAGE_SIZE).is_ok() { limit } else { 1 };
+        let mut max_written_end = if needs_extend {
+            len
+        } else if on_disk_len == LEN_UNKNOWN {
+            0
+        } else {
+            on_disk_len
+        };
         let mut pending = dirty.as_slice();
         while let Some((&first, _)) = pending.split_first() {
             let mut count = 1;
@@ -854,11 +1323,11 @@ impl CachedFile {
             let bytes = len.saturating_sub(offset).min((count * PAGE_SIZE) as u64) as usize;
             if bytes != 0 {
                 let source = if count == 1 {
-                    guard.peek_mut(&first).unwrap().data()
+                    guard.get_mut(first).unwrap().data()
                 } else {
                     buffer.clear();
-                    for pn in &pending[..count] {
-                        buffer.extend_from_slice(guard.peek_mut(pn).unwrap().data());
+                    for &pn in &pending[..count] {
+                        buffer.extend_from_slice(guard.get_mut(pn).unwrap().data());
                     }
                     buffer.as_slice()
                 };
@@ -872,15 +1341,26 @@ impl CachedFile {
                 if written != bytes {
                     return Err(VfsError::Io);
                 }
+                max_written_end = max_written_end.max(offset + bytes as u64);
             }
             pending = &pending[count..];
         }
+        if len > max_written_end {
+            file.ensure_len(len)?;
+            max_written_end = len;
+        }
         file.sync(data_only)?;
         for pn in dirty {
-            guard.peek_mut(&pn).unwrap().dirty = false;
+            guard.get_mut(pn).unwrap().dirty = false;
         }
-        // Keep sync's existing cache invalidation semantics for direct I/O.
-        guard.clear();
+        self.shared.on_disk_len.store(max_written_end.max(len), Ordering::Release);
+        #[cfg(feature = "ext4")]
+        if let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
+            inode.clear_pending_size();
+        }
+        if _closing {
+            guard.clear();
+        }
         Ok(())
     }
 
@@ -893,8 +1373,16 @@ impl CachedFile {
 impl Drop for CachedFile {
     fn drop(&mut self) {
         if Arc::strong_count(&self.shared) > 1 {
-            // If there are other references to this cached file, we don't
-            // need to drop it.
+            // If there are other references to this cached file (or it is
+            // already retained in the mount's page cache), skip flushing.
+            return;
+        }
+        #[cfg(feature = "ext4")]
+        if !self.in_memory
+            && self.shared.evict_listeners.lock().is_empty()
+            && let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>()
+        {
+            inode.retain_shared(self.shared.clone());
             return;
         }
         if let Err(err) = self.sync_inner(false, true) {
@@ -1208,12 +1696,22 @@ impl Drop for File {
     fn drop(&mut self) {
         let flags = self.access_flags.load(Ordering::Acquire);
         if flags != 0 {
+            // Follow Linux relatime semantics for read-only closes: skip
+            // writing atime to disk unless atime is older than mtime/ctime.
+            if flags == 1
+                && let Ok(meta) = self.inner.location().metadata()
+                && meta.atime >= meta.mtime
+                && meta.atime >= meta.ctime
+            {
+                return;
+            }
             let mut update = axfs_ng_vfs::MetadataUpdate::default();
+            let now = axhal::time::wall_time();
             if flags & 1 != 0 {
-                update.atime = Some(axhal::time::wall_time());
+                update.atime = Some(now);
             }
             if flags & 2 != 0 {
-                update.mtime = Some(axhal::time::wall_time());
+                update.mtime = Some(now);
             }
             if let Err(err) = self.inner.location().update_metadata(update) {
                 warn!("Failed to update file times on drop: {err:?}");

@@ -422,22 +422,58 @@ impl AddrSpace {
                     access_flags,
                     &mut self.pt.cursor(),
                 );
-                if let Backend::File(file) = area.backend()
-                    && !access_flags.contains(MappingFlags::WRITE)
+                if !access_flags.contains(MappingFlags::WRITE)
                     && matches!(&populate_result, Ok((1, _)))
                 {
                     let page = vaddr.align_down_4k();
                     let first = page + PAGE_SIZE_4K;
-                    let extra = if self.next_file_fault == Some(page) {
-                        let count = ((area.end() - first) / PAGE_SIZE_4K).min(self.file_window - 1);
-                        let mapped = file.map_resident_followers(first, count, flags, &mut self.pt.cursor());
-                        self.file_window = if mapped == count { (self.file_window * 2).min(16) } else { 4 };
-                        mapped
-                    } else {
-                        self.file_window = 4;
-                        0
-                    };
-                    self.next_file_fault = Some(first + extra * PAGE_SIZE_4K);
+                    match area.backend() {
+                        Backend::File(file) => {
+                            let extra = if self.next_file_fault == Some(page) {
+                                let count = ((area.end() - first) / PAGE_SIZE_4K)
+                                    .min(self.file_window - 1);
+                                let mapped = file.map_resident_followers(
+                                    first,
+                                    count,
+                                    flags,
+                                    &mut self.pt.cursor(),
+                                );
+                                self.file_window = if mapped == count {
+                                    (self.file_window * 2).min(16)
+                                } else {
+                                    4
+                                };
+                                mapped
+                            } else {
+                                self.file_window = 4;
+                                0
+                            };
+                            self.next_file_fault = Some(first + extra * PAGE_SIZE_4K);
+                        }
+                        Backend::Cow(cow) if !flags.contains(MappingFlags::WRITE) => {
+                            let extra = if self.next_file_fault == Some(page) {
+                                let count = ((area.end() - first) / PAGE_SIZE_4K)
+                                    .min(self.file_window - 1);
+                                let mapped = cow.map_ro_file_followers(
+                                    first,
+                                    count,
+                                    flags,
+                                    &mut self.pt.cursor(),
+                                );
+                                self.file_window = if mapped == count {
+                                    (self.file_window * 2).min(16)
+                                } else {
+                                    4
+                                };
+                                mapped
+                            } else {
+                                self.file_window = 4;
+                                0
+                            };
+                            self.next_file_fault = Some(first + extra * PAGE_SIZE_4K);
+                        }
+                        _ => {}
+                    }
                 }
                 return match populate_result {
                     Ok((n, callback)) => {

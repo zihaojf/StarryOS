@@ -31,13 +31,34 @@ impl SvVirtAddr for VirtAddr {
 
     #[cfg(target_arch = "riscv64")]
     fn flush_root(root: memory_addr::PhysAddr, va: Option<Self>) {
-        if crate::local_asid::enabled()
-            && let Some(va) = va
-            && va.as_usize() < (1usize << 38)
-        {
-            #[cfg(feature = "profile")]
-            crate::profile::inc_flush_page();
-            riscv::asm::sfence_vma(crate::local_asid::tag(root), va.as_usize());
+        if crate::local_asid::enabled() {
+            let tag = crate::local_asid::tag(root);
+            if tag == 0 {
+                // Unclaimed root has no active hardware TLB entries; next
+                // claim() always issues an ASID fence. Only flush explicit
+                // kernel-half addresses.
+                if let Some(va) = va
+                    && va.as_usize() >= (1usize << 38)
+                {
+                    Self::flush_tlb(Some(va));
+                }
+                return;
+            }
+            match va {
+                Some(va) if va.as_usize() < (1usize << 38) => {
+                    #[cfg(feature = "profile")]
+                    crate::profile::inc_flush_page();
+                    riscv::asm::sfence_vma(tag, va.as_usize());
+                }
+                Some(va) => Self::flush_tlb(Some(va)),
+                None => {
+                    #[cfg(feature = "profile")]
+                    crate::profile::inc_flush_page();
+                    unsafe {
+                        core::arch::asm!("sfence.vma zero, {tag}", tag = in(reg) tag);
+                    }
+                }
+            }
         } else {
             Self::flush_tlb(va);
         }
@@ -68,6 +89,25 @@ impl<VA: SvVirtAddr> PagingMetaData for Sv39MetaData<VA> {
     }
     fn flush_root(root: memory_addr::PhysAddr, va: Option<VA>) {
         VA::flush_root(root, va);
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn flush_root_batch(root: memory_addr::PhysAddr, addrs: &[VA]) {
+        if addrs.is_empty() {
+            return;
+        }
+        if crate::local_asid::enabled() && crate::local_asid::tag(root) == 0 {
+            for va in addrs {
+                let addr: usize = (*va).into();
+                if addr >= (1usize << 38) {
+                    VA::flush_tlb(Some(*va));
+                }
+            }
+            return;
+        }
+        for va in addrs {
+            VA::flush_root(root, Some(*va));
+        }
     }
 
 

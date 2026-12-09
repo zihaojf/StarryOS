@@ -96,13 +96,16 @@ impl ThreadSignalManager {
             SignalDisposition::Ignore => None,
             SignalDisposition::Handler(handler) => {
                 let layout = Layout::new::<SignalFrame>();
-                let stack = self.stack.lock();
-                let sp = if stack.disabled() || !action.flags.contains(SignalActionFlags::ONSTACK) {
+                let sp = if !action.flags.contains(SignalActionFlags::ONSTACK) {
                     uctx.sp()
                 } else {
-                    stack.sp + stack.size
+                    let stack = self.stack.lock();
+                    if stack.disabled() {
+                        uctx.sp()
+                    } else {
+                        stack.sp + stack.size
+                    }
                 };
-                drop(stack);
 
                 let aligned_sp = (sp - layout.size()) & !(layout.align() - 1);
 
@@ -163,7 +166,7 @@ impl ThreadSignalManager {
         let restore_blocked = restore_blocked.unwrap_or(blocked);
 
         loop {
-            let sig = {
+            let sig = if self.has_pending_local.load(Ordering::Acquire) {
                 let mut guard = self.pending.lock();
                 match guard.dequeue_signal(&mask) {
                     Some(sig) => {
@@ -182,6 +185,8 @@ impl ThreadSignalManager {
                         self.proc.dequeue_signal(&mask)
                     }
                 }
+            } else {
+                self.proc.dequeue_signal(&mask)
             }?;
             let action = self.proc.actions.lock()[sig.signo()].clone();
 

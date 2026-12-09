@@ -281,19 +281,32 @@ impl TaskContext {
         #[cfg(feature = "fp-simd")]
         {
             use loongArch64::register::euen;
-            if euen::read().fpe() {
+            let fpe_enabled = euen::read().fpe();
+            if fpe_enabled {
                 self.fpu.save();
             }
             // The scheduler pins the incoming context while it is running.
             // KS1 is CPU-local; a migrated task consumes its own saved image.
-            unsafe {
-                core::arch::asm!(
-                    "csrwr {image}, 0x31",
-                    "csrxchg $zero, {mask}, 0x2",
-                    image = inout(reg) &next_ctx.fpu => _,
-                    mask = in(reg) 3usize,
-                    options(nostack),
-                );
+            // Skip writing EUEN when FPE/SXE are already disabled to avoid a
+            // QEMU TCG CSR helper exit on every non-FP context switch.
+            if fpe_enabled {
+                unsafe {
+                    core::arch::asm!(
+                        "csrwr {image}, 0x31",
+                        "csrxchg $zero, {mask}, 0x2",
+                        image = inout(reg) &next_ctx.fpu => _,
+                        mask = in(reg) 3usize,
+                        options(nostack),
+                    );
+                }
+            } else {
+                unsafe {
+                    core::arch::asm!(
+                        "csrwr {image}, 0x31",
+                        image = inout(reg) &next_ctx.fpu => _,
+                        options(nostack),
+                    );
+                }
             }
         }
         unsafe { context_switch(self, next_ctx) }

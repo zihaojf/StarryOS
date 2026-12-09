@@ -38,18 +38,30 @@ impl Ext4Disk {
         Ok(())
     }
 
-    fn write_device(&mut self, block_id: u64, buf: &[u8]) -> Ext4Result<()> {
+    fn write_raw(device: &mut AxBlockDevice, block_id: u64, buf: &[u8]) -> Ext4Result<()> {
         #[cfg(feature = "profile")]
         let _t0 = axhal::time::current_ticks();
-        let res = self.device.write_block(block_id, buf);
+        let res = device.write_block(block_id, buf);
         #[cfg(feature = "profile")]
         crate::profile::record_blk_write(axhal::time::current_ticks().saturating_sub(_t0));
-        if res.is_err() {
+        res.map_err(|_| Ext4Error::new(EIO as _, None))
+    }
+
+    fn write_device(&mut self, block_id: u64, buf: &[u8]) -> Ext4Result<()> {
+        if Self::write_raw(&mut self.device, block_id, buf).is_err() {
             self.cache.invalidate(block_id, buf.len());
             return Err(Ext4Error::new(EIO as _, None));
         }
-        self.cache.remember(block_id, buf);
+        let device = &mut self.device;
+        self.cache
+            .remember(block_id, buf, |sec, data| Self::write_raw(device, sec, data))?;
         Ok(())
+    }
+
+    fn flush_cache(&mut self) -> Ext4Result<()> {
+        let device = &mut self.device;
+        self.cache
+            .flush_all(|sec, data| Self::write_raw(device, sec, data))
     }
 }
 
@@ -76,7 +88,9 @@ impl BlockDevice for Ext4Disk {
         #[cfg(feature = "profile")]
         crate::profile::record_blk_read(axhal::time::current_ticks().saturating_sub(_t0));
         res.map_err(|_| Ext4Error::new(EIO as _, None))?;
-        self.cache.remember(block_id, buf);
+        let device = &mut self.device;
+        self.cache
+            .remember(block_id, buf, |sec, data| Self::write_raw(device, sec, data))?;
         Ok(buf.len())
     }
 
@@ -97,13 +111,20 @@ impl BlockDevice for Ext4Disk {
             } else {
                 self.zeroes = self.zeroes.start.min(block_id)..self.zeroes.end.max(end);
             }
-            self.cache.invalidate(block_id, buf.len());
+            let device = &mut self.device;
+            self.cache
+                .invalidate_with(block_id, buf.len(), |sec, data| Self::write_raw(device, sec, data))?;
             return Ok(buf.len());
         }
         if !self.zeroes.is_empty() {
             if block_id <= self.zeroes.start && end >= self.zeroes.end {
                 // This write supplies every pending sector, including the
                 // case where it also overwrites sectors outside the run.
+                let device = &mut self.device;
+                if self.cache.write_back(block_id, buf, |sec, data| Self::write_raw(device, sec, data))? {
+                    self.zeroes = 0..0;
+                    return Ok(buf.len());
+                }
                 self.write_device(block_id, buf)?;
                 self.zeroes = 0..0;
                 return Ok(buf.len());
@@ -123,7 +144,15 @@ impl BlockDevice for Ext4Disk {
                 if scratch.try_reserve_exact(bytes).is_ok() {
                     scratch.resize(bytes, 0);
                     scratch[offset..offset + buf.len()].copy_from_slice(buf);
-                    let result = self.write_device(start, &scratch);
+                    let device = &mut self.device;
+                    let buffered = self
+                        .cache
+                        .write_back(start, &scratch, |sec, data| Self::write_raw(device, sec, data));
+                    let result = match buffered {
+                        Ok(true) => Ok(()),
+                        Ok(false) => self.write_device(start, &scratch),
+                        Err(err) => Err(err),
+                    };
                     self.write_buf = scratch;
                     result?;
                     self.zeroes = 0..0;
@@ -134,20 +163,29 @@ impl BlockDevice for Ext4Disk {
             // A write replacing the front of the pending run also establishes
             // those sectors. Retire them only after the device accepts it.
             if block_id == self.zeroes.start && end <= self.zeroes.end && end > block_id {
-                self.write_device(block_id, buf)?;
+                let device = &mut self.device;
+                if !self.cache.write_back(block_id, buf, |sec, data| Self::write_raw(device, sec, data))? {
+                    self.write_device(block_id, buf)?;
+                }
                 self.zeroes.start = end;
                 return Ok(buf.len());
             }
             self.drain_zeroes()?;
         }
-        if !self.cache.matches(block_id, buf) {
-            self.write_device(block_id, buf)?;
+        if self.cache.matches(block_id, buf) {
+            return Ok(buf.len());
         }
+        let device = &mut self.device;
+        if self.cache.write_back(block_id, buf, |sec, data| Self::write_raw(device, sec, data))? {
+            return Ok(buf.len());
+        }
+        self.write_device(block_id, buf)?;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> Ext4Result<()> {
         self.drain_zeroes()?;
+        self.flush_cache()?;
         self.device.flush().map_err(|_| Ext4Error::new(EIO as _, None))
     }
 
@@ -160,6 +198,9 @@ impl Drop for Ext4Disk {
     fn drop(&mut self) {
         if let Err(err) = self.drain_zeroes() {
             log::error!("ext4: pending zero write failed at unmount: {err}");
+        }
+        if let Err(err) = self.flush_cache() {
+            log::error!("ext4: pending block cache flush failed at unmount: {err}");
         }
     }
 }

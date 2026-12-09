@@ -1,6 +1,32 @@
 use core::arch::naked_asm;
+#[cfg(feature = "fp-simd")]
+use core::sync::atomic::{AtomicUsize, Ordering};
 use memory_addr::VirtAddr;
 use riscv::register::sstatus::{self, FS};
+
+#[cfg(feature = "fp-simd")]
+pub(super) const LAZY_FP_CLEAR_SENTINEL: usize = 1;
+
+#[cfg(feature = "fp-simd")]
+static PENDING_FP_RESTORE: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(all(feature = "fp-simd", feature = "uspace"))]
+#[inline]
+pub(super) fn pending_fp_restore() -> usize {
+    PENDING_FP_RESTORE.load(Ordering::Relaxed)
+}
+
+#[cfg(all(feature = "fp-simd", feature = "uspace"))]
+#[inline]
+pub(super) fn set_pending_fp_clear() {
+    PENDING_FP_RESTORE.store(LAZY_FP_CLEAR_SENTINEL, Ordering::Relaxed);
+}
+
+#[cfg(all(feature = "fp-simd", feature = "uspace"))]
+#[inline]
+pub(super) fn take_pending_fp_restore() -> usize {
+    PENDING_FP_RESTORE.swap(0, Ordering::Relaxed)
+}
 
 /// General registers of RISC-V.
 #[allow(missing_docs)]
@@ -87,25 +113,71 @@ impl FpState {
     ///
     /// Saves the current task's FP state (if needed) and restores the next task's FP state
     pub fn switch_to(&mut self, next_fp_state: &FpState) {
+        #[cfg(target_arch = "riscv64")]
+        let lazy = page_table_multiarch::local_asid::enabled();
+        #[cfg(not(target_arch = "riscv64"))]
+        let lazy = false;
+
         // get the real FP state of the current task
         let current_fs = sstatus::read().fs();
+        let prev_pending = if lazy {
+            PENDING_FP_RESTORE.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+
         // save the current task's FP state
-        if current_fs == FS::Dirty {
-            // we need to save the current task's FP state
-            self.save();
-            // after saving, we set the FP state to clean
-            self.fs = FS::Clean;
-        } else if current_fs == FS::Initial {
-            // exec can replace a previously used FP image with a pristine one.
+        if prev_pending == LAZY_FP_CLEAR_SENTINEL {
+            // Task exec'd and never touched FP before switching out.
             self.fs = FS::Initial;
+        } else if prev_pending == 0 {
+            if current_fs == FS::Dirty {
+                self.save();
+                self.fs = FS::Clean;
+            } else if current_fs == FS::Initial {
+                // exec can replace a previously used FP image with a pristine one.
+                self.fs = FS::Initial;
+            }
         }
+
+        if lazy {
+            match next_fp_state.fs {
+                FS::Clean => {
+                    PENDING_FP_RESTORE
+                        .store(next_fp_state as *const FpState as usize, Ordering::Relaxed);
+                    if current_fs != FS::Off {
+                        unsafe { sstatus::set_fs(FS::Off) };
+                    }
+                    return;
+                }
+                FS::Initial => {
+                    if current_fs == FS::Initial && prev_pending == 0 {
+                        return;
+                    }
+                    PENDING_FP_RESTORE.store(LAZY_FP_CLEAR_SENTINEL, Ordering::Relaxed);
+                    if current_fs != FS::Off {
+                        unsafe { sstatus::set_fs(FS::Off) };
+                    }
+                    return;
+                }
+                FS::Off => {
+                    PENDING_FP_RESTORE.store(0, Ordering::Relaxed);
+                    if current_fs != FS::Off {
+                        unsafe { sstatus::set_fs(FS::Off) };
+                    }
+                    return;
+                }
+                FS::Dirty => unreachable!("FP state of the next task should not be dirty"),
+            }
+        }
+
         if current_fs == FS::Off && next_fp_state.fs != FS::Off {
             unsafe { sstatus::set_fs(FS::Initial) };
         }
         // restore the next task's FP state
         match next_fp_state.fs {
             FS::Clean => next_fp_state.restore(), // the next task's FP state is clean, we should restore it
-            FS::Initial if current_fs == FS::Initial => {},
+            FS::Initial if current_fs == FS::Initial => {}
             FS::Initial => FpState::clear(),      // restore the FP state as constant values(all 0)
             FS::Off => {}                         // do nothing
             FS::Dirty => unreachable!("FP state of the next task should not be dirty"),
