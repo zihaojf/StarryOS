@@ -694,11 +694,16 @@ impl AxRunQueue {
         {
             use crate::TaskExt;
 
-            if let Some(ext) = prev_task.task_ext() {
-                ext.on_leave()
-            }
-            if let Some(ext) = next_task.task_ext() {
-                ext.on_enter()
+            let prev = prev_task.task_ext();
+            let next = next_task.task_ext();
+            if let (Some(a), Some(b)) = (prev, next)
+                && a.scope_key() != 0 && a.scope_key() == b.scope_key()
+            {
+                a.leave_shared();
+                b.enter_shared();
+            } else {
+                if let Some(ext) = prev { ext.on_leave() }
+                if let Some(ext) = next { ext.on_enter() }
             }
         }
 

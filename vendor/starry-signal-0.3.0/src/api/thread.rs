@@ -247,6 +247,15 @@ impl ThreadSignalManager {
         !self.signal_blocked(signo)
     }
 
+    /// Queue a standard kill from this process, waking a peer if needed.
+    pub fn send_user_to_own_process(&self, signo: Signo, pid: u32) -> Option<u32> {
+        if self.signal_blocked(signo) {
+            return self.proc.send_user(signo, pid);
+        }
+        self.proc.enqueue_user(signo, pid);
+        None
+    }
+
     /// Send a process-directed signal from a thread returning to user mode.
     /// The signal stays on the shared queue. If this thread can take it,
     /// it checks that queue on syscall return without a separate wakeup.

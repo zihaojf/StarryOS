@@ -594,7 +594,13 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 	ref->dirty = false;
 	struct ext4_bgroup *bg = ref->block_group;
 
-	if (!ext4_fs_verify_bg_csum(&fs->sb, bgid, bg)) {
+	struct ext4_buf *buf = ref->block.buf;
+	bool trusted = buf->refctr == 1 && buf->verified_group == bgid + 1;
+	buf->verified_group = 0;
+	if ((trusted || ext4_fs_verify_bg_csum(&fs->sb, bgid, bg))) {
+		if (buf->refctr == 1)
+			buf->verified_group = bgid + 1;
+	} else {
 		ext4_dbg(DEBUG_FS,
 			 DBG_WARN "Block group descriptor checksum failed."
 			 "Block group index: %" PRIu32"\n",
@@ -648,6 +654,8 @@ int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref)
 
 		/* Mark block dirty for writing changes to physical device */
 		ext4_trans_set_block_dirty(ref->block.buf);
+		if (ref->block.buf->refctr == 1)
+			ref->block.buf->verified_group = ref->index + 1;
 	}
 
 	/* Put back block, that contains block group descriptor */
@@ -720,22 +728,54 @@ static bool ext4_fs_verify_inode_csum(struct ext4_inode_ref *inode_ref)
 #define ext4_fs_verify_inode_csum(...) true
 #endif
 
-static int
-__ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
-			struct ext4_inode_ref *ref,
-			bool initialized)
+static int ext4_fs_load_inode_from_table(struct ext4_fs *fs, uint32_t index,
+					ext4_fsblk_t inode_table_start,
+					struct ext4_inode_ref *ref, bool initialized)
 {
-	/* Compute number of i-nodes, that fits in one data block */
-	uint32_t inodes_per_group = ext4_get32(&fs->sb, inodes_per_group);
+	uint32_t offset_in_group = (index - 1) % ext4_get32(&fs->sb, inodes_per_group);
+	/* Compute position of i-node in the block group */
+	uint16_t inode_size = ext4_get16(&fs->sb, inode_size);
+	uint32_t block_size = ext4_sb_get_block_size(&fs->sb);
+	uint32_t byte_offset_in_group = offset_in_group * inode_size;
 
-	/*
-	 * Inode numbers are 1-based, but it is simpler to work with 0-based
-	 * when computing indices
-	 */
-	index -= 1;
-	uint32_t block_group = index / inodes_per_group;
-	uint32_t offset_in_group = index % inodes_per_group;
+	/* Compute block address */
+	ext4_fsblk_t block_id =
+	    inode_table_start + (byte_offset_in_group / block_size);
 
+	int rc = ext4_trans_block_get(fs->bdev, &ref->block, block_id);
+	if (rc != EOK) {
+		return rc;
+	}
+
+	/* Compute position of i-node in the data block */
+	uint32_t offset_in_block = byte_offset_in_group % block_size;
+	ref->inode = (struct ext4_inode *)(ref->block.data + offset_in_block);
+
+	/* We need to store the original value of index in the reference */
+	ref->index = index;
+	ref->fs = fs;
+	ref->dirty = false;
+
+	struct ext4_buf *buf = ref->block.buf;
+	bool trusted = buf->refctr == 1 && buf->verified_inode == index;
+	buf->verified_inode = 0;
+	if (initialized && (trusted || ext4_fs_verify_inode_csum(ref))) {
+		if (buf->refctr == 1)
+			buf->verified_inode = index;
+	} else if (initialized) {
+		ext4_dbg(DEBUG_FS,
+			DBG_WARN "Inode checksum failed."
+			"Inode: %" PRIu32"\n",
+			ref->index);
+	}
+
+	return EOK;
+}
+
+int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
+			  struct ext4_inode_ref *ref)
+{
+	uint32_t block_group = (index - 1) / ext4_get32(&fs->sb, inodes_per_group);
 	/* Load block group, where i-node is located */
 	struct ext4_block_group_ref bg_ref;
 
@@ -754,43 +794,7 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 		return rc;
 	}
 
-	/* Compute position of i-node in the block group */
-	uint16_t inode_size = ext4_get16(&fs->sb, inode_size);
-	uint32_t block_size = ext4_sb_get_block_size(&fs->sb);
-	uint32_t byte_offset_in_group = offset_in_group * inode_size;
-
-	/* Compute block address */
-	ext4_fsblk_t block_id =
-	    inode_table_start + (byte_offset_in_group / block_size);
-
-	rc = ext4_trans_block_get(fs->bdev, &ref->block, block_id);
-	if (rc != EOK) {
-		return rc;
-	}
-
-	/* Compute position of i-node in the data block */
-	uint32_t offset_in_block = byte_offset_in_group % block_size;
-	ref->inode = (struct ext4_inode *)(ref->block.data + offset_in_block);
-
-	/* We need to store the original value of index in the reference */
-	ref->index = index + 1;
-	ref->fs = fs;
-	ref->dirty = false;
-
-	if (initialized && !ext4_fs_verify_inode_csum(ref)) {
-		ext4_dbg(DEBUG_FS,
-			DBG_WARN "Inode checksum failed."
-			"Inode: %" PRIu32"\n",
-			ref->index);
-	}
-
-	return EOK;
-}
-
-int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
-			  struct ext4_inode_ref *ref)
-{
-	return __ext4_fs_get_inode_ref(fs, index, ref, true);
+	return ext4_fs_load_inode_from_table(fs, index, inode_table_start, ref, true);
 }
 
 int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
@@ -800,6 +804,8 @@ int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
 		/* Mark block dirty for writing changes to physical device */
 		ext4_fs_set_inode_checksum(ref);
 		ext4_trans_set_block_dirty(ref->block.buf);
+		if (ref->block.buf->refctr == 1)
+			ref->block.buf->verified_inode = ref->index;
 	}
 
 	/* Put back block, that contains i-node */
@@ -867,12 +873,13 @@ int ext4_fs_alloc_inode(struct ext4_fs *fs, struct ext4_inode_ref *inode_ref,
 
 	/* Allocate inode by allocation algorithm */
 	uint32_t index;
-	int rc = ext4_ialloc_alloc_inode(fs, &index, is_dir);
+	ext4_fsblk_t table;
+	int rc = ext4_ialloc_alloc_inode_with_table(fs, &index, is_dir, &table);
 	if (rc != EOK)
 		return rc;
 
 	/* Load i-node from on-disk i-node table */
-	rc = __ext4_fs_get_inode_ref(fs, index, inode_ref, false);
+	rc = ext4_fs_load_inode_from_table(fs, index, table, inode_ref, false);
 	if (rc != EOK) {
 		ext4_ialloc_free_inode(fs, index, is_dir);
 		return rc;

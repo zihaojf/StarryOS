@@ -40,6 +40,8 @@ pub fn init_mmu(root_paddr: PhysAddr, phys_virt_offset: usize) {
 ///
 /// In detail, it initializes the exception vector on LoongArch64 platforms.
 pub fn init_trap() {
+    #[cfg(feature = "fp-simd")]
+    unsafe { core::arch::asm!("csrwr $zero, 0x31") };
     #[cfg(feature = "uspace")]
     crate::uspace_common::init_exception_table();
     unsafe {

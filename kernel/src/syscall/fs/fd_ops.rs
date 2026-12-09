@@ -83,6 +83,9 @@ fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
                     file = axfs::File::new(FileBackend::Direct(loc), file.flags());
                 }
             }
+            if flags & (O_SYNC | O_DSYNC) != 0 && file.location().filesystem().name() == "ext4" {
+                file.set_sync_writes(true);
+            }
             Arc::new(File::new(file))
         }
         OpenResult::Dir(dir) => Arc::new(Directory::new(dir)),

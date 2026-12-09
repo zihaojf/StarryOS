@@ -17,7 +17,7 @@ use super::{
     util::{LwExt4Filesystem, into_vfs_err},
 };
 
-const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 256 };
+const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 512 };
 
 // Each mount retains at most 8 MiB
 // of clean file data in addition to its block-device cache.

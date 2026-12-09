@@ -9,6 +9,7 @@ use core::{
     task::{Context, Waker},
 };
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use alloc::{collections::VecDeque, sync::Arc, task::Wake};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
@@ -90,7 +91,7 @@ impl Inner {
 }
 
 /// A data structure for waking up tasks that are waiting for I/O events.
-pub struct PollSet(Mutex<Inner>);
+pub struct PollSet(Mutex<Inner>, AtomicBool);
 
 impl Default for PollSet {
     fn default() -> Self {
@@ -104,12 +105,15 @@ impl PollSet {
         Self(Mutex::new(Inner {
             first: None,
             others: VecDeque::new(),
-        }))
+        }), AtomicBool::new(false))
     }
 
     /// Registers a waker.
     pub fn register(&self, waker: &Waker) {
-        let evicted = self.0.lock().register(waker);
+        let mut inner = self.0.lock();
+        let evicted = inner.register(waker);
+        self.1.store(true, Ordering::Release);
+        drop(inner);
         if let Some(w) = evicted {
             w.wake();
         }
@@ -117,10 +121,12 @@ impl PollSet {
 
     /// Wakes up all registered wakers.
     pub fn wake(&self) -> usize {
+        if !self.1.load(Ordering::Acquire) { return 0; }
         let mut inner = self.0.lock();
         let Some(first) = inner.first.take() else {
             return 0;
         };
+        self.1.store(false, Ordering::Release);
         if inner.others.is_empty() {
             drop(inner);
             first.wake();

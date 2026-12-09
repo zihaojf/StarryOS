@@ -95,10 +95,17 @@ impl FpState {
             self.save();
             // after saving, we set the FP state to clean
             self.fs = FS::Clean;
+        } else if current_fs == FS::Initial {
+            // exec can replace a previously used FP image with a pristine one.
+            self.fs = FS::Initial;
+        }
+        if current_fs == FS::Off && next_fp_state.fs != FS::Off {
+            unsafe { sstatus::set_fs(FS::Initial) };
         }
         // restore the next task's FP state
         match next_fp_state.fs {
             FS::Clean => next_fp_state.restore(), // the next task's FP state is clean, we should restore it
+            FS::Initial if current_fs == FS::Initial => {},
             FS::Initial => FpState::clear(),      // restore the FP state as constant values(all 0)
             FS::Off => {}                         // do nothing
             FS::Dirty => unreachable!("FP state of the next task should not be dirty"),

@@ -87,6 +87,25 @@ impl FileBackendInner {
 #[derive(Clone)]
 pub struct FileBackend(Arc<FileBackendInner>);
 impl FileBackend {
+    /// Stop at the first cold or occupied page. Speculation must never evict.
+    pub(crate) fn map_resident_followers(
+        &self, first: VirtAddr, count: usize, flags: MappingFlags, pt: &mut PageTableCursor,
+    ) -> usize {
+        let flags = if self.0.cache.in_memory() { flags } else { flags - MappingFlags::WRITE };
+        let Some(base) = u32::try_from((first - self.0.start) / PAGE_SIZE_4K)
+            .ok().and_then(|index| self.0.offset_page.checked_add(index)) else { return 0 };
+        for index in 0..count {
+            let Some(pn) = base.checked_add(index as u32) else { return index };
+            let addr = first + index * PAGE_SIZE_4K;
+            if !self.0.cache.with_page(pn, |page| page.is_some_and(|page| {
+                pt.map(addr, page.paddr(), PageSize::Size4K, flags).is_ok()
+            })) {
+                return index;
+            }
+        }
+        count
+    }
+
     fn check_flags(&self, flags: MappingFlags) -> AxResult {
         let mut required_flags = FileFlags::empty();
         if flags.contains(MappingFlags::READ) {
@@ -122,14 +141,14 @@ impl BackendOps for FileBackend {
     }
 
     fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
-        for addr in pages_in(range, PageSize::Size4K)? {
-            match pt.unmap(addr) {
-                Ok(_) | Err(PagingError::NotMapped) => {}
-                Err(err) => {
-                    warn!("Failed to unmap page {:?}: {:?}", addr, err);
-                    return Err(err.into());
-                }
-            }
+        let _ = pages_in(range, PageSize::Size4K)?;
+        let mut next = range.start;
+        while let Some((first, end)) = pt.next_occupied_run(next, range.end) {
+            // The file cache owns the frames. Only clear the leaf entries and
+            // record their invalidations in the page-table cursor.
+            let count = (end - first) / PAGE_SIZE_4K;
+            let scanned = pt.unmap_4k_run(first, count, |_| {})?;
+            next = first + scanned * PAGE_SIZE_4K;
         }
         Ok(())
     }

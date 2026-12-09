@@ -17,12 +17,14 @@ use super::{
 pub struct Inode {
     fs: Arc<Ext4Filesystem>,
     ino: u32,
+    _pin: Option<Arc<()>>,
     this: Option<WeakDirEntry>,
 }
 
 impl Inode {
     pub(crate) fn new(fs: Arc<Ext4Filesystem>, ino: u32, this: Option<WeakDirEntry>) -> Arc<Self> {
         Arc::new(Self {
+            _pin: None,
             fs,
             ino,
             this,
@@ -33,7 +35,17 @@ impl Inode {
         self.fs.mapping_slot(self.ino)
     }
 
-    fn create_entry(&self, entry: &lwext4_rust::DirEntry, name: impl Into<String>) -> DirEntry {
+    pub(crate) fn write_on_close(&self, data: &[u8], offset: u64) -> VfsResult<usize> {
+        let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_pages(self.ino);
+        fs.write_on_close(self.ino, data, offset).map_err(into_vfs_err)
+    }
+
+    fn pinned(&self, fs: &mut LwExt4Filesystem, ino: u32) -> Arc<Self> {
+        Arc::new(Self { fs: self.fs.clone(), ino, this: None, _pin: Some(fs.pin(ino)) })
+    }
+
+    fn create_entry(&self, fs: &mut LwExt4Filesystem, entry: &lwext4_rust::DirEntry, name: impl Into<String>) -> DirEntry {
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
             name.into(),
@@ -45,7 +57,7 @@ impl Inode {
             )
         } else {
             DirEntry::new_file(
-                FileNode::new(Inode::new(self.fs.clone(), entry.ino(), None)),
+                FileNode::new(self.pinned(fs, entry.ino())),
                 into_vfs_type(entry.inode_type()),
                 reference,
             )
@@ -59,14 +71,11 @@ impl Inode {
             }
         })?;
         let entry = result.entry();
-        Ok(self.create_entry(&entry, name))
+        Ok(self.create_entry(fs, &entry, name))
     }
 
     fn update_ctime_locked(&self, fs: &mut LwExt4Filesystem, ino: u32) -> VfsResult<()> {
-        fs.with_inode_ref(ino, |ino| {
-            ino.update_ctime();
-            Ok(())
-        })
+        fs.update_attrs(ino, None, None, None, None)
         .map_err(into_vfs_err)
     }
 }
@@ -105,22 +114,8 @@ impl NodeOps for Inode {
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         let mut fs = self.fs.lock_for_update();
-        fs.with_inode_ref(self.ino, |inode| {
-            if let Some(mode) = update.mode {
-                inode.set_mode((inode.mode() & !0xfff) | (mode.bits() as u32));
-            }
-            if let Some((uid, gid)) = update.owner {
-                inode.set_owner(uid as _, gid as _);
-            }
-            if let Some(atime) = update.atime {
-                inode.set_atime(&atime);
-            }
-            if let Some(mtime) = update.mtime {
-                inode.set_mtime(&mtime);
-            }
-            inode.update_ctime();
-            Ok(())
-        })
+        fs.update_attrs(self.ino, update.mode.map(|m| m.bits() as u32),
+                        update.owner, update.atime, update.mtime)
         .map_err(into_vfs_err)?;
         Ok(())
     }
@@ -169,7 +164,7 @@ impl FileNodeOps for Inode {
         let mut fs = self.fs.lock_for_update();
         self.fs.invalidate_pages(self.ino);
         let length = fs
-            .with_inode_ref(self.ino, |inode| Ok(inode.size()))
+            .length(self.ino)
             .map_err(into_vfs_err)?;
         let written = fs.write_at(self.ino, buf, length).map_err(into_vfs_err)?;
         Ok((written, length + written as u64))
@@ -279,7 +274,7 @@ impl DirNodeOps for Inode {
             )
         } else {
             DirEntry::new_file(
-                FileNode::new(Inode::new(self.fs.clone(), ino, None)),
+                FileNode::new(self.pinned(&mut fs, ino)),
                 node_type,
                 reference,
             )
@@ -296,8 +291,7 @@ impl DirNodeOps for Inode {
 
     fn unlink(&self, name: &str) -> VfsResult<()> {
         let mut fs = self.fs.lock_for_update();
-        self.fs.invalidate_namespace_pages();
-        fs.unlink(self.ino, name)
+        fs.unlink_with(self.ino, name, |child| self.fs.invalidate_pages(child))
             .map_err(into_vfs_err)
     }
 

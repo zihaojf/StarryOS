@@ -7,7 +7,7 @@ use axtask::{
     future::{self, block_on},
 };
 use linux_raw_sys::general::{
-    MINSIGSTKSZ, SI_TKILL, SI_USER, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, kernel_sigaction, siginfo,
+    MINSIGSTKSZ, SI_TKILL, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, kernel_sigaction, siginfo,
     timespec,
 };
 use starry_process::Pid;
@@ -17,7 +17,7 @@ use starry_vm::{VmMutPtr, VmPtr};
 use crate::{
     task::{
         AsThread, block_next_signal, check_signals, get_task, processes, send_signal_to_process,
-        send_signal_to_process_group, send_signal_to_thread,
+        get_process_data, get_process_group, send_signal_to_thread,
     },
     time::TimeValueLike,
 };
@@ -114,45 +114,38 @@ fn make_siginfo(signo: u32, code: i32) -> AxResult<Option<SignalInfo>> {
 
 pub fn sys_kill(pid: i32, signo: u32) -> AxResult<isize> {
     debug!("sys_kill: pid = {pid}, signo = {signo}");
-    let sig = make_siginfo(signo, SI_USER as _)?;
-
+    let sig = if signo == 0 { None } else { Some(parse_signo(signo)?) };
+    let curr = current();
+    let thr = curr.as_thread();
+    let sender = thr.proc_data.proc.pid();
+    let interrupt = |tid: Option<u32>| {
+        if let Some(tid) = tid && let Ok(task) = get_task(tid) { task.interrupt(); }
+    };
+    let deliver = |pid| -> AxResult<()> {
+        let process = get_process_data(pid)?;
+        if let Some(sig) = sig { interrupt(process.signal.send_user(sig, sender)); }
+        Ok(())
+    };
     match pid {
-        1.. => {
-            let curr = current();
-            let thr = curr.as_thread();
-            if pid as Pid == thr.proc_data.proc.pid() {
-                if let Some(sig) = sig
-                    && let Some(tid) = thr.signal.send_to_own_process(sig)
-                    && let Ok(task) = get_task(tid)
-                {
-                    task.interrupt();
-                }
-            } else {
-                send_signal_to_process(pid as _, sig)?;
-            }
+        1.. if pid as Pid == sender => {
+            if let Some(sig) = sig { interrupt(thr.signal.send_user_to_own_process(sig, sender)); }
         }
-        0 => {
-            let pgid = current().as_thread().proc_data.proc.group().pgid();
-            send_signal_to_process_group(pgid, sig)?;
-        }
+        1.. => deliver(pid as Pid)?,
         -1 => {
-            let curr_pid = current().as_thread().proc_data.proc.pid();
             if let Some(sig) = sig {
-                for proc_data in processes() {
-                    // POSIX.1 requires that kill(-1,sig) send sig to all processes that
-                    //    the calling process may send signals to, except possibly for some
-                    //    implementation-defined system processes.  Linux allows a process
-                    //    to signal itself, but on Linux the call kill(-1,sig) does not
-                    //    signal the calling process.
-                    if proc_data.proc.is_init() || proc_data.proc.pid() == curr_pid {
-                        continue;
+                for process in processes() {
+                    if !process.proc.is_init() && process.proc.pid() != sender {
+                        interrupt(process.signal.send_user(sig, sender));
                     }
-                    let _ = send_signal_to_process(proc_data.proc.pid(), Some(sig.clone()));
                 }
             }
         }
-        ..-1 => {
-            send_signal_to_process_group((-pid) as Pid, sig)?;
+        _ => {
+            let pgid = if pid == 0 { thr.proc_data.proc.group().pgid() } else { pid.unsigned_abs() };
+            let group = get_process_group(pgid)?;
+            if sig.is_some() {
+                for process in group.processes() { deliver(process.pid())?; }
+            }
         }
     }
     Ok(0)

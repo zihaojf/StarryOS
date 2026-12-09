@@ -56,6 +56,13 @@ impl UserContext {
         }
 
         crate::asm::disable_irqs();
+        // Returning with FS=Initial must not relabel a previous image's
+        // dirty registers as pristine (in particular after exec).
+        #[cfg(feature = "fp-simd")]
+        if self.sstatus.fs() == FS::Initial && riscv::register::sstatus::read().fs() != FS::Initial {
+            unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+            crate::FpState::clear();
+        }
         unsafe { enter_user(self) };
 
         let scause = scause::read();

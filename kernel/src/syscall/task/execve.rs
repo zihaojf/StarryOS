@@ -84,7 +84,8 @@ pub fn sys_execve(
     }
     drop(fd_table);
 
-    uctx.set_ip(entry_point.as_usize());
-    uctx.set_sp(user_stack_base.as_usize());
+    *uctx = UserContext::new(entry_point.as_usize(), user_stack_base, 0);
+    #[cfg(target_arch = "loongarch64")]
+    uctx.reset_fp_on_exec();
     Ok(0)
 }

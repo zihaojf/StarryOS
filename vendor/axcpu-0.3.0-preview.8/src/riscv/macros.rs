@@ -110,7 +110,7 @@ macro_rules! include_fp_asm_macros {
                 fmv.d.x f3, x0
                 fmv.d.x f4, x0
                 fmv.d.x f5, x0
-                fmv.d.x f5, x0
+                fscsr x0, x0
                 fmv.d.x f6, x0
                 fmv.d.x f7, x0
                 fmv.d.x f8, x0

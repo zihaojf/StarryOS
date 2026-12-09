@@ -10,6 +10,7 @@ use crate::trap::PageFaultFlags;
 core::arch::global_asm!(
     include_asm_macros!(),
     include_str!("trap.S"),
+    lazy_fp = const cfg!(feature = "fp-simd") as usize,
     trapframe_size = const (core::mem::size_of::<TrapFrame>()),
 );
 

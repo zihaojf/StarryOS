@@ -10,6 +10,13 @@ pub fn init_trap() {
         fn trap_vector_base();
     }
     unsafe {
+        #[cfg(feature = "fp-simd")]
+        {
+            use riscv::register::sstatus::{self, FS};
+            sstatus::set_fs(FS::Initial);
+            crate::FpState::clear();
+            sstatus::set_fs(FS::Initial);
+        }
         #[cfg(feature = "uspace")]
         riscv::register::sstatus::set_sum();
         crate::asm::write_trap_vector_base(trap_vector_base as *const () as usize);

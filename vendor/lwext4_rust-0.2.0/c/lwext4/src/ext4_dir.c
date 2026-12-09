@@ -686,6 +686,51 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 	return rc;
 }
 
+/* Shift a reflected CRC difference across unchanged trailing bytes. */
+static uint32_t dir_shift_delta(uint32_t delta, uint32_t bytes)
+{
+	if (bytes < sizeof(delta)) {
+		uint32_t zero = 0;
+		return ext4_crc32c(delta, &zero, bytes);
+	}
+	return dir_field_delta(bytes, 0, delta);
+}
+
+static void dir_insert(struct ext4_inode_ref *parent, struct ext4_block *block,
+		       struct ext4_dir_en *entry, uint16_t space,
+		       struct ext4_inode_ref *child, const char *name, uint32_t len,
+		       struct ext4_dir_en *prev, uint16_t used)
+{
+	struct ext4_sblock *sb = &parent->fs->sb;
+	uint32_t size = ext4_sb_get_block_size(sb);
+	uint32_t bytes = size - sizeof(struct ext4_dir_entry_tail);
+	uint32_t off = (uint8_t *)entry - block->data;
+	uint32_t changed = sizeof(struct ext4_fake_dir_entry) + len;
+	struct ext4_dir_entry_tail *tail = NULL;
+	if (CONFIG_META_CSUM_ENABLE && size <= 4096 && off <= bytes && changed <= bytes - off &&
+	    block->buf->dir_ino == parent->index &&
+	    block->buf->dir_generation == ext4_inode_get_generation(parent->inode) &&
+	    ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
+		tail = ext4_dir_get_tail(parent, (void *)block->data);
+	uint32_t before = tail ? ext4_crc32c(0, entry, changed) : 0;
+	uint32_t delta = 0;
+	if (prev) {
+		if (tail) {
+			uint32_t pos = (uint8_t *)&prev->entry_len - block->data;
+			delta = dir_field_delta(bytes, pos, ext4_dir_en_get_entry_len(prev) ^ used);
+		}
+		ext4_dir_en_set_entry_len(prev, used);
+	}
+	ext4_dir_write_entry(sb, entry, space, child, name, len);
+	if (tail) {
+		delta ^= dir_shift_delta(before ^ ext4_crc32c(0, entry, changed), bytes - off - changed);
+		tail->checksum ^= to_le32(delta);
+		ext4_dir_publish_crc(parent, block);
+	} else {
+		ext4_dir_finish_block(parent, block);
+	}
+}
+
 int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 			      struct ext4_inode_ref *inode_ref,
 			      struct ext4_block *dst_blk,
@@ -715,9 +760,7 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 		/* If invalid and large enough entry, use it */
 		if ((inode == 0) && (itype != EXT4_DIRENTRY_DIR_CSUM) &&
 		    (rec_len >= required_len)) {
-			ext4_dir_write_entry(sb, start, rec_len, child, name,
-					     name_len);
-			ext4_dir_finish_block(inode_ref, dst_blk);
+			dir_insert(inode_ref, dst_blk, start, rec_len, child, name, name_len, NULL, 0);
 
 			return EOK;
 		}
@@ -740,11 +783,8 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 				/* Cut tail of current entry */
 				struct ext4_dir_en * new_entry;
 				new_entry = (void *)((uint8_t *)start + sz);
-				ext4_dir_en_set_entry_len(start, sz);
-				ext4_dir_write_entry(sb, new_entry, free_space,
-						     child, name, name_len);
-
-				ext4_dir_finish_block(inode_ref, dst_blk);
+				dir_insert(inode_ref, dst_blk, new_entry, free_space, child,
+					   name, name_len, start, sz);
 				return EOK;
 			}
 		}

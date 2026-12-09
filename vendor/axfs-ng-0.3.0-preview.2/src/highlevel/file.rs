@@ -696,6 +696,7 @@ impl CachedFile {
         if end <= offset {
             return Ok(0);
         }
+        if offset == 0 && !self.in_memory { self.prepare_shared_mapping(FileFlags::READ); }
         self.with_pages(
             offset..end,
             |_| Ok(0),
@@ -822,7 +823,6 @@ impl CachedFile {
                 && let MappingReuse::ReadOnly(slot) = &*self.shared.mapping_reuse.lock()
                 && let Some(slot) = slot.upgrade()
             {
-                file.sync(data_only)?;
                 let empty = LruCache::unbounded();
                 let saved = core::mem::replace(&mut *guard, empty);
                 // A concurrent reopen through the node's weak reference may
@@ -832,6 +832,10 @@ impl CachedFile {
                 return Ok(());
             }
             guard.clear();
+            #[cfg(feature = "ext4")]
+            if _closing && self.inner.entry().downcast::<crate::fs::ext4::Inode>().is_ok() {
+                return Ok(());
+            }
             return file.sync(data_only);
         }
         dirty.sort_unstable();
@@ -858,7 +862,14 @@ impl CachedFile {
                     }
                     buffer.as_slice()
                 };
-                if file.write_at(&source[..bytes], offset)? != bytes {
+                let write = || file.write_at(&source[..bytes], offset);
+                #[cfg(feature = "ext4")]
+                let written = if _closing && let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
+                    inode.write_on_close(&source[..bytes], offset)?
+                } else { write()? };
+                #[cfg(not(feature = "ext4"))]
+                let written = write()?;
+                if written != bytes {
                     return Err(VfsError::Io);
                 }
             }
@@ -983,6 +994,7 @@ impl FileBackend {
 pub struct File {
     inner: FileBackend,
     flags: FileFlags,
+    sync_writes: bool,
     position: Option<Mutex<u64>>,
     #[cfg(feature = "times")]
     access_flags: AtomicU8,
@@ -1003,6 +1015,7 @@ impl File {
         Self {
             inner,
             flags,
+            sync_writes: false,
             position,
             #[cfg(feature = "times")]
             access_flags: AtomicU8::new(0),
@@ -1073,7 +1086,20 @@ impl File {
 
     /// Writes a number of bytes starting from a given offset.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.access(FileFlags::WRITE)?.write_at(src, offset)
+        let written = self.access(FileFlags::WRITE)?.write_at(src, offset)?;
+        self.finish_write(written)
+    }
+
+    /// Request durable completion of successful writes on this open description.
+    pub fn set_sync_writes(&mut self, enable: bool) {
+        self.sync_writes = enable;
+    }
+
+    fn finish_write(&self, written: usize) -> VfsResult<usize> {
+        if written != 0 && self.sync_writes {
+            self.sync(false)?;
+        }
+        Ok(written)
     }
 
     /// Attempts to sync OS-internal file content and metadata to disk.
@@ -1107,10 +1133,9 @@ impl File {
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
             if let Ok(f) = self.access(FileFlags::APPEND) {
-                f.append(src).map(|(written, new_size)| {
-                    *pos = new_size;
-                    written
-                })
+                let (written, new_size) = f.append(src)?;
+                *pos = new_size;
+                self.finish_write(written)
             } else {
                 self.write_at(src, *pos).inspect(|n| {
                     *pos += *n as u64;

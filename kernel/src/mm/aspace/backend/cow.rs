@@ -136,7 +136,11 @@ impl Drop for ElfEntryPage {
     }
 }
 
+/// Keep a bounded set of immutable, refcounted copies of resident ELF pages.
+pub(crate) type ElfPages = Arc<Mutex<BTreeMap<usize, Option<ElfEntryPage>>>>;
+
 struct CowFile {
+    elf_pages: Option<ElfPages>,
     file: FileBackend,
     file_start: u64,
     file_end: Option<u64>,
@@ -220,6 +224,24 @@ impl CowBackend {
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> AxResult {
+        if !flags.contains(MappingFlags::WRITE)
+            && let Some(backing) = &self.file
+            && let Some(pages) = &backing.elf_pages
+            && let FileBackend::Cached(cache) = &backing.file
+            && let Some(offset) = backing.file_start.checked_add((vaddr - self.start) as u64)
+            && backing.file_end.is_some_and(|end| end.saturating_sub(offset) >= 4096)
+        {
+            let mut mapped = false;
+            cache.with_resident_bytes(offset, 4096, |bytes| {
+                let mut pages = pages.lock();
+                let slot = pages.entry((offset as usize / 4096) % 64).or_default();
+                mapped = ElfEntryPage::install(slot, bytes, 0, vaddr, flags, pt).is_ok();
+            });
+            if mapped {
+                crate::profile::inc_pf_file();
+                return Ok(());
+            }
+        }
         let frame = alloc_frame(true, self.size)?;
 
         if let Some(backing) = &self.file {
@@ -452,8 +474,18 @@ impl Backend {
                 file,
                 file_start,
                 file_end,
+                elf_pages: None,
             })),
         })
+    }
+
+    pub(crate) fn with_elf_pages(mut self, pages: ElfPages) -> Self {
+        if let Self::Cow(cow) = &mut self
+            && let Some(file) = cow.file.as_mut().and_then(Arc::get_mut)
+        {
+            file.elf_pages = Some(pages);
+        }
+        self
     }
 
     pub fn new_alloc(start: VirtAddr, size: PageSize) -> Self {

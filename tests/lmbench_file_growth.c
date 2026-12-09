@@ -85,6 +85,26 @@ static void verify_writeback(const char *path) {
     assert(read(fd, page, 1) == 0 && close(fd) == 0);
 }
 
+static void verify_dirty_close(const char *path) {
+    enum { pages = 263 };
+    unsigned char page[block];
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    assert(fd >= 0);
+    for (int i = 0; i < pages; ++i) {
+        memset(page, i % 251, sizeof(page));
+        assert(write(fd, page, sizeof(page)) == (ssize_t)sizeof(page));
+    }
+    assert(close(fd) == 0);
+    fd = open(path, O_RDWR);
+    assert(fd >= 0);
+    for (int i = pages - 1; i >= 0; --i) {
+        assert(pread(fd, page, sizeof(page), (off_t)i * block) == (ssize_t)sizeof(page));
+        for (size_t j = 0; j < sizeof(page); ++j) assert(page[j] == i % 251);
+    }
+    assert(ftruncate(fd, block + 17) == 0 && fsync(fd) == 0);
+    assert(close(fd) == 0);
+}
+
 static unsigned char *map_readonly(const char *path) {
     int fd = open(path, O_RDONLY);
     assert(fd >= 0);
@@ -114,6 +134,24 @@ static void verify_reopened_mapping(const char *path) {
     assert(munmap(page, block) == 0);
 }
 
+static void verify_unlinked_file(const char *path) {
+    const char *alias = "./growth-hardlink";
+    unsigned char buf[32];
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    assert(fd >= 0 && pwrite(fd, "old", 3, 16) == 3 && close(fd) == 0);
+    assert(link(path, alias) == 0);
+    fd = open(alias, O_RDWR);
+    assert(fd >= 0 && unlink(alias) == 0 && unlink(path) == 0);
+    int next = open(path, O_CREAT | O_TRUNC | O_RDWR | O_SYNC, 0600);
+    assert(next >= 0 && write(next, "new", 3) == 3);
+    assert(pread(fd, buf, sizeof(buf), 0) == 19);
+    for (size_t i = 0; i < 16; ++i) assert(buf[i] == 0);
+    assert(memcmp(buf + 16, "old", 3) == 0);
+    assert(pwrite(fd, "X", 1, 0) == 1 && fdatasync(fd) == 0 && close(fd) == 0);
+    assert(pread(next, buf, sizeof(buf), 0) == 3 && memcmp(buf, "new", 3) == 0);
+    assert(close(next) == 0);
+}
+
 int main(void) {
     const char *path = "./file-growth-check";
     verify_growth(path, 0, block);
@@ -122,7 +160,9 @@ int main(void) {
     verify_growth(path, block - 7, block * 2 + 15);
     verify_partial_writes(path);
     verify_writeback(path);
+    verify_dirty_close(path);
     verify_reopened_mapping(path);
+    verify_unlinked_file(path);
     assert(unlink(path) == 0);
     puts("PASS file growth preserves prefix and clears new bytes");
     return 0;

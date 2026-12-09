@@ -226,10 +226,14 @@ int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
 
 	b->lb_id = lba;
 
-	/*If cache is full we have to (flush and) drop it anyway :(*/
-	r = ext4_block_cache_shake(bdev);
-	if (r != EOK)
-		return r;
+	/* A resident LBA needs no victim, even at capacity. */
+	if (ext4_bcache_is_full(bdev->bc)) {
+		if (ext4_bcache_find_get(bdev->bc, b, lba))
+			return EOK;
+		r = ext4_block_cache_shake(bdev);
+		if (r != EOK)
+			return r;
+	}
 
 	r = ext4_bcache_alloc(bdev->bc, b, &is_new);
 	if (r != EOK)
@@ -254,6 +258,8 @@ int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
 		return EOK;
 	}
 
+	b->buf->verified_inode = 0;
+	b->buf->verified_group = 0;
 	b->buf->dir_ino = 0;
 	b->buf->bitmap_bytes = 0;
 	r = ext4_blocks_get_direct(bdev, b->data, lba, 1);

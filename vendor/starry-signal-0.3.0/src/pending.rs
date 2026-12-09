@@ -1,11 +1,12 @@
-use alloc::{boxed::Box, collections::vec_deque::VecDeque};
+use alloc::{boxed::Box, collections::vec_deque::VecDeque, vec::Vec};
 use core::array;
 
 use crate::{SignalInfo, SignalSet};
 
 struct PendingSignalsInner {
     /// Signal info of standard signals (1-31).
-    info_std: [Option<Box<SignalInfo>>; 32],
+    info_std: Vec<SignalInfo>,
+    user_std: [Option<u32>; 32],
     /// Signal info queue for real-time signals.
     info_rt: [VecDeque<SignalInfo>; 33],
 }
@@ -13,7 +14,8 @@ struct PendingSignalsInner {
 impl Default for PendingSignalsInner {
     fn default() -> Self {
         Self {
-            info_std: Default::default(),
+            info_std: Vec::new(),
+            user_std: [None; 32],
             info_rt: array::from_fn(|_| VecDeque::new()),
         }
     }
@@ -58,8 +60,15 @@ impl PendingSignals {
                 // At most one standard signal can be pending.
                 return false;
             }
-            inner.info_std[signo as usize] = Some(Box::new(sig));
+            inner.info_std.push(sig);
         }
+        true
+    }
+
+    /// Queue a standard SI_USER signal without materializing the ABI payload.
+    pub(crate) fn put_user(&mut self, signo: crate::Signo, pid: u32) -> bool {
+        if !self.set.add(signo) { return false; }
+        self.inner.get_or_insert_with(Default::default).user_std[signo as usize] = Some(pid);
         true
     }
 
@@ -75,7 +84,12 @@ impl PendingSignals {
                 }
                 result
             } else {
-                inner.info_std[signo as usize].take().map(|boxed| *boxed)
+                if let Some(pid) = inner.user_std[signo as usize].take() {
+                    Some(SignalInfo::new_user(signo, linux_raw_sys::general::SI_USER as _, pid))
+                } else {
+                    let index = inner.info_std.iter().position(|sig| sig.signo() == signo)?;
+                    Some(inner.info_std.swap_remove(index))
+                }
             }
         })
     }

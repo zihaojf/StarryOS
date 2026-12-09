@@ -181,6 +181,10 @@ impl Thread {
 
 #[extern_trait]
 impl TaskExt for Box<Thread> {
+    fn scope_key(&self) -> usize { Arc::as_ptr(&self.proc_data) as usize }
+    fn enter_shared(&self) { crate::profile::on_task_enter(self); }
+    fn leave_shared(&self) { crate::profile::on_task_leave(self); }
+
     fn on_enter(&self) {
         let scope = self.proc_data.scope.read();
         unsafe { ActiveScope::set(&scope) };

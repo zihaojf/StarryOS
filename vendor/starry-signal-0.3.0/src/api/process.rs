@@ -95,6 +95,23 @@ impl ProcessSignalManager {
             .contains(SignalActionFlags::RESTART)
     }
 
+    pub(crate) fn enqueue_user(&self, signo: Signo, pid: u32) -> bool {
+        if signo.is_realtime() {
+            return self.enqueue_signal(SignalInfo::new_user(signo, linux_raw_sys::general::SI_USER as _, pid));
+        }
+        if self.signal_ignored(signo) { return false; }
+        if self.pending.lock().put_user(signo, pid) {
+            self.possibly_has_signal.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    /// Deliver kill(2) and select a thread eligible for interruption.
+    pub fn send_user(&self, signo: Signo, pid: u32) -> Option<u32> {
+        if !self.enqueue_user(signo, pid) { return None; }
+        self.wake_target(signo)
+    }
+
     pub(crate) fn enqueue_signal(&self, sig: SignalInfo) -> bool {
         if self.signal_ignored(sig.signo()) {
             return false;
@@ -116,6 +133,10 @@ impl ProcessSignalManager {
         if !self.enqueue_signal(sig) {
             return None;
         }
+        self.wake_target(signo)
+    }
+
+    fn wake_target(&self, signo: Signo) -> Option<u32> {
         let mut result = None;
         self.children.lock().retain(|(tid, thread)| {
             if let Some(thread) = thread.upgrade() {

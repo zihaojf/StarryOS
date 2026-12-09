@@ -19,6 +19,27 @@ exception_entry_base:
     STD     $t1, $sp, 32    // prmd
     STD     $t2, $sp, 33    // era
 
+    .if {lazy_fp}
+    csrrd   $t0, 0x5
+    bstrpick.d $t0, $t0, 21, 16
+    addi.d  $t0, $t0, -15
+    sltui   $t0, $t0, 2       // FPD or SXD
+    beqz    $t0, .Lordinary_trap
+    csrrd   $a0, 0x31          // Pending task FP image in KS1
+    beqz    $a0, .Lordinary_trap
+    csrwr   $zero, 0x31
+    li.w    $t0, 3
+    li.w    $t2, 3
+    csrxchg $t0, $t2, 0x2
+    bl      axcpu_la_restore_fp
+    LDD     $t1, $sp, 32
+    andi    $t1, $t1, 3
+    beqz    $t1, .Ltrap_return
+    move    $t0, $sp
+    csrwr   $t0, KSAVE_KSP
+    b       .Ltrap_return
+.Lordinary_trap:
+    .endif
     move    $a0, $sp
 
     andi    $t1, $t1, 0x3

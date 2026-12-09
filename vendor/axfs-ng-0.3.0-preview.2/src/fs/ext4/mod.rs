@@ -84,7 +84,7 @@ impl BlockDevice for Ext4Disk {
         let end = block_id.saturating_add((buf.len() / EXT4_DEV_BSIZE) as u64);
         if !buf.is_empty() && buf.len() <= ZEROES.len() && buf.len() % EXT4_DEV_BSIZE == 0
             && end <= self.device.num_blocks()
-            && buf.chunks_exact(8).all(|word| word == [0; 8])
+            && is_zero_block(buf)
         {
             if !self.zeroes.is_empty() && (end < self.zeroes.start || block_id > self.zeroes.end) {
                 self.drain_zeroes()?;
@@ -162,4 +162,12 @@ impl Drop for Ext4Disk {
             log::error!("ext4: pending zero write failed at unmount: {err}");
         }
     }
+}
+
+fn is_zero_block(bytes: &[u8]) -> bool {
+    // Every bit pattern is valid for u64. align_to leaves unaligned bytes in the ends.
+    let (prefix, words, suffix) = unsafe { bytes.align_to::<u64>() };
+    prefix.iter().all(|&b| b == 0)
+        && words.iter().all(|&word| word == 0)
+        && suffix.iter().all(|&b| b == 0)
 }

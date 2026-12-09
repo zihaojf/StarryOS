@@ -31,6 +31,22 @@ impl UserContext {
         Self(trap_frame)
     }
 
+    /// Discard the old image's FP and LSX state after a successful exec.
+    pub fn reset_fp_on_exec(&mut self) {
+        #[cfg(feature = "fp-simd")]
+        {
+            use super::context::FpuState;
+            static ZERO: FpuState = FpuState { fp: [0; 32], fcc: [0; 8], fcsr: 0, lsx_upper: [0; 32] };
+            let irq_enabled = crate::asm::irqs_enabled();
+            crate::asm::disable_irqs();
+            unsafe { core::arch::asm!("csrwr $zero, 0x31", options(nostack)) };
+            crate::asm::enable_fp();
+            crate::asm::enable_lsx();
+            ZERO.restore();
+            if irq_enabled { crate::asm::enable_irqs(); }
+        }
+    }
+
     /// Enter user space.
     ///
     /// It restores the user registers and jumps to the user entry point

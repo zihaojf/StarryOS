@@ -36,17 +36,34 @@ struct Shared {
     poll_close: PollSet,
     endpoint_closed: AtomicBool,
     read_generation: AtomicUsize,
+    write_generation: AtomicUsize,
+    sleeping_writer: kspin::SpinNoIrq<Option<axtask::AxTaskRef>>,
     sleeping_reader: kspin::SpinNoIrq<Option<axtask::AxTaskRef>>,
 }
 
 impl Shared {
+    fn notify_writers(&self) {
+        let writer = {
+            let mut slot = self.sleeping_writer.lock();
+            self.write_generation.fetch_add(1, Ordering::Release);
+            slot.take()
+        };
+        if let Some(task) = writer { axtask::unblock_task(&task); }
+        self.poll_tx.wake();
+    }
+
     fn notify_readers(&self) {
         // Pair publication and enrollment under one lock. A reader that
         // observed an empty pipe before this event must retry before sleeping.
         let reader = {
             let mut slot = self.sleeping_reader.lock();
-            self.read_generation.fetch_add(1, Ordering::Release);
-            slot.take()
+            let reader = slot.take();
+            // Publishers hold the same lock. Once the generation changes, the
+            // previous sleeper no longer needs to take the lock for cleanup.
+            let generation = self.read_generation.load(Ordering::Relaxed);
+            self.read_generation
+                .store(generation.wrapping_add(1), Ordering::Release);
+            reader
         };
         if let Some(task) = reader {
             axtask::unblock_task(&task);
@@ -66,7 +83,7 @@ impl Drop for Pipe {
         // reference count still includes this endpoint during its destructor.
         self.shared.endpoint_closed.store(true, Ordering::Release);
         self.shared.notify_readers();
-        self.shared.poll_tx.wake();
+        self.shared.notify_writers();
         self.shared.poll_close.wake();
     }
 }
@@ -96,6 +113,8 @@ impl Pipe {
             poll_close: PollSet::new(),
             endpoint_closed: AtomicBool::new(false),
             read_generation: AtomicUsize::new(0),
+            write_generation: AtomicUsize::new(0),
+            sleeping_writer: kspin::SpinNoIrq::new(None),
             sleeping_reader: kspin::SpinNoIrq::new(None),
         });
         let read_end = Pipe {
@@ -145,7 +164,7 @@ impl Pipe {
         let writable = !buffer.is_full();
         drop(buffer);
         if was_full && writable {
-            self.shared.poll_tx.wake();
+            self.shared.notify_writers();
         }
         Ok(())
     }
@@ -184,7 +203,7 @@ impl Pipe {
         unsafe { cons.advance_read_index(count) };
         drop(cons);
         if was_full && count != 0 {
-            self.shared.poll_tx.wake();
+            self.shared.notify_writers();
         }
         Ok(count)
     }
@@ -227,7 +246,7 @@ impl FileLike for Pipe {
                 // Additional readers use the same queue as poll/select.
                 return self.blocking_io(IoEvents::IN, |w| self.try_read(dst, w));
             }
-            if enrolled {
+            if enrolled && self.shared.read_generation.load(Ordering::Acquire) == observed {
                 // A signal can resume the task without consuming its slot.
                 let mut slot = self.shared.sleeping_reader.lock();
                 if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
@@ -246,12 +265,12 @@ impl FileLike for Pipe {
             return Ok(0);
         }
 
-        let mut total_written = 0;
+        let total_written = core::cell::Cell::new(0usize);
 
-        self.blocking_io(IoEvents::OUT, |waiter| {
+        let mut attempt = |waiter: Option<&Waker>| {
             if self.closed() {
                 raise_pipe();
-                return Err(AxError::BrokenPipe);
+                return if total_written.get() == 0 { Err(AxError::BrokenPipe) } else { Ok(total_written.get()) };
             }
 
             let (written, was_empty, retry) = {
@@ -284,7 +303,7 @@ impl FileLike for Pipe {
                 }
                 unsafe { prod.advance_write_index(count) };
                 let mut retry = false;
-                if total_written + count < size && !self.nonblocking()
+                if total_written.get() + count < size && !self.nonblocking()
                     && let Some(w) = waiter
                 {
                     if prod.vacant_len() == 0 {
@@ -303,13 +322,46 @@ impl FileLike for Pipe {
                 if was_empty {
                     self.shared.notify_readers();
                 }
-                total_written += written;
-                if total_written == size || self.nonblocking() {
-                    return Ok(total_written);
+                total_written.set(total_written.get() + written);
+                if total_written.get() == size || self.nonblocking() {
+                    return Ok(total_written.get());
                 }
             }
             Err(AxError::WouldBlock)
-        })
+        };
+        let curr = current();
+        loop {
+            if curr.take_interrupt() {
+                return if total_written.get() == 0 { Err(AxError::Interrupted) } else { Ok(total_written.get()) };
+            }
+            let before = total_written.get();
+            let generation = self.shared.write_generation.load(Ordering::Acquire);
+            match attempt(None) {
+                Err(AxError::WouldBlock) if !self.nonblocking() => {}
+                result => return result,
+            }
+            if total_written.get() != before { continue; }
+            let mut occupied = false;
+            axtask::park_with(&self.shared.sleeping_writer, |task, slot| {
+                if self.closed() || self.shared.write_generation.load(Ordering::Acquire) != generation {
+                    return false;
+                }
+                occupied = slot.is_some();
+                if occupied { return false; }
+                *slot = Some(task.clone());
+                true
+            });
+            if occupied {
+                return match self.blocking_io(IoEvents::OUT, attempt) {
+                    Err(AxError::Interrupted | AxError::BrokenPipe) if total_written.get() != 0 => Ok(total_written.get()),
+                    result => result,
+                };
+            }
+            if self.shared.write_generation.load(Ordering::Acquire) == generation {
+                let mut slot = self.shared.sleeping_writer.lock();
+                if slot.as_ref().is_some_and(|task| Arc::ptr_eq(task, &curr)) { slot.take(); }
+            }
+        }
     }
 
     fn stat(&self) -> AxResult<Kstat> {

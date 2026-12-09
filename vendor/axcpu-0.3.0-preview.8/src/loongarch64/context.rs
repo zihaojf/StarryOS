@@ -52,6 +52,8 @@ pub struct FpuState {
     pub fcc: [u8; 8],
     /// Floating-point Control and Status register
     pub fcsr: u32,
+    /// Upper halves of LSX registers on LSX-capable CPUs.
+    pub lsx_upper: [u64; 32],
 }
 
 #[cfg(feature = "fp-simd")]
@@ -278,8 +280,21 @@ impl TaskContext {
         }
         #[cfg(feature = "fp-simd")]
         {
-            self.fpu.save();
-            next_ctx.fpu.restore();
+            use loongArch64::register::euen;
+            if euen::read().fpe() {
+                self.fpu.save();
+            }
+            // The scheduler pins the incoming context while it is running.
+            // KS1 is CPU-local; a migrated task consumes its own saved image.
+            unsafe {
+                core::arch::asm!(
+                    "csrwr {image}, 0x31",
+                    "csrxchg $zero, {mask}, 0x2",
+                    image = inout(reg) &next_ctx.fpu => _,
+                    mask = in(reg) 3usize,
+                    options(nostack),
+                );
+            }
         }
         unsafe { context_switch(self, next_ctx) }
     }
@@ -292,11 +307,22 @@ unsafe extern "C" fn save_fp_registers(fpu: &mut FpuState) {
         include_fp_asm_macros!(),
         "
         SAVE_FP $a0
+        li.w $t0, 2
+        cpucfg $t0, $t0
+        andi $t0, $t0, 0x40
+        beqz $t0, 2f
+        addi.d $t8, $a0, {upper}
+        .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+            vpickve2gr.d $t0, $vr\\n, 1
+            st.d $t0, $t8, (\\n * 8)
+        .endr
+        2:
         addi.d $t8, $a0, {fcc_offset}
         SAVE_FCC $t8
         addi.d $t8, $a0, {fcsr_offset}
         SAVE_FCSR $t8
         ret",
+        upper = const offset_of!(FpuState, lsx_upper),
         fcc_offset = const offset_of!(FpuState, fcc),
         fcsr_offset = const offset_of!(FpuState, fcsr),
     )
@@ -304,16 +330,28 @@ unsafe extern "C" fn save_fp_registers(fpu: &mut FpuState) {
 
 #[cfg(feature = "fp-simd")]
 #[unsafe(naked)]
-unsafe extern "C" fn restore_fp_registers(fpu: &FpuState) {
+#[unsafe(export_name = "axcpu_la_restore_fp")]
+pub(super) unsafe extern "C" fn restore_fp_registers(fpu: &FpuState) {
     naked_asm!(
         include_fp_asm_macros!(),
         "
         RESTORE_FP $a0
+        li.w $t0, 2
+        cpucfg $t0, $t0
+        andi $t0, $t0, 0x40
+        beqz $t0, 2f
+        addi.d $t8, $a0, {upper}
+        .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+            ld.d $t0, $t8, (\\n * 8)
+            vinsgr2vr.d $vr\\n, $t0, 1
+        .endr
+        2:
         addi.d $t8, $a0, {fcc_offset}
         RESTORE_FCC $t8
         addi.d $t8, $a0, {fcsr_offset}
         RESTORE_FCSR $t8
         ret",
+        upper = const offset_of!(FpuState, lsx_upper),
         fcc_offset = const offset_of!(FpuState, fcc),
         fcsr_offset = const offset_of!(FpuState, fcsr),
     )

@@ -74,6 +74,10 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir);
  */
 int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *index, bool is_dir);
 
+/* Also return the inode table location from the allocated block group. */
+int ext4_ialloc_alloc_inode_with_table(struct ext4_fs *fs, uint32_t *index,
+				       bool is_dir, ext4_fsblk_t *table);
+
 #ifdef __cplusplus
 }
 #endif

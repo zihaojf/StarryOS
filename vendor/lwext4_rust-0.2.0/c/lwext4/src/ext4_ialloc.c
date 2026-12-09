@@ -264,6 +264,12 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 
 int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 {
+	return ext4_ialloc_alloc_inode_with_table(fs, idx, is_dir, NULL);
+}
+
+int ext4_ialloc_alloc_inode_with_table(struct ext4_fs *fs, uint32_t *idx,
+				       bool is_dir, ext4_fsblk_t *table)
+{
 	struct ext4_sblock *sb = &fs->sb;
 
 	uint32_t bgid = fs->last_inode_bg_id;
@@ -369,6 +375,9 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 				unused = inodes_in_bg - (idx_in_bg + 1);
 				ext4_bg_set_itable_unused(bg, sb, unused);
 			}
+
+			if (table)
+				*table = ext4_bg_get_inode_table_first_block(bg, sb);
 
 			/* Save modified block group */
 			bg_ref.dirty = true;

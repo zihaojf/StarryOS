@@ -25,6 +25,8 @@ pub struct AddrSpace {
     pt: PageTable,
     last_anon_fault: VirtAddr,
     anon_fault_streak: u8,
+    next_file_fault: Option<VirtAddr>,
+    file_window: usize,
 }
 
 impl AddrSpace {
@@ -72,6 +74,8 @@ impl AddrSpace {
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
             last_anon_fault: VirtAddr::from(0),
             anon_fault_streak: 0,
+            next_file_fault: None,
+            file_window: 4,
         })
     }
 
@@ -312,6 +316,8 @@ impl AddrSpace {
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
         self.areas.clear(&mut self.pt).unwrap();
+        self.next_file_fault = None;
+        self.file_window = 4;
         self.mmap_hint = self.base();
         self.last_anon_fault = VirtAddr::from(0);
         self.anon_fault_streak = 0;
@@ -416,6 +422,23 @@ impl AddrSpace {
                     access_flags,
                     &mut self.pt.cursor(),
                 );
+                if let Backend::File(file) = area.backend()
+                    && !access_flags.contains(MappingFlags::WRITE)
+                    && matches!(&populate_result, Ok((1, _)))
+                {
+                    let page = vaddr.align_down_4k();
+                    let first = page + PAGE_SIZE_4K;
+                    let extra = if self.next_file_fault == Some(page) {
+                        let count = ((area.end() - first) / PAGE_SIZE_4K).min(self.file_window - 1);
+                        let mapped = file.map_resident_followers(first, count, flags, &mut self.pt.cursor());
+                        self.file_window = if mapped == count { (self.file_window * 2).min(16) } else { 4 };
+                        mapped
+                    } else {
+                        self.file_window = 4;
+                        0
+                    };
+                    self.next_file_fault = Some(first + extra * PAGE_SIZE_4K);
+                }
                 return match populate_result {
                     Ok((n, callback)) => {
                         if let Some(cb) = callback {

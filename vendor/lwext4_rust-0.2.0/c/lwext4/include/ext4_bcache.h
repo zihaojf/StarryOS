@@ -68,6 +68,9 @@ struct ext4_bcache;
 /**@brief   Single block descriptor*/
 struct ext4_buf {
 	/* Verified linear-directory leaf, valid only for this unchanged buffer. */
+	/* Valid only for the resident block contents. Zero is an invalid key. */
+	uint32_t verified_inode;
+	uint32_t verified_group;
 	uint32_t dir_ino;
 	uint32_t dir_generation;
 	uint32_t bitmap_bytes;
@@ -179,6 +182,8 @@ enum bcache_state_bits {
 	(((buf)->flags & (1 << (b))) >> (b))
 
 static inline void ext4_bcache_set_dirty(struct ext4_buf *buf) {
+	buf->verified_inode = 0;
+	buf->verified_group = 0;
 	buf->dir_ino = 0;
 	buf->bitmap_bytes = 0;
 	ext4_bcache_set_flag(buf, BC_UPTODATE);
@@ -186,6 +191,8 @@ static inline void ext4_bcache_set_dirty(struct ext4_buf *buf) {
 }
 
 static inline void ext4_bcache_clear_dirty(struct ext4_buf *buf) {
+	buf->verified_inode = 0;
+	buf->verified_group = 0;
 	buf->dir_ino = 0;
 	buf->bitmap_bytes = 0;
 	ext4_bcache_clear_flag(buf, BC_UPTODATE);

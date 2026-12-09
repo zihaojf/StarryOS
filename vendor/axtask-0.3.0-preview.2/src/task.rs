@@ -52,6 +52,13 @@ pub enum TaskState {
     pub AxTaskExt
 )]
 pub trait TaskExt {
+    /// Nonzero identity for tasks that share switch-time resources.
+    fn scope_key(&self) -> usize { 0 }
+    /// Enter while retaining the active shared resources.
+    fn enter_shared(&self) { self.on_enter() }
+    /// Leave while retaining the active shared resources.
+    fn leave_shared(&self) { self.on_leave() }
+
     /// Called when the task is switched in.
     fn on_enter(&self) {}
     /// Called when the task is switched out.
