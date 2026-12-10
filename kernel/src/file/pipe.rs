@@ -27,10 +27,22 @@ use crate::{
     task::{AsThread, send_signal_to_process},
 };
 
-const RING_BUFFER_INIT_SIZE: usize = 65536; // 64 KiB
+const RING_BUFFER_INIT_SIZE: usize = PAGE_SIZE_4K; // 4 KiB initial allocation
+const RING_BUFFER_DEFAULT_CAPACITY: usize = 65536; // 64 KiB logical default capacity
+
+struct TinyPipe {
+    buf: [u8; 8],
+    len: u8,
+    bulk_active: bool,
+    reader: Option<axtask::AxTaskRef>,
+}
 
 struct Shared {
+    /// Fast single-lock state for tiny messages (<= 8 bytes, e.g. lat_ctx / lat_pipe).
+    /// Lock ordering: always `buffer` -> `tiny` (never `tiny` -> `buffer`).
+    tiny: kspin::SpinNoIrq<TinyPipe>,
     buffer: Mutex<HeapRb<u8>>,
+    logical_capacity: AtomicUsize,
     poll_rx: PollSet,
     poll_tx: PollSet,
     poll_close: PollSet,
@@ -72,7 +84,24 @@ impl Shared {
         }
     }
 
+    fn flush_tiny_into(&self, rb: &mut HeapRb<u8>) {
+        let mut tiny = self.tiny.lock();
+        if tiny.len > 0 {
+            let n = tiny.len as usize;
+            rb.push_slice(&tiny.buf[..n]);
+            tiny.len = 0;
+        }
+        tiny.bulk_active = !rb.is_empty();
+    }
+
     fn notify_readers(&self) {
+        let tiny_reader = {
+            let mut tiny = self.tiny.lock();
+            tiny.reader.take()
+        };
+        if let Some(task) = tiny_reader {
+            axtask::unblock_owned_task(task);
+        }
         // Bit zero denotes an enrolled reader. A publisher racing enrollment
         // either sees that bit or makes the reader's compare_exchange fail.
         if self.read_generation.fetch_add(2, Ordering::AcqRel) & 1 != 0 {
@@ -128,7 +157,14 @@ impl Pipe {
 
     pub fn new() -> (Pipe, Pipe) {
         let shared = Arc::new(Shared {
+            tiny: kspin::SpinNoIrq::new(TinyPipe {
+                buf: [0; 8],
+                len: 0,
+                bulk_active: false,
+                reader: None,
+            }),
             buffer: Mutex::new(HeapRb::new(RING_BUFFER_INIT_SIZE)),
+            logical_capacity: AtomicUsize::new(RING_BUFFER_DEFAULT_CAPACITY),
             poll_rx: PollSet::new(),
             poll_tx: PollSet::new(),
             poll_close: PollSet::new(),
@@ -166,25 +202,27 @@ impl Pipe {
     }
 
     pub fn capacity(&self) -> usize {
-        self.shared.buffer.lock().capacity().get()
+        self.shared.logical_capacity.load(Ordering::Acquire)
     }
 
     pub fn resize(&self, new_size: usize) -> AxResult<()> {
         let new_size = new_size.div_ceil(PAGE_SIZE_4K).max(1) * PAGE_SIZE_4K;
 
         let mut buffer = self.shared.buffer.lock();
-        if new_size == buffer.capacity().get() {
-            return Ok(());
-        }
+        self.shared.flush_tiny_into(&mut buffer);
         if new_size < buffer.occupied_len() {
             return Err(AxError::ResourceBusy);
         }
-        let was_full = buffer.is_full();
-        let old_buffer = mem::replace(&mut *buffer, HeapRb::new(new_size));
-        let (left, right) = old_buffer.as_slices();
-        buffer.push_slice(left);
-        buffer.push_slice(right);
-        let writable = !buffer.is_full();
+        let old_cap = self.shared.logical_capacity.load(Ordering::Acquire);
+        let was_full = buffer.occupied_len() >= old_cap;
+        if new_size != buffer.capacity().get() {
+            let old_buffer = mem::replace(&mut *buffer, HeapRb::new(new_size));
+            let (left, right) = old_buffer.as_slices();
+            buffer.push_slice(left);
+            buffer.push_slice(right);
+        }
+        self.shared.logical_capacity.store(new_size, Ordering::Release);
+        let writable = buffer.occupied_len() < new_size;
         drop(buffer);
         if was_full && writable {
             self.shared.notify_writers();
@@ -204,7 +242,8 @@ fn raise_pipe() {
 
 impl Pipe {
     fn try_read(&self, dst: &mut IoDst, waiter: Option<&Waker>) -> AxResult<usize> {
-        let cons = self.shared.buffer.lock();
+        let mut cons = self.shared.buffer.lock();
+        self.shared.flush_tiny_into(&mut cons);
         let (left, right) = cons.as_slices();
         if left.is_empty() && right.is_empty() {
             // The buffer lock excludes producers until registration is visible.
@@ -224,6 +263,9 @@ impl Pipe {
             count += dst.write(right)?;
         }
         unsafe { cons.advance_read_index(count) };
+        if cons.is_empty() {
+            self.shared.tiny.lock().bulk_active = false;
+        }
         drop(cons);
         if was_full && count != 0 {
             self.shared.notify_writers();
@@ -245,6 +287,66 @@ impl FileLike for Pipe {
             if curr.take_interrupt() {
                 return Err(AxError::Interrupted);
             }
+
+            // Single-lock fast path for tiny pipe tokens (<= 8 bytes).
+            let mut tiny_bytes = [0u8; 8];
+            let mut tiny_read = 0usize;
+            let mut need_bulk = false;
+            let mut enrolled_tiny = false;
+            if !self.nonblocking() {
+                axtask::park_with(&self.shared.tiny, |task, tiny| {
+                    if tiny.bulk_active {
+                        need_bulk = true;
+                        return false;
+                    }
+                    if tiny.len > 0 {
+                        let n = (tiny.len as usize).min(dst.remaining_mut());
+                        tiny_bytes[..n].copy_from_slice(&tiny.buf[..n]);
+                        let rem = tiny.len as usize - n;
+                        if rem > 0 {
+                            tiny.buf.copy_within(n..n + rem, 0);
+                        }
+                        tiny.len = rem as u8;
+                        tiny_read = n;
+                        return false;
+                    }
+                    if self.closed() || tiny.reader.is_some() {
+                        need_bulk = true;
+                        return false;
+                    }
+                    tiny.reader = Some(task.clone());
+                    enrolled_tiny = true;
+                    true
+                });
+                if tiny_read > 0 {
+                    return dst.write(&tiny_bytes[..tiny_read]);
+                }
+                if enrolled_tiny {
+                    // Woken up: clean up slot if we were interrupted by a signal.
+                    let mut tiny = self.shared.tiny.lock();
+                    if tiny.reader.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
+                        tiny.reader = None;
+                    }
+                    if !tiny.bulk_active && tiny.len > 0 {
+                        let n = (tiny.len as usize).min(dst.remaining_mut());
+                        tiny_bytes[..n].copy_from_slice(&tiny.buf[..n]);
+                        let rem = tiny.len as usize - n;
+                        if rem > 0 {
+                            tiny.buf.copy_within(n..n + rem, 0);
+                        }
+                        tiny.len = rem as u8;
+                        drop(tiny);
+                        return dst.write(&tiny_bytes[..n]);
+                    }
+                    if !tiny.bulk_active && !self.closed() {
+                        continue;
+                    }
+                }
+                if !need_bulk && !enrolled_tiny {
+                    continue;
+                }
+            }
+
             let observed = self.shared.read_generation.load(Ordering::Acquire);
             match self.try_read(dst, None) {
                 Err(AxError::WouldBlock) if !self.nonblocking() => {}
@@ -302,14 +404,42 @@ impl FileLike for Pipe {
                 raise_pipe();
                 return Err(AxError::BrokenPipe);
             }
+            let mut bytes = [0u8; 8];
+            let written = src.read(&mut bytes[..size])?;
+            if written == 0 {
+                return Ok(0);
+            }
+            // Single-lock fast path when the bulk ring buffer is empty and tiny buffer fits.
+            {
+                let mut tiny = self.shared.tiny.lock();
+                if !tiny.bulk_active && (tiny.len as usize) + written <= 8 {
+                    let start = tiny.len as usize;
+                    tiny.buf[start..start + written].copy_from_slice(&bytes[..written]);
+                    tiny.len = (start + written) as u8;
+                    let reader = tiny.reader.take();
+                    drop(tiny);
+                    if let Some(task) = reader {
+                        axtask::unblock_owned_task(task);
+                    }
+                    if self.shared.poll_rx_waiters.load(Ordering::Acquire)
+                        && self.shared.poll_rx_waiters.swap(false, Ordering::AcqRel)
+                    {
+                        self.shared.poll_rx.wake();
+                    }
+                    if written == size || self.nonblocking() {
+                        return Ok(written);
+                    }
+                    return self.write_remaining(src, size, written);
+                }
+            }
             let mut ring = self.shared.buffer.lock();
-            if ring.vacant_len() >= size {
+            self.shared.flush_tiny_into(&mut ring);
+            if ring.vacant_len() >= written {
                 let empty = ring.is_empty();
-                let mut bytes = [0; 8];
-                let written = src.read(&mut bytes[..size])?;
                 ring.push_slice(&bytes[..written]);
+                self.shared.tiny.lock().bulk_active = true;
                 drop(ring);
-                if empty && written != 0 {
+                if empty {
                     self.shared.notify_readers();
                 }
                 if written == size || self.nonblocking() {
@@ -318,6 +448,14 @@ impl FileLike for Pipe {
                 // A vectored source may supply only part of the request.
                 return self.write_remaining(src, size, written);
             }
+            // Buffer full: copy failed to fit, retry via write_remaining with already-read bytes.
+            drop(ring);
+            let mut slice = &bytes[..written];
+            let pushed = self.write_remaining(&mut slice, written, 0)?;
+            if pushed == size || self.nonblocking() {
+                return Ok(pushed);
+            }
+            return self.write_remaining(src, size, pushed);
         }
         self.write_remaining(src, size, 0)
     }
@@ -345,7 +483,9 @@ impl FileLike for Pipe {
     fn ioctl(&self, cmd: u32, arg: usize) -> AxResult<usize> {
         match cmd {
             FIONREAD => {
-                (arg as *mut u32).vm_write(self.shared.buffer.lock().occupied_len() as u32)?;
+                let mut ring = self.shared.buffer.lock();
+                self.shared.flush_tiny_into(&mut ring);
+                (arg as *mut u32).vm_write(ring.occupied_len() as u32)?;
                 Ok(0)
             }
             _ => Err(AxError::NotATty),
@@ -365,6 +505,14 @@ impl Pipe {
 
             let (written, was_empty, retry) = {
                 let mut prod = self.shared.buffer.lock();
+                self.shared.flush_tiny_into(&mut prod);
+                let target_cap = self.shared.logical_capacity.load(Ordering::Acquire);
+                if prod.capacity().get() < target_cap && prod.vacant_len() < src.remaining() {
+                    let old_buffer = mem::replace(&mut *prod, HeapRb::new(target_cap));
+                    let (left, right) = old_buffer.as_slices();
+                    prod.push_slice(left);
+                    prod.push_slice(right);
+                }
                 if prod.vacant_len() == 0 {
                     if let Some(w) = waiter {
                         self.shared.register_poll_tx(w);
@@ -392,6 +540,9 @@ impl Pipe {
                     count += src.read(right)?;
                 }
                 unsafe { prod.advance_write_index(count) };
+                if count > 0 {
+                    self.shared.tiny.lock().bulk_active = true;
+                }
                 let mut retry = false;
                 if total_written.get() + count < size && !self.nonblocking()
                     && let Some(w) = waiter
@@ -459,12 +610,14 @@ impl Pipe {
 impl Pollable for Pipe {
     fn poll(&self) -> IoEvents {
         let mut events = IoEvents::empty();
-        let buf = self.shared.buffer.lock();
+        let mut buf = self.shared.buffer.lock();
+        self.shared.flush_tiny_into(&mut buf);
         if self.read_side {
             events.set(IoEvents::IN, buf.occupied_len() > 0);
             events.set(IoEvents::HUP, self.closed());
         } else {
-            events.set(IoEvents::OUT, buf.vacant_len() > 0);
+            let cap = self.shared.logical_capacity.load(Ordering::Acquire);
+            events.set(IoEvents::OUT, buf.occupied_len() < cap);
             // 读端全部关闭：即使管道已满也要让 write 集合立刻就绪（随后 write 得到 EPIPE）。
             events.set(IoEvents::ERR, self.closed());
         }

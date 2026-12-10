@@ -155,8 +155,7 @@ pub fn unblock_task(task: &AxTaskRef) {
 /// Transfers a wait queue's task reference directly to the scheduler.
 pub fn unblock_owned_task(task: AxTaskRef) {
     let mut rq = select_run_queue::<NoPreemptIrqSave>(&task);
-    let preempt = task.should_preempt_current();
-    rq.unblock_task(task, preempt);
+    rq.unblock_task(task, false);
 }
 
 /// Handles periodic timer ticks for the task manager.

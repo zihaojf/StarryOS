@@ -2,11 +2,10 @@ mod attr;
 mod dir;
 mod file;
 
-use alloc::boxed::Box;
+use core::marker::PhantomData;
+
 pub use attr::FileAttr;
 pub use dir::{DirEntry, DirLookupResult, DirReader};
-
-use core::marker::PhantomData;
 
 use crate::{SystemHal, ffi::*};
 
@@ -41,13 +40,13 @@ impl From<u8> for InodeType {
 
 #[repr(transparent)]
 pub struct InodeRef<Hal: SystemHal> {
-    pub(crate) inner: Box<ext4_inode_ref>,
+    pub(crate) inner: ext4_inode_ref,
     _phantom: PhantomData<Hal>,
 }
 impl<Hal: SystemHal> InodeRef<Hal> {
     pub(crate) fn new(inner: ext4_inode_ref) -> Self {
         Self {
-            inner: Box::new(inner),
+            inner,
             _phantom: PhantomData,
         }
     }
@@ -69,7 +68,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
 
     pub(crate) fn inc_nlink(&mut self) {
         unsafe {
-            ext4_fs_inode_links_count_inc(self.inner.as_mut());
+            ext4_fs_inode_links_count_inc(&mut self.inner);
         }
         self.mark_dirty();
     }
@@ -93,7 +92,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
 
 impl<Hal: SystemHal> Drop for InodeRef<Hal> {
     fn drop(&mut self) {
-        let ret = unsafe { ext4_fs_put_inode_ref(self.inner.as_mut()) };
+        let ret = unsafe { ext4_fs_put_inode_ref(&mut self.inner) };
         if ret != 0 {
             panic!("ext4_fs_put_inode_ref failed: {}", ret);
         }

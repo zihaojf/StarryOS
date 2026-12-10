@@ -18,7 +18,7 @@ mod file;
 mod linear;
 mod shared;
 
-pub(crate) use self::cow::{ElfEntryPage, ElfPages};
+pub(crate) use self::cow::{ElfEntryPage, ElfPages, shared_ro_file_pages};
 pub use self::shared::SharedPages;
 use super::AddrSpace;
 

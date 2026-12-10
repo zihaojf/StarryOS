@@ -223,8 +223,19 @@ pub fn sys_mmap(
         MmapFlags::PRIVATE => {
             if let Some(file) = file {
                 // Private mapping from a file
-                let backend = file.inner().backend()?.clone();
-                Backend::new_cow(start, page_size, backend, offset as u64, None)
+                let inner = file.inner();
+                let backend = inner.backend()?.clone();
+                let mut cow = Backend::new_cow(start, page_size, backend, offset as u64, None);
+                if !permission_flags.contains(MmapProt::WRITE)
+                    && page_size == PageSize::Size4K
+                    && matches!(inner.backend(), Ok(FileBackend::Cached(_)))
+                {
+                    let ino = inner.location().entry().inode();
+                    cow = cow.with_elf_pages(
+                        crate::mm::shared_ro_file_pages(ino),
+                    );
+                }
+                cow
             } else {
                 Backend::new_alloc(start, page_size)
             }

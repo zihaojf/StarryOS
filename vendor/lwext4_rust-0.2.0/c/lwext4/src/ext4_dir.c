@@ -177,6 +177,14 @@ static void ext4_dir_publish_crc(struct ext4_inode_ref *parent, struct ext4_bloc
 
 static void ext4_dir_finish_block(struct ext4_inode_ref *parent, struct ext4_block *block)
 {
+	if (CONFIG_META_CSUM_ENABLE && !parent->fs->jbd_journal &&
+	    ext4_sb_feature_ro_com(&parent->fs->sb, EXT4_FRO_COM_METADATA_CSUM) &&
+	    ext4_dir_get_tail(parent, (void *)block->data)) {
+		ext4_dir_publish_crc(parent, block);
+		block->buf->dir_csum_dirty = true;
+		block->buf->csum_fs = parent->fs;
+		return;
+	}
 	ext4_dir_set_csum(parent, (void *)block->data);
 	ext4_dir_publish_crc(parent, block);
 }
@@ -637,7 +645,10 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 	struct ext4_block *block = &result->block;
 	struct ext4_dir_entry_tail *tail = NULL;
 	uint32_t size = ext4_sb_get_block_size(&parent->fs->sb);
-	if (CONFIG_META_CSUM_ENABLE && size <= 4096 && block->buf->dir_ino == parent->index &&
+	bool defer_csum = CONFIG_META_CSUM_ENABLE && !parent->fs->jbd_journal &&
+			  ext4_sb_feature_ro_com(&parent->fs->sb, EXT4_FRO_COM_METADATA_CSUM) &&
+			  ext4_dir_get_tail(parent, (void *)block->data) != NULL;
+	if (!defer_csum && CONFIG_META_CSUM_ENABLE && size <= 4096 && block->buf->dir_ino == parent->index &&
 	    block->buf->dir_generation == ext4_inode_get_generation(parent->inode) &&
 	    ext4_sb_feature_ro_com(&parent->fs->sb, EXT4_FRO_COM_METADATA_CSUM))
 		tail = ext4_dir_get_tail(parent, (void *)block->data);
@@ -686,7 +697,11 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 				offset + offsetof(struct ext4_dir_en, entry_len), de_len ^ merged);
 	}
 
-	if (tail) {
+	if (defer_csum) {
+		ext4_dir_publish_crc(parent, block);
+		block->buf->dir_csum_dirty = true;
+		block->buf->csum_fs = parent->fs;
+	} else if (tail) {
 		tail->checksum ^= to_le32(delta);
 		ext4_dir_publish_crc(parent, block);
 	} else {
@@ -728,6 +743,19 @@ static void dir_insert(struct ext4_inode_ref *parent, struct ext4_block *block,
 	uint32_t bytes = size - sizeof(struct ext4_dir_entry_tail);
 	uint32_t off = (uint8_t *)entry - block->data;
 	uint32_t changed = sizeof(struct ext4_fake_dir_entry) + len;
+	bool defer_csum = CONFIG_META_CSUM_ENABLE && !parent->fs->jbd_journal &&
+			  ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM) &&
+			  ext4_dir_get_tail(parent, (void *)block->data) != NULL;
+	if (defer_csum) {
+		if (prev)
+			ext4_dir_en_set_entry_len(prev, used);
+		ext4_dir_write_entry(sb, entry, space, child, name, len);
+		ext4_dir_publish_crc(parent, block);
+		block->buf->dir_csum_dirty = true;
+		block->buf->csum_fs = parent->fs;
+		block->buf->dir_free_offset = off;
+		return;
+	}
 	struct ext4_dir_entry_tail *tail = NULL;
 	if (CONFIG_META_CSUM_ENABLE && size <= 4096 && off <= bytes && changed <= bytes - off &&
 	    block->buf->dir_ino == parent->index &&

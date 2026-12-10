@@ -26,7 +26,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
     fn get_inode_fblock(&mut self, block: u32) -> Ext4Result<u64> {
         unsafe {
             let mut fblock = 0u64;
-            ext4_fs_get_inode_dblk_idx(self.inner.as_mut(), block, &mut fblock, true)
+            ext4_fs_get_inode_dblk_idx(&mut self.inner, block, &mut fblock, true)
                 .context("ext4_fs_get_inode_dblk_idx")?;
             Ok(fblock)
         }
@@ -34,7 +34,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
     fn init_inode_fblock(&mut self, block: u32) -> Ext4Result<u64> {
         unsafe {
             let mut fblock = 0u64;
-            ext4_fs_init_inode_dblk_idx(self.inner.as_mut(), block, &mut fblock)
+            ext4_fs_init_inode_dblk_idx(&mut self.inner, block, &mut fblock)
                 .context("ext4_fs_init_inode_dblk_idx")?;
             Ok(fblock)
         }
@@ -43,7 +43,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         unsafe {
             let mut fblock = 0u64;
             let mut block = 0u32;
-            ext4_fs_append_inode_dblk(self.inner.as_mut(), &mut fblock, &mut block)
+            ext4_fs_append_inode_dblk(&mut self.inner, &mut fblock, &mut block)
                 .context("ext4_fs_append_inode_dblk_idx")?;
             Ok((fblock, block))
         }
@@ -229,7 +229,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
 
     pub fn truncate(&mut self, size: u64) -> Ext4Result<()> {
         unsafe {
-            ext4_fs_truncate_inode(self.inner.as_mut(), size).context("ext4_fs_truncate_inode")
+            ext4_fs_truncate_inode(&mut self.inner, size).context("ext4_fs_truncate_inode")
         }
     }
 
@@ -246,10 +246,10 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                 slice::from_raw_parts_mut(ptr, target.len()).copy_from_slice(target);
                 ext4_inode_clear_flag(self.inner.inode, EXT4_INODE_FLAG_EXTENTS);
             } else {
-                ext4_fs_inode_blocks_init(self.inner.fs, self.inner.as_mut());
+                ext4_fs_inode_blocks_init(self.inner.fs, &mut self.inner);
                 let mut fblock: u64 = 0;
                 let mut sblock: u32 = 0;
-                ext4_fs_append_inode_dblk(self.inner.as_mut(), &mut fblock, &mut sblock)
+                ext4_fs_append_inode_dblk(&mut self.inner, &mut fblock, &mut sblock)
                     .context("ext4_fs_append_inode_dblk")?;
 
                 let off = fblock * block_size as u64;

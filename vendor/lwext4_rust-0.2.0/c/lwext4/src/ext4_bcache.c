@@ -171,6 +171,11 @@ void ext4_bcache_invalidate_buf(struct ext4_bcache *bc,
 {
 	buf->end_write = NULL;
 	buf->end_write_arg = NULL;
+	buf->csum_fs = NULL;
+	buf->dirty_bg_mask = 0;
+	buf->dirty_bg_base = 0;
+	buf->dirty_inodes_mask = 0;
+	buf->dir_csum_dirty = false;
 
 	/* Clear both dirty and up-to-date flags. */
 	if (ext4_bcache_test_flag(buf, BC_DIRTY))

@@ -248,20 +248,25 @@ pub fn sys_link(old_path: *const c_char, new_path: *const c_char) -> AxResult<is
 /// flags: can be 0 or AT_REMOVEDIR
 /// return 0 when success, else return -1
 pub fn sys_unlinkat(dirfd: i32, path: *const c_char, flags: usize) -> AxResult<isize> {
-    let path = vm_load_string(path)?;
-
-    if path.is_empty() {
-        return Err(AxError::NotFound);
-    }
-    debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
-
-    with_fs(dirfd, |fs| {
-        if flags == AT_REMOVEDIR as _ {
-            fs.remove_dir(path)?;
-        } else {
-            fs.remove_file(path)?;
+    crate::mm::with_vm_string(path, |path| {
+        if path.is_empty() {
+            return Err(AxError::NotFound);
         }
-        Ok(0)
+        debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
+
+        with_fs(dirfd, |fs| {
+            let is_dir = flags == AT_REMOVEDIR as _;
+            if !path.contains('/') && path != "." && path != ".." {
+                fs.current_dir().unlink(path, is_dir)?;
+                return Ok(0);
+            }
+            if is_dir {
+                fs.remove_dir(path)?;
+            } else {
+                fs.remove_file(path)?;
+            }
+            Ok(0)
+        })
     })
 }
 

@@ -281,6 +281,30 @@ pub fn vm_load_string(ptr: *const c_char) -> AxResult<String> {
     String::from_utf8(bytes).map_err(|_| AxError::IllegalBytes)
 }
 
+/// Loads a short NUL-terminated user string onto the stack without heap allocation,
+/// falling back to [`vm_load_string`] if it crosses a page boundary or exceeds 128 bytes.
+pub fn with_vm_string<R>(
+    ptr: *const c_char,
+    f: impl FnOnce(&str) -> AxResult<R>,
+) -> AxResult<R> {
+    let start = ptr as usize;
+    let to_page_end = (PAGE_SIZE_4K - (start & (PAGE_SIZE_4K - 1))).min(128);
+    if to_page_end > 0 && check_access(start, to_page_end).is_ok() {
+        let mut buf = [0u8; 128];
+        let failed = access_user_memory(|| unsafe {
+            user_copy(buf.as_mut_ptr(), start as *const u8, to_page_end)
+        });
+        if failed == 0
+            && let Some(nul) = buf[..to_page_end].iter().position(|&b| b == 0)
+        {
+            let s = core::str::from_utf8(&buf[..nul]).map_err(|_| AxError::IllegalBytes)?;
+            return f(s);
+        }
+    }
+    let s = vm_load_string(ptr)?;
+    f(&s)
+}
+
 #[allow(dead_code)]
 struct Vm(IrqSave);
 

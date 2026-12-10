@@ -356,7 +356,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
     pub fn unblock_task(&mut self, task: AxTaskRef, resched: bool) {
         let debug_task = log_enabled!(log::Level::Debug).then(|| task.clone());
         // Compare before the reference is moved into the run queue.
-        let higher_priority = task.should_preempt_current();
+        let higher_priority = task.is_realtime() && task.should_preempt_current();
         // Try to change the state of the task from `Blocked` to `Ready`,
         // if successful, the task will be put into this run queue,
         // otherwise, the task is already unblocked by other cores.
@@ -730,11 +730,16 @@ impl AxRunQueue {
 
             let prev = prev_task.task_ext();
             let next = next_task.task_ext();
-            if let (Some(a), Some(b)) = (prev, next)
-                && a.scope_key() != 0 && a.scope_key() == b.scope_key()
-            {
-                a.leave_shared();
-                b.enter_shared();
+            if let (Some(a), Some(b)) = (prev, next) {
+                if a.scope_key() != 0 && a.scope_key() == b.scope_key() {
+                    a.leave_shared();
+                    b.enter_shared();
+                } else {
+                    // Both tasks own a user scope; next.on_enter() replaces the
+                    // active scope directly without a transient global reset.
+                    a.leave_shared();
+                    b.on_enter();
+                }
             } else {
                 if let Some(ext) = prev { ext.on_leave() }
                 if let Some(ext) = next { ext.on_enter() }

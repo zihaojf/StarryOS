@@ -53,6 +53,7 @@
 #include <ext4_balloc.h>
 #include <ext4_bitmap.h>
 #include <ext4_inode.h>
+#include <ext4_dir.h>
 #include <ext4_ialloc.h>
 #include <ext4_extent.h>
 
@@ -595,7 +596,10 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 	struct ext4_bgroup *bg = ref->block_group;
 
 	struct ext4_buf *buf = ref->block.buf;
-	bool trusted = buf->refctr == 1 && buf->verified_group == bgid + 1;
+	uint32_t bg_slot = bgid % dsc_cnt;
+	bool bg_dirty = bg_slot < 64 && buf->dirty_bg_base == bgid - bg_slot &&
+			(buf->dirty_bg_mask & (UINT64_C(1) << bg_slot));
+	bool trusted = bg_dirty || (buf->refctr == 1 && buf->verified_group == bgid + 1);
 	buf->verified_group = 0;
 	if ((trusted || ext4_fs_verify_bg_csum(&fs->sb, bgid, bg))) {
 		if (buf->refctr == 1)
@@ -646,16 +650,33 @@ int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref)
 {
 	/* Check if reference modified */
 	if (ref->dirty) {
-		/* Compute new checksum of block group */
-		uint16_t cs;
-		cs = ext4_fs_bg_checksum(&ref->fs->sb, ref->index,
-					 ref->block_group);
-		ref->block_group->checksum = to_le16(cs);
+		struct ext4_buf *buf = ref->block.buf;
+		uint32_t dsc_cnt = ext4_sb_get_block_size(&ref->fs->sb) /
+				   ext4_sb_get_desc_size(&ref->fs->sb);
+		uint32_t slot = ref->index % dsc_cnt;
+		uint32_t base = ref->index - slot;
+		if (CONFIG_META_CSUM_ENABLE && !ref->fs->jbd_journal && slot < 64) {
+			if (buf->dirty_bg_mask && buf->dirty_bg_base != base)
+				ext4_fs_flush_buf_csums(buf);
+			uint64_t prev_mask = buf->dirty_bg_mask;
+			ext4_trans_set_block_dirty(buf);
+			buf->dirty_bg_base = base;
+			buf->dirty_bg_mask = prev_mask | (UINT64_C(1) << slot);
+			buf->csum_fs = ref->fs;
+			if (buf->refctr == 1)
+				buf->verified_group = ref->index + 1;
+		} else {
+			/* Compute new checksum of block group */
+			uint16_t cs;
+			cs = ext4_fs_bg_checksum(&ref->fs->sb, ref->index,
+						 ref->block_group);
+			ref->block_group->checksum = to_le16(cs);
 
-		/* Mark block dirty for writing changes to physical device */
-		ext4_trans_set_block_dirty(ref->block.buf);
-		if (ref->block.buf->refctr == 1)
-			ref->block.buf->verified_group = ref->index + 1;
+			/* Mark block dirty for writing changes to physical device */
+			ext4_trans_set_block_dirty(buf);
+			if (buf->refctr == 1)
+				buf->verified_group = ref->index + 1;
+		}
 	}
 
 	/* Put back block, that contains block group descriptor */
@@ -737,6 +758,8 @@ static uint32_t inode_slot_bit(const struct ext4_inode_ref *ref)
 	/* The checksum also depends on the absolute inode number. */
 	uint32_t base = ref->index - slot;
 	if (buf->verified_inode_base != base) {
+		if (buf->dirty_inodes_mask)
+			ext4_fs_flush_buf_csums(buf);
 		buf->verified_inode_base = base;
 		buf->verified_inodes_mask = 0;
 	}
@@ -773,7 +796,8 @@ static int ext4_fs_load_inode_from_table(struct ext4_fs *fs, uint32_t index,
 
 	struct ext4_buf *buf = ref->block.buf;
 	uint32_t bit = inode_slot_bit(ref);
-	bool trusted = buf->refctr == 1 && (buf->verified_inodes_mask & bit);
+	bool trusted = (buf->dirty_inodes_mask & bit) ||
+		       (buf->refctr == 1 && (buf->verified_inodes_mask & bit));
 	buf->verified_inodes_mask &= ~bit;
 	if (initialized && (trusted || ext4_fs_verify_inode_csum(ref))) {
 		if (buf->refctr == 1)
@@ -792,22 +816,29 @@ int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 			  struct ext4_inode_ref *ref)
 {
 	uint32_t block_group = (index - 1) / ext4_get32(&fs->sb, inodes_per_group);
-	/* Load block group, where i-node is located */
-	struct ext4_block_group_ref bg_ref;
+	ext4_fsblk_t inode_table_start;
+	if (block_group < 64 && fs->inode_table_cache[block_group] != 0) {
+		inode_table_start = fs->inode_table_cache[block_group];
+	} else {
+		/* Load block group, where i-node is located */
+		struct ext4_block_group_ref bg_ref;
 
-	int rc = ext4_fs_get_block_group_ref(fs, block_group, &bg_ref);
-	if (rc != EOK) {
-		return rc;
-	}
+		int rc = ext4_fs_get_block_group_ref(fs, block_group, &bg_ref);
+		if (rc != EOK) {
+			return rc;
+		}
 
-	/* Load block address, where i-node table is located */
-	ext4_fsblk_t inode_table_start =
-	    ext4_bg_get_inode_table_first_block(bg_ref.block_group, &fs->sb);
+		/* Load block address, where i-node table is located */
+		inode_table_start =
+		    ext4_bg_get_inode_table_first_block(bg_ref.block_group, &fs->sb);
 
-	/* Put back block group reference (not needed more) */
-	rc = ext4_fs_put_block_group_ref(&bg_ref);
-	if (rc != EOK) {
-		return rc;
+		/* Put back block group reference (not needed more) */
+		rc = ext4_fs_put_block_group_ref(&bg_ref);
+		if (rc != EOK) {
+			return rc;
+		}
+		if (block_group < 64)
+			fs->inode_table_cache[block_group] = inode_table_start;
 	}
 
 	return ext4_fs_load_inode_from_table(fs, index, inode_table_start, ref, true);
@@ -817,18 +848,95 @@ int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
 {
 	/* Check if reference modified */
 	if (ref->dirty) {
-		/* Mark block dirty for writing changes to physical device */
-		ext4_fs_set_inode_checksum(ref);
 		struct ext4_buf *buf = ref->block.buf;
 		uint32_t bit = inode_slot_bit(ref);
 		uint32_t siblings = buf->verified_inodes_mask & ~bit;
-		int rc = ext4_trans_set_block_dirty(buf);
-		if (rc == EOK)
-			buf->verified_inodes_mask = siblings | (buf->refctr == 1 ? bit : 0);
+		if (CONFIG_META_CSUM_ENABLE && !ref->fs->jbd_journal && bit != 0) {
+			uint32_t prev_dirty = buf->dirty_inodes_mask;
+			int rc = ext4_trans_set_block_dirty(buf);
+			if (rc == EOK) {
+				buf->dirty_inodes_mask = prev_dirty | bit;
+				buf->csum_fs = ref->fs;
+				buf->verified_inodes_mask = siblings | (buf->refctr == 1 ? bit : 0);
+			}
+		} else {
+			/* Mark block dirty for writing changes to physical device */
+			ext4_fs_set_inode_checksum(ref);
+			int rc = ext4_trans_set_block_dirty(buf);
+			if (rc == EOK)
+				buf->verified_inodes_mask = siblings | (buf->refctr == 1 ? bit : 0);
+		}
 	}
 
 	/* Put back block, that contains i-node */
 	return ext4_block_set(ref->fs->bdev, &ref->block);
+}
+
+void ext4_fs_flush_buf_csums(struct ext4_buf *buf)
+{
+	struct ext4_fs *fs = buf->csum_fs;
+	if (!fs)
+		return;
+	buf->csum_fs = NULL;
+
+#if CONFIG_META_CSUM_ENABLE
+	struct ext4_sblock *sb = &fs->sb;
+	if (buf->dirty_inodes_mask) {
+		uint32_t mask = buf->dirty_inodes_mask;
+		buf->dirty_inodes_mask = 0;
+		if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
+			uint16_t inode_size = ext4_get16(sb, inode_size);
+			while (mask) {
+				uint32_t slot = (uint32_t)__builtin_ctz(mask);
+				mask &= mask - 1;
+				struct ext4_inode_ref ref;
+				ref.fs = fs;
+				ref.index = buf->verified_inode_base + slot;
+				ref.inode = (struct ext4_inode *)(buf->data + slot * inode_size);
+				ext4_fs_set_inode_checksum(&ref);
+			}
+		}
+	}
+	if (buf->dir_csum_dirty) {
+		buf->dir_csum_dirty = false;
+		if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
+			uint32_t block_size = ext4_sb_get_block_size(sb);
+			struct ext4_dir_entry_tail *t =
+				EXT4_DIRENT_TAIL(buf->data, block_size);
+			if (!t->reserved_zero1 && !t->reserved_zero2 &&
+			    to_le16(t->rec_len) == sizeof(struct ext4_dir_entry_tail) &&
+			    t->reserved_ft == EXT4_DIRENTRY_DIR_CSUM) {
+				uint32_t ino_index = to_le32(buf->dir_ino);
+				uint32_t ino_gen = to_le32(buf->dir_generation);
+				uint32_t csum = ext4_crc32c(EXT4_CRC32_INIT, sb->uuid,
+							    sizeof(sb->uuid));
+				csum = ext4_crc32c(csum, &ino_index, sizeof(ino_index));
+				csum = ext4_crc32c(csum, &ino_gen, sizeof(ino_gen));
+				csum = ext4_crc32c(csum, buf->data,
+						   block_size - sizeof(struct ext4_dir_entry_tail));
+				t->checksum = to_le32(csum);
+			}
+		}
+	}
+	if (buf->dirty_bg_mask) {
+		uint64_t mask = buf->dirty_bg_mask;
+		buf->dirty_bg_mask = 0;
+		uint16_t desc_size = ext4_sb_get_desc_size(sb);
+		while (mask) {
+			uint32_t slot = (uint32_t)__builtin_ctzll(mask);
+			mask &= mask - 1;
+			uint32_t bgid = buf->dirty_bg_base + slot;
+			struct ext4_bgroup *bg =
+				(struct ext4_bgroup *)(buf->data + slot * desc_size);
+			uint16_t cs = ext4_fs_bg_checksum(sb, bgid, bg);
+			bg->checksum = to_le16(cs);
+		}
+	}
+#else
+	buf->dirty_inodes_mask = 0;
+	buf->dir_csum_dirty = false;
+	buf->dirty_bg_mask = 0;
+#endif
 }
 
 void ext4_fs_inode_blocks_init(struct ext4_fs *fs,

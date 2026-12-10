@@ -105,6 +105,16 @@ impl<VA: SvVirtAddr> PagingMetaData for Sv39MetaData<VA> {
             }
             return;
         }
+        if crate::local_asid::enabled()
+            && addrs.len() > 8
+            && addrs.iter().all(|va| {
+                let addr: usize = (*va).into();
+                addr < (1usize << 38)
+            })
+        {
+            VA::flush_root(root, None);
+            return;
+        }
         for va in addrs {
             VA::flush_root(root, Some(*va));
         }

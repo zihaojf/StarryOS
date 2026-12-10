@@ -14,7 +14,7 @@ use crate::{
         Directory, File, FileLike, Pipe, add_file_like, close_file_like, current_files,
         get_file_like, with_fs,
     },
-    mm::{UserPtr, vm_load_string},
+    mm::UserPtr,
     pseudofs::{Device, dev::tty},
     task::AsThread,
 };
@@ -108,97 +108,147 @@ pub fn sys_openat(
     flags: i32,
     mode: __kernel_mode_t,
 ) -> AxResult<isize> {
-    let path = vm_load_string(path)?;
-    debug!("sys_openat <= {dirfd} {path:?} {flags:#o} {mode:#o}");
+    crate::mm::with_vm_string(path, |path| {
+        debug!("sys_openat <= {dirfd} {path:?} {flags:#o} {mode:#o}");
 
-    let curr = current();
-    let thread = curr.as_thread();
-    let cred = thread.credentials.read().clone();
-    let who = AccessIdentity::new(&cred, true);
-    let mut flags = flags as u32;
-    if flags & O_PATH != 0 {
-        flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    }
-    let create = flags & O_CREAT != 0;
-    let exclusive = create && flags & O_EXCL != 0;
-    if create && flags & O_DIRECTORY != 0 {
-        return Err(AxError::InvalidInput);
-    }
-    let mut created = false;
-    let base = if path.starts_with('/') {
-        AT_FDCWD
-    } else {
-        dirfd
-    };
-    let loc = with_fs(base, |fs| {
-        who.lookup(
-            fs,
-            path,
-            !exclusive && flags & O_NOFOLLOW == 0,
-            |dir, name| {
-                loop {
-                    match dir.lookup_no_follow(name) {
-                        Ok(loc) => return Ok(loc),
-                        Err(e) if e.canonicalize() == AxError::NotFound && create => {}
-                        Err(e) => return Err(e),
-                    }
-                    who.check_location(dir, W_OK | X_OK)?;
-                    let opts = axfs_ng_vfs::OpenOptions {
-                        create: true,
-                        create_new: true,
-                        node_type: NodeType::RegularFile,
-                        permission: NodePermission::from_bits_truncate(
-                            (mode & !thread.proc_data.umask()) as u16,
-                        ),
-                        user: Some((cred.uid.effective, cred.gid.effective)),
-                        supplementary_groups: &cred.groups,
-                    };
-                    match dir.open_file(name, &opts) {
-                        Ok(loc) => {
-                            created = true;
-                            return Ok(loc);
-                        }
-                        // Another creator won. Resolve the actual winner, including symlinks.
-                        Err(e) if !exclusive && e.canonicalize() == AxError::AlreadyExists => {
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            },
-        )
-    })?;
-    if !created && exclusive {
-        return Err(AxError::AlreadyExists);
-    }
-    if flags & O_DIRECTORY != 0 {
-        loc.check_is_dir()?;
-    }
-    if flags & O_PATH == 0 {
-        if loc.node_type() == NodeType::Symlink {
-            return Err(AxError::FilesystemLoop);
+        let curr = current();
+        let thread = curr.as_thread();
+        let cred = thread.credentials.read().clone();
+        let who = AccessIdentity::new(&cred, true);
+        let mut flags = flags as u32;
+        if flags & O_PATH != 0 {
+            flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
         }
-        let mut required = match flags & O_ACCMODE {
-            O_RDONLY => R_OK,
-            O_WRONLY => W_OK,
-            _ => R_OK | W_OK,
+        let create = flags & O_CREAT != 0;
+        let exclusive = create && flags & O_EXCL != 0;
+        if create && flags & O_DIRECTORY != 0 {
+            return Err(AxError::InvalidInput);
+        }
+        let mut created = false;
+        let base = if path.starts_with('/') {
+            AT_FDCWD
+        } else {
+            dirfd
         };
-        if flags & O_TRUNC != 0 {
-            required |= W_OK;
+        let simple_rel = !path.is_empty() && !path.contains('/') && path != "." && path != "..";
+        let loc = with_fs(base, |fs| {
+            if create && simple_rel && who.check_location(fs.current_dir(), W_OK | X_OK).is_ok() {
+                let opts = axfs_ng_vfs::OpenOptions {
+                    create: true,
+                    create_new: true,
+                    node_type: NodeType::RegularFile,
+                    permission: NodePermission::from_bits_truncate(
+                        (mode & !thread.proc_data.umask()) as u16,
+                    ),
+                    user: Some((cred.uid.effective, cred.gid.effective)),
+                    supplementary_groups: &cred.groups,
+                };
+                match fs.current_dir().open_file(path, &opts) {
+                    Ok(loc) => {
+                        created = true;
+                        return Ok(loc);
+                    }
+                    Err(e) if !exclusive && e.canonicalize() == AxError::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            who.lookup(
+                fs,
+                alloc::string::String::from(path),
+                !exclusive && flags & O_NOFOLLOW == 0,
+                |dir, name| {
+                    if create && who.check_location(dir, W_OK | X_OK).is_ok() {
+                        let opts = axfs_ng_vfs::OpenOptions {
+                            create: true,
+                            create_new: true,
+                            node_type: NodeType::RegularFile,
+                            permission: NodePermission::from_bits_truncate(
+                                (mode & !thread.proc_data.umask()) as u16,
+                            ),
+                            user: Some((cred.uid.effective, cred.gid.effective)),
+                            supplementary_groups: &cred.groups,
+                        };
+                        loop {
+                            match dir.open_file(name, &opts) {
+                                Ok(loc) => {
+                                    created = true;
+                                    return Ok(loc);
+                                }
+                                Err(e) if !exclusive && e.canonicalize() == AxError::AlreadyExists => {
+                                    match dir.lookup_no_follow(name) {
+                                        Ok(loc) => return Ok(loc),
+                                        Err(le) if le.canonicalize() == AxError::NotFound => continue,
+                                        Err(le) => return Err(le),
+                                    }
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    loop {
+                        match dir.lookup_no_follow(name) {
+                            Ok(loc) => return Ok(loc),
+                            Err(e) if e.canonicalize() == AxError::NotFound && create => {}
+                            Err(e) => return Err(e),
+                        }
+                        who.check_location(dir, W_OK | X_OK)?;
+                        let opts = axfs_ng_vfs::OpenOptions {
+                            create: true,
+                            create_new: true,
+                            node_type: NodeType::RegularFile,
+                            permission: NodePermission::from_bits_truncate(
+                                (mode & !thread.proc_data.umask()) as u16,
+                            ),
+                            user: Some((cred.uid.effective, cred.gid.effective)),
+                            supplementary_groups: &cred.groups,
+                        };
+                        match dir.open_file(name, &opts) {
+                            Ok(loc) => {
+                                created = true;
+                                return Ok(loc);
+                            }
+                            // Another creator won. Resolve the actual winner, including symlinks.
+                            Err(e) if !exclusive && e.canonicalize() == AxError::AlreadyExists => {
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                },
+            )
+        })?;
+        if !created && exclusive {
+            return Err(AxError::AlreadyExists);
         }
-        if loc.is_dir() && (create || required & W_OK != 0) {
-            return Err(AxError::IsADirectory);
+        if flags & O_DIRECTORY != 0 {
+            loc.check_is_dir()?;
         }
-        // The creating open already obtained write permission on the parent.
-        // The new inode's mode governs subsequent opens.
-        if !created {
-            who.check_location(&loc, required)?;
-            if flags & O_TRUNC != 0 && loc.node_type() == NodeType::RegularFile {
-                loc.entry().as_file()?.set_len(0)?;
+        if flags & O_PATH == 0 {
+            if loc.node_type() == NodeType::Symlink {
+                return Err(AxError::FilesystemLoop);
+            }
+            let mut required = match flags & O_ACCMODE {
+                O_RDONLY => R_OK,
+                O_WRONLY => W_OK,
+                _ => R_OK | W_OK,
+            };
+            if flags & O_TRUNC != 0 {
+                required |= W_OK;
+            }
+            if loc.is_dir() && (create || required & W_OK != 0) {
+                return Err(AxError::IsADirectory);
+            }
+            // The creating open already obtained write permission on the parent.
+            // The new inode's mode governs subsequent opens.
+            if !created {
+                who.check_location(&loc, required)?;
+                if flags & O_TRUNC != 0 && loc.node_type() == NodeType::RegularFile {
+                    loc.entry().as_file()?.set_len(0)?;
+                }
             }
         }
-    }
-    add_to_fd(flags_to_options(flags).open_loc(loc)?, flags).map(|fd| fd as isize)
+        add_to_fd(flags_to_options(flags).open_loc(loc)?, flags).map(|fd| fd as isize)
+    })
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.

@@ -64,11 +64,16 @@ struct ext4_block {
 };
 
 struct ext4_bcache;
+struct ext4_fs;
 
 /**@brief   Single block descriptor*/
 struct ext4_buf {
 	/* Verified linear-directory leaf, valid only for this unchanged buffer. */
 	/* Valid only for the resident block contents. Zero is an invalid key. */
+	struct ext4_fs *csum_fs;
+	uint64_t dirty_bg_mask;
+	uint32_t dirty_bg_base;
+	uint32_t dirty_inodes_mask;
 	uint32_t verified_inodes_mask;
 	uint32_t verified_inode_base;
 	uint32_t verified_group;
@@ -77,6 +82,7 @@ struct ext4_buf {
 	uint32_t dir_free_offset;
 	uint32_t bitmap_bytes;
 	uint32_t bitmap_crc;
+	bool dir_csum_dirty;
 	/**@brief   Flags*/
 	int flags;
 
@@ -302,6 +308,8 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b);
  * @param   bc block cache descriptor
  * @return  full status*/
 bool ext4_bcache_is_full(struct ext4_bcache *bc);
+
+void ext4_fs_flush_buf_csums(struct ext4_buf *buf);
 
 #ifdef __cplusplus
 }

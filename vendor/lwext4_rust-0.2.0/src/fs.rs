@@ -192,7 +192,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         unsafe {
             ext4_inode_set_del_time(inode.inner.inode, u32::MAX);
             inode.mark_dirty();
-            ext4_fs_free_inode(inode.inner.as_mut()).context("free unlinked inode")?;
+            ext4_fs_free_inode(&mut inode.inner).context("free unlinked inode")?;
         }
         if let Some(slot) = self.pending_slot(ino) {
             let len = self.pending[slot].take().unwrap().data.len();
@@ -241,7 +241,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     fn load_inode(&mut self, ino: u32) -> Ext4Result<InodeRef<Hal>> {
         unsafe {
             let mut result = InodeRef::new(mem::zeroed());
-            ext4_fs_get_inode_ref(self.inner.as_mut(), ino, result.inner.as_mut())
+            ext4_fs_get_inode_ref(self.inner.as_mut(), ino, &mut result.inner)
                 .context("ext4_fs_get_inode_ref")?;
             Ok(result)
         }
@@ -273,11 +273,11 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
                 InodeType::Unknown => EXT4_DE_UNKNOWN,
             };
             let mut result = InodeRef::new(mem::zeroed());
-            ext4_fs_alloc_inode(self.inner.as_mut(), result.inner.as_mut(), ty as _)
+            ext4_fs_alloc_inode(self.inner.as_mut(), &mut result.inner, ty as _)
                 .context("ext4_fs_get_inode_ref")?;
             let slot = result.ino() as usize % self.zero_tails.len();
             self.zero_tails[slot] = None;
-            ext4_fs_inode_blocks_init(self.inner.as_mut(), result.inner.as_mut());
+            ext4_fs_inode_blocks_init(self.inner.as_mut(), &mut result.inner);
             Ok(result)
         }
     }

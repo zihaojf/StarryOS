@@ -12,7 +12,7 @@ use axhal::{
 };
 use axsync::Mutex;
 use spin::Once;
-use memory_addr::{PhysAddr, VirtAddr, VirtAddrRange};
+use memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange};
 
 use super::{
     AddrSpace, Backend, BackendOps, PopulateCallback, alloc_frame, dealloc_frame,
@@ -138,6 +138,24 @@ impl Drop for ElfEntryPage {
 /// Keep a bounded set of immutable, refcounted copies of resident ELF pages.
 pub(crate) type ElfPages = Arc<Mutex<BTreeMap<usize, Option<ElfEntryPage>>>>;
 
+const SHARED_RO_FILE_LIMIT: usize = 16;
+const ELF_PAGES_SLOTS: usize = 256;
+
+static RO_FILE_PAGES: Mutex<BTreeMap<u64, ElfPages>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn shared_ro_file_pages(inode: u64) -> ElfPages {
+    let mut table = RO_FILE_PAGES.lock();
+    if let Some(pages) = table.get(&inode) {
+        return pages.clone();
+    }
+    if table.len() >= SHARED_RO_FILE_LIMIT {
+        table.clear();
+    }
+    let pages = Arc::new(Mutex::new(BTreeMap::new()));
+    table.insert(inode, pages.clone());
+    pages
+}
+
 struct CowFile {
     elf_pages: Option<ElfPages>,
     file: FileBackend,
@@ -228,12 +246,12 @@ impl CowBackend {
             && let Some(pages) = &backing.elf_pages
             && let FileBackend::Cached(cache) = &backing.file
             && let Some(offset) = backing.file_start.checked_add((vaddr - self.start) as u64)
-            && backing.file_end.is_some_and(|end| end.saturating_sub(offset) >= 4096)
+            && backing.file_end.is_none_or(|end| end.saturating_sub(offset) >= 4096)
         {
             let mut mapped = false;
             cache.with_resident_snapshot(offset, 4096, |id, bytes| {
                 let mut pages = pages.lock();
-                let slot = pages.entry((offset as usize / 4096) % 64).or_default();
+                let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
                 mapped = ElfEntryPage::install(slot, (id, offset), bytes, 0, vaddr, flags, pt).is_ok();
             });
             if mapped {
@@ -330,7 +348,7 @@ impl CowBackend {
             cache.with_resident_snapshot(offset, 4096, |id, bytes| {
                 if let Some(pages) = &backing.elf_pages {
                     let mut pages = pages.lock();
-                    let slot = pages.entry((offset as usize / 4096) % 64).or_default();
+                    let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
                     ok = ElfEntryPage::install(slot, (id, offset), bytes, 0, vaddr, flags, pt).is_ok();
                 } else if let Ok(frame) = alloc_frame(false, PageSize::Size4K) {
                     unsafe {
@@ -418,9 +436,44 @@ impl BackendOps for CowBackend {
         &self,
         range: VirtAddrRange,
         flags: MappingFlags,
-        _pt: &mut PageTableCursor,
+        pt: &mut PageTableCursor,
     ) -> AxResult {
         debug!("Cow::map: {range:?} {flags:?}",);
+        if !flags.contains(MappingFlags::WRITE)
+            && self.size == PageSize::Size4K
+            && let Some(backing) = &self.file
+            && let Some(pages) = &backing.elf_pages
+            && let FileBackend::Cached(cache) = &backing.file
+        {
+            let range_start = range.start.max(self.start);
+            if range_start < range.end {
+                let min_off = backing.file_start + (range_start - self.start) as u64;
+                let max_off = backing.file_start + (range.end - self.start) as u64;
+                let max_off = backing.file_end.map_or(max_off, |end| max_off.min(end));
+                let guard = pages.lock();
+                for entry in guard.values().flatten() {
+                    let (id, off, within, len) = entry.snapshot;
+                    if within != 0 || len != 4096 || off < min_off || off + 4096 > max_off {
+                        continue;
+                    }
+                    let delta = (off - backing.file_start) as usize;
+                    let vaddr = self.start + delta;
+                    if vaddr < range.start || vaddr + 4096 > range.end || !vaddr.is_aligned_4k() {
+                        continue;
+                    }
+                    let mut valid = false;
+                    cache.with_resident_snapshot(off, 4096, |cur_id, _| {
+                        valid = cur_id == id;
+                    });
+                    if valid
+                        && share_frame(entry.frame).is_ok()
+                        && pt.map(vaddr, entry.frame, PageSize::Size4K, flags).is_err()
+                    {
+                        release_frame(entry.frame, PageSize::Size4K);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

@@ -1,5 +1,9 @@
 use alloc::{borrow::ToOwned, string::String, sync::Arc};
-use core::{any::Any, task::Context};
+use core::{
+    any::Any,
+    sync::atomic::{AtomicU64, Ordering},
+    task::Context,
+};
 
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, FilesystemOps,
@@ -19,6 +23,8 @@ pub struct Inode {
     ino: u32,
     _pin: Option<Arc<()>>,
     this: Option<WeakDirEntry>,
+    // 0 = unknown, 1 = no SET_GID, >= 2 = SET_GID with gid = val - 2
+    setgid: AtomicU64,
 }
 
 impl Inode {
@@ -28,6 +34,7 @@ impl Inode {
             fs,
             ino,
             this,
+            setgid: AtomicU64::new(0),
         })
     }
 
@@ -122,7 +129,13 @@ impl Inode {
     }
 
     fn pinned(&self, fs: &mut LwExt4Filesystem, ino: u32) -> Arc<Self> {
-        Arc::new(Self { fs: self.fs.clone(), ino, this: None, _pin: Some(fs.pin(ino)) })
+        Arc::new(Self {
+            fs: self.fs.clone(),
+            ino,
+            this: None,
+            _pin: Some(fs.pin(ino)),
+            setgid: AtomicU64::new(0),
+        })
     }
 
     fn create_entry(&self, fs: &mut LwExt4Filesystem, entry: &lwext4_rust::DirEntry, name: impl Into<String>) -> DirEntry {
@@ -187,6 +200,7 @@ impl NodeOps for Inode {
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        self.setgid.store(0, Ordering::Release);
         let mut fs = self.fs.lock_for_update();
         self.fs.invalidate_metadata_inode(self.ino);
         #[cfg(feature = "times")]
@@ -324,6 +338,21 @@ impl DirNodeOps for Inode {
 
     fn namespace_epoch(&self) -> Option<usize> {
         Some(self.fs.namespace_epoch())
+    }
+
+    fn parent_setgid(&self) -> VfsResult<Option<u32>> {
+        let cached = self.setgid.load(Ordering::Acquire);
+        if cached == 1 {
+            return Ok(None);
+        }
+        if cached >= 2 {
+            return Ok(Some((cached - 2) as u32));
+        }
+        let meta = self.metadata()?;
+        let res = meta.mode.contains(NodePermission::SET_GID).then_some(meta.gid);
+        self.setgid
+            .store(res.map_or(1, |g| g as u64 + 2), Ordering::Release);
+        Ok(res)
     }
 
     fn create_at_epoch(

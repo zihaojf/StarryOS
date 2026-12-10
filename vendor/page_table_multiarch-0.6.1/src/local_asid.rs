@@ -2,9 +2,10 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use memory_addr::PhysAddr;
 
-// Tags 1..=192 fit the eight-bit minimum on both architectures.
-const WAYS: usize = 3;
-const SETS: usize = 64;
+// Tags 1..=224 fit the eight-bit minimum on both architectures while giving
+// seven ways per set to avoid conflict evictions up to 96+ active processes.
+const WAYS: usize = 7;
+const SETS: usize = 32;
 const SLOTS: usize = SETS * WAYS;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static OWNERS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
@@ -13,7 +14,7 @@ static NEXT: [AtomicUsize; SETS] = [const { AtomicUsize::new(0) }; SETS];
 
 fn set(root: PhysAddr) -> usize {
     let page = root.as_usize() >> 12;
-    (page ^ (page >> 6)) & (SETS - 1)
+    (page ^ (page >> 5)) & (SETS - 1)
 }
 
 fn ways(root: PhysAddr) -> core::ops::Range<usize> {

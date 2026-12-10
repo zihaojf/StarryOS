@@ -116,6 +116,12 @@ pub trait DirNodeOps: NodeOps {
         None
     }
 
+    /// Returns `Some(gid)` if this directory has the `SET_GID` bit set.
+    fn parent_setgid(&self) -> VfsResult<Option<u32>> {
+        let parent = self.metadata()?;
+        Ok(parent.mode.contains(NodePermission::SET_GID).then_some(parent.gid))
+    }
+
     /// A complete directory snapshot observed this name absent at the given
     /// epoch. Backends may skip their duplicate check only after revalidation.
     fn create_at_epoch(
@@ -233,7 +239,37 @@ impl DirNode {
     ) -> VfsResult<DirEntry> {
         use hashbrown::hash_map::EntryRef;
         let epoch = self.ops.namespace_epoch();
-        let absent = children.absent_at(name, epoch);
+        let mut absent = children.absent_at(name, epoch);
+        if !absent
+            && epoch.is_some()
+            && options.is_some_and(|opts| opts.create)
+            && self.ops.is_cacheable()
+            && !children.entries.contains_key(name)
+        {
+            let mut names = HashSet::new();
+            let mut overflow = false;
+            if self
+                .ops
+                .read_dir(0, &mut |entry_name: &str, _, _, _| {
+                    if entry_name != DOT && entry_name != DOTDOT {
+                        if names.len() >= 4096 {
+                            overflow = true;
+                            return false;
+                        }
+                        names.insert(entry_name.to_owned());
+                    }
+                    true
+                })
+                .is_ok()
+                && !overflow
+                && self.ops.namespace_epoch() == epoch
+            {
+                children.listed = names;
+                children.complete_at = epoch;
+                children.scan = None;
+                absent = children.absent_at(name, epoch);
+            }
+        }
         let existing = match children.entries.entry_ref(name) {
             EntryRef::Occupied(e) => {
                 #[cfg(feature = "profile")]
@@ -543,19 +579,18 @@ impl DirNode {
     fn create_for_open(&self, name: &str, options: &OpenOptions, absent_at: Option<usize>) -> VfsResult<DirEntry> {
         let mut permission = options.permission;
         let mut owner = options.user;
-        if let Some((uid, gid)) = owner {
-            let parent = self.ops.metadata()?;
-            if parent.mode.contains(NodePermission::SET_GID) {
-                owner = Some((uid, parent.gid));
-                if options.node_type == NodeType::Directory {
-                    permission.insert(NodePermission::SET_GID);
-                } else if uid != 0
-                    && permission.contains(NodePermission::GROUP_EXEC)
-                    && gid != parent.gid
-                    && !options.supplementary_groups.contains(&parent.gid)
-                {
-                    permission.remove(NodePermission::SET_GID);
-                }
+        if let Some((uid, gid)) = owner
+            && let Some(parent_gid) = self.ops.parent_setgid()?
+        {
+            owner = Some((uid, parent_gid));
+            if options.node_type == NodeType::Directory {
+                permission.insert(NodePermission::SET_GID);
+            } else if uid != 0
+                && permission.contains(NodePermission::GROUP_EXEC)
+                && gid != parent_gid
+                && !options.supplementary_groups.contains(&parent_gid)
+            {
+                permission.remove(NodePermission::SET_GID);
             }
         }
         self.ops.create_at_epoch(name, options.node_type, permission, owner, absent_at)

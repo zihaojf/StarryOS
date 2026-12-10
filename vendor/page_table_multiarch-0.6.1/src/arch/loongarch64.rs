@@ -116,6 +116,10 @@ impl PagingMetaData for LA64MetaData {
             }
             return;
         }
+        if addrs.len() > 8 && addrs.iter().all(|va| va.as_usize() < (1usize << 47)) {
+            Self::flush_root(root, None);
+            return;
+        }
         let mut flushed_any = false;
         for vaddr in addrs {
             if vaddr.as_usize() < (1usize << 47) {

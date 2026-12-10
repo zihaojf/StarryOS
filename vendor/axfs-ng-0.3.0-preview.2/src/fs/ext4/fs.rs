@@ -19,7 +19,7 @@ use super::{
 };
 use crate::highlevel::CachedFileShared;
 
-const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 512 };
+const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 2048 };
 
 // Each mount retains at most 8 MiB
 // of clean file data in addition to its block-device cache.
@@ -55,6 +55,7 @@ pub struct Ext4Filesystem {
     // Deferred file-size extensions from buffered writes, visible to stat/fstat
     // before the dirty pages are flushed to lwext4.
     pending_sizes: spin::Mutex<BTreeMap<u32, u64>>,
+    pending_sizes_len: AtomicUsize,
     // Strong references to recently closed files' page caches so reopen hits RAM
     // without synchronous writeback + re-read. Never locked while holding page_cache.
     retained_files: Mutex<RetainedCache>,
@@ -62,6 +63,8 @@ pub struct Ext4Filesystem {
     pub(super) retained_io: axsync::Mutex<()>,
     #[cfg(feature = "times")]
     pending_closes: Mutex<BTreeMap<u32, Arc<CachedFileShared>>>,
+    #[cfg(feature = "times")]
+    pending_closes_len: AtomicUsize,
 }
 
 struct RetainedCache {
@@ -101,10 +104,13 @@ impl Ext4Filesystem {
             clean_pages: Mutex::new(lru::LruCache::new(NonZeroUsize::new(CACHED_FILES).unwrap())),
             metadata_cache: Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
             pending_sizes: spin::Mutex::new(BTreeMap::new()),
+            pending_sizes_len: AtomicUsize::new(0),
             retained_files: Mutex::new(RetainedCache::new()),
             retained_io: Default::default(),
             #[cfg(feature = "times")]
             pending_closes: Default::default(),
+            #[cfg(feature = "times")]
+            pending_closes_len: AtomicUsize::new(0),
         });
         let _ = fs.root_dir.set(DirEntry::new_dir(
             |this| DirNode::new(Inode::new(fs.clone(), EXT4_ROOT_INO, Some(this))),
@@ -141,6 +147,7 @@ impl Ext4Filesystem {
         if size > *entry {
             *entry = size;
         }
+        self.pending_sizes_len.store(map.len(), Ordering::Release);
         drop(map);
         if let Some(mut cache) = self.metadata_cache.try_lock()
             && let Some(meta) = cache.peek_mut(&ino)
@@ -151,10 +158,19 @@ impl Ext4Filesystem {
     }
 
     pub(crate) fn clear_pending_size(&self, ino: u32) {
-        self.pending_sizes.lock().remove(&ino);
+        if self.pending_sizes_len.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut map = self.pending_sizes.lock();
+        if map.remove(&ino).is_some() {
+            self.pending_sizes_len.store(map.len(), Ordering::Release);
+        }
     }
 
     pub(crate) fn pending_size(&self, ino: u32) -> Option<u64> {
+        if self.pending_sizes_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.pending_sizes.lock().get(&ino).copied()
     }
 
@@ -244,15 +260,27 @@ impl Ext4Filesystem {
             meta.ctime = mtime;
         }
         pending.insert(ino, shared.clone());
+        self.pending_closes_len
+            .store(pending.len(), Ordering::Release);
     }
 
     #[cfg(feature = "times")]
     pub(super) fn discard_times(&self, ino: u32) {
-        self.pending_closes.lock().remove(&ino);
+        if self.pending_closes_len.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut pending = self.pending_closes.lock();
+        if pending.remove(&ino).is_some() {
+            self.pending_closes_len
+                .store(pending.len(), Ordering::Release);
+        }
     }
 
     #[cfg(feature = "times")]
     pub(super) fn overlay_times(&self, ino: u32, meta: &mut Metadata) {
+        if self.pending_closes_len.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if let Some(shared) = self.pending_closes.lock().get(&ino) {
             let (atime, mtime) = *shared.close_times.lock();
             if let Some(time) = atime { meta.atime = time; }
@@ -263,6 +291,9 @@ impl Ext4Filesystem {
 
     #[cfg(feature = "times")]
     pub(super) fn flush_times(&self, fs: &mut LwExt4Filesystem, ino: u32) -> VfsResult<()> {
+        if self.pending_closes_len.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
         // The caller's filesystem lock serializes publication, writeback and
         // explicit attribute changes. Do not hold the registry lock during I/O.
         let pending = self.pending_closes.lock().get(&ino).cloned();
@@ -270,7 +301,10 @@ impl Ext4Filesystem {
             let (atime, mtime) = *shared.close_times.lock();
             fs.write_close_times(ino, atime, mtime).map_err(into_vfs_err)?;
             self.invalidate_metadata_inode(ino);
-            self.pending_closes.lock().remove(&ino);
+            let mut map = self.pending_closes.lock();
+            if map.remove(&ino).is_some() {
+                self.pending_closes_len.store(map.len(), Ordering::Release);
+            }
         }
         Ok(())
     }

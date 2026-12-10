@@ -8,7 +8,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
     pub fn read_dir(mut self, offset: u64) -> Ext4Result<DirReader<Hal>> {
         unsafe {
             let mut iter = mem::zeroed();
-            ext4_dir_iterator_init(&mut iter, self.inner.as_mut(), offset)
+            ext4_dir_iterator_init(&mut iter, &mut self.inner, offset)
                 .context("ext4_dir_iterator_init")?;
 
             Ok(DirReader {
@@ -23,7 +23,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             let mut result = mem::zeroed();
             ext4_dir_find_entry(
                 &mut result,
-                self.inner.as_mut(),
+                &mut self.inner,
                 name.as_ptr() as *const _,
                 name.len() as _,
             )
@@ -54,10 +54,10 @@ impl<Hal: SystemHal> InodeRef<Hal> {
     pub(crate) fn add_entry(&mut self, name: &str, entry: &mut InodeRef<Hal>) -> Ext4Result {
         unsafe {
             ext4_dir_add_entry(
-                self.inner.as_mut(),
+                &mut self.inner,
                 name.as_ptr() as *const _,
                 name.len() as _,
-                entry.inner.as_mut(),
+                &mut entry.inner,
             )
             .context("ext4_dir_add_entry")?;
         }
@@ -67,7 +67,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
     pub(crate) fn remove_entry(&mut self, name: &str, entry: &mut InodeRef<Hal>) -> Ext4Result {
         unsafe {
             ext4_dir_remove_entry(
-                self.inner.as_mut(),
+                &mut self.inner,
                 name.as_ptr() as *const _,
                 name.len() as _,
             )
@@ -85,7 +85,7 @@ pub struct DirLookupResult<Hal: SystemHal> {
 impl<Hal: SystemHal> DirLookupResult<Hal> {
     pub(crate) fn remove(mut self, child: &mut InodeRef<Hal>) -> Ext4Result {
         unsafe {
-            ext4_dir_remove_found_entry(self.parent.inner.as_mut(), &mut self.inner)
+            ext4_dir_remove_found_entry(&mut self.parent.inner, &mut self.inner)
                 .context("ext4_dir_remove_found_entry")?;
         }
         child.dec_nlink();
@@ -102,7 +102,7 @@ impl<Hal: SystemHal> DirLookupResult<Hal> {
 impl<Hal: SystemHal> Drop for DirLookupResult<Hal> {
     fn drop(&mut self) {
         unsafe {
-            ext4_dir_destroy_result(self.parent.inner.as_mut(), &mut self.inner);
+            ext4_dir_destroy_result(&mut self.parent.inner, &mut self.inner);
         }
     }
 }
