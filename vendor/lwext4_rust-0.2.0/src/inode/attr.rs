@@ -61,6 +61,10 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         self.inode_type() == InodeType::Directory
     }
 
+    pub fn blocks_count(&self) -> u64 {
+        unsafe { ext4_inode_get_blocks_count(self.superblock() as *const _ as _, self.inner.inode) }
+    }
+
     pub fn size(&self) -> u64 {
         unsafe { ext4_inode_get_size(self.superblock() as *const _ as _, self.inner.inode) }
     }
@@ -141,9 +145,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         attr.gid = self.gid() as _;
         attr.size = self.size();
         attr.block_size = get_block_size(self.superblock()) as _;
-        attr.blocks = unsafe {
-            ext4_inode_get_blocks_count(self.superblock() as *const _ as _, self.inner.inode)
-        };
+        attr.blocks = self.blocks_count();
 
         let inode = self.raw_inode();
         attr.atime = decode_time(inode.access_time, inode.atime_extra);

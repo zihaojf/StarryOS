@@ -256,6 +256,12 @@ impl GlobalAllocator {
         self.balloc.lock().dealloc(pos, layout)
     }
 
+    /// Allocate an aligned run whose pages may subsequently be freed individually.
+    pub fn alloc_splittable_pages(&self, pages: usize, kind: UsageKind) -> Option<usize> {
+        if cfg!(feature = "level-1") || !pages.is_power_of_two() { return None; }
+        self.alloc_pages(pages, pages.checked_mul(PAGE_SIZE)?, kind).ok()
+    }
+
     /// Allocates contiguous pages.
     ///
     /// It allocates `num_pages` pages from the page allocator.

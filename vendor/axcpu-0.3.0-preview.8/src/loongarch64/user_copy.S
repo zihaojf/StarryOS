@@ -1,13 +1,24 @@
 .section .text
 .global user_copy
 user_copy:
+    addi.d  $t1, $zero, 1
+    bne     $a2, $t1, .Lselect_copy
+.Lsingle_load:
+    ld.b    $t0, $a1, 0
+.Lsingle_store:
+    st.b    $t0, $a0, 0
+    move    $a0, $zero
+    jr      $ra
+    _asm_extable .Lsingle_load, .Ltiny_fault1
+    _asm_extable .Lsingle_store, .Ltiny_fault1
+.Lselect_copy:
 	beqz	$a2, 3f
+	sltui	$t1, $a2, 8
+	bnez	$t1, .Ltiny_bytes
 
 	or	$t1, $a0, $a1
 	andi	$t1, $t1, 7
 	bnez	$t1, .Lunaligned
-	sltui	$t1, $a2, 8
-	bnez	$t1, 1f
 
 // Advance only after a successful store so fixups return the uncopied count.
 	// Each fixup accounts for exactly the stores completed in this batch.
@@ -65,6 +76,8 @@ user_copy:
 	_asm_extable 2b, 3b
 
 .Lunaligned:
+    sltui $t1,$a2,9
+    bnez $t1,.Ltiny_bytes
 	// Amortize the alignment prologue only on long copies.
 	sltui	$t1, $a2, 64
 	bnez	$t1, 1b
@@ -116,3 +129,27 @@ user_copy:
 	_asm_extable .Lfirst_word, 1b
 	_asm_extable .Lnext_word, 1b
 	_asm_extable .Ljoined_store, 3b
+
+.Ltiny_bytes:
+    add.d $a0,$a0,$a2
+    add.d $a1,$a1,$a2
+    la.local $t0,.Ltiny_done
+    slli.d $t1,$a2,3
+    sub.d $t0,$t0,$t1
+    jr $t0
+    .irp n,8,7,6,5,4,3,2,1
+.Ltiny_ld\n:
+    ld.b $t1, $a1, -\n
+.Ltiny_st\n:
+    st.b $t1, $a0, -\n
+    .endr
+.Ltiny_done:
+    move $a0,$zero
+    jr $ra
+    .irp n,8,7,6,5,4,3,2,1
+.Ltiny_fault\n:
+    addi.d $a0, $zero, \n
+    jr $ra
+    _asm_extable .Ltiny_ld\n, .Ltiny_fault\n
+    _asm_extable .Ltiny_st\n, .Ltiny_fault\n
+    .endr

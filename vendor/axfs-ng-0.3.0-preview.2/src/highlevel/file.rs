@@ -199,6 +199,10 @@ impl OpenOptions {
     }
 
     fn _open(&self, loc: Location) -> VfsResult<OpenResult> {
+        self._open_inner(loc, false)
+    }
+
+    fn _open_inner(&self, loc: Location, fresh: bool) -> VfsResult<OpenResult> {
         let flags = self.to_flags()?;
 
         if self.directory {
@@ -240,6 +244,11 @@ impl OpenOptions {
             }
         }
 
+        if use_cache && fresh {
+            return Ok(OpenResult::File(File::from_backend(
+                OpenBackend::Lazy(loc, spin::Once::new()), flags,
+            )));
+        }
         let backend = if use_cache {
             FileBackend::new_cached(loc)
         } else {
@@ -253,7 +262,16 @@ impl OpenOptions {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
         }
-        self._open(loc)
+        self._open_inner(loc, false)
+    }
+
+    /// Opens a freshly created file at the given [`Location`], skipping
+    /// retained-cache lookup since the inode cannot have prior cached state.
+    pub fn open_loc_created(&self, loc: Location) -> VfsResult<OpenResult> {
+        if !self.is_valid() {
+            return Err(VfsError::InvalidInput);
+        }
+        self._open_inner(loc, true)
     }
 
     /// Opens a file at the given path relative to the provided [`FsContext`].
@@ -418,6 +436,7 @@ struct EvictListener {
 intrusive_adapter!(EvictListenerAdapter = Box<EvictListener>: EvictListener { link: LinkedListAtomicLink });
 
 const DIRECT_PAGES: usize = 512;
+static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 const LEN_UNKNOWN: u64 = u64::MAX;
 
 /// Flat direct-indexed page map for the first 2 MiB (`pn < 512`) with a
@@ -804,8 +823,41 @@ impl FileUserData {
 }
 
 impl CachedFile {
+    /// Creates a cached file handle for a freshly created inode without
+    /// querying retained caches.
+    pub fn new_fresh(location: Location) -> Self {
+        let in_memory = location.filesystem().name() == "tmpfs";
+        let mut guard = location.user_data();
+        let shared = if let Some(shared) = guard.get::<FileUserData>().and_then(|data| data.get()) {
+            shared
+        } else {
+            let (shared, user_data) = if in_memory {
+                let shared = Arc::new(CachedFileShared::new_unbounded());
+                (shared.clone(), FileUserData::Strong(shared))
+            } else {
+                let shared = Arc::new(CachedFileShared::new());
+                let user_data = FileUserData::Weak(Arc::downgrade(&shared));
+                (shared, user_data)
+            };
+            guard.insert(user_data);
+            shared
+        };
+        drop(guard);
+        Self {
+            inner: location,
+            shared,
+            in_memory,
+            append_lock: RwLock::new(()),
+        }
+    }
+
     /// Returns an existing cached file for `location`, or creates a new one.
     pub fn get_or_create(location: Location) -> Self {
+        #[cfg(feature = "ext4")]
+        if let Ok(inode)=location.entry().downcast::<crate::fs::ext4::Inode>()
+            && let Some(shared)=inode.delayed_cache() {
+            return Self {inner:location,shared,in_memory:false,append_lock:RwLock::new(())};
+        }
         let in_memory = location.filesystem().name() == "tmpfs";
 
         let local = location.user_data().get::<FileUserData>().and_then(|data| data.get());
@@ -1021,10 +1073,28 @@ impl CachedFile {
             if page.mapped {
                 return;
             }
-            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-            let id = *page.snapshot_id.get_or_insert_with(|| NEXT_ID.fetch_add(1, Ordering::Relaxed));
+            let id = *page.snapshot_id.get_or_insert_with(|| NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed));
             visit(id, &page.bytes()[range]);
         });
+    }
+
+    /// Visit consecutive complete snapshot pages under a single cache lock.
+    pub fn visit_resident_snapshots(&self, offset: u64, limit: usize, mut visit: impl FnMut(u64, &[u8]) -> bool) {
+        if offset % PAGE_SIZE as u64 != 0 || limit == 0 { return; }
+        let Ok(first) = u32::try_from(offset / PAGE_SIZE as u64) else { return };
+        let mut pages = self.shared.page_cache.lock();
+        let size = match self.shared.cached_len.load(Ordering::Acquire) {
+            LEN_UNKNOWN => match self.inner.len() { Ok(n) => n, Err(_) => return },
+            size => size,
+        };
+        let count = limit.min((size.saturating_sub(offset) / PAGE_SIZE as u64) as usize);
+        for index in 0..count {
+            let Some(pn) = first.checked_add(index as u32) else { break };
+            let Some(page) = pages.get_mut(pn) else { break };
+            if page.mapped { break; }
+            let id = *page.snapshot_id.get_or_insert_with(|| NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed));
+            if !visit(id, page.bytes()) { break; }
+        }
     }
 
     /// Visits a resident range in one file page without reading from disk.
@@ -1083,62 +1153,49 @@ impl CachedFile {
         f(page, evicted)
     }
 
-    fn with_pages<T>(
-        &self,
-        range: Range<u64>,
-        page_initial: impl FnOnce(&FileNode) -> VfsResult<T>,
-        mut page_each: impl FnMut(T, &mut PageCache, Range<usize>) -> VfsResult<T>,
-    ) -> VfsResult<T> {
-        let file = self.inner.entry().as_file()?;
-        let mut initial = page_initial(file)?;
-        let start_page = (range.start / PAGE_SIZE as u64) as u32;
-        let end_page = range.end.div_ceil(PAGE_SIZE as u64) as u32;
-        let mut page_offset = (range.start % PAGE_SIZE as u64) as usize;
-        let mut guard = self.shared.page_cache.lock();
-        for pn in start_page..end_page {
-            let page_start = pn as u64 * PAGE_SIZE as u64;
-            let page = self.page_or_insert(file, &mut guard, pn)?.0;
-
-            initial = page_each(
-                initial,
-                page,
-                page_offset..(range.end - page_start).min(PAGE_SIZE as u64) as usize,
-            )?;
-            page_offset = 0;
-        }
-
-        Ok(initial)
-    }
-
     /// Reads data from the file at `offset` into `dst`.
     pub fn read_at(&self, mut dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         let file = self.inner.entry().as_file()?;
         let (len, _) = self.ensure_lengths(file)?;
-        let end = (offset + dst.remaining_mut() as u64).min(len);
-        if end <= offset {
-            return Ok(0);
-        }
+        let end = offset.saturating_add(dst.remaining_mut() as u64).min(len);
+        if end <= offset { return Ok(0); }
         if offset == 0 && !self.in_memory {
             self.prepare_shared_mapping(FileFlags::READ);
         }
-        let start_page = (offset / PAGE_SIZE as u64) as u32;
-        let page_offset = (offset % PAGE_SIZE as u64) as usize;
-        let to_read = (end - offset) as usize;
-        if page_offset + to_read <= PAGE_SIZE {
+        let mut pos = offset;
+        while pos < end {
             let mut guard = self.shared.page_cache.lock();
-            let page = self.page_or_insert(file, &mut guard, start_page)?.0;
-            dst.write(&page.bytes()[page_offset..page_offset + to_read])?;
-            return Ok(to_read);
+            let pn = u32::try_from(pos / PAGE_SIZE as u64).map_err(|_| VfsError::InvalidInput)?;
+            let within = pos as usize % PAGE_SIZE;
+            let remaining = (end - pos) as usize;
+            if within == 0 && remaining >= 2 * PAGE_SIZE {
+                let mut chunks: [&[u8]; 16] = [&[]; 16];
+                let mut n = 0;
+                for slot in guard.direct.iter().skip(pn as usize).take((remaining / PAGE_SIZE).min(16)) {
+                    let Some(page) = slot else { break };
+                    chunks[n] = page.bytes();
+                    n += 1;
+                }
+                if n >= 2 && let Some(result) = dst.write_page_batch(&chunks[..n]) {
+                    let copied = match result {
+                        Err(_) if pos != offset => break,
+                        other => other?,
+                    };
+                    pos += copied as u64;
+                    if copied < n * PAGE_SIZE { break; }
+                    continue;
+                }
+            }
+            let count = remaining.min(PAGE_SIZE - within);
+            let copied = match self.page_or_insert(file, &mut guard, pn)
+                .and_then(|(page,_)| dst.write(&page.bytes()[within..within+count])) {
+                Err(_) if pos != offset => break,
+                result => result?,
+            };
+            pos += copied as u64;
+            if copied < count { break; }
         }
-        self.with_pages(
-            offset..end,
-            |_| Ok(0),
-            |read, page, range| {
-                let len = range.end - range.start;
-                dst.write(&page.bytes()[range.start..range.end])?;
-                Ok(read + len)
-            },
-        )
+        Ok((pos - offset) as usize)
     }
 
     fn write_at_locked(&self, mut buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
@@ -1530,9 +1587,35 @@ impl FileBackend {
     }
 }
 
+enum OpenBackend {
+    Ready(FileBackend),
+    Lazy(Location, spin::Once<FileBackend>),
+}
+
+impl OpenBackend {
+    fn location(&self) -> &Location {
+        match self {
+            Self::Ready(backend) => backend.location(),
+            Self::Lazy(loc, _) => loc,
+        }
+    }
+
+    fn active(&self) -> &FileBackend {
+        match self {
+            Self::Ready(backend) => backend,
+            Self::Lazy(loc, slot) => slot.get().unwrap_or_else(|| {
+                // Reopen and mmap may already have published the inode's cache.
+                // Perform the potentially blocking lookup before entering Once.
+                let backend = FileBackend::new_cached(loc.clone());
+                slot.call_once(move || backend)
+            }),
+        }
+    }
+}
+
 /// Provides `std::fs::File`-like interface.
 pub struct File {
-    inner: FileBackend,
+    inner: OpenBackend,
     flags: FileFlags,
     sync_writes: bool,
     position: Option<Mutex<u64>>,
@@ -1543,6 +1626,10 @@ pub struct File {
 impl File {
     /// Creates a new [`File`] from a [`FileBackend`] and access flags.
     pub fn new(inner: FileBackend, flags: FileFlags) -> Self {
+        Self::from_backend(OpenBackend::Ready(inner), flags)
+    }
+
+    fn from_backend(inner: OpenBackend, flags: FileFlags) -> Self {
         let position = if inner.location().flags().contains(NodeFlags::STREAM) {
             None
         } else {
@@ -1584,7 +1671,7 @@ impl File {
     /// Checks that the file has the required `flags` and returns the backend.
     pub fn access(&self, flags: FileFlags) -> VfsResult<&FileBackend> {
         if self.flags.contains(flags) && !self.is_path() {
-            Ok(&self.inner)
+            Ok(self.inner.active())
         } else {
             Err(VfsError::BadFileDescriptor)
         }
@@ -1602,8 +1689,7 @@ impl File {
 
     /// Returns a reference to the underlying [`FileBackend`].
     pub fn backend(&self) -> VfsResult<&FileBackend> {
-        self.access(FileFlags::empty())?;
-        Ok(&self.inner)
+        self.access(FileFlags::empty())
     }
 
     /// Returns a reference to the underlying [`Location`].
@@ -1647,8 +1733,7 @@ impl File {
     /// If `data_only` is `true`, only the file data is synced, not the
     /// metadata.
     pub fn sync(&self, data_only: bool) -> VfsResult<()> {
-        self.access(FileFlags::empty())?;
-        self.inner.sync(data_only)?;
+        self.access(FileFlags::empty())?.sync(data_only)?;
         self.inner.location().filesystem().flush()
     }
 
@@ -1767,7 +1852,7 @@ impl Drop for File {
             }
             #[cfg(feature = "ext4")]
             if flags & 2 != 0
-                && let FileBackend::Cached(cache) = &self.inner
+                && let FileBackend::Cached(cache) = self.inner.active()
                 && cache.shared.can_retain()
                 && let Ok(inode) = cache.inner.entry().downcast::<crate::fs::ext4::Inode>()
                 && inode.defer_close(&cache.shared, update.atime, now)

@@ -35,6 +35,7 @@ struct TinyPipe {
     len: u8,
     bulk_active: bool,
     reader: Option<axtask::AxTaskRef>,
+    reader_capacity: usize,
 }
 
 struct Shared {
@@ -102,6 +103,10 @@ impl Shared {
         if let Some(task) = tiny_reader {
             axtask::unblock_owned_task(task);
         }
+        self.notify_buffered_readers();
+    }
+
+    fn notify_buffered_readers(&self) {
         // Bit zero denotes an enrolled reader. A publisher racing enrollment
         // either sees that bit or makes the reader's compare_exchange fail.
         if self.read_generation.fetch_add(2, Ordering::AcqRel) & 1 != 0 {
@@ -162,6 +167,7 @@ impl Pipe {
                 len: 0,
                 bulk_active: false,
                 reader: None,
+                reader_capacity: 0,
             }),
             buffer: Mutex::new(HeapRb::new(RING_BUFFER_INIT_SIZE)),
             logical_capacity: AtomicUsize::new(RING_BUFFER_DEFAULT_CAPACITY),
@@ -243,14 +249,14 @@ fn raise_pipe() {
 impl Pipe {
     fn try_read(&self, dst: &mut IoDst, waiter: Option<&Waker>) -> AxResult<usize> {
         let mut cons = self.shared.buffer.lock();
+        // Tiny producers publish without taking the ring mutex. Subscribe before
+        // checking the two queues so a concurrent publication cannot miss us.
+        if let Some(w) = waiter {
+            self.shared.register_poll_rx(w);
+        }
         self.shared.flush_tiny_into(&mut cons);
         let (left, right) = cons.as_slices();
         if left.is_empty() && right.is_empty() {
-            // The buffer lock excludes producers until registration is visible.
-            // Close can race independently, so check it after registering.
-            if let Some(w) = waiter {
-                self.shared.register_poll_rx(w);
-            }
             return if self.closed() {
                 Ok(0)
             } else {
@@ -314,6 +320,7 @@ impl FileLike for Pipe {
                         need_bulk = true;
                         return false;
                     }
+                    tiny.reader_capacity = dst.remaining_mut();
                     tiny.reader = Some(task.clone());
                     enrolled_tiny = true;
                     true
@@ -322,8 +329,16 @@ impl FileLike for Pipe {
                     return dst.write(&tiny_bytes[..tiny_read]);
                 }
                 if enrolled_tiny {
-                    // Woken up: clean up slot if we were interrupted by a signal.
+                    let thread = curr.try_as_thread();
+                    if let Some((bytes, n)) = thread.and_then(|t| t.take_pipe_bytes()) {
+                        return dst.write(&bytes[..n]);
+                    }
+                    // A signal may wake us while a writer is publishing.
                     let mut tiny = self.shared.tiny.lock();
+                    if let Some((bytes, n)) = thread.and_then(|t| t.take_pipe_bytes()) {
+                        drop(tiny);
+                        return dst.write(&bytes[..n]);
+                    }
                     if tiny.reader.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
                         tiny.reader = None;
                     }
@@ -414,17 +429,23 @@ impl FileLike for Pipe {
                 let mut tiny = self.shared.tiny.lock();
                 if !tiny.bulk_active && (tiny.len as usize) + written <= 8 {
                     let start = tiny.len as usize;
-                    tiny.buf[start..start + written].copy_from_slice(&bytes[..written]);
-                    tiny.len = (start + written) as u8;
                     let reader = tiny.reader.take();
+                    let receiver = reader.as_ref().and_then(|task| task.try_as_thread());
+                    let recipient = receiver.filter(|_| start == 0 && written <= tiny.reader_capacity);
+                    let buffered = recipient.is_none();
+                    if let Some(thread) = recipient {
+                        thread.deliver_pipe_bytes(bytes, written as u8);
+                    } else {
+                        tiny.buf[start..start + written].copy_from_slice(&bytes[..written]);
+                        tiny.len = (start + written) as u8;
+                    }
                     drop(tiny);
                     if let Some(task) = reader {
-                        axtask::unblock_owned_task(task);
+                        if buffered { axtask::unblock_owned_task(task); }
+                        else { axtask::unblock_pipe_reader(task); }
                     }
-                    if self.shared.poll_rx_waiters.load(Ordering::Acquire)
-                        && self.shared.poll_rx_waiters.swap(false, Ordering::AcqRel)
-                    {
-                        self.shared.poll_rx.wake();
+                    if buffered {
+                        self.shared.notify_buffered_readers();
                     }
                     if written == size || self.nonblocking() {
                         return Ok(written);

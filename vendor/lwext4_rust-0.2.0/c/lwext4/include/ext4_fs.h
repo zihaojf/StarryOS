@@ -79,7 +79,7 @@ struct ext4_fs {
 	uint32_t next_inode_bit;
 	/* Starting positions for circular scans of linear directories. Stale
 	 * hints are harmless, including on inode number reuse or collisions. */
-	uint32_t dir_lookup_hint[16];
+	struct { uint32_t ino, block; } dir_lookup_hint[16];
 	struct ext4_dir_insert_hint dir_insert_hint[16];
 	struct ext4_dir_filter dir_filters[8];
 	ext4_fsblk_t inode_table_cache[64];

@@ -48,3 +48,12 @@ pub type VfsError = axerrno::AxError;
 pub type VfsResult<T> = Result<T, VfsError>;
 
 use spin::{Mutex, MutexGuard};
+
+static PATH_EPOCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+
+/// Generation of changes that can redirect a cached directory prefix.
+pub fn path_epoch() -> usize { PATH_EPOCH.load(core::sync::atomic::Ordering::Acquire) }
+
+pub(crate) fn invalidate_prefixes() {
+    PATH_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Release);
+}

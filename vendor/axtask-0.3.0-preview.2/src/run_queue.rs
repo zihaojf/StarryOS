@@ -194,6 +194,8 @@ pub(crate) struct AxRunQueue {
     /// Since irq and preempt are preserved by the kernel guard hold by `AxRunQueueRef`,
     /// we just use a simple raw spin lock here.
     scheduler: SpinRaw<Scheduler>,
+    #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    next_handoff: Option<AxTaskRef>,
     /// Ready real-time tasks, bucketed by priority. A task in a higher bucket is
     /// always picked before the normal scheduler is consulted.
     rt: SpinRaw<RtReadyQueue>,
@@ -312,6 +314,11 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         prio: u8,
         reset_on_fork: bool,
     ) {
+        #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+        if self.inner.next_handoff.as_ref().is_some_and(|t| Arc::ptr_eq(t, task)) {
+            let pending = self.inner.next_handoff.take().unwrap();
+            self.inner.scheduler.get_mut().add_task(pending);
+        }
         let was_ready = task.is_ready();
         let removed = if was_ready {
             if task.is_realtime() {
@@ -347,6 +354,19 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
                 crate::current().set_preempt_pending(true);
             }
         }
+    }
+
+    pub fn unblock_pipe_reader(&mut self, task: AxTaskRef) {
+        #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+        if !task.is_idle() && !task.is_realtime() && self.inner.next_handoff.is_none()
+            && self.inner.scheduler.get_mut().ready_empty() {
+            if task.transition_state(TaskState::Blocked, TaskState::Ready) {
+                task.reset_time_slice();
+                self.inner.next_handoff = Some(task);
+            }
+            return;
+        }
+        self.unblock_task(task, false);
     }
 
     /// Unblock one task by inserting it into the run queue.
@@ -584,6 +604,8 @@ impl AxRunQueue {
         Self {
             cpu_id,
             scheduler: SpinRaw::new(scheduler),
+            #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+            next_handoff: None,
             rt: SpinRaw::new(RtReadyQueue {
                 buckets: [const { VecDeque::new() }; RT_PRIO_LEVELS],
                 occupied: 0,
@@ -662,6 +684,10 @@ impl AxRunQueue {
                 // of every normal task.
                 self.rt_push(task);
             } else {
+                #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+                if preempt && let Some(pending) = self.next_handoff.take() {
+                    self.scheduler.get_mut().add_task(pending);
+                }
                 self.scheduler.lock().put_prev_task(task, preempt);
             }
             true
@@ -675,11 +701,20 @@ impl AxRunQueue {
     fn resched(&mut self) {
         // Real-time tasks always win, the normal scheduler is consulted only
         // when no real-time task is ready.
-        let rt_task = if self.rt_occupied.load(Ordering::Acquire) {
+        // Local IRQs are disabled here. On UP no concurrent CPU can enqueue
+        // an RT task; the flag still selects RT work ahead of normal tasks.
+        let order = if cfg!(feature = "smp") {
+            Ordering::Acquire
+        } else {
+            Ordering::Relaxed
+        };
+        let rt_task = if self.rt_occupied.load(order) {
             self.rt_pop()
         } else {
             None
         };
+        #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+        let rt_task = rt_task.or_else(|| self.next_handoff.take());
         let next = if let Some(task) = rt_task {
             task
         } else {

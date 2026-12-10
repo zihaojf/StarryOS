@@ -246,7 +246,7 @@ impl AddrSpace {
     /// To process data in this area with the given function.
     ///
     /// Now it supports reading and writing data in the given interval.
-    fn process_area_data<F>(&self, start: VirtAddr, size: usize, mut f: F) -> AxResult
+    fn process_area_data<F>(&self, start: VirtAddr, size: usize, access: MappingFlags, mut f: F) -> AxResult
     where
         F: FnMut(VirtAddr, usize, usize),
     {
@@ -259,7 +259,10 @@ impl AddrSpace {
         for vaddr in PageIter4K::new(start.align_down_4k(), end_align_up)
             .expect("Failed to create page iterator")
         {
-            let (mut paddr, ..) = self.pt.query(vaddr).map_err(|_| AxError::BadAddress)?;
+            let (mut paddr, flags, _) = self.pt.query(vaddr).map_err(|_| AxError::BadAddress)?;
+            if !flags.contains(access) {
+                return Err(AxError::BadAddress);
+            }
 
             let mut copy_size = (size - cnt).min(PAGE_SIZE_4K);
 
@@ -284,7 +287,7 @@ impl AddrSpace {
     /// * `start` - The start virtual address to read.
     /// * `buf` - The buffer to store the data.
     pub fn read(&self, start: VirtAddr, buf: &mut [u8]) -> AxResult {
-        self.process_area_data(start, buf.len(), |src, offset, read_size| unsafe {
+        self.process_area_data(start, buf.len(), MappingFlags::READ, |src, offset, read_size| unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), buf.as_mut_ptr().add(offset), read_size);
         })
     }
@@ -296,7 +299,7 @@ impl AddrSpace {
     /// * `start_vaddr` - The start virtual address to write.
     /// * `buf` - The buffer to write to the address space.
     pub fn write(&self, start: VirtAddr, buf: &[u8]) -> AxResult {
-        self.process_area_data(start, buf.len(), |dst, offset, write_size| unsafe {
+        self.process_area_data(start, buf.len(), MappingFlags::WRITE, |dst, offset, write_size| unsafe {
             core::ptr::copy_nonoverlapping(buf.as_ptr().add(offset), dst.as_mut_ptr(), write_size);
         })
     }
@@ -407,6 +410,11 @@ impl AddrSpace {
                     } else {
                         1
                     };
+                    #[cfg(target_arch = "loongarch64")]
+                    let max_pages = if access_flags.contains(MappingFlags::WRITE) {
+                        let available = (area.end() - fault_page) / PAGE_SIZE_4K;
+                        [32, 8].into_iter().find(|n| available >= *n && fault_page.as_usize() % (n * PAGE_SIZE_4K) == 0).unwrap_or(max_pages)
+                    } else { max_pages };
                     return match cow.populate_anon_batch(
                         fault_page,
                         max_pages,

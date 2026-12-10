@@ -23,6 +23,8 @@ pub fn init(args: &[String], envs: &[String]) {
     if axconfig::plat::MAX_CPU_NUM == 1 {
         // This platform cannot start a second CPU while the local tags are in use.
         unsafe { axhal::asm::enable_local_asids() };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { axhal::asm::enable_large_refill(axhal::mem::virt_to_phys) };
     }
     pseudofs::mount_all().expect("Failed to mount pseudofs");
     spawn_alarm_task();

@@ -575,8 +575,15 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
 
 	/* Walk through all data blocks */
-	uint32_t *hint = &parent->fs->dir_lookup_hint[parent->index % 16];
-	iblock = *hint < total_blocks ? *hint : 0;
+	unsigned slot = parent->index % 16;
+	if (parent->fs->dir_lookup_hint[slot].ino == parent->index)
+		iblock = parent->fs->dir_lookup_hint[slot].block;
+	else if (parent->fs->dir_insert_hint[slot].ino == parent->index)
+		iblock = parent->fs->dir_insert_hint[slot].block;
+	else
+		iblock = 0;
+	if (iblock >= total_blocks)
+		iblock = 0;
 	for (uint32_t visited = 0; visited < total_blocks; ++visited,
 	     iblock = iblock + 1 == total_blocks ? 0 : iblock + 1) {
 		/* Load block address */
@@ -606,7 +613,8 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 			result->logical_block = iblock;
 			result->block = b;
 			result->dentry = res_entry;
-			*hint = iblock;
+			parent->fs->dir_lookup_hint[slot].ino = parent->index;
+			parent->fs->dir_lookup_hint[slot].block = iblock;
 			return EOK;
 		}
 

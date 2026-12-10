@@ -13,7 +13,7 @@ use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     cell::RefCell,
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use axpoll::PollSet;
@@ -85,6 +85,10 @@ pub struct Thread {
     /// Indicates whether the thread is currently accessing user memory.
     accessing_user_memory: AtomicBool,
 
+    // Only the currently enrolled pipe writer may publish to this mailbox.
+    pipe_word: AtomicU64,
+    pipe_len: AtomicU8,
+
     /// Self exit event
     pub exit_event: Arc<PollSet>,
 
@@ -112,9 +116,27 @@ impl Thread {
             exit: Arc::new(AtomicBool::new(false)),
             oom_score_adj: AtomicI32::new(200),
             accessing_user_memory: AtomicBool::new(false),
+            pipe_word: AtomicU64::new(0),
+            pipe_len: AtomicU8::new(0),
             exit_event: Arc::default(),
             profile: crate::profile::ThreadProfileState::new(),
         })
+    }
+
+    pub(crate) fn deliver_pipe_bytes(&self, bytes: [u8; 8], len: u8) {
+        self.pipe_word.store(u64::from_ne_bytes(bytes), Ordering::Relaxed);
+        self.pipe_len.store(len, Ordering::Release);
+    }
+
+    pub(crate) fn take_pipe_bytes(&self) -> Option<([u8; 8], usize)> {
+        let len = self.pipe_len.load(Ordering::Acquire);
+        if len == 0 {
+            return None;
+        }
+        let bytes = self.pipe_word.load(Ordering::Relaxed).to_ne_bytes();
+        // Only this thread can enroll its next read.
+        self.pipe_len.store(0, Ordering::Relaxed);
+        Some((bytes, usize::from(len)))
     }
 
     pub fn unshare_files(&self) {
@@ -236,6 +258,10 @@ pub struct ProcessData {
 
     /// The child exit wait event
     pub child_exit_event: Arc<PollSet>,
+    // Only the currently enrolled pipe writer may publish to this mailbox.
+    pipe_word: AtomicU64,
+    pipe_len: AtomicU8,
+
     /// Self exit event
     pub exit_event: Arc<PollSet>,
     /// The exit signal of the thread
@@ -273,6 +299,8 @@ impl ProcessData {
             rlim: RwLock::default(),
 
             child_exit_event: Arc::default(),
+            pipe_word: AtomicU64::new(0),
+            pipe_len: AtomicU8::new(0),
             exit_event: Arc::default(),
             exit_signal,
 

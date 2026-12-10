@@ -29,7 +29,8 @@ impl<T, const S: usize> RRTask<T, S> {
         self.time_slice.load(Ordering::Acquire)
     }
 
-    fn reset_time_slice(&self) {
+    /// Reset the budget when waking directly into the next dispatch slot.
+    pub fn reset_time_slice(&self) {
         self.time_slice.store(S as isize, Ordering::Release);
     }
 
@@ -71,6 +72,9 @@ pub struct RRScheduler<T, const MAX_TIME_SLICE: usize> {
 }
 
 impl<T, const S: usize> RRScheduler<T, S> {
+    /// Whether a direct wake can take the next turn without overtaking queued work.
+    pub fn ready_empty(&self) -> bool { self.ready_queue.is_empty() }
+
     /// Creates a new empty [`RRScheduler`].
     pub const fn new() -> Self {
         Self {

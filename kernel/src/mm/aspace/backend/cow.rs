@@ -75,6 +75,15 @@ fn release_frame(frame: PhysAddr, size: PageSize) {
     }
 }
 
+// A permanent owner keeps the frame immutable even with a single mapped PTE.
+static ZERO_FRAME: Once<PhysAddr> = Once::new();
+
+fn acquire_zero_frame() -> AxResult<PhysAddr> {
+    let frame = *ZERO_FRAME.try_call_once(|| alloc_frame(true, PageSize::Size4K))?;
+    share_frame(frame)?;
+    Ok(frame)
+}
+
 fn release_frames_4k(frames: &[PhysAddr]) {
     let mut to_free = [PhysAddr::from(0); 64];
     for chunk in frames.chunks(to_free.len()) {
@@ -107,9 +116,18 @@ impl ElfEntryPage {
         pt: &mut PageTableCursor,
     ) -> AxResult {
         debug_assert!(!flags.contains(MappingFlags::WRITE));
+        let frame = Self::acquire(slot, source, bytes, within_page, || alloc_frame(true, PageSize::Size4K))?;
+        if let Err(err) = pt.map(addr, frame, PageSize::Size4K, flags) {
+            release_frame(frame, PageSize::Size4K);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+    fn acquire(slot: &mut Option<Self>, source: (u64, u64), bytes: &[u8], within_page: usize,
+               allocate: impl FnOnce() -> AxResult<PhysAddr>) -> AxResult<PhysAddr> {
         let snapshot = (source.0, source.1, within_page, bytes.len());
         if slot.as_ref().is_none_or(|old| old.snapshot != snapshot) {
-            let frame = alloc_frame(true, PageSize::Size4K)?;
+            let frame = allocate()?;
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
@@ -121,12 +139,9 @@ impl ElfEntryPage {
         }
         let frame = slot.as_ref().unwrap().frame;
         share_frame(frame)?;
-        if let Err(err) = pt.map(addr, frame, PageSize::Size4K, flags) {
-            release_frame(frame, PageSize::Size4K);
-            return Err(err.into());
-        }
-        Ok(())
+        Ok(frame)
     }
+
 }
 
 impl Drop for ElfEntryPage {
@@ -188,8 +203,28 @@ impl CowBackend {
     ) -> AxResult<usize> {
         debug_assert!(self.file.is_none());
         debug_assert_eq!(self.size, PageSize::Size4K);
-        match pt.map_4k_run(vaddr, max_pages, flags, || {
-            alloc_frame(true, PageSize::Size4K).ok()
+        let shared_zero = access_flags.contains(MappingFlags::READ)
+            && !access_flags.contains(MappingFlags::WRITE);
+        let pte_flags = if shared_zero { flags - MappingFlags::WRITE } else { flags };
+        #[cfg(target_arch = "loongarch64")]
+        let mut run = super::FrameRun::default();
+        #[cfg(target_arch = "loongarch64")]
+        let mut index = 0;
+        match pt.map_4k_run(vaddr, max_pages, pte_flags, || {
+            if shared_zero {
+                acquire_zero_frame().ok()
+            } else {
+                #[cfg(target_arch = "loongarch64")]
+                {
+                    let next = run.take(vaddr + index * 4096, max_pages - index);
+                    index += 1;
+                    if let Some(frame) = next {
+                        unsafe { super::zero_page_4k(phys_to_virt(frame).as_mut_ptr()) };
+                        return Some(frame);
+                    }
+                }
+                alloc_frame(true, PageSize::Size4K).ok()
+            }
         }) {
             Ok(mapped) => {
                 for _ in 0..mapped {
@@ -329,48 +364,53 @@ impl CowBackend {
         let FileBackend::Cached(cache) = &backing.file else {
             return 0;
         };
-        let mut mapped = 0;
-        for i in 0..max_pages {
-            let vaddr = first + i * (PageSize::Size4K as usize);
-            if vaddr < self.start || pt.query(vaddr).is_ok() {
-                break;
-            }
-            let Some(offset) = backing.file_start.checked_add((vaddr - self.start) as u64) else {
-                break;
-            };
-            if backing
-                .file_end
-                .is_some_and(|end| end.saturating_sub(offset) < 4096)
-            {
-                break;
-            }
-            let mut ok = false;
-            cache.with_resident_snapshot(offset, 4096, |id, bytes| {
-                if let Some(pages) = &backing.elf_pages {
-                    let mut pages = pages.lock();
-                    let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
-                    ok = ElfEntryPage::install(slot, (id, offset), bytes, 0, vaddr, flags, pt).is_ok();
-                } else if let Ok(frame) = alloc_frame(false, PageSize::Size4K) {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            phys_to_virt(frame).as_mut_ptr(),
-                            4096,
-                        );
-                    }
-                    if pt.map(vaddr, frame, PageSize::Size4K, flags).is_ok() {
-                        ok = true;
-                    } else {
-                        dealloc_frame(frame, PageSize::Size4K);
-                    }
-                }
-            });
-            if !ok {
-                break;
-            }
-            crate::profile::inc_pf_file();
-            mapped += 1;
+        if first < self.start {
+            return 0;
         }
+        let Some(start) = backing.file_start.checked_add((first - self.start) as u64) else {
+            return 0;
+        };
+        let end = backing.file_end.unwrap_or(u64::MAX);
+        let count = max_pages.min(128).min((end.saturating_sub(start) / 4096) as usize);
+        let mut frames = [PhysAddr::from(0); 128];
+        let mut len = 0;
+        #[cfg(target_arch = "loongarch64")]
+        let mut run = super::FrameRun::default();
+        cache.visit_resident_snapshots(start, count, |id, bytes| {
+            let index = len;
+            let offset = start + index as u64 * 4096;
+            let allocate = || {
+                #[cfg(target_arch = "loongarch64")]
+                if let Some(frame) = run.take(first + index * 4096, count - index) {
+                    return Ok(frame);
+                }
+                alloc_frame(false, PageSize::Size4K)
+            };
+            let result = if let Some(pages) = &backing.elf_pages {
+                let mut pages = pages.lock();
+                let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
+                ElfEntryPage::acquire(slot, (id, offset), bytes, 0, allocate)
+            } else {
+                let mut allocate = allocate;
+                allocate().inspect(|&frame| {
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), phys_to_virt(frame).as_mut_ptr(), 4096) };
+                })
+            };
+            let Ok(frame) = result else { return false; };
+            frames[len] = frame;
+            len += 1;
+            true
+        });
+        let mut mapped = 0;
+        while mapped < len {
+            let mut frames = frames[mapped..len].iter().copied();
+            match pt.map_4k_run(first + mapped * 4096, len - mapped, flags, || frames.next()) {
+                Ok(n) if n > 0 => mapped += n,
+                _ => break,
+            }
+        }
+        release_frames_4k(&frames[mapped..len]);
+        for _ in 0..mapped { crate::profile::inc_pf_file(); }
         mapped
     }
 
@@ -410,13 +450,16 @@ impl CowBackend {
             return Ok(());
         }
 
-        let new_frame = alloc_frame(false, self.size)?;
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                phys_to_virt(paddr).as_ptr(),
-                phys_to_virt(new_frame).as_mut_ptr(),
-                self.size as usize,
-            );
+        let from_zero = ZERO_FRAME.get() == Some(&paddr);
+        let new_frame = alloc_frame(from_zero, self.size)?;
+        if !from_zero {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    phys_to_virt(paddr).as_ptr(),
+                    phys_to_virt(new_frame).as_mut_ptr(),
+                    self.size as usize,
+                );
+            }
         }
         if let Err(err) = pt.remap(vaddr, new_frame, flags) {
             dealloc_frame(new_frame, self.size);
@@ -439,39 +482,15 @@ impl BackendOps for CowBackend {
         pt: &mut PageTableCursor,
     ) -> AxResult {
         debug!("Cow::map: {range:?} {flags:?}",);
-        if !flags.contains(MappingFlags::WRITE)
-            && self.size == PageSize::Size4K
-            && let Some(backing) = &self.file
-            && let Some(pages) = &backing.elf_pages
-            && let FileBackend::Cached(cache) = &backing.file
+        // Use the demand-fault lock order: file cache before the ELF snapshot table.
+        if flags.intersects(MappingFlags::READ | MappingFlags::EXECUTE)
+            && !flags.contains(MappingFlags::WRITE)
+            && self.file.as_ref().is_some_and(|file| file.elf_pages.is_some())
         {
-            let range_start = range.start.max(self.start);
-            if range_start < range.end {
-                let min_off = backing.file_start + (range_start - self.start) as u64;
-                let max_off = backing.file_start + (range.end - self.start) as u64;
-                let max_off = backing.file_end.map_or(max_off, |end| max_off.min(end));
-                let guard = pages.lock();
-                for entry in guard.values().flatten() {
-                    let (id, off, within, len) = entry.snapshot;
-                    if within != 0 || len != 4096 || off < min_off || off + 4096 > max_off {
-                        continue;
-                    }
-                    let delta = (off - backing.file_start) as usize;
-                    let vaddr = self.start + delta;
-                    if vaddr < range.start || vaddr + 4096 > range.end || !vaddr.is_aligned_4k() {
-                        continue;
-                    }
-                    let mut valid = false;
-                    cache.with_resident_snapshot(off, 4096, |cur_id, _| {
-                        valid = cur_id == id;
-                    });
-                    if valid
-                        && share_frame(entry.frame).is_ok()
-                        && pt.map(vaddr, entry.frame, PageSize::Size4K, flags).is_err()
-                    {
-                        release_frame(entry.frame, PageSize::Size4K);
-                    }
-                }
+            let first = range.start.max(self.start).align_up_4k();
+            if first < range.end {
+                let pages = ((range.end - first) / 4096).min(128);
+                self.map_ro_file_followers(first, pages, flags, pt);
             }
         }
         Ok(())
@@ -556,7 +575,25 @@ impl BackendOps for CowBackend {
                 }
                 // If the page is not mapped, try map it.
                 Err(PagingError::NotMapped) => {
-                    self.alloc_new_at(addr, flags, pt)?;
+                    let zero_backed = self.file.as_ref().is_none_or(|file| {
+                        file.file_end.is_some_and(|end| {
+                            addr >= self.start
+                                && (addr - self.start) as u64 >= end.saturating_sub(file.file_start)
+                        })
+                    });
+                    if self.size == PageSize::Size4K && zero_backed
+                        && access_flags.contains(MappingFlags::READ)
+                        && !access_flags.contains(MappingFlags::WRITE)
+                    {
+                        let frame = acquire_zero_frame()?;
+                        if let Err(err) = pt.map(addr, frame, self.size, flags - MappingFlags::WRITE) {
+                            release_frame(frame, self.size);
+                            return Err(err.into());
+                        }
+                        crate::profile::inc_pf_anon();
+                    } else {
+                        self.alloc_new_at(addr, flags, pt)?;
+                    }
                     pages += 1;
                 }
                 Err(_) => return Err(AxError::BadAddress),

@@ -146,18 +146,24 @@ pub fn sys_fallocate(
     Ok(0)
 }
 
+fn sync_fd(fd: c_int, data_only: bool) -> AxResult<isize> {
+    let node = get_file_like(fd)?;
+    match node.downcast_arc::<File>() {
+        Ok(file) => file.inner().sync(data_only)?,
+        Err(other) => other.downcast_arc::<Directory>().map_err(|_| AxError::InvalidInput)?
+            .inner().filesystem().flush()?,
+    }
+    Ok(0)
+}
+
 pub fn sys_fsync(fd: c_int) -> AxResult<isize> {
     debug!("sys_fsync <= {fd}");
-    let f = File::from_fd(fd)?;
-    f.inner().sync(false)?;
-    Ok(0)
+    sync_fd(fd, false)
 }
 
 pub fn sys_fdatasync(fd: c_int) -> AxResult<isize> {
     debug!("sys_fdatasync <= {fd}");
-    let f = File::from_fd(fd)?;
-    f.inner().sync(true)?;
-    Ok(0)
+    sync_fd(fd, true)
 }
 
 pub fn sys_fadvise64(

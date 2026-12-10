@@ -106,6 +106,11 @@ pub fn read_kernel_page_table() -> PhysAddr {
 /// This function is unsafe as it changes the virtual memory address space.
 #[inline]
 pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
+    unsafe { switch_user_root(root_paddr) };
+}
+
+#[inline]
+pub(crate) unsafe fn switch_user_root(root_paddr: PhysAddr) -> bool {
     #[cfg(target_arch = "riscv64")]
     if page_table_multiarch::local_asid::enabled() {
         let (tag, replace) = unsafe { page_table_multiarch::local_asid::claim(root_paddr) };
@@ -117,9 +122,10 @@ pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
                 core::arch::asm!("sfence.vma zero, {tag}", tag = in(reg) tag);
             }
         }
-        return;
+        return true;
     }
     unsafe { satp::set(satp::Mode::Sv39, 0, root_paddr.as_usize() >> 12) };
+    false
 }
 
 /// Writes the register to update the current page table root for kernel space

@@ -21,7 +21,6 @@ use super::{
 pub struct Inode {
     fs: Arc<Ext4Filesystem>,
     ino: u32,
-    _pin: Option<Arc<()>>,
     this: Option<WeakDirEntry>,
     // 0 = unknown, 1 = no SET_GID, >= 2 = SET_GID with gid = val - 2
     setgid: AtomicU64,
@@ -30,12 +29,15 @@ pub struct Inode {
 impl Inode {
     pub(crate) fn new(fs: Arc<Ext4Filesystem>, ino: u32, this: Option<WeakDirEntry>) -> Arc<Self> {
         Arc::new(Self {
-            _pin: None,
             fs,
             ino,
             this,
             setgid: AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn delayed_cache(self:&Arc<Self>) -> Option<Arc<crate::highlevel::CachedFileShared>> {
+        (self.ino >= 1 << 31).then(|| self.fs.active_cache(self.ino,self))
     }
 
     pub(crate) fn mapping_slot(&self) -> Arc<crate::highlevel::ClosedMapping> {
@@ -129,13 +131,7 @@ impl Inode {
     }
 
     fn pinned(&self, fs: &mut LwExt4Filesystem, ino: u32) -> Arc<Self> {
-        Arc::new(Self {
-            fs: self.fs.clone(),
-            ino,
-            this: None,
-            _pin: Some(fs.pin(ino)),
-            setgid: AtomicU64::new(0),
-        })
+        fs.file_node(ino, || Self::new(self.fs.clone(), ino, None))
     }
 
     fn create_entry(&self, fs: &mut LwExt4Filesystem, entry: &lwext4_rust::DirEntry, name: impl Into<String>) -> DirEntry {
@@ -150,7 +146,7 @@ impl Inode {
             )
         } else {
             DirEntry::new_file(
-                FileNode::new(self.pinned(fs, entry.ino())),
+                FileNode::new(self.pinned(fs, fs.visible_ino(entry.ino()))),
                 into_vfs_type(entry.inode_type()),
                 reference,
             )
@@ -158,6 +154,10 @@ impl Inode {
     }
 
     fn lookup_locked(&self, fs: &mut LwExt4Filesystem, name: &str) -> VfsResult<DirEntry> {
+        if let Some(id) = fs.pending_name(self.ino, name) {
+            let reference = Reference::new(self.this.as_ref().and_then(WeakDirEntry::upgrade), name.into());
+            return Ok(DirEntry::new_file(FileNode::new(self.pinned(fs,id)),NodeType::RegularFile,reference));
+        }
         let mut result = fs.lookup(self.ino, name).map_err(into_vfs_err).inspect_err(|err| {
             if *err == VfsError::NotFound {
                 self.fs.remember_missing(self.ino, name);
@@ -220,6 +220,7 @@ impl NodeOps for Inode {
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
+        self.fs.lock().materialize(self.ino).map_err(into_vfs_err)?;
         #[cfg(feature = "times")]
         self.fs.flush_times(&mut self.fs.lock(), self.ino)?;
         Ok(())
@@ -298,19 +299,27 @@ impl Pollable for Inode {
 impl DirNodeOps for Inode {
     fn read_dir(&self, offset: u64, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let mut fs = self.fs.lock();
-        let mut reader = fs.read_dir(self.ino, offset).map_err(into_vfs_err)?;
+        const PENDING_COOKIE: u64 = 1 << 62;
         let mut count = 0;
+        if offset < PENDING_COOKIE {
+        let mut reader = fs.read_dir(self.ino, offset).map_err(into_vfs_err)?;
         while let Some(entry) = reader.current() {
             let name = core::str::from_utf8(entry.name())
                 .map_err(|_| VfsError::InvalidData)?
                 .to_owned();
-            let ino = entry.ino() as u64;
+            let ino = fs.visible_ino(entry.ino()) as u64;
             let node_type = into_vfs_type(entry.inode_type());
             reader.step().map_err(into_vfs_err)?;
+            if fs.has_cookie(self.ino,ino as u32,&name) { continue; }
             if !sink.accept(&name, ino, node_type, reader.offset()) {
-                break;
+                return Ok(count);
             }
             count += 1;
+        }
+        }
+        for (id,name) in fs.pending_entries(self.ino,offset.saturating_sub(PENDING_COOKIE) as u32) {
+            if !sink.accept(name,id as u64,NodeType::RegularFile,PENDING_COOKIE + id as u64) { break; }
+            count+=1;
         }
         Ok(count)
     }
@@ -372,6 +381,7 @@ impl DirNodeOps for Inode {
             }
         };
         let (mut fs, absent) = self.fs.lock_for_create(self.ino, name, absent_at);
+        if fs.pending_name(self.ino,name).is_some() { return Err(VfsError::AlreadyExists); }
         if !absent {
             match fs.lookup(self.ino, name).map_err(into_vfs_err) {
                 Ok(_) => return Err(VfsError::AlreadyExists),
@@ -379,15 +389,18 @@ impl DirNodeOps for Inode {
                 Err(err) => return Err(err),
             }
         }
-        let attr = fs
-            .create_with_attrs(self.ino, name, inode_type, permission.bits() as _, owner)
-            .map_err(into_vfs_err)?;
+        let staged = if node_type == NodeType::RegularFile {
+            fs.defer_regular(self.ino, name, permission.bits() as _, owner).map_err(into_vfs_err)?
+        } else { None };
+        let attr = match staged {
+            Some(attr) => attr,
+            None => fs.create_with_attrs(self.ino,name,inode_type,permission.bits() as _,owner)
+                .map_err(into_vfs_err)?,
+        };
         let ino = attr.ino;
-        self.fs.invalidate_metadata_inode(self.ino);
-        self.fs.invalidate_metadata_inode(ino);
         self.fs.clear_pending_size(ino);
         self.fs.invalidate_pages(ino);
-        self.fs.cache_metadata(ino, &Self::metadata_from_attr(&attr));
+        self.fs.replace_metadata_inodes(self.ino, ino, Self::metadata_from_attr(&attr));
 
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
@@ -427,8 +440,7 @@ impl DirNodeOps for Inode {
             let (child, still_linked) = fs
                 .unlink_with_status(self.ino, name, |child| self.fs.invalidate_pages(child))
                 .map_err(into_vfs_err)?;
-            self.fs.invalidate_metadata_inode(self.ino);
-            self.fs.invalidate_metadata_inode(child);
+            self.fs.invalidate_metadata_pair(self.ino, child);
             if still_linked {
                 None
             } else {

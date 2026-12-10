@@ -434,11 +434,7 @@ impl TaskContext {
         }
         #[cfg(feature = "uspace")]
         if self.satp != next_ctx.satp {
-            unsafe { crate::asm::write_user_page_table(next_ctx.satp) };
-            #[cfg(target_arch = "riscv64")]
-            let tagged = page_table_multiarch::local_asid::enabled();
-            #[cfg(not(target_arch = "riscv64"))]
-            let tagged = false;
+            let tagged = unsafe { crate::asm::switch_user_root(next_ctx.satp) };
             if !tagged { crate::asm::flush_tlb(None); }
         }
         #[cfg(feature = "fp-simd")]

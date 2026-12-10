@@ -1,6 +1,6 @@
 use core::{marker::PhantomData, mem, time::Duration};
 
-use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet, VecDeque}, sync::{Arc, Weak}, vec::Vec};
+use alloc::{boxed::Box, collections::{BTreeSet, VecDeque}, sync::{Arc, Weak}, vec::Vec};
 
 use crate::{
     DirLookupResult, DirReader, Ext4Error, Ext4Result, FileAttr, InodeRef, InodeType,
@@ -68,12 +68,160 @@ struct PendingFile {
     data: Vec<u8>,
 }
 
+#[derive(Clone, Default)]
+struct InodePins {
+    file: Option<Weak<dyn core::any::Any + Send + Sync>>,
+    writeback: Weak<()>,
+}
+
+impl InodePins {
+    fn is_live(&self) -> bool {
+        self.writeback.strong_count() != 0
+            || self.file.as_ref().is_some_and(|node| node.strong_count() != 0)
+    }
+}
+
+struct InoMap<V> {
+    slots: Vec<Option<(u32, V)>>,
+    len: usize,
+}
+
+impl<V> Default for InoMap<V> { fn default()->Self { Self::new() } }
+
+impl<V> InoMap<V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn hash(key: u32, mask: usize) -> usize {
+        let h = key.wrapping_mul(0x9E37_79B1);
+        ((h ^ (h >> 16)) as usize) & mask
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(64);
+        let mask = new_cap - 1;
+        let mut new_slots: Vec<Option<(u32, V)>> = (0..new_cap).map(|_| None).collect();
+        for entry in self.slots.drain(..).flatten() {
+            let mut idx = Self::hash(entry.0, mask);
+            while new_slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = Some(entry);
+        }
+        self.slots = new_slots;
+    }
+
+    #[inline]
+    fn slot(&self, key: u32) -> Option<usize> {
+        if self.len == 0 { return None; }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash(key, mask);
+        while let Some((k, _)) = &self.slots[idx] {
+            if *k == key { return Some(idx); }
+            idx = (idx + 1) & mask;
+        }
+        None
+    }
+
+    fn get(&self, key: u32) -> Option<&V> {
+        self.slots[self.slot(key)?].as_ref().map(|(_,v)|v)
+    }
+
+    fn get_mut(&mut self, key: u32) -> Option<&mut V> {
+        let idx=self.slot(key)?;
+        self.slots[idx].as_mut().map(|(_,v)|v)
+    }
+
+    fn insert(&mut self, key: u32, val: V) -> Option<V> {
+        if self.slots.is_empty() || (self.len + 1) * 4 >= self.slots.len() * 3 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash(key, mask);
+        while let Some((k, v)) = &mut self.slots[idx] {
+            if *k == key {
+                return Some(mem::replace(v, val));
+            }
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = Some((key, val));
+        self.len += 1;
+        None
+    }
+
+    fn remove(&mut self, key: u32) -> Option<V> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash(key, mask);
+        loop {
+            match &self.slots[idx] {
+                None => return None,
+                Some((k, _)) if *k == key => break,
+                _ => idx = (idx + 1) & mask,
+            }
+        }
+        let removed = self.slots[idx].take().map(|(_, v)| v);
+        self.len -= 1;
+        let mut hole = idx;
+        let mut cur = (idx + 1) & mask;
+        while let Some((k, _)) = self.slots[cur] {
+            let ideal = Self::hash(k, mask);
+            let dist_cur = cur.wrapping_sub(ideal) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_cur {
+                self.slots[hole] = self.slots[cur].take();
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        removed
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(u32, &mut V) -> bool) {
+        if self.len == 0 {
+            return;
+        }
+        let cap = self.slots.len();
+        let mask = cap - 1;
+        let old = mem::replace(&mut self.slots, (0..cap).map(|_| None).collect());
+        self.len = 0;
+        for (k, mut v) in old.into_iter().flatten() {
+            if f(k, &mut v) {
+                let mut idx = Self::hash(k, mask);
+                while self.slots[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                self.slots[idx] = Some((k, v));
+                self.len += 1;
+            }
+        }
+    }
+}
+
+mod delayed;
+use delayed::Delayed;
+
 pub struct Ext4Filesystem<Hal: SystemHal, Dev: BlockDevice> {
     inner: Box<ext4_fs>,
+    delayed: Delayed,
     pending: Vec<Option<PendingFile>>,
     closed: VecDeque<ClosedPage>,
     reserved: u64,
-    live: BTreeMap<u32, Weak<()>>,
+    live: InoMap<InodePins>,
+    live_gc_threshold: usize,
     orphans: BTreeSet<u32>,
     zero_tails: [Option<ZeroTail>; 16],
     bdev: Ext4BlockDevice<Dev>,
@@ -100,10 +248,12 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
             let mut result = Self {
                 inner: fs,
+                delayed: Delayed::default(),
                 pending: (0..SMALL_SLOTS).map(|_| None).collect(),
                 closed: VecDeque::new(),
                 reserved: 0,
-                live: BTreeMap::new(),
+                live: InoMap::new(),
+                live_gc_threshold: 1024,
                 orphans: BTreeSet::new(),
                 zero_tails: [None; 16],
                 bdev,
@@ -159,16 +309,38 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         Ok(())
     }
 
-    /// Keep an unlinked inode alive while the VFS still references it.
+    fn publish_pins(&mut self, ino: u32, pins: InodePins) {
+        if self.live.len() >= self.live_gc_threshold {
+            self.live.retain(|_, p| p.is_live());
+            self.live_gc_threshold = (self.live.len() * 2).max(1024);
+        }
+        self.live.insert(ino, pins);
+    }
+
+    /// Track the VFS inode allocation itself across hard links and open handles.
+    pub fn file_node<T: core::any::Any + Send + Sync>(
+        &mut self, ino: u32, create: impl FnOnce() -> Arc<T>,
+    ) -> Arc<T> {
+        let mut pins = self.live.get(ino).cloned().unwrap_or_default();
+        if let Some(node) = pins.file.as_ref().and_then(Weak::upgrade) {
+            return node.downcast().expect("inconsistent VFS inode type");
+        }
+        let node = create();
+        let erased: Arc<dyn core::any::Any + Send + Sync> = node.clone();
+        pins.file = Some(Arc::downgrade(&erased));
+        self.publish_pins(ino, pins);
+        node
+    }
+
+    /// Hold an inode through writeback independently of its VFS handles.
     pub fn pin(&mut self, ino: u32) -> Arc<()> {
-        if let Some(pin) = self.live.get(&ino).and_then(Weak::upgrade) {
+        let mut pins = self.live.get(ino).cloned().unwrap_or_default();
+        if let Some(pin) = pins.writeback.upgrade() {
             return pin;
         }
-        if self.live.len() >= 1024 && self.live.len() % 256 == 0 {
-            self.live.retain(|_, weak| weak.strong_count() != 0);
-        }
         let pin = Arc::new(());
-        self.live.insert(ino, Arc::downgrade(&pin));
+        pins.writeback = Arc::downgrade(&pin);
+        self.publish_pins(ino, pins);
         pin
     }
 
@@ -179,6 +351,11 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
     /// Persist close-time timestamps without moving ctime to the later flush.
     pub fn write_close_times(&mut self, ino: u32, atime: Option<Duration>, mtime: Duration) -> Ext4Result<()> {
+        if let Some(p)=self.delayed.nodes.get_mut(ino) {
+            if let Some(t)=atime {p.attr.atime=t;} p.attr.mtime=mtime; p.attr.ctime=mtime; return Ok(());
+        }
+        let ino=self.disk_ino(ino);
+
         let mut inode = self.load_inode(ino)?;
         if let Some(time) = atime { inode.set_atime(&time); }
         inode.set_mtime(&mtime);
@@ -188,7 +365,9 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
     fn release_inode(&mut self, inode: &mut InodeRef<Hal>) -> Ext4Result<()> {
         let ino = inode.ino();
-        inode.truncate(0)?;
+        if inode.size() != 0 || inode.blocks_count() != 0 {
+            inode.truncate(0)?;
+        }
         unsafe {
             ext4_inode_set_del_time(inode.inner.inode, u32::MAX);
             inode.mark_dirty();
@@ -198,15 +377,22 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             let len = self.pending[slot].take().unwrap().data.len();
             self.reserved -= self.blocks_for(len as u64);
         }
-        self.closed.retain(|p| p.ino != ino);
-        self.live.remove(&ino);
+        if !self.closed.is_empty() {
+            self.closed.retain(|p| p.ino != ino);
+        }
+        let visible=self.delayed.visible.remove(ino).unwrap_or(ino);
+        self.delayed.disk.remove(visible);
+        self.live.remove(visible);
         Ok(())
     }
 
     fn reap_orphans(&mut self) -> Ext4Result<()> {
-        while let Some(ino) = self.orphans.iter().copied().find(|i|
-            self.live.get(i).is_none_or(|pin| pin.strong_count() == 0)) {
-            let mut inode = self.inode_ref(ino)?;
+        if self.orphans.is_empty() {
+            return Ok(());
+        }
+        while let Some(ino) = self.orphans.iter().copied().find(|&i|
+            self.live.get(i).is_none_or(|pins| !pins.is_live())) {
+            let mut inode = self.inode_ref(self.disk_ino(ino))?;
             self.release_inode(&mut inode)?;
             self.orphans.remove(&ino);
         }
@@ -214,6 +400,10 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn length(&mut self, ino: u32) -> Ext4Result<u64> {
+        self.delayed.touch(ino);
+        if let Some(p)=self.delayed.nodes.get(ino) {return Ok(p.attr.size);}
+        let ino=self.disk_ino(ino);
+
         if let Some(slot) = self.pending_slot(ino) {
             return Ok(self.pending[slot].as_ref().unwrap().data.len() as u64);
         }
@@ -222,6 +412,14 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
     pub fn update_attrs(&mut self, ino: u32, mode: Option<u32>, owner: Option<(u32, u32)>,
                         atime: Option<Duration>, mtime: Option<Duration>) -> Ext4Result<()> {
+        if let Some(p)=self.delayed.nodes.get_mut(ino) {
+            if let Some(mode)=mode {p.attr.mode=(p.attr.mode & !0xfff)|(mode & 0xfff);}
+            if let Some((u,g))=owner {p.attr.uid=u;p.attr.gid=g;}
+            if let Some(t)=atime {p.attr.atime=t;} if let Some(t)=mtime {p.attr.mtime=t;}
+            p.attr.ctime=Hal::now().unwrap_or_default(); return Ok(());
+        }
+        let ino=self.disk_ino(ino);
+
         let mut inode = self.load_inode(ino)?;
         if let Some(mode) = mode { inode.set_mode((inode.mode() & !0xfff) | mode); }
         if let Some((uid, gid)) = owner { inode.set_owner(uid as _, gid as _); }
@@ -255,6 +453,8 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         ino: u32,
         f: impl FnOnce(&mut InodeRef<Hal>) -> Ext4Result<R>,
     ) -> Ext4Result<R> {
+        self.materialize(ino)?;
+        let ino=self.disk_ino(ino);
         self.drain_pending()?;
         let mut inode = self.inode_ref(ino)?;
         f(&mut inode)
@@ -283,7 +483,12 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn get_attr(&mut self, ino: u32, attr: &mut FileAttr) -> Ext4Result<()> {
+        self.delayed.touch(ino);
+        if let Some(p)=self.delayed.nodes.get(ino) { *attr=p.attr.clone(); return Ok(()); }
+        let ino=self.disk_ino(ino);
+
         self.load_inode(ino)?.get_attr(attr);
+        attr.ino=self.visible_ino(ino);
         if let Some(slot) = self.pending_slot(ino) {
             attr.size = self.pending[slot].as_ref().unwrap().data.len() as u64;
             attr.blocks = self.blocks_for(attr.size) * (attr.block_size / 512);
@@ -292,6 +497,15 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn read_at(&mut self, ino: u32, buf: &mut [u8], offset: u64) -> Ext4Result<usize> {
+        self.delayed.touch(ino);
+        if let Some(p)=self.delayed.nodes.get(ino) {
+            let n=p.attr.size.saturating_sub(offset).min(buf.len() as u64) as usize;
+            let copied=p.data.len().saturating_sub(offset as usize).min(n);
+            if copied!=0 {buf[..copied].copy_from_slice(&p.data[offset as usize..offset as usize+copied]);}
+            buf[copied..n].fill(0);return Ok(n);
+        }
+        let ino=self.disk_ino(ino);
+
         if let Some(slot) = self.pending_slot(ino) {
             let data = &self.pending[slot].as_ref().unwrap().data;
             let start = offset.min(data.len() as u64) as usize;
@@ -342,6 +556,9 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     /// Hand off buffered data at last close. Space and length were established
     /// by ensure_len before the write became visible to the application.
     pub fn write_on_close(&mut self, ino: u32, data: &[u8], offset: u64) -> Ext4Result<usize> {
+        if data.is_empty() || self.stage_write(ino,data,offset)? {return Ok(data.len());}
+        let ino=self.disk_ino(ino);
+
         if self.pending_slot(ino).is_some() || offset % 4096 != 0 {
             return self.write_at(ino, data, offset);
         }
@@ -361,6 +578,9 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn write_at(&mut self, ino: u32, buf: &[u8], offset: u64) -> Ext4Result<usize> {
+        if buf.is_empty() || self.stage_write(ino,buf,offset)? { return Ok(buf.len()); }
+        let ino=self.disk_ino(ino);
+
         if buf.is_empty() { return Ok(0); }
         let end = offset.checked_add(buf.len() as u64)
             .ok_or(Ext4Error::new(EFBIG as _, "write offset overflow"))?;
@@ -377,6 +597,12 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         self.inode_ref(ino)?.write_at(buf, offset)
     }
     pub fn ensure_len(&mut self, ino: u32, end: u64, on_growth: impl FnOnce()) -> Ext4Result<()> {
+        if end > 64 << 20 { self.materialize(ino)?; }
+        if let Some(p)=self.delayed.nodes.get_mut(ino) {
+            if end>p.attr.size {on_growth();p.attr.size=end;} return Ok(());
+        }
+        let ino=self.disk_ino(ino);
+
         let slot = ino as usize % SMALL_SLOTS;
         let mut on_growth = Some(on_growth);
         if end != 0 && end <= SMALL_BYTES as u64 {
@@ -433,6 +659,14 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn set_len(&mut self, ino: u32, len: u64) -> Ext4Result<()> {
+        if len > 64 << 20 { self.materialize(ino)?; }
+        if let Some(p)=self.delayed.nodes.get_mut(ino) {
+            if len < p.data.len() as u64 { self.delayed.bytes-=p.data.len()-len as usize;
+                p.data.truncate(len as usize);p.data.shrink_to_fit();}
+            p.attr.size=len; return Ok(());
+        }
+        let ino=self.disk_ino(ino);
+
         self.flush_closed_inode(ino)?;
         if let Some(slot) = self.pending_slot(ino) { self.writeback(slot)?; }
         self.make_space(len)?;
@@ -497,6 +731,9 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         dst_dir: u32,
         dst_name: &str,
     ) -> Ext4Result {
+        self.materialize_name(src_dir,src_name)?;
+        self.materialize_name(dst_dir,dst_name)?;
+
         self.make_space(0)?;
         let mut src_dir_ref = self.inode_ref(src_dir)?;
         let mut dst_dir_ref = self.inode_ref(dst_dir)?;
@@ -518,12 +755,17 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             dst_dir_ref.inc_nlink();
         }
         src_dir_ref.remove_entry(src_name, &mut src_ref)?;
+        self.forget_cookie(src_dir,self.visible_ino(src),src_name);
         dst_dir_ref.add_entry(dst_name, &mut src_ref)?;
 
         Ok(())
     }
 
     pub fn link(&mut self, dir: u32, name: &str, child: u32) -> Ext4Result {
+        self.materialize(child)?;
+        self.materialize_name(dir,name)?;
+        let child=self.disk_ino(child);
+
         self.make_space(0)?;
         let mut child_ref = self.inode_ref(child)?;
         if child_ref.is_dir() {
@@ -548,6 +790,30 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn unlink_with_status(
         &mut self, dir: u32, name: &str, invalidate: impl FnOnce(u32),
     ) -> Ext4Result<(u32, bool)> {
+        if let Some(id)=self.pending_name(dir,name) {
+            if !self.live.get(id).is_some_and(InodePins::is_live) {
+                if let Some(&disk)=self.delayed.disk.get(id) {
+                    let mut inode=self.inode_ref(disk)?;
+                    match self.lookup(dir,name) {
+                        Ok(mut found) => {
+                            if found.entry().ino()!=disk {return Err((EEXIST as i32).into());}
+                            if inode.nlink()==0 {inode.inc_nlink();}
+                            found.remove(&mut inode)?;
+                        }
+                        Err(err) if err.code == ENOENT as i32 => {},
+                        Err(err) => return Err(err),
+                    }
+                    self.release_inode(&mut inode)?;
+                }
+                invalidate(id);
+                self.forget_cookie(dir,id,name);
+                self.delayed.remove(id);
+                self.live.remove(id);
+                return Ok((id,false));
+            }
+            self.materialize(id)?;
+        }
+
         self.reap_orphans()?;
         let dir_ref = self.inode_ref(dir)?;
         if !dir_ref.is_dir() {
@@ -555,11 +821,12 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         }
         let mut found = dir_ref.lookup(name)?;
         let child = found.entry().ino();
-        invalidate(child);
+        let visible=self.visible_ino(child);
+        invalidate(visible);
         let mut child_ref = self.inode_ref(child)?;
         if child_ref.is_dir() {
             drop(found);
-            if self.clone_ref(&child_ref).has_children()? {
+            if self.delayed.names.contains_key(&child) || self.clone_ref(&child_ref).has_children()? {
                 return Err(Ext4Error::new(ENOTEMPTY as _, None));
             }
             // According to `ext4_trunc_dir`
@@ -573,22 +840,23 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             // No directory mutation occurred since lookup. Reuse its pinned block.
             found.remove(&mut child_ref)?;
         }
+        self.forget_cookie(dir,visible,name);
         let still_linked = child_ref.nlink() != 0;
         if !still_linked {
-            if self.live.get(&child).is_some_and(|pin| pin.strong_count() != 0) {
-                self.orphans.insert(child);
+            if self.live.get(visible).is_some_and(InodePins::is_live) {
+                self.orphans.insert(visible);
             } else {
                 self.release_inode(&mut child_ref)?;
             }
         }
-        Ok((child, still_linked))
+        Ok((visible, still_linked))
     }
 
     pub fn stat(&mut self) -> Ext4Result<StatFs> {
         let sb = &mut self.inner.as_mut().sb;
         Ok(StatFs {
             inodes_count: u32::from_le(sb.inodes_count),
-            free_inodes_count: u32::from_le(sb.free_inodes_count),
+            free_inodes_count: u32::from_le(sb.free_inodes_count).saturating_sub(self.delayed.unallocated),
             blocks_count: (u32::from_le(sb.blocks_count_hi) as u64) << 32
                 | u32::from_le(sb.blocks_count_lo) as u64,
             free_blocks_count: (((u32::from_le(sb.free_blocks_count_hi) as u64) << 32)
@@ -598,6 +866,8 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn flush(&mut self) -> Ext4Result<()> {
+        while let Some(id)=self.delayed.names.values().next().and_then(|dir|dir.values().next()).copied() { self.materialize(id)?; }
+
         self.reap_orphans()?;
         while !self.closed.is_empty() { self.flush_closed_at(0)?; }
         self.drain_pending()?;

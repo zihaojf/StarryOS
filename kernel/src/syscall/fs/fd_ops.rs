@@ -113,8 +113,18 @@ pub fn sys_openat(
 
         let curr = current();
         let thread = curr.as_thread();
-        let cred = thread.credentials.read().clone();
-        let who = AccessIdentity::new(&cred, true);
+        let (uid, gid, groups) = {
+            let cred = thread.credentials.read();
+            let gid = cred.gid.effective;
+            let groups = match cred.groups.as_ref() {
+                [] => None,
+                [group] if *group == gid => None,
+                _ => Some(cred.groups.clone()),
+            };
+            (cred.uid.effective, gid, groups)
+        };
+        let groups = groups.as_deref().unwrap_or_default();
+        let who = AccessIdentity::effective(uid, gid, groups);
         let mut flags = flags as u32;
         if flags & O_PATH != 0 {
             flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
@@ -130,9 +140,15 @@ pub fn sys_openat(
         } else {
             dirfd
         };
-        let simple_rel = !path.is_empty() && !path.contains('/') && path != "." && path != "..";
         let loc = with_fs(base, |fs| {
-            if create && simple_rel && who.check_location(fs.current_dir(), W_OK | X_OK).is_ok() {
+            let cwd = fs.current_dir();
+            if create && let Some((prefix, name)) = super::permission::short_relative(path)
+                && who.check_location(cwd, X_OK).is_ok()
+                && let parent = prefix.map(|p| cwd.lookup_no_follow(p)).transpose()?
+                && let dir = parent.as_ref().unwrap_or(cwd)
+                && dir.is_dir()
+                && who.check_location(dir, W_OK | X_OK).is_ok()
+            {
                 let opts = axfs_ng_vfs::OpenOptions {
                     create: true,
                     create_new: true,
@@ -140,10 +156,10 @@ pub fn sys_openat(
                     permission: NodePermission::from_bits_truncate(
                         (mode & !thread.proc_data.umask()) as u16,
                     ),
-                    user: Some((cred.uid.effective, cred.gid.effective)),
-                    supplementary_groups: &cred.groups,
+                    user: Some((uid, gid)),
+                    supplementary_groups: groups,
                 };
-                match fs.current_dir().open_file(path, &opts) {
+                match dir.open_file(name, &opts) {
                     Ok(loc) => {
                         created = true;
                         return Ok(loc);
@@ -154,7 +170,7 @@ pub fn sys_openat(
             }
             who.lookup(
                 fs,
-                alloc::string::String::from(path),
+                path,
                 !exclusive && flags & O_NOFOLLOW == 0,
                 |dir, name| {
                     if create && who.check_location(dir, W_OK | X_OK).is_ok() {
@@ -165,8 +181,8 @@ pub fn sys_openat(
                             permission: NodePermission::from_bits_truncate(
                                 (mode & !thread.proc_data.umask()) as u16,
                             ),
-                            user: Some((cred.uid.effective, cred.gid.effective)),
-                            supplementary_groups: &cred.groups,
+                            user: Some((uid, gid)),
+                            supplementary_groups: groups,
                         };
                         loop {
                             match dir.open_file(name, &opts) {
@@ -199,8 +215,8 @@ pub fn sys_openat(
                             permission: NodePermission::from_bits_truncate(
                                 (mode & !thread.proc_data.umask()) as u16,
                             ),
-                            user: Some((cred.uid.effective, cred.gid.effective)),
-                            supplementary_groups: &cred.groups,
+                            user: Some((uid, gid)),
+                            supplementary_groups: groups,
                         };
                         match dir.open_file(name, &opts) {
                             Ok(loc) => {
@@ -247,7 +263,13 @@ pub fn sys_openat(
                 }
             }
         }
-        add_to_fd(flags_to_options(flags).open_loc(loc)?, flags).map(|fd| fd as isize)
+        let opts = flags_to_options(flags);
+        let opened = if created {
+            opts.open_loc_created(loc)?
+        } else {
+            opts.open_loc(loc)?
+        };
+        add_to_fd(opened, flags).map(|fd| fd as isize)
     })
 }
 

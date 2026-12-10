@@ -10,7 +10,20 @@ pub(super) struct AccessIdentity<'a> {
     groups: &'a [u32],
 }
 
+pub(super) fn short_relative(path: &str) -> Option<(Option<&str>, &str)> {
+    let valid = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains('/');
+    match path.split_once('/') {
+        Some((parent, leaf)) if valid(parent) && valid(leaf) => Some((Some(parent), leaf)),
+        None if valid(path) => Some((None, path)),
+        _ => None,
+    }
+}
+
 impl<'a> AccessIdentity<'a> {
+    pub(super) fn effective(uid: u32, gid: u32, groups: &'a [u32]) -> Self {
+        Self { uid, gid, groups }
+    }
+
     pub(super) fn new(cred: &'a Credentials, effective: bool) -> Self {
         Self {
             uid: if effective {
@@ -80,7 +93,7 @@ impl<'a> AccessIdentity<'a> {
             dirfd
         };
         crate::file::with_fs(base, |fs| {
-            self.lookup(fs, path, follow, Location::lookup_no_follow)
+            self.lookup(fs, &path, follow, Location::lookup_no_follow)
         })
     }
 
@@ -89,13 +102,21 @@ impl<'a> AccessIdentity<'a> {
     pub(super) fn lookup(
         &self,
         fs: &axfs::FsContext,
-        mut path: alloc::string::String,
+        path: &str,
         follow: bool,
         mut lookup_leaf: impl FnMut(&Location, &str) -> AxResult<Location>,
     ) -> AxResult<Location> {
         if path.is_empty() {
             return Err(AxError::NotFound);
         }
+        let searchable=|dir:&Location|self.check_location(dir,X_OK).is_ok();
+        let check:Option<&dyn Fn(&Location)->bool>=if self.uid==0 {None} else {Some(&searchable)};
+        if let Some((parent, name)) = fs.checked_prefix(path,check) {
+            self.check_location(&parent,X_OK)?;
+            let leaf = lookup_leaf(&parent, name)?;
+            if !follow || leaf.node_type() != NodeType::Symlink { return Ok(leaf); }
+        }
+        let mut path = alloc::borrow::Cow::Borrowed(path);
         let mut dir = fs.current_dir().clone();
         let mut links = 0;
         'resolve: loop {
@@ -135,7 +156,7 @@ impl<'a> AccessIdentity<'a> {
                     if next.len() >= linux_raw_sys::general::PATH_MAX as usize {
                         return Err(AxError::NameTooLong);
                     }
-                    path = next;
+                    path = alloc::borrow::Cow::Owned(next);
                     continue 'resolve;
                 }
                 dir = loc;

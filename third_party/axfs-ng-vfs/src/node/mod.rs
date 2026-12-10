@@ -254,10 +254,12 @@ impl DirEntry {
 
     pub(crate) fn add_covering(&self) {
         self.0.coverings.fetch_add(1, Ordering::Release);
+        crate::invalidate_prefixes();
     }
 
     pub(crate) fn remove_covering(&self) {
         self.0.coverings.fetch_sub(1, Ordering::Release);
+        crate::invalidate_prefixes();
     }
 
     pub fn new_file(node: FileNode, node_type: NodeType, reference: Reference) -> Self {

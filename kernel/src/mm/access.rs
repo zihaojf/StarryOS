@@ -434,6 +434,24 @@ impl Write for VmBytesMut {
 }
 
 impl IoBufMut for VmBytesMut {
+    fn write_page_batch(&mut self, pages: &[&[u8]]) -> Option<axio::Result<usize>> {
+        let len = pages.iter().try_fold(0usize, |sum, page| sum.checked_add(page.len()))?;
+        if len > self.len || check_access(self.ptr.addr(), len).is_err() { return None; }
+        let _guard = IrqSave::new();
+        let copied = access_user_memory(|| {
+            let mut n = 0;
+            for page in pages {
+                let left = unsafe { user_copy(self.ptr.wrapping_add(n), page.as_ptr(), page.len()) };
+                n += page.len() - left;
+                if left != 0 { break; }
+            }
+            n
+        });
+        self.ptr = self.ptr.wrapping_add(copied);
+        self.len -= copied;
+        Some(if copied == 0 && len != 0 { Err(AxError::BadAddress) } else { Ok(copied) })
+    }
+
     fn write_offset_mod8(&self) -> Option<usize> { Some(self.ptr.addr() & 7) }
 
     fn remaining_mut(&self) -> usize {

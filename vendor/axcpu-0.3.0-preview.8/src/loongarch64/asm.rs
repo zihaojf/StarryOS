@@ -17,6 +17,28 @@ pub unsafe fn enable_local_asids() {
     }
 }
 
+/// Install the coalescing refill handler on a single CPU with spare scratch CSRs.
+///
+/// # Safety
+/// The caller must supply the kernel's physical address translation and own KS2..KS7.
+pub unsafe fn enable_large_refill(to_phys: impl Fn(VirtAddr) -> PhysAddr) {
+    use loongArch64::register::{prcfg1, prcfg2, tlbrentry};
+    const LARGE_SIZES: usize = (1 << 14) | (1 << 16);
+    if prcfg1::read().save_num() < 8 || prcfg2::read().psval() & LARGE_SIZES != LARGE_SIZES {
+        return;
+    }
+    unsafe extern "C" {
+        fn handle_tlb_refill();
+        fn handle_large_tlb_refill();
+    }
+    let current: usize;
+    unsafe { asm!("csrrd {}, 0x88", out(reg) current) };
+    if current == to_phys(VirtAddr::from(handle_tlb_refill as *const () as usize)).as_usize() {
+        let handler = VirtAddr::from(handle_large_tlb_refill as *const () as usize);
+        tlbrentry::set_tlbrentry(to_phys(handler).as_usize());
+    }
+}
+
 /// Allows the current CPU to respond to interrupts.
 #[inline]
 pub fn enable_irqs() {

@@ -256,8 +256,12 @@ pub fn sys_unlinkat(dirfd: i32, path: *const c_char, flags: usize) -> AxResult<i
 
         with_fs(dirfd, |fs| {
             let is_dir = flags == AT_REMOVEDIR as _;
-            if !path.contains('/') && path != "." && path != ".." {
-                fs.current_dir().unlink(path, is_dir)?;
+            if let Some((prefix, name)) = super::permission::short_relative(path)
+                && let parent = prefix.map(|p| fs.current_dir().lookup_no_follow(p)).transpose()?
+                && let dir = parent.as_ref().unwrap_or(fs.current_dir())
+                && dir.is_dir()
+            {
+                dir.unlink(name, is_dir)?;
                 return Ok(0);
             }
             if is_dir {

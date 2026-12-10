@@ -192,7 +192,7 @@ pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) 
         let loc = crate::file::with_fs(base, |fs| {
             who.lookup(
                 fs,
-                path,
+                &path,
                 flags & AT_SYMLINK_NOFOLLOW == 0,
                 Location::lookup_no_follow,
             )

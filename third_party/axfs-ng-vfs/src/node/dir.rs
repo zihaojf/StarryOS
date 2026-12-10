@@ -404,6 +404,49 @@ impl DirNode {
         // Borrow the cached dentry during validation. Keep the directory lock
         // until the filesystem mutation and cache removal have both completed.
         let epoch = self.ops.namespace_epoch();
+        if !is_dir && self.ops.dentry_pins_inode() {
+            let (removed_key, entry) = if let Some((k, entry)) = children.entries.remove_entry(name) {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_dentry_hit();
+                (Some(k), entry)
+            } else {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_dentry_miss();
+                if children.absent_at(name, epoch) {
+                    return Err(VfsError::NotFound);
+                }
+                (None, self.ops.lookup(name)?)
+            };
+            if entry.covered() {
+                if let Some(k) = removed_key {
+                    children.entries.insert(k, entry);
+                }
+                return Err(VfsError::ResourceBusy);
+            }
+            if entry.is_dir() {
+                if let Some(k) = removed_key {
+                    children.entries.insert(k, entry);
+                }
+                return Err(VfsError::IsADirectory);
+            }
+            // Release the lookup/cache pin before the backend counts live users.
+            // Open files and mappings own independent references.
+            let weak = entry.downgrade();
+            drop(entry);
+            if let Err(err) = self.ops.unlink(name) {
+                if let Some(entry) = weak.upgrade() {
+                    children.entries.insert(removed_key.unwrap_or_else(|| name.to_owned()), entry);
+                }
+                children.complete_at = None;
+                children.scan = None;
+                return Err(err);
+            }
+            if !children.listed.is_empty() {
+                children.listed.remove(name);
+            }
+            children.advance(epoch);
+            return Ok(());
+        }
         let mut uncached = None;
         let entry = if let Some(entry) = children.entries.get(name) {
             #[cfg(feature = "profile")]
@@ -426,27 +469,12 @@ impl DirNode {
             _ => {}
         }
 
-        if !is_dir && self.ops.dentry_pins_inode() {
-            // Release the lookup/cache pin before the backend counts live users.
-            // Open files and mappings own independent references.
-            let weak = entry.downgrade();
-            drop(uncached);
-            children.entries.remove(name);
-            if let Err(err) = self.ops.unlink(name) {
-                if let Some(entry) = weak.upgrade() {
-                    children.entries.insert(name.to_owned(), entry);
-                }
-                children.complete_at = None;
-                children.scan = None;
-                return Err(err);
-            }
-            children.listed.remove(name);
-            children.advance(epoch);
-            return Ok(());
-        }
         self.ops.unlink(name).inspect(|_| {
+            if is_dir { crate::invalidate_prefixes(); }
             Self::forget_entry(&mut children, name);
-            children.listed.remove(name);
+            if !children.listed.is_empty() {
+                children.listed.remove(name);
+            }
             children.advance(epoch);
         })
     }
@@ -466,6 +494,7 @@ impl DirNode {
     }
 
     fn mark_created(entry: &DirEntry, previous: Option<usize>) {
+        if entry.is_dir() { crate::invalidate_prefixes(); }
         if let Some(previous) = previous && let Ok(dir) = entry.as_dir() {
             dir.cache.lock().complete_at = Some(previous.wrapping_add(1));
         }
@@ -548,7 +577,8 @@ impl DirNode {
         drop(src_children);
         drop(dst_children);
 
-        self.ops.rename(src_name, dst_dir, dst_name).inspect(|_| {
+        let result = self.ops.rename(src_name, dst_dir, dst_name);
+        {
             let (mut src_children, mut dst_children) = self.lock_both_cache(dst_dir);
             // Locks were released for the backend rename. A newer snapshot or
             // dentry may already have been installed by the time we evict the
@@ -566,7 +596,9 @@ impl DirNode {
                     .map_or_else(|| src_children.deref_mut(), DerefMut::deref_mut),
                 dst_name,
             );
-        })
+            crate::invalidate_prefixes();
+        }
+        result
     }
 
     /// Opens (or creates) a file in the directory.

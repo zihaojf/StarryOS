@@ -45,11 +45,21 @@ pub struct ReadDirEntry {
     pub offset: u64,
 }
 
+#[derive(Debug)]
+struct Prefix {
+    base: Location,
+    path: String,
+    epoch: usize,
+    ancestors: Arc<[Location]>,
+    dir: Location,
+}
+
 /// Provides `std::fs`-like interface.
 #[derive(Debug, Clone)]
 pub struct FsContext {
     root_dir: Location,
     current_dir: Location,
+    prefixes: Arc<Mutex<VecDeque<Prefix>>>,
 }
 
 impl FsContext {
@@ -58,6 +68,7 @@ impl FsContext {
         Self {
             root_dir: root_dir.clone(),
             current_dir: root_dir,
+            prefixes: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -85,7 +96,47 @@ impl FsContext {
         Ok(Self {
             root_dir: self.root_dir.clone(),
             current_dir,
+            prefixes: self.prefixes.clone(),
         })
+    }
+
+    /// Resolve ordinary directory prefixes without following symlinks. Callers
+    /// enforcing search permissions must check ancestors or restrict use to root.
+    pub fn prefix_parent<'a>(&self, path: &'a str) -> Option<(Location, &'a str)> {
+        self.checked_prefix(path,None)
+    }
+
+    /// Recheck search permissions on the original ancestor chain on cache hits.
+    pub fn checked_prefix<'a>(&self,path:&'a str,check:Option<&dyn Fn(&Location)->bool>)
+        -> Option<(Location,&'a str)> {
+        let (prefix, leaf) = path.rsplit_once('/')?;
+        if prefix.is_empty() || leaf.is_empty() || matches!(leaf, "." | "..") { return None; }
+        let base = if path.starts_with('/') { &self.root_dir } else { &self.current_dir };
+        let epoch = axfs_ng_vfs::path_epoch();
+        let hit=self.prefixes.lock().iter().find(|p|
+            p.epoch == epoch && p.base.ptr_eq(base) && p.path == prefix
+        ).map(|p|(p.dir.clone(),check.map(|_|p.ancestors.clone())));
+        if let Some((dir, ancestors))=hit {
+            if let (Some(check),Some(chain))=(check,ancestors) && !chain.iter().all(check) {
+                return None;
+            }
+            return Some((dir,leaf));
+        }
+        let mut ancestors=Vec::new();
+        let mut dir = base.clone();
+        for component in prefix.strip_prefix('/').unwrap_or(prefix).split('/') {
+            if component.is_empty() || matches!(component, "." | "..")
+                || !matches!(dir.filesystem().name(), "ext4" | "tmpfs") { return None; }
+            if check.is_some_and(|f| !f(&dir)) { return None; }
+            ancestors.push(dir.clone());
+            dir = dir.lookup_no_follow(component).ok()?;
+            if !dir.is_dir() { return None; }
+        }
+        if axfs_ng_vfs::path_epoch() != epoch { return None; }
+        let mut cache = self.prefixes.lock();
+        if cache.len() == 4 { cache.pop_front(); }
+        cache.push_back(Prefix { ancestors:ancestors.into(), base: base.clone(), path: prefix.into(), epoch, dir: dir.clone() });
+        Some((dir, leaf))
     }
 
     /// Attempts to resolve a possible symlink, at the current location (this
@@ -143,6 +194,7 @@ impl FsContext {
         path: &'a Path,
         follow_count: &mut usize,
     ) -> VfsResult<(Location, Option<&'a str>)> {
+        if let Some((dir, leaf)) = self.prefix_parent(path.as_str()) { return Ok((dir, Some(leaf))); }
         let entry_name = path.file_name();
         let mut components = path.components();
         if entry_name.is_some() {

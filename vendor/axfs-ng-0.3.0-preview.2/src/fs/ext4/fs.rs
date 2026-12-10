@@ -1,8 +1,9 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     cell::OnceCell,
+    mem,
     num::NonZeroUsize,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 
 use axdriver::AxBlockDevice;
@@ -28,8 +29,145 @@ const PAGES_PER_FILE: usize = 256;
 const PAGE_BYTES: usize = 4096;
 // Keep recently closed files' page caches alive across close/reopen,
 // bounded by both file count (for lat_fs small files) and total pages (64 MiB).
-const RETAINED_FILES: usize = 4096;
+const RETAINED_FILES: usize = 8192;
 const RETAINED_MAX_PAGES: usize = 16384;
+
+struct InoMap<V> {
+    slots: Vec<Option<(u32, V)>>,
+    len: usize,
+}
+
+impl<V> Default for InoMap<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> InoMap<V> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn hash(key: u32, mask: usize) -> usize {
+        let h = key.wrapping_mul(0x9E37_79B1);
+        ((h ^ (h >> 16)) as usize) & mask
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(64);
+        let mask = new_cap - 1;
+        let mut new_slots: Vec<Option<(u32, V)>> = (0..new_cap).map(|_| None).collect();
+        for entry in self.slots.drain(..).flatten() {
+            let mut idx = Self::hash(entry.0, mask);
+            while new_slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = Some(entry);
+        }
+        self.slots = new_slots;
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<&V> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash(key, mask);
+        while let Some((k, v)) = &self.slots[idx] {
+            if *k == key {
+                return Some(v);
+            }
+            idx = (idx + 1) & mask;
+        }
+        None
+    }
+
+    fn insert(&mut self, key: u32, val: V) -> Option<V> {
+        if self.slots.is_empty() || (self.len + 1) * 4 >= self.slots.len() * 3 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash(key, mask);
+        while let Some((k, v)) = &mut self.slots[idx] {
+            if *k == key {
+                return Some(mem::replace(v, val));
+            }
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = Some((key, val));
+        self.len += 1;
+        None
+    }
+
+    fn remove(&mut self, key: u32) -> Option<V> {
+        if self.len == 0 {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash(key, mask);
+        loop {
+            match &self.slots[idx] {
+                None => return None,
+                Some((k, _)) if *k == key => break,
+                _ => idx = (idx + 1) & mask,
+            }
+        }
+        let removed = self.slots[idx].take().map(|(_, v)| v);
+        self.len -= 1;
+        let mut hole = idx;
+        let mut cur = (idx + 1) & mask;
+        while let Some((k, _)) = self.slots[cur] {
+            let ideal = Self::hash(k, mask);
+            let dist_cur = cur.wrapping_sub(ideal) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_cur {
+                self.slots[hole] = self.slots[cur].take();
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        removed
+    }
+
+    fn first(&self) -> Option<(u32, &V)> {
+        if self.len == 0 {
+            return None;
+        }
+        self.slots.iter().flatten().next().map(|(k, v)| (*k, v))
+    }
+}
+
+impl InoMap<u64> {
+    fn update_max(&mut self, key: u32, size: u64) {
+        if self.slots.is_empty() || (self.len + 1) * 4 >= self.slots.len() * 3 {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash(key, mask);
+        while let Some((k, v)) = &mut self.slots[idx] {
+            if *k == key {
+                if size > *v {
+                    *v = size;
+                }
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = Some((key, size));
+        self.len += 1;
+    }
+}
 
 type FilePages = lru::LruCache<u64, Vec<u8>>;
 
@@ -50,19 +188,22 @@ pub struct Ext4Filesystem {
     namespace_epoch: AtomicUsize,
     // One recently mapped file per mount, at most 256 additional 4 KiB frames.
     closed_mapping: Mutex<Option<(u32, Arc<crate::highlevel::ClosedMapping>)>>,
+    closed_mapping_ino: AtomicU32,
     clean_pages: Mutex<lru::LruCache<u32, FilePages>>,
+    clean_pages_len: AtomicUsize,
     metadata_cache: Mutex<lru::LruCache<u32, Metadata>>,
     // Deferred file-size extensions from buffered writes, visible to stat/fstat
     // before the dirty pages are flushed to lwext4.
-    pending_sizes: spin::Mutex<BTreeMap<u32, u64>>,
+    pending_sizes: spin::Mutex<InoMap<u64>>,
     pending_sizes_len: AtomicUsize,
     // Strong references to recently closed files' page caches so reopen hits RAM
     // without synchronous writeback + re-read. Never locked while holding page_cache.
     retained_files: Mutex<RetainedCache>,
+    active: Mutex<BTreeMap<u32, (alloc::sync::Weak<Inode>, alloc::sync::Weak<CachedFileShared>)>>,
     // Serializes detached writeback with last unlink and inode-number reuse.
     pub(super) retained_io: axsync::Mutex<()>,
     #[cfg(feature = "times")]
-    pending_closes: Mutex<BTreeMap<u32, Arc<CachedFileShared>>>,
+    pending_closes: Mutex<InoMap<Arc<CachedFileShared>>>,
     #[cfg(feature = "times")]
     pending_closes_len: AtomicUsize,
 }
@@ -85,6 +226,18 @@ impl RetainedCache {
 }
 
 impl Ext4Filesystem {
+    pub(super) fn active_cache(&self,id:u32, node:&Arc<Inode>) -> Arc<CachedFileShared> {
+        let mut active=self.active.lock();
+        if let Some((inode,cache))=active.get_mut(&id) && let Some(shared)=cache.upgrade() {
+            if inode.strong_count()==0 { *inode=Arc::downgrade(node); }
+            return shared;
+        }
+        if active.len() >= RETAINED_FILES { active.retain(|_,(_,v)|v.strong_count()!=0); }
+        let cache=Arc::new(CachedFileShared::new());
+        active.insert(id,(Arc::downgrade(node),Arc::downgrade(&cache)));
+        cache
+    }
+
     pub fn new(dev: AxBlockDevice) -> VfsResult<Filesystem> {
         let ext4 =
             lwext4_rust::Ext4Filesystem::new(Ext4Disk::new(dev), EXT4_CONFIG).map_err(into_vfs_err)?;
@@ -101,11 +254,14 @@ impl Ext4Filesystem {
             revision: AtomicUsize::new(0),
             namespace_epoch: AtomicUsize::new(0),
             closed_mapping: Mutex::new(None),
+            closed_mapping_ino: AtomicU32::new(0),
             clean_pages: Mutex::new(lru::LruCache::new(NonZeroUsize::new(CACHED_FILES).unwrap())),
+            clean_pages_len: AtomicUsize::new(0),
             metadata_cache: Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
-            pending_sizes: spin::Mutex::new(BTreeMap::new()),
+            pending_sizes: spin::Mutex::new(InoMap::new()),
             pending_sizes_len: AtomicUsize::new(0),
             retained_files: Mutex::new(RetainedCache::new()),
+            active: Default::default(),
             retained_io: Default::default(),
             #[cfg(feature = "times")]
             pending_closes: Default::default(),
@@ -135,6 +291,18 @@ impl Ext4Filesystem {
         self.metadata_cache.lock().pop(&ino);
     }
 
+    pub(super) fn invalidate_metadata_pair(&self, a: u32, b: u32) {
+        let mut cache = self.metadata_cache.lock();
+        cache.pop(&a);
+        cache.pop(&b);
+    }
+
+    pub(super) fn replace_metadata_inodes(&self, invalidate: u32, ino: u32, metadata: Metadata) {
+        let mut cache = self.metadata_cache.lock();
+        cache.pop(&invalidate);
+        cache.put(ino, metadata);
+    }
+
     pub(super) fn invalidate_all_metadata(&self) {
         if let Some(mut cache) = self.metadata_cache.try_lock() {
             cache.clear();
@@ -143,10 +311,7 @@ impl Ext4Filesystem {
 
     pub(crate) fn set_pending_size(&self, ino: u32, size: u64) {
         let mut map = self.pending_sizes.lock();
-        let entry = map.entry(ino).or_insert(0);
-        if size > *entry {
-            *entry = size;
-        }
+        map.update_max(ino, size);
         self.pending_sizes_len.store(map.len(), Ordering::Release);
         drop(map);
         if let Some(mut cache) = self.metadata_cache.try_lock()
@@ -162,7 +327,7 @@ impl Ext4Filesystem {
             return;
         }
         let mut map = self.pending_sizes.lock();
-        if map.remove(&ino).is_some() {
+        if map.remove(ino).is_some() {
             self.pending_sizes_len.store(map.len(), Ordering::Release);
         }
     }
@@ -171,7 +336,7 @@ impl Ext4Filesystem {
         if self.pending_sizes_len.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.pending_sizes.lock().get(&ino).copied()
+        self.pending_sizes.lock().get(ino).copied()
     }
 
     pub(crate) fn get_retained(&self, ino: u32) -> Option<Arc<CachedFileShared>> {
@@ -251,7 +416,7 @@ impl Ext4Filesystem {
     pub(super) fn defer_times(&self, ino: u32, shared: &Arc<CachedFileShared>,
                               atime: Option<core::time::Duration>, mtime: core::time::Duration) {
         let mut pending = self.pending_closes.lock();
-        let previous_atime = pending.get(&ino).and_then(|old| old.close_times.lock().0);
+        let previous_atime = pending.get(ino).and_then(|old| old.close_times.lock().0);
         let times = (atime.or(previous_atime), mtime);
         *shared.close_times.lock() = times;
         if let Some(meta) = self.metadata_cache.lock().peek_mut(&ino) {
@@ -270,7 +435,7 @@ impl Ext4Filesystem {
             return;
         }
         let mut pending = self.pending_closes.lock();
-        if pending.remove(&ino).is_some() {
+        if pending.remove(ino).is_some() {
             self.pending_closes_len
                 .store(pending.len(), Ordering::Release);
         }
@@ -281,7 +446,7 @@ impl Ext4Filesystem {
         if self.pending_closes_len.load(Ordering::Acquire) == 0 {
             return;
         }
-        if let Some(shared) = self.pending_closes.lock().get(&ino) {
+        if let Some(shared) = self.pending_closes.lock().get(ino) {
             let (atime, mtime) = *shared.close_times.lock();
             if let Some(time) = atime { meta.atime = time; }
             meta.mtime = mtime;
@@ -296,13 +461,13 @@ impl Ext4Filesystem {
         }
         // The caller's filesystem lock serializes publication, writeback and
         // explicit attribute changes. Do not hold the registry lock during I/O.
-        let pending = self.pending_closes.lock().get(&ino).cloned();
+        let pending = self.pending_closes.lock().get(ino).cloned();
         if let Some(shared) = pending {
             let (atime, mtime) = *shared.close_times.lock();
             fs.write_close_times(ino, atime, mtime).map_err(into_vfs_err)?;
             self.invalidate_metadata_inode(ino);
             let mut map = self.pending_closes.lock();
-            if map.remove(&ino).is_some() {
+            if map.remove(ino).is_some() {
                 self.pending_closes_len.store(map.len(), Ordering::Release);
             }
         }
@@ -393,6 +558,7 @@ impl Ext4Filesystem {
             if data.try_reserve_exact(n).is_ok() {
                 data.extend_from_slice(dst);
                 pages.put(offset, data);
+                self.clean_pages_len.store(cache.len(), Ordering::Release);
             }
         }
         Ok(n)
@@ -405,23 +571,34 @@ impl Ext4Filesystem {
         }
         let slot = Arc::new(crate::highlevel::ClosedMapping::new(None));
         *current = Some((ino, slot.clone()));
+        self.closed_mapping_ino.store(ino, Ordering::Release);
         slot
     }
 
     // Called under the filesystem lock, also on paths that may partially fail.
     pub(super) fn invalidate_pages(&self, ino: u32) {
-        let mut current = self.closed_mapping.lock();
-        if current.as_ref().is_some_and(|(owner, _)| *owner == ino) {
-            current.take();
+        if self.closed_mapping_ino.load(Ordering::Acquire) == ino {
+            let mut current = self.closed_mapping.lock();
+            if current.as_ref().is_some_and(|(owner, _)| *owner == ino) {
+                current.take();
+                self.closed_mapping_ino.store(0, Ordering::Release);
+            }
         }
-        self.clean_pages.lock().pop(&ino);
+        if self.clean_pages_len.load(Ordering::Acquire) != 0 {
+            let mut cache = self.clean_pages.lock();
+            if cache.pop(&ino).is_some() {
+                self.clean_pages_len.store(cache.len(), Ordering::Release);
+            }
+        }
     }
 
     // A failed unlink or rename can already have reclaimed a destination inode.
     // Drop clean copies before the operation without doing an extra directory lookup.
     pub(super) fn invalidate_namespace_pages(&self) {
         self.closed_mapping.lock().take();
+        self.closed_mapping_ino.store(0, Ordering::Release);
         self.clean_pages.lock().clear();
+        self.clean_pages_len.store(0, Ordering::Release);
     }
 
     fn revision(&self) -> usize {
@@ -483,13 +660,16 @@ impl FilesystemOps for Ext4Filesystem {
 
     fn flush(&self) -> VfsResult<()> {
         let _io = self.retained_io.lock();
+        let active: Vec<_> = self.active.lock().iter()
+            .filter_map(|(&id,(node,cache))|Some((id,node.upgrade()?,cache.upgrade()?))).collect();
+        for (id,_pin,cache) in active { self.flush_retained_shared(id,&cache)?; }
         for (ino, shared) in self.snapshot_retained() {
             self.flush_retained_shared(ino, &shared)?;
         }
         #[cfg(feature = "times")]
         loop {
-            let pending = self.pending_closes.lock().iter().next()
-                .map(|(&ino, shared)| (ino, shared.clone()));
+            let pending = self.pending_closes.lock().first()
+                .map(|(ino, shared)| (ino, shared.clone()));
             let Some((ino, shared)) = pending else { break };
             self.flush_retained_shared(ino, &shared)?;
         }

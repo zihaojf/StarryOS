@@ -81,6 +81,43 @@ unsafe fn zero_page_4k(ptr: *mut u8) {
     }
 }
 
+// The bitmap allocator permits returning each constituent frame independently.
+#[cfg(target_arch = "loongarch64")]
+#[derive(Default)]
+struct FrameRun {
+    next_va: usize,
+    next_pa: usize,
+    left: usize,
+}
+
+#[cfg(target_arch = "loongarch64")]
+impl FrameRun {
+    fn take(&mut self, va: VirtAddr, available: usize) -> Option<PhysAddr> {
+        if self.left != 0 && self.next_va != va.as_usize() { *self = Self::default(); }
+        if self.left == 0 {
+            let pages = [32, 8].into_iter().find(|n| available >= *n && va.as_usize() % (n * PAGE_SIZE_4K) == 0)?;
+            let base = global_allocator().alloc_splittable_pages(pages, UsageKind::VirtMem)?;
+            self.next_pa = virt_to_phys(VirtAddr::from(base)).as_usize();
+            self.next_va = va.as_usize();
+            self.left = pages;
+        }
+        let frame = PhysAddr::from(self.next_pa);
+        self.left -= 1;
+        self.next_pa += PAGE_SIZE_4K;
+        self.next_va += PAGE_SIZE_4K;
+        Some(frame)
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+impl Drop for FrameRun {
+    fn drop(&mut self) {
+        for i in 0..self.left {
+            dealloc_frame(PhysAddr::from(self.next_pa + i * PAGE_SIZE_4K), PageSize::Size4K);
+        }
+    }
+}
+
 fn alloc_frame(zeroed: bool, size: PageSize) -> AxResult<PhysAddr> {
     let page_size = size as usize;
     let num_pages = page_size / PAGE_SIZE_4K;

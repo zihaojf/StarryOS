@@ -29,7 +29,56 @@ user_copy:
      * a2 - size
      * t0 - end of uncopied dst
      */
-    add     t0, a0, a2
+    li      a3, 1
+    bne     a2, a3, .Ltiny_select
+    fixup   LB a5, a1, 0
+    fixup   SB a5, a0, 0
+    li      a0, 0
+    ret
+    // fixed-width fall-through pairs; the fault target encodes bytes remaining.
+.Ltiny_select:
+    li      t0, 8
+    bltu    t0, a2, .Lgeneral_copy
+    or      t1, a0, a1
+    andi    t2, t1, XLENB-1
+    bnez    t2, .Ltiny_check4
+    li      t2, XLENB
+    bne     t2, a2, .Ltiny_check4
+    fixup   LDR a5, a1, 0
+    fixup   STR a5, a0, 0
+    j       .Lout_copy_user
+.Ltiny_check4:
+    andi    t2, t1, 3
+    bnez    t2, .Ltiny_bytes
+    li      t0, 4
+    beq     t0, a2, .Lsmall_copy
+.Ltiny_bytes:
+    add     a1, a1, a2
+    la      t0, .Ltiny_done
+    slli    t1, a2, 3
+    sub     t0, t0, t1
+    jr      t0
+    .option push
+    .option norvc
+    .irp n,8,7,6,5,4,3,2,1
+.Ltiny_ld\n:
+    lbu t1, -\n(a1)
+.Ltiny_st\n:
+    sb t1, -\n(t5)
+    .endr
+    .option pop
+.Ltiny_done:
+    li a0, 0
+    ret
+    .irp n,8,7,6,5,4,3,2,1
+.Ltiny_fault\n:
+    li a0, \n
+    ret
+    _asm_extable .Ltiny_ld\n, .Ltiny_fault\n
+    _asm_extable .Ltiny_st\n, .Ltiny_fault\n
+    .endr
+.Lgeneral_copy:
+    mv      t0, t5
 
     /*
      * Use byte copy only if too small.
@@ -76,22 +125,12 @@ user_copy:
      */
     addi    t0, t0, -(8*XLENB) /* not to over run */
 2:
-    fixup   LDR a4, a1, 0
-    fixup   LDR a5, a1, 1
-    fixup   LDR a6, a1, 2
-    fixup   LDR a7, a1, 3
-    fixup   LDR t1, a1, 4
-    fixup   LDR t2, a1, 5
-    fixup   LDR t3, a1, 6
-    fixup   LDR t4, a1, 7
-    fixup   STR a4, a0, 0
-    fixup   STR a5, a0, 1
-    fixup   STR a6, a0, 2
-    fixup   STR a7, a0, 3
-    fixup   STR t1, a0, 4
-    fixup   STR t2, a0, 5
-    fixup   STR t3, a0, 6
-    fixup   STR t4, a0, 7
+    .irp word,0,1,2,3,4,5,6,7
+7:  LDR a4, a1, \word
+8:  STR a4, a0, \word
+    _asm_extable 7b, .Lword_fault\word
+    _asm_extable 8b, .Lword_fault\word
+    .endr
     addi    a0, a0, 8*XLENB
     addi    a1, a1, 8*XLENB
     bleu    a0, t0, 2b
@@ -204,3 +243,8 @@ user_copy:
 .Lerr_copy_user:
     sub a0, t5, a0
     ret
+    .irp word,0,1,2,3,4,5,6,7
+.Lword_fault\word:
+    addi a0, a0, \word*XLENB
+    j .Lerr_copy_user
+    .endr

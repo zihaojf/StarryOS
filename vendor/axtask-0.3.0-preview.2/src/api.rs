@@ -129,8 +129,6 @@ pub fn park_with<T>(
     prepare: impl FnOnce(&AxTaskRef, &mut T) -> bool,
 ) -> bool {
     let curr = current();
-    // Keep a strong reference on the waiter's stack so `strong_count > 1` holds across `switch_to`.
-    let _task_pin = curr.clone();
     let parked = {
         let mut rq = current_run_queue::<NoPreemptIrqSave>();
         let mut guard = lock.lock();
@@ -139,6 +137,8 @@ pub fn park_with<T>(
             curr.set_direct_parked(false);
             return false;
         }
+        // Only the blocking path needs a strong reference across switch_to.
+        let _task_pin = curr.clone();
         let parked = rq.blocked_resched_guard(guard);
         curr.set_direct_parked(false);
         parked
@@ -156,6 +156,11 @@ pub fn unblock_task(task: &AxTaskRef) {
 pub fn unblock_owned_task(task: AxTaskRef) {
     let mut rq = select_run_queue::<NoPreemptIrqSave>(&task);
     rq.unblock_task(task, false);
+}
+
+/// Wake the reader after a successful short-pipe payload handoff.
+pub fn unblock_pipe_reader(task: AxTaskRef) {
+    select_run_queue::<NoPreemptIrqSave>(&task).unblock_pipe_reader(task);
 }
 
 /// Handles periodic timer ticks for the task manager.

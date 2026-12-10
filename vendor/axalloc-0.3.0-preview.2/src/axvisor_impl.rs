@@ -96,6 +96,12 @@ impl GlobalAllocator {
         self.inner.lock().dealloc(pos, layout);
     }
 
+    /// Allocate an aligned run whose pages may subsequently be freed individually.
+    pub fn alloc_splittable_pages(&self, pages: usize, kind: UsageKind) -> Option<usize> {
+        let _ = (pages, kind);
+        None
+    }
+
     /// Allocates contiguous pages.
     pub fn alloc_pages(
         &self,
