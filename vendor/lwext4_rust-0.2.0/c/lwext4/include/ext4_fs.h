@@ -60,6 +60,12 @@ struct ext4_dir_filter {
 	uint64_t names[64];
 };
 
+/* With a stable size, blocks below full_prefix failed an insertion of min_len.
+ * A deletion reopens the prefix at the affected logical block. */
+struct ext4_dir_insert_hint {
+	uint32_t ino, block, full_prefix, min_len, nr_blocks;
+};
+
 struct ext4_fs {
 	bool read_only;
 
@@ -74,7 +80,7 @@ struct ext4_fs {
 	/* Starting positions for circular scans of linear directories. Stale
 	 * hints are harmless, including on inode number reuse or collisions. */
 	uint32_t dir_lookup_hint[16];
-	uint32_t dir_insert_hint[16];
+	struct ext4_dir_insert_hint dir_insert_hint[16];
 	struct ext4_dir_filter dir_filters[8];
 
 	struct jbd_fs *jbd_fs;

@@ -98,7 +98,7 @@ impl FileBackend {
             let Some(pn) = base.checked_add(index as u32) else { return index };
             let addr = first + index * PAGE_SIZE_4K;
             if !self.0.cache.with_page(pn, |page| page.is_some_and(|page| {
-                pt.map(addr, page.paddr(), PageSize::Size4K, flags).is_ok()
+                pt.map(addr, page.mapping_paddr(), PageSize::Size4K, flags).is_ok()
             })) {
                 return index;
             }
@@ -207,7 +207,7 @@ impl BackendOps for FileBackend {
                         if let Some((pn, _)) = evicted {
                             to_be_evicted.push(pn);
                         }
-                        pt.map(addr, page.paddr(), PageSize::Size4K, map_flags)?;
+                        pt.map(addr, page.mapping_paddr(), PageSize::Size4K, map_flags)?;
                         crate::profile::inc_pf_file();
                         pages += 1;
                         Ok(())

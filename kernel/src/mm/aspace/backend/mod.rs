@@ -13,6 +13,7 @@ use memory_addr::{DynPageIter, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 use memory_set::MappingBackend;
 
 mod cow;
+pub(super) use self::cow::init_frame_counters;
 mod file;
 mod linear;
 mod shared;

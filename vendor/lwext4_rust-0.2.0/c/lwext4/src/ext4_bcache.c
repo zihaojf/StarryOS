@@ -53,20 +53,8 @@ static int ext4_bcache_lba_compare(struct ext4_buf *a, struct ext4_buf *b)
 	 return 0;
 }
 
-static int ext4_bcache_lru_compare(struct ext4_buf *a, struct ext4_buf *b)
-{
-	if (a->lru_id > b->lru_id)
-		return 1;
-	else if (a->lru_id < b->lru_id)
-		return -1;
-	return 0;
-}
-
 RB_GENERATE_INTERNAL(ext4_buf_lba, ext4_buf, lba_node,
 		     ext4_bcache_lba_compare, static inline)
-RB_GENERATE_INTERNAL(ext4_buf_lru, ext4_buf, lru_node,
-		     ext4_bcache_lru_compare, static inline)
-
 int ext4_bcache_init_dynamic(struct ext4_bcache *bc, uint32_t cnt,
 			     uint32_t itemsize)
 {
@@ -74,6 +62,7 @@ int ext4_bcache_init_dynamic(struct ext4_bcache *bc, uint32_t cnt,
 
 	memset(bc, 0, sizeof(struct ext4_bcache));
 
+	TAILQ_INIT(&bc->lru_root);
 	bc->cnt = cnt;
 	bc->itemsize = itemsize;
 	bc->ref_blocks = 0;
@@ -104,8 +93,7 @@ int ext4_bcache_fini_dynamic(struct ext4_bcache *bc)
  *  Buffers in a bcache are sorted by their LBA and stored in a
  *  RB-Tree(lba_root).
  *
- *  Bcache also maintains another RB-Tree(lru_root) right now, where
- *  buffers are sorted by their LRU id.
+ *  Bcache also maintains a queue of released buffers, in eviction order.
  *
  *  A singly-linked list is used to track those dirty buffers which are
  *  ready to be flushed. (Those buffers which are dirty but also referenced
@@ -155,7 +143,7 @@ ext4_buf_lookup(struct ext4_bcache *bc, uint64_t lba)
 
 struct ext4_buf *ext4_buf_lowest_lru(struct ext4_bcache *bc)
 {
-	return RB_MIN(ext4_buf_lru, &bc->lru_root);
+	return TAILQ_FIRST(&bc->lru_root);
 }
 
 void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)
@@ -166,7 +154,7 @@ void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)
 				"lba: %" PRIu64 ", refctr: %" PRIu32 "\n",
 				buf->lba, buf->refctr);
 	} else
-		RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
+		TAILQ_REMOVE(&bc->lru_root, buf, lru_node);
 
 	RB_REMOVE(ext4_buf_lba, &bc->lba_root, buf);
 
@@ -216,10 +204,8 @@ ext4_bcache_find_get(struct ext4_bcache *bc, struct ext4_block *b,
 	if (buf) {
 		/* If buffer is not referenced. */
 		if (!buf->refctr) {
-			/* Assign new value to LRU id and increment LRU counter
-			 * by 1*/
-			buf->lru_id = ++bc->lru_ctr;
-			RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
+			bc->lru_ctr++;
+			TAILQ_REMOVE(&bc->lru_root, buf, lru_node);
 			if (ext4_bcache_test_flag(buf, BC_DIRTY))
 				ext4_bcache_remove_dirty_node(bc, buf);
 
@@ -249,6 +235,7 @@ int ext4_bcache_alloc(struct ext4_bcache *bc, struct ext4_block *b,
 	if (!buf)
 		return ENOMEM;
 
+	bc->lru_ctr++;
 	RB_INSERT(ext4_buf_lba, &bc->lba_root, buf);
 	/* One more buffer in bcache now. :-) */
 	bc->ref_blocks++;
@@ -259,9 +246,6 @@ int ext4_bcache_alloc(struct ext4_bcache *bc, struct ext4_block *b,
 
 
 	ext4_bcache_inc_ref(buf);
-	/* Assign new value to LRU id and increment LRU counter
-	 * by 1*/
-	buf->lru_id = ++bc->lru_ctr;
 
 	b->buf = buf;
 	b->data = buf->data;
@@ -290,7 +274,7 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 
 	/* We are the last one touching this buffer, do the cleanups. */
 	if (!buf->refctr) {
-		RB_INSERT(ext4_buf_lru, &bc->lru_root, buf);
+		TAILQ_INSERT_TAIL(&bc->lru_root, buf, lru_node);
 		/* This buffer is ready to be flushed. */
 		if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 		    ext4_bcache_test_flag(buf, BC_UPTODATE)) {

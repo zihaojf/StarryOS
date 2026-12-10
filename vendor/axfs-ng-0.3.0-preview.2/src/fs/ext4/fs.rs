@@ -27,9 +27,9 @@ const CACHED_FILES: usize = 8;
 const PAGES_PER_FILE: usize = 256;
 const PAGE_BYTES: usize = 4096;
 // Keep recently closed files' page caches alive across close/reopen,
-// bounded by both file count (for lat_fs small files) and total pages (16 MiB).
-const RETAINED_FILES: usize = 1024;
-const RETAINED_MAX_PAGES: usize = 4096;
+// bounded by both file count (for lat_fs small files) and total pages (64 MiB).
+const RETAINED_FILES: usize = 4096;
+const RETAINED_MAX_PAGES: usize = 16384;
 
 type FilePages = lru::LruCache<u64, Vec<u8>>;
 
@@ -47,21 +47,28 @@ pub struct Ext4Filesystem {
     inner: Mutex<LwExt4Filesystem>,
     root_dir: OnceCell<DirEntry>,
     revision: AtomicUsize,
+    namespace_epoch: AtomicUsize,
     // One recently mapped file per mount, at most 256 additional 4 KiB frames.
     closed_mapping: Mutex<Option<(u32, Arc<crate::highlevel::ClosedMapping>)>>,
     clean_pages: Mutex<lru::LruCache<u32, FilePages>>,
-    metadata_cache: spin::Mutex<lru::LruCache<u32, Metadata>>,
+    metadata_cache: Mutex<lru::LruCache<u32, Metadata>>,
     // Deferred file-size extensions from buffered writes, visible to stat/fstat
     // before the dirty pages are flushed to lwext4.
     pending_sizes: spin::Mutex<BTreeMap<u32, u64>>,
     // Strong references to recently closed files' page caches so reopen hits RAM
     // without synchronous writeback + re-read. Never locked while holding page_cache.
     retained_files: Mutex<RetainedCache>,
+    // Serializes detached writeback with last unlink and inode-number reuse.
+    pub(super) retained_io: axsync::Mutex<()>,
+    #[cfg(feature = "times")]
+    pending_closes: Mutex<BTreeMap<u32, Arc<CachedFileShared>>>,
 }
 
 struct RetainedCache {
     files: lru::LruCache<u32, (usize, Arc<CachedFileShared>)>,
     total_pages: usize,
+    // On an I/O error keep both the dirty cache and its inode alive for retry.
+    failed: BTreeMap<u32, (Arc<CachedFileShared>, Arc<()>)>,
 }
 
 impl RetainedCache {
@@ -69,6 +76,7 @@ impl RetainedCache {
         Self {
             files: lru::LruCache::new(NonZeroUsize::new(RETAINED_FILES).unwrap()),
             total_pages: 0,
+            failed: BTreeMap::new(),
         }
     }
 }
@@ -88,11 +96,15 @@ impl Ext4Filesystem {
             }),
             root_dir: OnceCell::new(),
             revision: AtomicUsize::new(0),
+            namespace_epoch: AtomicUsize::new(0),
             closed_mapping: Mutex::new(None),
             clean_pages: Mutex::new(lru::LruCache::new(NonZeroUsize::new(CACHED_FILES).unwrap())),
-            metadata_cache: spin::Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
+            metadata_cache: Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
             pending_sizes: spin::Mutex::new(BTreeMap::new()),
             retained_files: Mutex::new(RetainedCache::new()),
+            retained_io: Default::default(),
+            #[cfg(feature = "times")]
+            pending_closes: Default::default(),
         });
         let _ = fs.root_dir.set(DirEntry::new_dir(
             |this| DirNode::new(Inode::new(fs.clone(), EXT4_ROOT_INO, Some(this))),
@@ -114,9 +126,7 @@ impl Ext4Filesystem {
 
     // Caller holds the filesystem mutation lock.
     pub(super) fn invalidate_metadata_inode(&self, ino: u32) {
-        if let Some(mut cache) = self.metadata_cache.try_lock() {
-            cache.pop(&ino);
-        }
+        self.metadata_cache.lock().pop(&ino);
     }
 
     pub(super) fn invalidate_all_metadata(&self) {
@@ -149,11 +159,9 @@ impl Ext4Filesystem {
     }
 
     pub(crate) fn get_retained(&self, ino: u32) -> Option<Arc<CachedFileShared>> {
-        self.retained_files
-            .lock()
-            .files
-            .get(&ino)
-            .map(|(_, shared)| shared.clone())
+        let mut retained = self.retained_files.lock();
+        retained.files.get(&ino).map(|(_, shared)| shared.clone())
+            .or_else(|| retained.failed.get(&ino).map(|(shared, _)| shared.clone()))
     }
 
     pub(crate) fn retain_shared(
@@ -163,6 +171,9 @@ impl Ext4Filesystem {
     ) -> Vec<(u32, Arc<CachedFileShared>)> {
         let pages = shared.page_count().max(1);
         let mut retained = self.retained_files.lock();
+        if retained.failed.contains_key(&ino) {
+            return Vec::new();
+        }
         if let Some((old_pages, _)) = retained.files.get_mut(&ino) {
             let prev = core::mem::replace(old_pages, pages);
             retained.total_pages = retained.total_pages.saturating_sub(prev) + pages;
@@ -186,19 +197,11 @@ impl Ext4Filesystem {
 
     pub(crate) fn pop_retained(&self, ino: u32) -> Option<Arc<CachedFileShared>> {
         let mut retained = self.retained_files.lock();
-        let (pages, shared) = retained.files.pop(&ino)?;
+        let Some((pages, shared)) = retained.files.pop(&ino) else {
+            return retained.failed.get(&ino).map(|(shared, _)| shared.clone());
+        };
         retained.total_pages = retained.total_pages.saturating_sub(pages);
         Some(shared)
-    }
-
-    pub(crate) fn drain_retained(&self) -> Vec<(u32, Arc<CachedFileShared>)> {
-        let mut retained = self.retained_files.lock();
-        let mut items = Vec::with_capacity(retained.files.len());
-        while let Some((ino, (_, shared))) = retained.files.pop_lru() {
-            items.push((ino, shared));
-        }
-        retained.total_pages = 0;
-        items
     }
 
     pub(crate) fn snapshot_retained(&self) -> Vec<(u32, Arc<CachedFileShared>)> {
@@ -207,6 +210,7 @@ impl Ext4Filesystem {
             .files
             .iter()
             .map(|(&ino, (_, shared))| (ino, shared.clone()))
+            .chain(retained.failed.iter().map(|(&ino, (shared, _))| (ino, shared.clone())))
             .collect()
     }
 
@@ -227,8 +231,67 @@ impl Ext4Filesystem {
         .map_err(into_vfs_err)
     }
 
-    pub(crate) fn flush_retained_shared(&self, ino: u32, shared: &CachedFileShared) -> VfsResult<()> {
-        shared.flush_dirty_ext4(self, ino)
+    #[cfg(feature = "times")]
+    pub(super) fn defer_times(&self, ino: u32, shared: &Arc<CachedFileShared>,
+                              atime: Option<core::time::Duration>, mtime: core::time::Duration) {
+        let mut pending = self.pending_closes.lock();
+        let previous_atime = pending.get(&ino).and_then(|old| old.close_times.lock().0);
+        let times = (atime.or(previous_atime), mtime);
+        *shared.close_times.lock() = times;
+        if let Some(meta) = self.metadata_cache.lock().peek_mut(&ino) {
+            if let Some(time) = times.0 { meta.atime = time; }
+            meta.mtime = mtime;
+            meta.ctime = mtime;
+        }
+        pending.insert(ino, shared.clone());
+    }
+
+    #[cfg(feature = "times")]
+    pub(super) fn discard_times(&self, ino: u32) {
+        self.pending_closes.lock().remove(&ino);
+    }
+
+    #[cfg(feature = "times")]
+    pub(super) fn overlay_times(&self, ino: u32, meta: &mut Metadata) {
+        if let Some(shared) = self.pending_closes.lock().get(&ino) {
+            let (atime, mtime) = *shared.close_times.lock();
+            if let Some(time) = atime { meta.atime = time; }
+            meta.mtime = mtime;
+            meta.ctime = mtime;
+        }
+    }
+
+    #[cfg(feature = "times")]
+    pub(super) fn flush_times(&self, fs: &mut LwExt4Filesystem, ino: u32) -> VfsResult<()> {
+        // The caller's filesystem lock serializes publication, writeback and
+        // explicit attribute changes. Do not hold the registry lock during I/O.
+        let pending = self.pending_closes.lock().get(&ino).cloned();
+        if let Some(shared) = pending {
+            let (atime, mtime) = *shared.close_times.lock();
+            fs.write_close_times(ino, atime, mtime).map_err(into_vfs_err)?;
+            self.invalidate_metadata_inode(ino);
+            self.pending_closes.lock().remove(&ino);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_retained_shared(&self, ino: u32, shared: &Arc<CachedFileShared>) -> VfsResult<()> {
+        let result = shared.flush_dirty_ext4(self, ino).and_then(|()| {
+            #[cfg(feature = "times")]
+            self.flush_times(&mut self.lock(), ino)?;
+            Ok(())
+        });
+        if result.is_err() {
+            let pin = self.lock().pin(ino);
+            let mut retained = self.retained_files.lock();
+            if let Some((pages, _)) = retained.files.pop(&ino) {
+                retained.total_pages -= pages;
+            }
+            retained.failed.insert(ino, (shared.clone(), pin));
+        } else {
+            self.retained_files.lock().failed.remove(&ino);
+        }
+        result
     }
 
     pub(super) fn remember_missing(&self, parent: u32, name: &str) {
@@ -241,13 +304,28 @@ impl Ext4Filesystem {
         }
     }
 
+    pub(super) fn namespace_epoch(&self) -> usize {
+        self.namespace_epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn lock_for_namespace_update(&self) -> MutexGuard<'_, LwExt4Filesystem> {
+        let fs = self.lock_for_update();
+        self.namespace_epoch.fetch_add(1, Ordering::AcqRel);
+        fs
+    }
+
     pub(super) fn lock_for_create(
         &self,
         parent: u32,
         name: &str,
+        absent_at: Option<usize>,
     ) -> (MutexGuard<'_, LwExt4Filesystem>, bool) {
         let fs = self.inner.lock();
         let previous = self.revision.fetch_add(1, Ordering::Release);
+        let epoch = self.namespace_epoch.fetch_add(1, Ordering::AcqRel);
+        if absent_at == Some(epoch) {
+            return (fs, true);
+        }
         let miss = self.missing_name.lock();
         let absent = miss.revision == previous
             && miss.parent == parent
@@ -370,9 +448,17 @@ impl FilesystemOps for Ext4Filesystem {
     }
 
     fn flush(&self) -> VfsResult<()> {
+        let _io = self.retained_io.lock();
         for (ino, shared) in self.snapshot_retained() {
             self.flush_retained_shared(ino, &shared)?;
         }
-        self.inner.lock().flush().map_err(into_vfs_err)
+        #[cfg(feature = "times")]
+        loop {
+            let pending = self.pending_closes.lock().iter().next()
+                .map(|(&ino, shared)| (ino, shared.clone()));
+            let Some((ino, shared)) = pending else { break };
+            self.flush_retained_shared(ino, &shared)?;
+        }
+        self.lock().flush().map_err(into_vfs_err)
     }
 }

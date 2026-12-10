@@ -182,6 +182,11 @@ impl CloneArgs {
         let old_proc_data = &curr.as_thread().proc_data;
 
         let mut new_task = new_user_task_shared(curr.clone_name(), new_uctx, set_child_tid);
+        #[cfg(target_arch = "riscv64")]
+        {
+            let _irq = kernel_guard::IrqSave::new();
+            unsafe { new_task.ctx_mut().fp_state.inherit_current() };
+        }
         if curr.sched_reset_on_fork() && !flags.contains(CloneFlags::THREAD) {
             new_task.set_sched_param(axtask::SCHED_OTHER, 0);
             new_task.set_sched_reset_on_fork(false);
@@ -228,7 +233,7 @@ impl CloneArgs {
                 Arc::new(SpinNoIrq::new(old_proc_data.signal.actions.lock().clone()))
             };
 
-            let proc_data = ProcessData::new(
+            let mut proc_data = ProcessData::new(
                 proc,
                 old_proc_data.exe_path.read().clone(),
                 old_proc_data.cmdline.read().clone(),
@@ -245,12 +250,12 @@ impl CloneArgs {
             proc_data.set_heap_top(old_proc_data.get_heap_top());
 
             {
-                let mut scope = proc_data.scope.write();
+                let scope = &mut Arc::get_mut(&mut proc_data).unwrap().scope;
                 if flags.contains(CloneFlags::FS) {
-                    FS_CONTEXT.scope_mut(&mut scope).clone_from(&FS_CONTEXT);
+                    FS_CONTEXT.scope_mut(scope).clone_from(&FS_CONTEXT);
                 } else {
                     FS_CONTEXT
-                        .scope_mut(&mut scope)
+                        .scope_mut(scope)
                         .lock()
                         .clone_from(&FS_CONTEXT.lock());
                 }

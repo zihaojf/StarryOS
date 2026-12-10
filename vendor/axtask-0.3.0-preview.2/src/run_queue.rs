@@ -753,8 +753,8 @@ impl AxRunQueue {
 
             // The strong reference count of `prev_task` will be decremented by 1,
             // but won't be dropped until `gc_entry()` is called.
-            assert!(Arc::strong_count(&prev_task) > 1);
-            assert!(Arc::strong_count(&next_task) >= 1);
+            debug_assert!(Arc::strong_count(&prev_task) > 1);
+            debug_assert!(Arc::strong_count(&next_task) >= 1);
 
             CurrentTask::set_current(prev_task, next_task);
 

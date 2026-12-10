@@ -420,14 +420,24 @@ mod imp {
         axfs_ng_vfs::profile::reset();
     }
 
-    #[inline]
-    fn ticks_to_us(ticks: u64, freq: u64) -> f64 {
-        ticks as f64 * 1_000_000.0 / freq as f64
+    // Decimal values in the profile JSON must be printable while RISC-V FS is Off.
+    struct Ratio(u128, u128);
+
+    impl core::fmt::Display for Ratio {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let digits = f.precision().unwrap_or(3);
+            let scale = 10u128.pow(digits as u32);
+            let scaled = (self.0 * scale + self.1 / 2).checked_div(self.1).unwrap_or(0);
+            write!(f, "{}.{:0digits$}", scaled / scale, scaled % scale)
+        }
     }
 
-    #[inline]
-    fn ticks_to_ms(ticks: u64, freq: u64) -> f64 {
-        ticks as f64 * 1_000.0 / freq as f64
+    fn ticks_to_us(ticks: u64, freq: u64) -> Ratio {
+        Ratio(u128::from(ticks) * 1_000_000, freq.into())
+    }
+
+    fn ticks_to_ms(ticks: u64, freq: u64) -> Ratio {
+        Ratio(u128::from(ticks) * 1_000, freq.into())
     }
 
     fn arch_name() -> &'static str {
@@ -462,13 +472,7 @@ mod imp {
         let total_ticks =
             user_ticks + syscall_ticks + pf_ticks + irq_ticks + idle_ticks + other_ticks;
 
-        let pct = |t: u64| -> f64 {
-            if total_ticks == 0 {
-                0.0
-            } else {
-                t as f64 * 100.0 / total_ticks as f64
-            }
-        };
+        let pct = |ticks| Ratio(u128::from(ticks) * 100, total_ticks.into());
 
         struct SyscallRow {
             sysno: usize,
@@ -575,16 +579,11 @@ mod imp {
             ticks_to_ms(sc_total_ticks, freq),
         ));
         for (idx, row) in rows.iter().enumerate() {
-            let avg_us = if row.count > 0 {
-                ticks_to_us(row.completed_ticks, freq) / row.count as f64
-            } else {
-                0.0
-            };
-            let sc_pct = if sc_total_ticks > 0 {
-                row.total_ticks as f64 * 100.0 / sc_total_ticks as f64
-            } else {
-                0.0
-            };
+            let avg_us = Ratio(
+                u128::from(row.completed_ticks) * 1_000_000,
+                u128::from(freq) * u128::from(row.count),
+            );
+            let sc_pct = Ratio(u128::from(row.total_ticks) * 100, sc_total_ticks.into());
             let comma = if idx + 1 < rows.len() { "," } else { "" };
             out.push_str(&format!(
                 "      {{\"sysno\": {}, \"name\": \"{}\", \"count\": {}, \"completed_ticks\": {}, \

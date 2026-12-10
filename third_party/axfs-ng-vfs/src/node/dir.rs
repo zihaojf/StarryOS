@@ -4,7 +4,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 
 use super::DirEntry;
 use crate::{
@@ -30,7 +30,33 @@ impl<F: FnMut(&str, u64, NodeType, u64) -> bool> DirEntrySink for F {
     }
 }
 
-type DirChildren = HashMap<String, DirEntry>;
+#[derive(Default)]
+struct DirChildren {
+    entries: HashMap<String, DirEntry>,
+    complete_at: Option<usize>,
+    // readdir supplies names, but does not materialize their dentries.
+    listed: HashSet<String>,
+    scan: Option<DirectoryScan>,
+}
+
+struct DirectoryScan {
+    epoch: usize,
+    next: u64,
+    names: HashSet<String>,
+}
+
+impl DirChildren {
+    fn absent_at(&self, name: &str, epoch: Option<usize>) -> bool {
+        epoch.is_some() && self.complete_at == epoch && name != DOT && name != DOTDOT
+            && !self.listed.contains(name)
+    }
+
+    fn advance(&mut self, previous: Option<usize>) {
+        if self.complete_at == previous {
+            self.complete_at = previous.map(|v| v.wrapping_add(1));
+        }
+    }
+}
 
 pub trait DirNodeOps: NodeOps {
     /// Reads directory entries.
@@ -84,8 +110,26 @@ pub trait DirNodeOps: NodeOps {
         Ok(entry)
     }
 
+    /// A namespace version shared by every alias of this directory. Opt-in
+    /// filesystems increment it once under their lock before each namespace edit.
+    fn namespace_epoch(&self) -> Option<usize> {
+        None
+    }
+
+    /// A complete directory snapshot observed this name absent at the given
+    /// epoch. Backends may skip their duplicate check only after revalidation.
+    fn create_at_epoch(
+        &self, name: &str, ty: NodeType, permission: NodePermission,
+        owner: Option<(u32, u32)>, _absent_at: Option<usize>,
+    ) -> VfsResult<DirEntry> {
+        self.create_with_owner(name, ty, permission, owner)
+    }
+
     /// Creates a link to a node.
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry>;
+
+    /// Whether the cached file dentry itself pins an unlinked on-disk inode.
+    fn dentry_pins_inode(&self) -> bool { false }
 
     /// Unlinks a directory entry by name.
     ///
@@ -173,7 +217,7 @@ impl DirNode {
     }
 
     fn forget_entry(children: &mut DirChildren, name: &str) {
-        if let Some(entry) = children.remove(name)
+        if let Some(entry) = children.entries.remove(name)
             && let Ok(dir) = entry.as_dir()
         {
             dir.forget();
@@ -181,22 +225,48 @@ impl DirNode {
     }
 
     fn lookup_locked(&self, name: &str, children: &mut DirChildren) -> VfsResult<DirEntry> {
+        self.open_locked(name, children, None)
+    }
+
+    fn open_locked(
+        &self, name: &str, children: &mut DirChildren, options: Option<&OpenOptions>,
+    ) -> VfsResult<DirEntry> {
         use hashbrown::hash_map::EntryRef;
-        match children.entry_ref(name) {
+        let epoch = self.ops.namespace_epoch();
+        let absent = children.absent_at(name, epoch);
+        let existing = match children.entries.entry_ref(name) {
             EntryRef::Occupied(e) => {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_dentry_hit();
-                Ok(e.get().clone())
+                e.get().clone()
             }
             EntryRef::Vacant(e) => {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_dentry_miss();
-                let node = self.ops.lookup(name)?;
-                if self.ops.is_cacheable() {
-                    e.insert(node.clone());
+                match if absent { Err(VfsError::NotFound) } else { self.ops.lookup(name) } {
+                    Ok(node) => {
+                        if self.ops.is_cacheable() {
+                            e.insert(node.clone());
+                        }
+                        node
+                    }
+                    Err(err) => {
+                        let options = options.filter(|opts| opts.create)
+                            .filter(|_| err.canonicalize() == VfsError::NotFound)
+                            .ok_or(err)?;
+                        let node = self.create_for_open(name, options, epoch.filter(|_| absent))?;
+                        Self::mark_created(&node, epoch);
+                        e.insert(node.clone());
+                        children.advance(epoch);
+                        return Ok(node);
+                    }
                 }
-                Ok(node)
             }
+        };
+        if options.is_some_and(|opts| opts.create_new) {
+            Err(VfsError::AlreadyExists)
+        } else {
+            Ok(existing)
         }
     }
 
@@ -216,7 +286,7 @@ impl DirNode {
     /// Looks up a directory entry by name in cache.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
         if self.ops.is_cacheable() {
-            let hit = self.cache.lock().get(name).cloned();
+            let hit = self.cache.lock().entries.get(name).cloned();
             #[cfg(feature = "profile")]
             if hit.is_some() {
                 crate::profile::inc_dentry_hit();
@@ -232,22 +302,61 @@ impl DirNode {
     /// Inserts a directory entry into the cache.
     pub fn insert_cache(&self, name: String, entry: DirEntry) -> Option<DirEntry> {
         if self.ops.is_cacheable() {
-            self.cache.lock().insert(name, entry)
+            self.cache.lock().entries.insert(name, entry)
         } else {
             None
         }
     }
 
     pub fn read_dir(&self, offset: u64, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        self.ops.read_dir(offset, sink)
+        let Some(epoch) = self.ops.namespace_epoch() else {
+            return self.ops.read_dir(offset, sink);
+        };
+        let scan = {
+            let mut cache = self.cache.lock();
+            if cache.complete_at == Some(epoch) {
+                None
+            } else if offset == 0 {
+                Some(DirectoryScan { epoch, next: 0, names: HashSet::new() })
+            } else {
+                cache.scan.take().filter(|scan| scan.epoch == epoch && scan.next == offset)
+            }
+        };
+        let Some(mut scan) = scan else { return self.ops.read_dir(offset, sink) };
+        let mut full = false;
+        let count = self.ops.read_dir(offset, &mut |name: &str, ino, ty, next| {
+            if !sink.accept(name, ino, ty, next) {
+                full = true;
+                return false;
+            }
+            scan.next = next;
+            if name != DOT && name != DOTDOT {
+                scan.names.insert(name.to_owned());
+            }
+            true
+        })?;
+        let mut cache = self.cache.lock();
+        if self.ops.namespace_epoch() == Some(epoch) {
+            if full {
+                cache.scan = Some(scan);
+            } else {
+                cache.listed = scan.names;
+                cache.complete_at = Some(epoch);
+                cache.scan = None;
+            }
+        }
+        Ok(count)
     }
 
     /// Creates a link to a node.
     pub fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
         verify_entry_name(name)?;
 
+        let mut children = self.cache.lock();
+        let epoch = self.ops.namespace_epoch();
         self.ops.link(name, node).inspect(|entry| {
-            self.cache.lock().insert(name.to_owned(), entry.clone());
+            children.entries.insert(name.to_owned(), entry.clone());
+            children.advance(epoch);
         })
     }
 
@@ -256,7 +365,22 @@ impl DirNode {
         verify_entry_name(name)?;
 
         let mut children = self.cache.lock();
-        let entry = self.lookup_locked(name, &mut children)?;
+        // Borrow the cached dentry during validation. Keep the directory lock
+        // until the filesystem mutation and cache removal have both completed.
+        let epoch = self.ops.namespace_epoch();
+        let mut uncached = None;
+        let entry = if let Some(entry) = children.entries.get(name) {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_dentry_hit();
+            entry
+        } else {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_dentry_miss();
+            if children.absent_at(name, epoch) {
+                return Err(VfsError::NotFound);
+            }
+            uncached.insert(self.ops.lookup(name)?)
+        };
         if entry.covered() {
             return Err(VfsError::ResourceBusy);
         }
@@ -266,15 +390,35 @@ impl DirNode {
             _ => {}
         }
 
+        if !is_dir && self.ops.dentry_pins_inode() {
+            // Release the lookup/cache pin before the backend counts live users.
+            // Open files and mappings own independent references.
+            let weak = entry.downgrade();
+            drop(uncached);
+            children.entries.remove(name);
+            if let Err(err) = self.ops.unlink(name) {
+                if let Some(entry) = weak.upgrade() {
+                    children.entries.insert(name.to_owned(), entry);
+                }
+                children.complete_at = None;
+                children.scan = None;
+                return Err(err);
+            }
+            children.listed.remove(name);
+            children.advance(epoch);
+            return Ok(());
+        }
         self.ops.unlink(name).inspect(|_| {
             Self::forget_entry(&mut children, name);
+            children.listed.remove(name);
+            children.advance(epoch);
         })
     }
 
     /// Returns whether the directory contains children.
     pub fn has_children(&self) -> VfsResult<bool> {
         let mut has_children = false;
-        self.read_dir(0, &mut |name: &str, _, _, _| {
+        self.ops.read_dir(0, &mut |name: &str, _, _, _| {
             if name != DOT && name != DOTDOT {
                 has_children = true;
                 false
@@ -285,6 +429,12 @@ impl DirNode {
         Ok(has_children)
     }
 
+    fn mark_created(entry: &DirEntry, previous: Option<usize>) {
+        if let Some(previous) = previous && let Ok(dir) = entry.as_dir() {
+            dir.cache.lock().complete_at = Some(previous.wrapping_add(1));
+        }
+    }
+
     fn create_locked(
         &self,
         name: &str,
@@ -293,8 +443,12 @@ impl DirNode {
         owner: Option<(u32, u32)>,
         children: &mut DirChildren,
     ) -> VfsResult<DirEntry> {
-        let entry = self.ops.create_with_owner(name, node_type, permission, owner)?;
-        children.insert(name.to_owned(), entry.clone());
+        let epoch = self.ops.namespace_epoch();
+        let absent = !children.entries.contains_key(name) && children.absent_at(name, epoch);
+        let entry = self.ops.create_at_epoch(name, node_type, permission, owner, epoch.filter(|_| absent))?;
+        Self::mark_created(&entry, epoch);
+        children.advance(epoch);
+        children.entries.insert(name.to_owned(), entry.clone());
         Ok(entry)
     }
 
@@ -360,6 +514,15 @@ impl DirNode {
 
         self.ops.rename(src_name, dst_dir, dst_name).inspect(|_| {
             let (mut src_children, mut dst_children) = self.lock_both_cache(dst_dir);
+            // Locks were released for the backend rename. A newer snapshot or
+            // dentry may already have been installed by the time we evict the
+            // two names, so neither cache can still prove names absent.
+            src_children.complete_at = None;
+            src_children.scan = None;
+            if let Some(dst) = dst_children.as_mut() {
+                dst.complete_at = None;
+                dst.scan = None;
+            }
             Self::forget_entry(&mut src_children, src_name);
             Self::forget_entry(
                 dst_children
@@ -374,17 +537,10 @@ impl DirNode {
     pub fn open_file(&self, name: &str, options: &OpenOptions) -> VfsResult<DirEntry> {
         verify_entry_name(name)?;
 
-        let mut children = self.cache.lock();
-        match self.lookup_locked(name, &mut children) {
-            Ok(val) => {
-                if options.create_new {
-                    return Err(VfsError::AlreadyExists);
-                }
-                return Ok(val);
-            }
-            Err(err) if err.canonicalize() == VfsError::NotFound && options.create => {}
-            Err(err) => return Err(err),
-        }
+        self.open_locked(name, &mut self.cache.lock(), Some(options))
+    }
+
+    fn create_for_open(&self, name: &str, options: &OpenOptions, absent_at: Option<usize>) -> VfsResult<DirEntry> {
         let mut permission = options.permission;
         let mut owner = options.user;
         if let Some((uid, gid)) = owner {
@@ -402,13 +558,13 @@ impl DirNode {
                 }
             }
         }
-        self.create_locked(name, options.node_type, permission, owner, &mut children)
+        self.ops.create_at_epoch(name, options.node_type, permission, owner, absent_at)
     }
 
     /// Clears the cache of directory entries & user data, allowing them to be
     /// released.
     pub(crate) fn forget(&self) {
-        for (_, child) in mem::take(self.cache.lock().deref_mut()) {
+        for (_, child) in mem::take(self.cache.lock().deref_mut()).entries {
             if let Ok(dir) = child.as_dir() {
                 dir.forget();
             }

@@ -63,7 +63,7 @@ impl Shared {
             slot.take()
         };
         if let Some(task) = writer {
-            axtask::unblock_task(&task);
+            axtask::unblock_owned_task(task);
         }
         if self.poll_tx_waiters.load(Ordering::Acquire)
             && self.poll_tx_waiters.swap(false, Ordering::AcqRel)
@@ -73,20 +73,17 @@ impl Shared {
     }
 
     fn notify_readers(&self) {
-        // Pair publication and enrollment under one lock. A reader that
-        // observed an empty pipe before this event must retry before sleeping.
-        let reader = {
-            let mut slot = self.sleeping_reader.lock();
-            let reader = slot.take();
-            // Publishers hold the same lock. Once the generation changes, the
-            // previous sleeper no longer needs to take the lock for cleanup.
-            let generation = self.read_generation.load(Ordering::Relaxed);
-            self.read_generation
-                .store(generation.wrapping_add(1), Ordering::Release);
-            reader
-        };
-        if let Some(task) = reader {
-            axtask::unblock_task(&task);
+        // Bit zero denotes an enrolled reader. A publisher racing enrollment
+        // either sees that bit or makes the reader's compare_exchange fail.
+        if self.read_generation.fetch_add(2, Ordering::AcqRel) & 1 != 0 {
+            let reader = {
+                let mut slot = self.sleeping_reader.lock();
+                self.read_generation.fetch_and(!1, Ordering::Relaxed);
+                slot.take()
+            };
+            if let Some(task) = reader {
+                axtask::unblock_owned_task(task);
+            }
         }
         if self.poll_rx_waiters.load(Ordering::Acquire)
             && self.poll_rx_waiters.swap(false, Ordering::AcqRel)
@@ -257,11 +254,16 @@ impl FileLike for Pipe {
             let mut occupied = false;
             let mut enrolled = false;
             axtask::park_with(&self.shared.sleeping_reader, |task, slot| {
-                if self.shared.read_generation.load(Ordering::Relaxed) != observed || self.closed() {
+                if self.closed() {
                     return false;
                 }
                 occupied = slot.is_some();
                 if occupied {
+                    return false;
+                }
+                if self.shared.read_generation.compare_exchange(
+                    observed & !1, observed | 1, Ordering::AcqRel, Ordering::Relaxed,
+                ).is_err() {
                     return false;
                 }
                 *slot = Some(task.clone());
@@ -272,10 +274,11 @@ impl FileLike for Pipe {
                 // Additional readers use the same queue as poll/select.
                 return self.blocking_io(IoEvents::IN, |w| self.try_read(dst, w));
             }
-            if enrolled && self.shared.read_generation.load(Ordering::Acquire) == observed {
+            if enrolled && self.shared.read_generation.load(Ordering::Acquire) == (observed | 1) {
                 // A signal can resume the task without consuming its slot.
                 let mut slot = self.shared.sleeping_reader.lock();
                 if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
+                    self.shared.read_generation.fetch_and(!1, Ordering::Relaxed);
                     slot.take();
                 }
             }
@@ -291,7 +294,68 @@ impl FileLike for Pipe {
             return Ok(0);
         }
 
-        let total_written = core::cell::Cell::new(0usize);
+        if size <= 8 {
+            if current().take_interrupt() {
+                return Err(AxError::Interrupted);
+            }
+            if self.closed() {
+                raise_pipe();
+                return Err(AxError::BrokenPipe);
+            }
+            let mut ring = self.shared.buffer.lock();
+            if ring.vacant_len() >= size {
+                let empty = ring.is_empty();
+                let mut bytes = [0; 8];
+                let written = src.read(&mut bytes[..size])?;
+                ring.push_slice(&bytes[..written]);
+                drop(ring);
+                if empty && written != 0 {
+                    self.shared.notify_readers();
+                }
+                if written == size || self.nonblocking() {
+                    return Ok(written);
+                }
+                // A vectored source may supply only part of the request.
+                return self.write_remaining(src, size, written);
+            }
+        }
+        self.write_remaining(src, size, 0)
+    }
+
+    fn stat(&self) -> AxResult<Kstat> {
+        Ok(Kstat {
+            mode: S_IFIFO | if self.is_read() { 0o444 } else { 0o222 },
+            ..Default::default()
+        })
+    }
+
+    fn path(&self) -> Cow<'_, str> {
+        format!("pipe:[{}]", self as *const _ as usize).into()
+    }
+
+    fn set_nonblocking(&self, nonblocking: bool) -> AxResult {
+        self.non_blocking.store(nonblocking, Ordering::Release);
+        Ok(())
+    }
+
+    fn nonblocking(&self) -> bool {
+        self.non_blocking.load(Ordering::Acquire)
+    }
+
+    fn ioctl(&self, cmd: u32, arg: usize) -> AxResult<usize> {
+        match cmd {
+            FIONREAD => {
+                (arg as *mut u32).vm_write(self.shared.buffer.lock().occupied_len() as u32)?;
+                Ok(0)
+            }
+            _ => Err(AxError::NotATty),
+        }
+    }
+}
+
+impl Pipe {
+    fn write_remaining(&self, src: &mut IoSrc, size: usize, already_written: usize) -> AxResult<usize> {
+        let total_written = core::cell::Cell::new(already_written);
 
         let mut attempt = |waiter: Option<&Waker>| {
             if self.closed() {
@@ -390,35 +454,6 @@ impl FileLike for Pipe {
         }
     }
 
-    fn stat(&self) -> AxResult<Kstat> {
-        Ok(Kstat {
-            mode: S_IFIFO | if self.is_read() { 0o444 } else { 0o222 },
-            ..Default::default()
-        })
-    }
-
-    fn path(&self) -> Cow<'_, str> {
-        format!("pipe:[{}]", self as *const _ as usize).into()
-    }
-
-    fn set_nonblocking(&self, nonblocking: bool) -> AxResult {
-        self.non_blocking.store(nonblocking, Ordering::Release);
-        Ok(())
-    }
-
-    fn nonblocking(&self) -> bool {
-        self.non_blocking.load(Ordering::Acquire)
-    }
-
-    fn ioctl(&self, cmd: u32, arg: usize) -> AxResult<usize> {
-        match cmd {
-            FIONREAD => {
-                (arg as *mut u32).vm_write(self.shared.buffer.lock().occupied_len() as u32)?;
-                Ok(0)
-            }
-            _ => Err(AxError::NotATty),
-        }
-    }
 }
 
 impl Pollable for Pipe {

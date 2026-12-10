@@ -352,6 +352,9 @@ const PAGE_SIZE: usize = 4096;
 pub struct PageCache {
     addr: VirtAddr,
     dirty: bool,
+    // Assigned on the first ELF snapshot and invalidated before mutable access.
+    snapshot_id: Option<u64>,
+    mapped: bool,
 }
 
 impl PageCache {
@@ -364,12 +367,24 @@ impl PageCache {
         Ok(Self {
             addr: addr.into(),
             dirty: false,
+            snapshot_id: None,
+            mapped: false,
         })
     }
 
     /// Returns the physical address of this page.
     pub fn paddr(&self) -> PhysAddr {
         virt_to_phys(self.addr)
+    }
+
+    /// Exposing a frame to a shared mapping allows writes outside the cache lock.
+    pub fn mapping_paddr(&mut self) -> PhysAddr {
+        self.mapped = true;
+        self.paddr()
+    }
+
+    fn bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.addr.as_ptr(), PAGE_SIZE) }
     }
 
     /// Marks this page as dirty so it will be flushed on eviction.
@@ -379,6 +394,7 @@ impl PageCache {
 
     /// Returns a mutable slice over the page data.
     pub fn data(&mut self) -> &mut [u8] {
+        self.snapshot_id = None;
         unsafe { core::slice::from_raw_parts_mut(self.addr.as_mut_ptr(), PAGE_SIZE) }
     }
 }
@@ -593,6 +609,8 @@ enum MappingReuse {
 }
 
 pub(crate) struct CachedFileShared {
+    #[cfg(all(feature = "ext4", feature = "times"))]
+    pub(crate) close_times: kspin::SpinNoPreempt<(Option<core::time::Duration>, core::time::Duration)>,
     #[cfg(feature = "ext4")]
     mapping_reuse: Mutex<MappingReuse>,
     page_cache: Mutex<PageMap>,
@@ -606,6 +624,8 @@ impl CachedFileShared {
         Self {
             #[cfg(feature = "ext4")]
             mapping_reuse: Mutex::new(MappingReuse::Unused),
+            #[cfg(all(feature = "ext4", feature = "times"))]
+            close_times: Default::default(),
             page_cache: Mutex::new(PageMap::new(256)),
             evict_listeners: Mutex::new(LinkedList::default()),
             cached_len: AtomicU64::new(LEN_UNKNOWN),
@@ -617,11 +637,18 @@ impl CachedFileShared {
         Self {
             #[cfg(feature = "ext4")]
             mapping_reuse: Mutex::new(MappingReuse::Unused),
+            #[cfg(all(feature = "ext4", feature = "times"))]
+            close_times: Default::default(),
             page_cache: Mutex::new(PageMap::new_unbounded()),
             evict_listeners: Mutex::new(LinkedList::default()),
             cached_len: AtomicU64::new(LEN_UNKNOWN),
             on_disk_len: AtomicU64::new(LEN_UNKNOWN),
         }
+    }
+
+    #[cfg(feature = "ext4")]
+    fn can_retain(&self) -> bool {
+        self.evict_listeners.lock().is_empty()
     }
 
     /// Returns the current number of cached pages in this file.
@@ -781,8 +808,8 @@ impl CachedFile {
     pub fn get_or_create(location: Location) -> Self {
         let in_memory = location.filesystem().name() == "tmpfs";
 
-        let mut guard = location.user_data();
-        let shared = if let Some(shared) = guard.get::<FileUserData>().and_then(|it| it.get()) {
+        let local = location.user_data().get::<FileUserData>().and_then(|data| data.get());
+        let shared = if let Some(shared) = local {
             shared
         } else {
             #[cfg(feature = "ext4")]
@@ -798,21 +825,27 @@ impl CachedFile {
             #[cfg(not(feature = "ext4"))]
             let retained: Option<Arc<CachedFileShared>> = None;
 
-            let (shared, user_data) = if let Some(shared) = retained {
-                let user_data = FileUserData::Weak(Arc::downgrade(&shared));
-                (shared, user_data)
-            } else if in_memory {
-                let shared = Arc::new(CachedFileShared::new_unbounded());
-                (shared.clone(), FileUserData::Strong(shared))
+            // Retained writeback may sleep. Only lock dentry user data after
+            // that lookup, and account for concurrent opens before publishing.
+            let mut guard = location.user_data();
+            if let Some(shared) = guard.get::<FileUserData>().and_then(|data| data.get()) {
+                shared
             } else {
-                let shared = Arc::new(CachedFileShared::new());
-                let user_data = FileUserData::Weak(Arc::downgrade(&shared));
-                (shared, user_data)
-            };
-            guard.insert(user_data);
-            shared
+                let (shared, user_data) = if let Some(shared) = retained {
+                    let user_data = FileUserData::Weak(Arc::downgrade(&shared));
+                    (shared, user_data)
+                } else if in_memory {
+                    let shared = Arc::new(CachedFileShared::new_unbounded());
+                    (shared.clone(), FileUserData::Strong(shared))
+                } else {
+                    let shared = Arc::new(CachedFileShared::new());
+                    let user_data = FileUserData::Weak(Arc::downgrade(&shared));
+                    (shared, user_data)
+                };
+                guard.insert(user_data);
+                shared
+            }
         };
-        drop(guard);
 
         Self {
             inner: location,
@@ -981,8 +1014,27 @@ impl CachedFile {
         }
     }
 
+    /// Visits a resident range and identifies its current contents. Shared-mapped
+    /// pages take the ordinary file fault path because user stores bypass this lock.
+    pub fn with_resident_snapshot(&self, offset: u64, len: usize, visit: impl FnOnce(u64, &[u8])) {
+        self.with_resident_range(offset, len, |page, range| {
+            if page.mapped {
+                return;
+            }
+            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+            let id = *page.snapshot_id.get_or_insert_with(|| NEXT_ID.fetch_add(1, Ordering::Relaxed));
+            visit(id, &page.bytes()[range]);
+        });
+    }
+
     /// Visits a resident range in one file page without reading from disk.
     pub fn with_resident_bytes(&self, offset: u64, len: usize, visit: impl FnOnce(&[u8])) {
+        self.with_resident_range(offset, len, |page, range| visit(&page.bytes()[range]));
+    }
+
+    fn with_resident_range(
+        &self, offset: u64, len: usize, visit: impl FnOnce(&mut PageCache, Range<usize>),
+    ) {
         let Ok(pn) = u32::try_from(offset / PAGE_SIZE as u64) else {
             return;
         };
@@ -1000,7 +1052,7 @@ impl CachedFile {
             && len <= PAGE_SIZE - start
             && size.is_some_and(|size| offset <= size && len as u64 <= size - offset)
         {
-            visit(&page.data()[start..start + len]);
+            visit(page, start..start + len);
         }
     }
 
@@ -1075,7 +1127,7 @@ impl CachedFile {
         if page_offset + to_read <= PAGE_SIZE {
             let mut guard = self.shared.page_cache.lock();
             let page = self.page_or_insert(file, &mut guard, start_page)?.0;
-            dst.write(&page.data()[page_offset..page_offset + to_read])?;
+            dst.write(&page.bytes()[page_offset..page_offset + to_read])?;
             return Ok(to_read);
         }
         self.with_pages(
@@ -1083,7 +1135,7 @@ impl CachedFile {
             |_| Ok(0),
             |read, page, range| {
                 let len = range.end - range.start;
-                dst.write(&page.data()[range.start..range.end])?;
+                dst.write(&page.bytes()[range.start..range.end])?;
                 Ok(read + len)
             },
         )
@@ -1379,7 +1431,7 @@ impl Drop for CachedFile {
         }
         #[cfg(feature = "ext4")]
         if !self.in_memory
-            && self.shared.evict_listeners.lock().is_empty()
+            && self.shared.can_retain()
             && let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>()
         {
             inode.retain_shared(self.shared.clone());
@@ -1712,6 +1764,15 @@ impl Drop for File {
             }
             if flags & 2 != 0 {
                 update.mtime = Some(now);
+            }
+            #[cfg(feature = "ext4")]
+            if flags & 2 != 0
+                && let FileBackend::Cached(cache) = &self.inner
+                && cache.shared.can_retain()
+                && let Ok(inode) = cache.inner.entry().downcast::<crate::fs::ext4::Inode>()
+                && inode.defer_close(&cache.shared, update.atime, now)
+            {
+                return;
             }
             if let Err(err) = self.inner.location().update_metadata(update) {
                 warn!("Failed to update file times on drop: {err:?}");

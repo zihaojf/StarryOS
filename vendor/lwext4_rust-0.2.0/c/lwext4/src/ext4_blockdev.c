@@ -192,7 +192,7 @@ int ext4_block_cache_shake(struct ext4_blockdev *bdev)
 
 	bdev->bc->dont_shake = true;
 
-	while (!RB_EMPTY(&bdev->bc->lru_root) &&
+	while (!TAILQ_EMPTY(&bdev->bc->lru_root) &&
 		ext4_bcache_is_full(bdev->bc)) {
 
 		buf = ext4_buf_lowest_lru(bdev->bc);
@@ -258,9 +258,10 @@ int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
 		return EOK;
 	}
 
-	b->buf->verified_inode = 0;
+	b->buf->verified_inodes_mask = 0;
 	b->buf->verified_group = 0;
 	b->buf->dir_ino = 0;
+	b->buf->dir_free_offset = 0;
 	b->buf->bitmap_bytes = 0;
 	r = ext4_blocks_get_direct(bdev, b->data, lba, 1);
 	if (r != EOK) {

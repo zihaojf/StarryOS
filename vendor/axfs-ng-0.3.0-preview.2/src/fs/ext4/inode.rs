@@ -48,10 +48,23 @@ impl Inode {
     }
 
     pub(crate) fn get_retained(&self) -> Option<Arc<crate::highlevel::CachedFileShared>> {
+        let _io = self.fs.retained_io.lock();
         self.fs.get_retained(self.ino)
     }
 
     pub(crate) fn retain_shared(&self, shared: Arc<crate::highlevel::CachedFileShared>) {
+        let _io = self.fs.retained_io.lock();
+        if self.fs.lock().is_orphan(self.ino) {
+            // Other handles to an unlinked inode still need these bytes.
+            if let Err(err) = self.fs.flush_retained_shared(self.ino, &shared) {
+                log::warn!("Failed to flush open orphan: {err:?}");
+            }
+            return;
+        }
+        self.retain_locked(shared);
+    }
+
+    fn retain_locked(&self, shared: Arc<crate::highlevel::CachedFileShared>) {
         for (ev_ino, ev_shared) in self.fs.retain_shared(self.ino, shared) {
             if let Err(err) = self.fs.flush_retained_shared(ev_ino, &ev_shared) {
                 log::warn!("Failed to flush evicted cached file {ev_ino}: {err:?}");
@@ -59,11 +72,53 @@ impl Inode {
         }
     }
 
+    #[cfg(feature = "times")]
+    pub(crate) fn defer_close(
+        &self, shared: &Arc<crate::highlevel::CachedFileShared>,
+        atime: Option<core::time::Duration>, mtime: core::time::Duration,
+    ) -> bool {
+        let _io = self.fs.retained_io.lock();
+        let retained = self.fs.get_retained(self.ino);
+        if retained.as_ref().map_or_else(
+            || Arc::strong_count(shared) != 1,
+            |old| !Arc::ptr_eq(old, shared),
+        ) {
+            return false;
+        }
+        {
+            let fs = self.fs.lock();
+            if fs.is_orphan(self.ino) { return false; }
+            self.fs.defer_times(self.ino, shared, atime, mtime);
+        }
+        self.retain_locked(shared.clone());
+        true
+    }
+
     pub(crate) fn flush_and_evict_retained(&self) -> VfsResult<()> {
+        let _io = self.fs.retained_io.lock();
         if let Some(shared) = self.fs.pop_retained(self.ino) {
             self.fs.flush_retained_shared(self.ino, &shared)?;
         }
         Ok(())
+    }
+
+    fn metadata_from_attr(attr: &FileAttr) -> Metadata {
+        Metadata {
+            inode: attr.ino as _,
+            device: attr.device,
+            nlink: attr.nlink,
+            mode: NodePermission::from_bits_truncate(attr.mode as u16),
+            node_type: into_vfs_type(attr.node_type),
+            uid: attr.uid,
+            gid: attr.gid,
+            size: attr.size,
+            block_size: attr.block_size,
+            blocks: attr.blocks,
+            rdev: DeviceId::default(),
+            atime: attr.atime,
+            mtime: attr.mtime,
+            ctime: attr.ctime,
+        }
     }
 
     fn pinned(&self, fs: &mut LwExt4Filesystem, ino: u32) -> Arc<Self> {
@@ -100,6 +155,8 @@ impl Inode {
     }
 
     fn update_ctime_locked(&self, fs: &mut LwExt4Filesystem, ino: u32) -> VfsResult<()> {
+        #[cfg(feature = "times")]
+        self.fs.flush_times(fs, ino)?;
         fs.update_attrs(ino, None, None, None, None)
         .map_err(into_vfs_err)
     }
@@ -117,27 +174,14 @@ impl NodeOps for Inode {
         let mut fs = self.fs.lock();
         let mut attr = FileAttr::default();
         fs.get_attr(self.ino, &mut attr).map_err(into_vfs_err)?;
-        let mut metadata = Metadata {
-            inode: self.ino as _,
-            device: attr.device,
-            nlink: attr.nlink,
-            mode: NodePermission::from_bits_truncate(attr.mode as u16),
-            node_type: into_vfs_type(attr.node_type),
-            uid: attr.uid,
-            gid: attr.gid,
-            size: attr.size,
-            block_size: attr.block_size,
-            blocks: attr.blocks,
-            rdev: DeviceId::default(),
-            atime: attr.atime,
-            mtime: attr.mtime,
-            ctime: attr.ctime,
-        };
+        let mut metadata = Self::metadata_from_attr(&attr);
         if let Some(pending) = self.fs.pending_size(self.ino)
             && pending > metadata.size
         {
             metadata.size = pending;
         }
+        #[cfg(feature = "times")]
+        self.fs.overlay_times(self.ino, &mut metadata);
         self.fs.cache_metadata(self.ino, &metadata);
         Ok(metadata)
     }
@@ -145,6 +189,8 @@ impl NodeOps for Inode {
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         let mut fs = self.fs.lock_for_update();
         self.fs.invalidate_metadata_inode(self.ino);
+        #[cfg(feature = "times")]
+        self.fs.flush_times(&mut fs, self.ino)?;
         fs.update_attrs(self.ino, update.mode.map(|m| m.bits() as u32),
                         update.owner, update.atime, update.mtime)
         .map_err(into_vfs_err)?;
@@ -160,6 +206,8 @@ impl NodeOps for Inode {
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
+        #[cfg(feature = "times")]
+        self.fs.flush_times(&mut self.fs.lock(), self.ino)?;
         Ok(())
     }
 
@@ -271,6 +319,17 @@ impl DirNodeOps for Inode {
         &self, name: &str, node_type: NodeType, permission: NodePermission,
         owner: Option<(u32, u32)>,
     ) -> VfsResult<DirEntry> {
+        self.create_at_epoch(name, node_type, permission, owner, None)
+    }
+
+    fn namespace_epoch(&self) -> Option<usize> {
+        Some(self.fs.namespace_epoch())
+    }
+
+    fn create_at_epoch(
+        &self, name: &str, node_type: NodeType, permission: NodePermission,
+        owner: Option<(u32, u32)>, absent_at: Option<usize>,
+    ) -> VfsResult<DirEntry> {
         let inode_type = match node_type {
             NodeType::Fifo => InodeType::Fifo,
             NodeType::CharacterDevice => InodeType::CharacterDevice,
@@ -283,7 +342,7 @@ impl DirNodeOps for Inode {
                 return Err(VfsError::InvalidData);
             }
         };
-        let (mut fs, absent) = self.fs.lock_for_create(self.ino, name);
+        let (mut fs, absent) = self.fs.lock_for_create(self.ino, name, absent_at);
         if !absent {
             match fs.lookup(self.ino, name).map_err(into_vfs_err) {
                 Ok(_) => return Err(VfsError::AlreadyExists),
@@ -291,13 +350,15 @@ impl DirNodeOps for Inode {
                 Err(err) => return Err(err),
             }
         }
-        let ino = fs
-            .create_with_owner(self.ino, name, inode_type, permission.bits() as _, owner)
+        let attr = fs
+            .create_with_attrs(self.ino, name, inode_type, permission.bits() as _, owner)
             .map_err(into_vfs_err)?;
+        let ino = attr.ino;
         self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_metadata_inode(ino);
         self.fs.clear_pending_size(ino);
         self.fs.invalidate_pages(ino);
+        self.fs.cache_metadata(ino, &Self::metadata_from_attr(&attr));
 
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
@@ -318,7 +379,7 @@ impl DirNodeOps for Inode {
     }
 
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
-        let mut fs = self.fs.lock_for_update();
+        let mut fs = self.fs.lock_for_namespace_update();
         let target_ino = node.inode() as u32;
         fs.link(self.ino, name, target_ino)
             .map_err(into_vfs_err)?;
@@ -328,32 +389,36 @@ impl DirNodeOps for Inode {
         self.lookup_locked(&mut fs, name)
     }
 
+    fn dentry_pins_inode(&self) -> bool { true }
+
     fn unlink(&self, name: &str) -> VfsResult<()> {
-        let mut unlinked_ino = None;
-        let discarded = {
-            let mut fs = self.fs.lock_for_update();
-            fs.unlink_with(self.ino, name, |child| {
-                unlinked_ino = Some(child);
-                self.fs.invalidate_pages(child);
-            })
-            .map_err(into_vfs_err)?;
+        let _io = self.fs.retained_io.lock();
+        let detached = {
+            let mut fs = self.fs.lock_for_namespace_update();
+            let (child, still_linked) = fs
+                .unlink_with_status(self.ino, name, |child| self.fs.invalidate_pages(child))
+                .map_err(into_vfs_err)?;
             self.fs.invalidate_metadata_inode(self.ino);
-            if let Some(child) = unlinked_ino {
-                self.fs.invalidate_metadata_inode(child);
-                let mut attr = FileAttr::default();
-                let still_linked = fs.get_attr(child, &mut attr).is_ok() && attr.nlink > 0;
-                if !still_linked {
-                    self.fs.clear_pending_size(child);
-                    self.fs.pop_retained(child)
-                } else {
-                    None
-                }
-            } else {
+            self.fs.invalidate_metadata_inode(child);
+            if still_linked {
                 None
+            } else {
+                let live = fs.is_orphan(child);
+                let pin = live.then(|| fs.pin(child));
+                if !live {
+                    self.fs.clear_pending_size(child);
+                    #[cfg(feature = "times")]
+                    self.fs.discard_times(child);
+                }
+                self.fs.pop_retained(child).map(|shared| (child, shared, pin))
             }
         };
-        if let Some(shared) = discarded {
-            shared.discard_dirty();
+        if let Some((ino, shared, pin)) = detached {
+            if pin.is_some() {
+                self.fs.flush_retained_shared(ino, &shared)?;
+            } else {
+                shared.discard_dirty();
+            }
         }
         Ok(())
     }
@@ -362,10 +427,12 @@ impl DirNodeOps for Inode {
         let dst_dir: Arc<Self> = dst_dir.downcast().map_err(|_| VfsError::InvalidInput)?;
         // Flush any retained dirty caches outside the filesystem lock so an
         // overwritten destination inode cannot keep stale dirty pages.
-        for (ino, shared) in self.fs.drain_retained() {
+        let _io = self.fs.retained_io.lock();
+        for (ino, shared) in self.fs.snapshot_retained() {
             self.fs.flush_retained_shared(ino, &shared)?;
+            self.fs.pop_retained(ino);
         }
-        let mut fs = self.fs.lock_for_update();
+        let mut fs = self.fs.lock_for_namespace_update();
         self.fs.invalidate_all_metadata();
         self.fs.invalidate_namespace_pages();
         fs.rename(self.ino, src_name, dst_dir.ino, dst_name)

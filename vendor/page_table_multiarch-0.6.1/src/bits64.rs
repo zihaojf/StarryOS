@@ -797,6 +797,11 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         self.flusher = TlbFlusher::Full;
     }
 
+    /// Coalesce subsequent edits into one root-scoped fence at cursor drop.
+    pub fn request_root_flush(&mut self) {
+        self.flusher = TlbFlusher::Full;
+    }
+
     /// Flushes the TLB according to the recorded flush requests.
     pub fn flush(&mut self) {
         #[cfg(not(docsrs))]

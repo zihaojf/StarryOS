@@ -409,6 +409,7 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 	/* Index adding (if allowed) */
 	if ((ext4_sb_feature_com(sb, EXT4_FCOM_DIR_INDEX)) &&
 	    (ext4_inode_has_flag(parent->inode, EXT4_INODE_FLAG_INDEX))) {
+		fs->dir_insert_hint[parent->index % 16].ino = 0;
 		r = ext4_dir_dx_add_entry(parent, child, name, name_len);
 
 		/* Check if index is not corrupted */
@@ -434,10 +435,14 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 
 	/* Find block, where is space for new entry and try to add */
 	bool success = false;
-	uint32_t *hint = &parent->fs->dir_insert_hint[parent->index % 16];
-	iblock = *hint < total_blocks ? *hint : 0;
-	for (uint32_t visited = 0; visited < total_blocks; ++visited,
-	     iblock = iblock + 1 == total_blocks ? 0 : iblock + 1) {
+	struct ext4_dir_insert_hint *hint = &fs->dir_insert_hint[parent->index % 16];
+	if (hint->ino != parent->index || hint->nr_blocks != total_blocks) {
+		*hint = (struct ext4_dir_insert_hint){ .ino = parent->index, .nr_blocks = total_blocks };
+	}
+	uint32_t first = !fs->jbd_journal && name_len >= hint->min_len ? hint->full_prefix : 0;
+	iblock = hint->block >= first && hint->block < total_blocks ? hint->block : first;
+	for (uint32_t visited = first; visited < total_blocks; ++visited,
+	     iblock = iblock + 1 == total_blocks ? first : iblock + 1) {
 		r = ext4_fs_get_inode_dblk_idx(parent, iblock, &fblock, false);
 		if (r != EOK)
 			return r;
@@ -467,7 +472,7 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 			return r;
 
 		if (success) {
-			*hint = iblock;
+			hint->block = iblock;
 			return EOK;
 		}
 	}
@@ -503,8 +508,12 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 
 	ext4_dir_finish_block(parent, &b);
 	r = ext4_block_set(fs->bdev, &b);
-	if (r == EOK)
-		*hint = iblock;
+	if (r == EOK) {
+		hint->block = iblock;
+		hint->nr_blocks = total_blocks + 1;
+		hint->full_prefix = total_blocks;
+		hint->min_len = name_len;
+	}
 
 	return r;
 }
@@ -517,6 +526,7 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	struct ext4_sblock *sb = &parent->fs->sb;
 
 	/* Entry clear */
+	result->logical_block = UINT32_MAX;
 	result->block.lb_id = 0;
 	result->dentry = NULL;
 
@@ -585,6 +595,7 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 		struct ext4_dir_en *res_entry;
 		r = ext4_dir_find_in_block(&b, sb, name_len, name, &res_entry);
 		if (r == EOK) {
+			result->logical_block = iblock;
 			result->block = b;
 			result->dentry = res_entry;
 			*hint = iblock;
@@ -647,6 +658,7 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 	 * If entry is not the first in block, it must be merged
 	 * with previous entry
 	 */
+	uint32_t free_offset = 0;
 	if (pos != 0) {
 		uint32_t offset = 0;
 
@@ -662,6 +674,7 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 		}
 
 		ext4_assert(de_len + offset == pos);
+		free_offset = offset;
 
 		/* Add to removed entry length to predecessor's length */
 		uint16_t del_len;
@@ -680,6 +693,15 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 		ext4_dir_finish_block(parent, block);
 	}
 
+	if (result->logical_block != UINT32_MAX) {
+		struct ext4_dir_insert_hint *hint = &parent->fs->dir_insert_hint[parent->index % 16];
+		if (hint->ino == parent->index) {
+			hint->block = result->logical_block;
+			if (hint->full_prefix > hint->block)
+				hint->full_prefix = hint->block;
+		}
+		block->buf->dir_free_offset = free_offset;
+	}
 	int rc = ext4_dir_destroy_result(parent, result);
 	result->block.lb_id = 0;
 	result->dentry = NULL;
@@ -729,6 +751,7 @@ static void dir_insert(struct ext4_inode_ref *parent, struct ext4_block *block,
 	} else {
 		ext4_dir_finish_block(parent, block);
 	}
+	block->buf->dir_free_offset = off;
 }
 
 int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
@@ -747,6 +770,15 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 	/* Initialize pointers, stop means to upper bound */
 	struct ext4_dir_en *start = (void *)dst_blk->data;
 	struct ext4_dir_en *stop = (void *)(dst_blk->data + block_size);
+	uint32_t hint = dst_blk->buf->dir_free_offset;
+	if (hint && hint <= block_size - sizeof(struct ext4_fake_dir_entry) &&
+	    !(hint & 3) && dst_blk->buf->refctr == 1 &&
+	    !ext4_inode_has_flag(inode_ref->inode, EXT4_INODE_FLAG_INDEX) &&
+	    !inode_ref->fs->jbd_journal && dst_blk->buf->dir_ino == inode_ref->index &&
+	    dst_blk->buf->dir_generation == ext4_inode_get_generation(inode_ref->inode))
+		start = (void *)(dst_blk->data + hint);
+	else
+		hint = 0;
 
 	/*
 	 * Walk through the block and check for invalid entries
@@ -789,8 +821,13 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 			}
 		}
 
-		/* Jump to the next entry */
-		start = (void *)((uint8_t *)start + rec_len);
+		/* If the most recent gap is too small, check the whole block. */
+		if (hint) {
+			hint = 0;
+			start = (void *)dst_blk->data;
+		} else {
+			start = (void *)((uint8_t *)start + rec_len);
+		}
 	}
 
 	/* No free space found for new entry */

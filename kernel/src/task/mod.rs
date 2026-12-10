@@ -186,16 +186,14 @@ impl TaskExt for Box<Thread> {
     fn leave_shared(&self) { crate::profile::on_task_leave(self); }
 
     fn on_enter(&self) {
-        let scope = self.proc_data.scope.read();
-        unsafe { ActiveScope::set(&scope) };
-        core::mem::forget(scope);
+        // The running thread owns ProcessData. Its scope is immutable after fork.
+        unsafe { ActiveScope::set(&self.proc_data.scope) };
         crate::profile::on_task_enter(self);
     }
 
     fn on_leave(&self) {
         crate::profile::on_task_leave(self);
         ActiveScope::set_global();
-        unsafe { self.proc_data.scope.force_read_decrement() };
     }
 }
 
@@ -229,7 +227,7 @@ pub struct ProcessData {
     // TODO: scopify
     pub aspace: Arc<Mutex<AddrSpace>>,
     /// The resource scope
-    pub scope: RwLock<Scope>,
+    pub scope: Scope,
     /// The user heap top
     heap_top: AtomicUsize,
 
@@ -269,7 +267,7 @@ impl ProcessData {
             exe_path: RwLock::new(exe_path),
             cmdline: RwLock::new(cmdline),
             aspace,
-            scope: RwLock::new(Scope::new()),
+            scope: Scope::new(),
             heap_top: AtomicUsize::new(crate::config::USER_HEAP_BASE),
 
             rlim: RwLock::default(),

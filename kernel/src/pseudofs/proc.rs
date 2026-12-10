@@ -300,8 +300,7 @@ impl SimpleDirOps for ThreadDir {
             })
             .into(),
             "mounts" => SimpleFile::new_regular(fs, move || {
-                let scope = task.as_thread().proc_data.scope.read();
-                let cx = FS_CONTEXT.scope(&scope);
+                let cx = FS_CONTEXT.scope(&task.as_thread().proc_data.scope);
                 let root = cx
                     .try_lock()
                     .ok_or(VfsError::WouldBlock)?

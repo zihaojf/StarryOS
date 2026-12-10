@@ -149,9 +149,14 @@ pub fn park_with<T>(
 
 /// Unblocks a blocked task and places it back into its run queue.
 pub fn unblock_task(task: &AxTaskRef) {
-    let mut rq = select_run_queue::<NoPreemptIrqSave>(task);
+    unblock_owned_task(task.clone());
+}
+
+/// Transfers a wait queue's task reference directly to the scheduler.
+pub fn unblock_owned_task(task: AxTaskRef) {
+    let mut rq = select_run_queue::<NoPreemptIrqSave>(&task);
     let preempt = task.should_preempt_current();
-    rq.unblock_task(task.clone(), preempt);
+    rq.unblock_task(task, preempt);
 }
 
 /// Handles periodic timer ticks for the task manager.

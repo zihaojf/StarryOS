@@ -172,6 +172,20 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         pin
     }
 
+    /// An open handle pins this inode after its last directory link disappears.
+    pub fn is_orphan(&self, ino: u32) -> bool {
+        self.orphans.contains(&ino)
+    }
+
+    /// Persist close-time timestamps without moving ctime to the later flush.
+    pub fn write_close_times(&mut self, ino: u32, atime: Option<Duration>, mtime: Duration) -> Ext4Result<()> {
+        let mut inode = self.load_inode(ino)?;
+        if let Some(time) = atime { inode.set_atime(&time); }
+        inode.set_mtime(&mtime);
+        inode.set_ctime(&mtime);
+        Ok(())
+    }
+
     fn release_inode(&mut self, inode: &mut InodeRef<Hal>) -> Ext4Result<()> {
         let ino = inode.ino();
         inode.truncate(0)?;
@@ -441,6 +455,22 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn create_with_owner(
         &mut self, parent: u32, name: &str, ty: InodeType, mode: u32, owner: Option<(u32, u32)>,
     ) -> Ext4Result<u32> {
+        self.create_inode(parent, name, ty, mode, owner).map(|child| child.ino())
+    }
+
+    /// Snapshot attributes while the freshly allocated inode is still pinned.
+    pub fn create_with_attrs(
+        &mut self, parent: u32, name: &str, ty: InodeType, mode: u32, owner: Option<(u32, u32)>,
+    ) -> Ext4Result<FileAttr> {
+        let child = self.create_inode(parent, name, ty, mode, owner)?;
+        let mut attr = FileAttr::default();
+        child.get_attr(&mut attr);
+        Ok(attr)
+    }
+
+    fn create_inode(
+        &mut self, parent: u32, name: &str, ty: InodeType, mode: u32, owner: Option<(u32, u32)>,
+    ) -> Ext4Result<InodeRef<Hal>> {
         self.reap_orphans()?;
         self.make_space(0)?;
         let mut child = self.alloc_inode(ty)?;
@@ -457,7 +487,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             child.set_owner(uid as _, gid as _);
         }
         child.update_ctime();
-        Ok(child.ino())
+        Ok(child)
     }
 
     pub fn rename(
@@ -511,6 +541,13 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn unlink_with(
         &mut self, dir: u32, name: &str, invalidate: impl FnOnce(u32),
     ) -> Ext4Result {
+        self.unlink_with_status(dir, name, invalidate).map(|_| ())
+    }
+
+    /// Return the removed inode and whether another directory link survives.
+    pub fn unlink_with_status(
+        &mut self, dir: u32, name: &str, invalidate: impl FnOnce(u32),
+    ) -> Ext4Result<(u32, bool)> {
         self.reap_orphans()?;
         let dir_ref = self.inode_ref(dir)?;
         if !dir_ref.is_dir() {
@@ -536,14 +573,15 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             // No directory mutation occurred since lookup. Reuse its pinned block.
             found.remove(&mut child_ref)?;
         }
-        if child_ref.nlink() == 0 {
+        let still_linked = child_ref.nlink() != 0;
+        if !still_linked {
             if self.live.get(&child).is_some_and(|pin| pin.strong_count() != 0) {
                 self.orphans.insert(child);
             } else {
                 self.release_inode(&mut child_ref)?;
             }
         }
-        Ok(())
+        Ok((child, still_linked))
     }
 
     pub fn stat(&mut self) -> Ext4Result<StatFs> {

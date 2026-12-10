@@ -67,6 +67,7 @@ impl AddrSpace {
 
     /// Creates a new empty address space.
     pub fn new_empty(base: VirtAddr, size: usize) -> AxResult<Self> {
+        backend::init_frame_counters()?;
         Ok(Self {
             va_range: VirtAddrRange::from_start_size(base, size),
             areas: MemorySet::new(),
@@ -315,7 +316,24 @@ impl AddrSpace {
 
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
-        self.areas.clear(&mut self.pt).unwrap();
+        if !self.areas.is_empty() && axhal::cpu_num() == 1 {
+            // COW unmap releases frames as it walks. Exclude user execution
+            // on this CPU until the stale translations have been invalidated.
+            let areas = core::mem::take(&mut self.areas);
+            {
+                let _guard = kernel_guard::NoPreempt::new();
+                let mut cursor = self.pt.cursor();
+                cursor.request_root_flush();
+                for area in areas.iter() {
+                    BackendOps::unmap(area.backend(), area.va_range(), &mut cursor).unwrap();
+                }
+            }
+            // File and shared backends can run destructors. Drop them only
+            // after the fence and with normal scheduling restored.
+            drop(areas);
+        } else {
+            self.areas.clear(&mut self.pt).unwrap();
+        }
         self.next_file_fault = None;
         self.file_window = 4;
         self.mmap_hint = self.base();

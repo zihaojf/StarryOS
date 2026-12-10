@@ -62,6 +62,7 @@ struct ext4_dir_iter {
 };
 
 struct ext4_dir_search_result {
+	uint32_t logical_block; /* UINT32_MAX for indexed lookup */
 	struct ext4_block block;
 	struct ext4_dir_en *dentry;
 };

@@ -150,9 +150,10 @@ fn map_elf<'a>(
                 let file_offset = ph.offset + (start - vaddr) as u64;
                 let bytes = (ph.file_size - (start - vaddr) as u64).min((PAGE_SIZE_4K - pad) as u64);
                 // Do not fault in a cold page or expose bytes beyond a shortened file.
-                cache.with_resident_bytes(file_offset, bytes as usize, |data| {
+                cache.with_resident_snapshot(file_offset, bytes as usize, |id, data| {
                     let _ = ElfEntryPage::install(
                         slot,
+                        (id, file_offset),
                         data,
                         pad,
                         page,

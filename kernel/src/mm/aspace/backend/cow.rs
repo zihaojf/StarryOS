@@ -1,7 +1,7 @@
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     slice,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use axerrno::{AxError, AxResult};
@@ -11,7 +11,7 @@ use axhal::{
     paging::{MappingFlags, PageSize, PageTableCursor, PagingError},
 };
 use axsync::Mutex;
-use kspin::SpinNoIrq;
+use spin::Once;
 use memory_addr::{PhysAddr, VirtAddr, VirtAddrRange};
 
 use super::{
@@ -19,83 +19,87 @@ use super::{
     dealloc_frames_4k_batch, pages_in,
 };
 
-/// A private mapping owns its frame outright until fork shares it. Only
-/// additional mappings need an entry. The owning address-space lock pins
-/// the caller's mapping throughout a fault, fork, or unmap.
-static EXTRA_REFS: SpinNoIrq<BTreeMap<PhysAddr, u32>> = SpinNoIrq::new(BTreeMap::new());
-static EXTRA_REFS_NONEMPTY: AtomicBool = AtomicBool::new(false);
-
-#[inline]
-fn has_extra_refs() -> bool {
-    EXTRA_REFS_NONEMPTY.load(Ordering::Acquire)
+// A private frame starts with one owner. Each counter counts only the extra
+// owners; the last release therefore sees zero. Huge pages use their head PFN.
+struct FrameCounters {
+    first_pfn: usize,
+    counts: Vec<AtomicU32>,
 }
 
-fn share_frame(frame: PhysAddr) -> AxResult {
-    let mut refs = EXTRA_REFS.lock();
-    let extra = refs.entry(frame).or_insert(0);
-    *extra = extra.checked_add(1).ok_or(AxError::NoMemory)?;
-    EXTRA_REFS_NONEMPTY.store(true, Ordering::Release);
+static FRAME_COUNTERS: Once<Vec<FrameCounters>> = Once::new();
+
+pub(in crate::mm::aspace) fn init_frame_counters() -> AxResult {
+    FRAME_COUNTERS.try_call_once(|| -> AxResult<_> {
+        let ranges = axhal::mem::phys_ram_ranges();
+        let mut banks = Vec::new();
+        banks.try_reserve_exact(ranges.len()).map_err(|_| AxError::NoMemory)?;
+        for &(base, size) in ranges {
+            let first_pfn = base.div_ceil(4096);
+            let pages = ((base + size) / 4096).saturating_sub(first_pfn);
+            let mut counts = Vec::new();
+            counts.try_reserve_exact(pages).map_err(|_| AxError::NoMemory)?;
+            counts.resize_with(pages, || AtomicU32::new(0));
+            banks.push(FrameCounters { first_pfn, counts });
+        }
+        Ok(banks)
+    })?;
     Ok(())
 }
 
+#[inline]
+fn frame_counter(frame: PhysAddr) -> &'static AtomicU32 {
+    let pfn = frame.as_usize() >> 12;
+    // LoongArch can have distinct low and high RAM banks with a large MMIO hole.
+    FRAME_COUNTERS.get().unwrap().iter()
+        .find_map(|bank| bank.counts.get(pfn.wrapping_sub(bank.first_pfn)))
+        .expect("COW frame outside allocator RAM")
+}
+
+fn share_frame(frame: PhysAddr) -> AxResult {
+    frame_counter(frame)
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+        .map(|_| ())
+        .map_err(|_| AxError::NoMemory)
+}
+
+#[inline]
+fn release_last_owner(frame: PhysAddr) -> bool {
+    frame_counter(frame)
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_err()
+}
+
 fn release_frame(frame: PhysAddr, size: PageSize) {
-    if has_extra_refs() {
-        let mut refs = EXTRA_REFS.lock();
-        if let Some(extra) = refs.get_mut(&frame) {
-            *extra -= 1;
-            if *extra == 0 {
-                refs.remove(&frame);
-                if refs.is_empty() {
-                    EXTRA_REFS_NONEMPTY.store(false, Ordering::Release);
-                }
-            }
-            return;
-        }
+    if release_last_owner(frame) {
+        dealloc_frame(frame, size);
     }
-    dealloc_frame(frame, size);
 }
 
 fn release_frames_4k(frames: &[PhysAddr]) {
-    if frames.is_empty() {
-        return;
-    }
-    if !has_extra_refs() {
-        dealloc_frames_4k_batch(frames);
-        return;
-    }
     let mut to_free = [PhysAddr::from(0); 64];
     for chunk in frames.chunks(to_free.len()) {
-        let mut free_len = 0;
-        {
-            let mut refs = EXTRA_REFS.lock();
-            for &frame in chunk {
-                if let Some(extra) = refs.get_mut(&frame) {
-                    *extra -= 1;
-                    if *extra == 0 {
-                        refs.remove(&frame);
-                        if refs.is_empty() {
-                            EXTRA_REFS_NONEMPTY.store(false, Ordering::Release);
-                        }
-                    }
-                } else {
-                    to_free[free_len] = frame;
-                    free_len += 1;
-                }
+        let mut len = 0;
+        for &frame in chunk {
+            if release_last_owner(frame) {
+                to_free[len] = frame;
+                len += 1;
             }
         }
-        if free_len > 0 {
-            dealloc_frames_4k_batch(&to_free[..free_len]);
-        }
+        dealloc_frames_4k_batch(&to_free[..len]);
     }
 }
 
 /// One immutable entry-page image per hot static ELF. Its owner uses the
 /// same frame reference accounting as fork and mprotect.
-pub(crate) struct ElfEntryPage(PhysAddr);
+pub(crate) struct ElfEntryPage {
+    frame: PhysAddr,
+    snapshot: (u64, u64, usize, usize),
+}
 
 impl ElfEntryPage {
     pub(crate) fn install(
         slot: &mut Option<Self>,
+        source: (u64, u64),
         bytes: &[u8],
         within_page: usize,
         addr: VirtAddr,
@@ -103,13 +107,8 @@ impl ElfEntryPage {
         pt: &mut PageTableCursor,
     ) -> AxResult {
         debug_assert!(!flags.contains(MappingFlags::WRITE));
-        let matches = slot.as_ref().is_some_and(|old| {
-            let data = unsafe {
-                slice::from_raw_parts(phys_to_virt(old.0).as_ptr(), PageSize::Size4K as usize)
-            };
-            data[within_page..within_page + bytes.len()] == *bytes
-        });
-        if !matches {
+        let snapshot = (source.0, source.1, within_page, bytes.len());
+        if slot.as_ref().is_none_or(|old| old.snapshot != snapshot) {
             let frame = alloc_frame(true, PageSize::Size4K)?;
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -118,9 +117,9 @@ impl ElfEntryPage {
                     bytes.len(),
                 );
             }
-            *slot = Some(Self(frame));
+            *slot = Some(Self { frame, snapshot });
         }
-        let frame = slot.as_ref().unwrap().0;
+        let frame = slot.as_ref().unwrap().frame;
         share_frame(frame)?;
         if let Err(err) = pt.map(addr, frame, PageSize::Size4K, flags) {
             release_frame(frame, PageSize::Size4K);
@@ -132,7 +131,7 @@ impl ElfEntryPage {
 
 impl Drop for ElfEntryPage {
     fn drop(&mut self) {
-        release_frame(self.0, PageSize::Size4K);
+        release_frame(self.frame, PageSize::Size4K);
     }
 }
 
@@ -232,10 +231,10 @@ impl CowBackend {
             && backing.file_end.is_some_and(|end| end.saturating_sub(offset) >= 4096)
         {
             let mut mapped = false;
-            cache.with_resident_bytes(offset, 4096, |bytes| {
+            cache.with_resident_snapshot(offset, 4096, |id, bytes| {
                 let mut pages = pages.lock();
                 let slot = pages.entry((offset as usize / 4096) % 64).or_default();
-                mapped = ElfEntryPage::install(slot, bytes, 0, vaddr, flags, pt).is_ok();
+                mapped = ElfEntryPage::install(slot, (id, offset), bytes, 0, vaddr, flags, pt).is_ok();
             });
             if mapped {
                 crate::profile::inc_pf_file();
@@ -328,11 +327,11 @@ impl CowBackend {
                 break;
             }
             let mut ok = false;
-            cache.with_resident_bytes(offset, 4096, |bytes| {
+            cache.with_resident_snapshot(offset, 4096, |id, bytes| {
                 if let Some(pages) = &backing.elf_pages {
                     let mut pages = pages.lock();
                     let slot = pages.entry((offset as usize / 4096) % 64).or_default();
-                    ok = ElfEntryPage::install(slot, bytes, 0, vaddr, flags, pt).is_ok();
+                    ok = ElfEntryPage::install(slot, (id, offset), bytes, 0, vaddr, flags, pt).is_ok();
                 } else if let Ok(frame) = alloc_frame(false, PageSize::Size4K) {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -388,7 +387,7 @@ impl CowBackend {
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> AxResult {
-        if !has_extra_refs() || !EXTRA_REFS.lock().contains_key(&paddr) {
+        if frame_counter(paddr).load(Ordering::Acquire) == 0 {
             pt.protect(vaddr, flags)?;
             return Ok(());
         }
@@ -463,13 +462,13 @@ impl BackendOps for CowBackend {
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> AxResult {
-        if !flags.contains(MappingFlags::WRITE) || !has_extra_refs() {
+        if !flags.contains(MappingFlags::WRITE) {
             return Ok(pt.protect_region(range.start, range.size(), flags)?);
         }
         self.visit_allocated(range, pt, |addr, pt| {
             let (frame, _, page_size) = pt.query(addr)?;
             assert_eq!(page_size, self.size);
-            let writable = !EXTRA_REFS.lock().contains_key(&frame);
+            let writable = frame_counter(frame).load(Ordering::Acquire) == 0;
             let pte_flags = if writable {
                 flags
             } else {

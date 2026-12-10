@@ -728,6 +728,21 @@ static bool ext4_fs_verify_inode_csum(struct ext4_inode_ref *inode_ref)
 #define ext4_fs_verify_inode_csum(...) true
 #endif
 
+/* Slots beyond the mask on larger blocks always use the checksum path. */
+static uint32_t inode_slot_bit(const struct ext4_inode_ref *ref)
+{
+	struct ext4_buf *buf = ref->block.buf;
+	size_t offset = (const uint8_t *)ref->inode - ref->block.data;
+	uint32_t slot = offset / ext4_get16(&ref->fs->sb, inode_size);
+	/* The checksum also depends on the absolute inode number. */
+	uint32_t base = ref->index - slot;
+	if (buf->verified_inode_base != base) {
+		buf->verified_inode_base = base;
+		buf->verified_inodes_mask = 0;
+	}
+	return slot < 32 ? UINT32_C(1) << slot : 0;
+}
+
 static int ext4_fs_load_inode_from_table(struct ext4_fs *fs, uint32_t index,
 					ext4_fsblk_t inode_table_start,
 					struct ext4_inode_ref *ref, bool initialized)
@@ -757,11 +772,12 @@ static int ext4_fs_load_inode_from_table(struct ext4_fs *fs, uint32_t index,
 	ref->dirty = false;
 
 	struct ext4_buf *buf = ref->block.buf;
-	bool trusted = buf->refctr == 1 && buf->verified_inode == index;
-	buf->verified_inode = 0;
+	uint32_t bit = inode_slot_bit(ref);
+	bool trusted = buf->refctr == 1 && (buf->verified_inodes_mask & bit);
+	buf->verified_inodes_mask &= ~bit;
 	if (initialized && (trusted || ext4_fs_verify_inode_csum(ref))) {
 		if (buf->refctr == 1)
-			buf->verified_inode = index;
+			buf->verified_inodes_mask |= bit;
 	} else if (initialized) {
 		ext4_dbg(DEBUG_FS,
 			DBG_WARN "Inode checksum failed."
@@ -803,9 +819,12 @@ int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
 	if (ref->dirty) {
 		/* Mark block dirty for writing changes to physical device */
 		ext4_fs_set_inode_checksum(ref);
-		ext4_trans_set_block_dirty(ref->block.buf);
-		if (ref->block.buf->refctr == 1)
-			ref->block.buf->verified_inode = ref->index;
+		struct ext4_buf *buf = ref->block.buf;
+		uint32_t bit = inode_slot_bit(ref);
+		uint32_t siblings = buf->verified_inodes_mask & ~bit;
+		int rc = ext4_trans_set_block_dirty(buf);
+		if (rc == EOK)
+			buf->verified_inodes_mask = siblings | (buf->refctr == 1 ? bit : 0);
 	}
 
 	/* Put back block, that contains i-node */
@@ -888,6 +907,7 @@ int ext4_fs_alloc_inode(struct ext4_fs *fs, struct ext4_inode_ref *inode_ref,
 	/* All names installed in this new directory pass through add_entry.
 	 * Tracking starts only with a known empty inode, never a disk lookup. */
 	if (is_dir) {
+		fs->dir_insert_hint[index % 16].ino = 0;
 		struct ext4_dir_filter *filter = &fs->dir_filters[index % 8];
 		memset(filter, 0, sizeof(*filter));
 		filter->ino = index;

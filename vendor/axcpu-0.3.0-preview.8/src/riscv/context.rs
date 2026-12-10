@@ -109,6 +109,25 @@ impl FpState {
         unsafe { clear_fp_registers() }
     }
 
+    /// Copies the running task's user FP image into a new task at fork.
+    /// The caller must exclude scheduling until the snapshot is complete.
+    pub unsafe fn inherit_current(&mut self) {
+        let pending = PENDING_FP_RESTORE.load(Ordering::Relaxed);
+        if pending == LAZY_FP_CLEAR_SENTINEL {
+            self.fs = FS::Initial;
+        } else if pending != 0 {
+            *self = unsafe { *(pending as *const Self) };
+        } else {
+            match sstatus::read().fs() {
+                FS::Dirty | FS::Clean => {
+                    self.save();
+                    self.fs = FS::Clean;
+                }
+                _ => self.fs = FS::Initial,
+            }
+        }
+    }
+
     /// Handles floating-point state context switching
     ///
     /// Saves the current task's FP state (if needed) and restores the next task's FP state
@@ -464,6 +483,7 @@ unsafe extern "C" fn clear_fp_registers() {
         include_fp_asm_macros!(),
         "
         CLEAR_FLOAT_REGS
+        fscsr zero
         ret"
     )
 }

@@ -69,10 +69,12 @@ struct ext4_bcache;
 struct ext4_buf {
 	/* Verified linear-directory leaf, valid only for this unchanged buffer. */
 	/* Valid only for the resident block contents. Zero is an invalid key. */
-	uint32_t verified_inode;
+	uint32_t verified_inodes_mask;
+	uint32_t verified_inode_base;
 	uint32_t verified_group;
 	uint32_t dir_ino;
 	uint32_t dir_generation;
+	uint32_t dir_free_offset;
 	uint32_t bitmap_bytes;
 	uint32_t bitmap_crc;
 	/**@brief   Flags*/
@@ -87,8 +89,6 @@ struct ext4_buf {
 	/**@brief   LRU priority. (unused) */
 	uint32_t lru_prio;
 
-	/**@brief   LRU id.*/
-	uint32_t lru_id;
 
 	/**@brief   Reference count table*/
 	uint32_t refctr;
@@ -102,8 +102,8 @@ struct ext4_buf {
 	/**@brief   LBA tree node*/
 	RB_ENTRY(ext4_buf) lba_node;
 
-	/**@brief   LRU tree node*/
-	RB_ENTRY(ext4_buf) lru_node;
+	/**@brief   LRU queue node*/
+	TAILQ_ENTRY(ext4_buf) lru_node;
 
 	/**@brief   Dirty list node*/
 	SLIST_ENTRY(ext4_buf) dirty_node;
@@ -131,8 +131,8 @@ struct ext4_bcache {
 	/**@brief   Item size in block cache*/
 	uint32_t itemsize;
 
-	/**@brief   Last recently used counter*/
-	uint32_t lru_ctr;
+
+	uint32_t lru_ctr; /* Diagnostic count of buffer acquisitions. */
 
 	/**@brief   Currently referenced datablocks*/
 	uint32_t ref_blocks;
@@ -149,8 +149,8 @@ struct ext4_bcache {
 	/**@brief   A tree holding all bufs*/
 	RB_HEAD(ext4_buf_lba, ext4_buf) lba_root;
 
-	/**@brief   A tree holding unreferenced bufs*/
-	RB_HEAD(ext4_buf_lru, ext4_buf) lru_root;
+	/**@brief   Unreferenced buffers, oldest first*/
+	TAILQ_HEAD(ext4_buf_lru, ext4_buf) lru_root;
 
 	/**@brief   A singly-linked list holding dirty buffers*/
 	SLIST_HEAD(ext4_buf_dirty, ext4_buf) dirty_list;
@@ -182,18 +182,20 @@ enum bcache_state_bits {
 	(((buf)->flags & (1 << (b))) >> (b))
 
 static inline void ext4_bcache_set_dirty(struct ext4_buf *buf) {
-	buf->verified_inode = 0;
+	buf->verified_inodes_mask = 0;
 	buf->verified_group = 0;
 	buf->dir_ino = 0;
+	buf->dir_free_offset = 0;
 	buf->bitmap_bytes = 0;
 	ext4_bcache_set_flag(buf, BC_UPTODATE);
 	ext4_bcache_set_flag(buf, BC_DIRTY);
 }
 
 static inline void ext4_bcache_clear_dirty(struct ext4_buf *buf) {
-	buf->verified_inode = 0;
+	buf->verified_inodes_mask = 0;
 	buf->verified_group = 0;
 	buf->dir_ino = 0;
+	buf->dir_free_offset = 0;
 	buf->bitmap_bytes = 0;
 	ext4_bcache_clear_flag(buf, BC_UPTODATE);
 	ext4_bcache_clear_flag(buf, BC_DIRTY);
