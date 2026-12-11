@@ -332,7 +332,7 @@ impl DirNodeOps for Inode {
                 count += 1;
             }
         }
-        for (id,name) in fs.pending_entries(self.ino,offset.saturating_sub(PENDING_COOKIE) as u32) {
+        for (id,name) in fs.pending_entries(self.ino,offset.saturating_sub(PENDING_COOKIE) as u32).map_err(into_vfs_err)? {
             if !sink.accept(name,id as u64,NodeType::RegularFile,PENDING_COOKIE + id as u64) { break; }
             count+=1;
         }
@@ -396,8 +396,8 @@ impl DirNodeOps for Inode {
             }
         };
         let (mut fs, absent) = self.fs.lock_for_create(self.ino, name, absent_at);
-        if fs.pending_name(self.ino,name).is_some() { return Err(VfsError::AlreadyExists); }
         if !absent {
+            if fs.pending_name(self.ino, name).is_some() { return Err(VfsError::AlreadyExists); }
             match fs.lookup(self.ino, name).map_err(into_vfs_err) {
                 Ok(_) => return Err(VfsError::AlreadyExists),
                 Err(VfsError::NotFound) => {}

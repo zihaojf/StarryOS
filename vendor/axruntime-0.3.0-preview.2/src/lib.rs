@@ -390,6 +390,8 @@ fn init_interrupt() {
         #[cfg(not(feature = "multitask"))]
         let task_deadline: Option<u64> = None;
 
+        #[cfg(feature = "multitask")]
+        let next_tick = axtask::scheduler_deadline(next_tick, now_ns);
         let deadline = task_deadline.map_or(next_tick, |d| next_tick.min(d));
         // Keep at least 1 us so that an already expired deadline does not
         // re-trigger the interrupt in a tight loop.

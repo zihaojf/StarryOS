@@ -39,6 +39,10 @@ times = []
 name = "axfs_ng"
 path = "src/lib.rs"
 
+[dependencies.smallvec]
+version = "1.15"
+default-features = false
+
 [dependencies.axalloc]
 version = "=0.3.0-preview.2"
 

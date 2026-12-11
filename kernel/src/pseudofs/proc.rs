@@ -444,7 +444,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     {
         static IRQ_CNT: AtomicUsize = AtomicUsize::new(0);
 
-        axtask::register_timer_callback(|_| {
+        axtask::register_timer_irq_callback(|_| {
             IRQ_CNT.fetch_add(1, Ordering::Relaxed);
         });
 

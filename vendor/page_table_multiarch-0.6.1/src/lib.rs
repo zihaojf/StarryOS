@@ -134,8 +134,8 @@ pub trait PagingMetaData: Sync + Send {
     /// Whether mapping a previously unused PTE requires a TLB flush.
     const FLUSH_ON_MAP: bool = true;
 
-    /// A freshly allocated root can reuse the physical frame of an older table.
-    fn root_allocated(_root: PhysAddr) {}
+    /// Release architecture-specific state before recycling an owned root frame.
+    fn root_released(_root: PhysAddr) {}
 
     /// Invalidate entries belonging to a specified page table.
     fn flush_root(_root: PhysAddr, vaddr: Option<Self::VirtAddr>) {

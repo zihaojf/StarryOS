@@ -17,13 +17,13 @@ use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use super::{FileLike, Kstat, get_file_like};
 use crate::file::{IoDst, IoSrc};
 
-pub fn with_fs<R>(dirfd: c_int, f: impl FnOnce(&mut FsContext) -> AxResult<R>) -> AxResult<R> {
-    let mut fs = FS_CONTEXT.lock();
+pub fn with_fs<R>(dirfd: c_int, f: impl FnOnce(&FsContext) -> AxResult<R>) -> AxResult<R> {
+    let fs = FS_CONTEXT.snapshot();
     if dirfd == AT_FDCWD {
-        f(&mut fs)
+        f(&fs)
     } else {
         let dir = Directory::from_fd(dirfd)?.inner.clone();
-        f(&mut fs.with_current_dir(dir)?)
+        f(&fs.with_current_dir(dir)?)
     }
 }
 

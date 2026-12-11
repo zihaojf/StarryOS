@@ -30,6 +30,12 @@ pub mod profile {
 
     use crate::UsageKind;
 
+    pub(crate) static POOL_OVERFLOW_DRAINS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn pool_overflow_drains() -> u64 {
+        POOL_OVERFLOW_DRAINS.load(Ordering::Relaxed)
+    }
+
     static FRAME_ALLOC: AtomicU64 = AtomicU64::new(0);
     static FRAME_DEALLOC: AtomicU64 = AtomicU64::new(0);
 
@@ -56,6 +62,7 @@ pub mod profile {
     }
 
     pub fn reset() {
+        POOL_OVERFLOW_DRAINS.store(0, Ordering::Relaxed);
         FRAME_ALLOC.store(0, Ordering::Relaxed);
         FRAME_DEALLOC.store(0, Ordering::Relaxed);
     }

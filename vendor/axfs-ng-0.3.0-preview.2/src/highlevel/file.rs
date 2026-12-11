@@ -443,7 +443,7 @@ const LEN_UNKNOWN: u64 = u64::MAX;
 /// `BTreeMap` overflow for larger offsets. Eliminates hashing and LRU list
 /// splicing on the hot 1 KiB–4 KiB read/write path.
 pub(crate) struct PageMap {
-    direct: Vec<Option<PageCache>>,
+    direct: smallvec::SmallVec<[Option<PageCache>; 3]>,
     overflow: BTreeMap<u32, PageCache>,
     count: usize,
     cap: Option<usize>,
@@ -453,7 +453,7 @@ pub(crate) struct PageMap {
 impl PageMap {
     fn new(cap: usize) -> Self {
         Self {
-            direct: Vec::new(),
+            direct: smallvec::SmallVec::new(),
             overflow: BTreeMap::new(),
             count: 0,
             cap: Some(cap),
@@ -463,7 +463,7 @@ impl PageMap {
 
     fn new_unbounded() -> Self {
         Self {
-            direct: Vec::new(),
+            direct: smallvec::SmallVec::new(),
             overflow: BTreeMap::new(),
             count: 0,
             cap: None,

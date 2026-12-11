@@ -6,6 +6,18 @@ use super::Ext4Disk;
 
 pub struct AxHal;
 impl SystemHal for AxHal {
+    #[cfg(feature = "profile")]
+    fn inode_materialized(reason: lwext4_rust::MaterializeReason) {
+        use crate::profile::*;
+        use lwext4_rust::MaterializeReason::*;
+        let counter = match reason {
+            FileLimit => &MATERIALIZED_FILE_LIMIT,
+            ByteLimit => &MATERIALIZED_BYTE_LIMIT,
+            Other => &MATERIALIZED_OTHER,
+        };
+        counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
     fn now() -> Option<core::time::Duration> {
         if cfg!(feature = "times") {
             Some(axhal::time::wall_time())

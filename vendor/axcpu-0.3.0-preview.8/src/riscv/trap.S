@@ -1,16 +1,7 @@
 .section .text
 .balign 4
 .global trap_vector_base
-trap_vector_base:
-    // sscratch == 0: trap from S mode
-    // sscratch != 0: trap from U mode
-    csrrw   sp, sscratch, sp    // swap sscratch and sp
-    bnez    sp, .Ltrap_entry
-
-    csrr    sp, sscratch        // put supervisor sp back
-    addi    sp, sp, -{trapframe_size}
-
-.Ltrap_entry:
+.macro SAVE_TRAP_FRAME
     PUSH_GENERAL_REGS
 
     csrrw   t0, sscratch, zero  // save sscratch (sp) and zero it
@@ -20,14 +11,21 @@ trap_vector_base:
     STR     t1, sp, 32          // tf.sepc
     STR     t2, sp, 33          // tf.sstatus
 
-    andi    t2, t2, 1 << 8      // sstatus.SPP == 1
-    beqz    t2, .Lexit_user
+.endm
 
+trap_vector_base:
+    csrrw sp, sscratch, sp
+    bnez sp, .Lexit_user
+    csrr sp, sscratch
+    addi sp, sp, -{trapframe_size}
+    SAVE_TRAP_FRAME
     mv      a0, sp
     la      ra, .Ltrap_return
     j       riscv_trap_handler
 
 .Lexit_user:
+    SAVE_TRAP_FRAME
+    csrr a0, scause            // return cause alongside the saved frame
     LDR     sp, sp, 0
     LDR     s0, sp, 0
     LDR     s1, sp, 1

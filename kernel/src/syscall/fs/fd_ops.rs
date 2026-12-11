@@ -142,8 +142,9 @@ pub fn sys_openat(
         };
         let loc = with_fs(base, |fs| {
             let cwd = fs.current_dir();
-            if create && let Some((prefix, name)) = super::permission::short_relative(path)
-                && who.check_location(cwd, X_OK).is_ok()
+            let short = super::permission::short_relative(path);
+            if create && let Some((prefix, name)) = short
+                && (prefix.is_none() || who.check_location(cwd, X_OK).is_ok())
                 && let parent = prefix.map(|p| cwd.lookup_no_follow(p)).transpose()?
                 && let dir = parent.as_ref().unwrap_or(cwd)
                 && dir.is_dir()
@@ -166,6 +167,17 @@ pub fn sys_openat(
                     }
                     Err(e) if !exclusive && e.canonicalize() == AxError::AlreadyExists => {}
                     Err(e) => return Err(e),
+                }
+            }
+            if let Some((None, name)) = short {
+                who.check_location(cwd, X_OK)?;
+                match cwd.lookup_no_follow(name) {
+                    Ok(_) if exclusive => return Err(AxError::AlreadyExists),
+                    Ok(loc) if loc.node_type() != NodeType::Symlink || flags & O_NOFOLLOW != 0 => {
+                        return Ok(loc);
+                    }
+                    Err(err) if !create || err.canonicalize() != AxError::NotFound => return Err(err),
+                    _ => {}
                 }
             }
             who.lookup(

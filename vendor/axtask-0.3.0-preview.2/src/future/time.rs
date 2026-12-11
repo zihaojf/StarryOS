@@ -94,12 +94,12 @@ impl TimerRuntime {
         self.wheel.remove(key);
     }
 
-    fn wake(&mut self) {
+    fn expire(&mut self) -> BTreeMap<TimerKey, Waker> {
         // The hardware timer has fired, so nothing is armed any more.
         self.armed = 0;
 
         if self.wheel.is_empty() {
-            return;
+            return BTreeMap::new();
         }
 
         let now = wall_time();
@@ -109,10 +109,7 @@ impl TimerRuntime {
             key: u64::MAX,
         });
 
-        let expired = core::mem::replace(&mut self.wheel, pending);
-        for (_, w) in expired {
-            w.wake();
-        }
+        core::mem::replace(&mut self.wheel, pending)
     }
 }
 
@@ -122,8 +119,9 @@ percpu_static! {
 
 #[allow(dead_code)]
 pub(crate) fn check_timer_events() {
-    // SAFETY: only called in timer::check_events
-    unsafe { TIMER_RUNTIME.current_ref_mut_raw() }.wake();
+    for (_, waker) in with_current(TimerRuntime::expire) {
+        waker.wake();
+    }
 }
 
 fn with_current<R>(f: impl FnOnce(&mut TimerRuntime) -> R) -> R {
@@ -151,6 +149,11 @@ pub fn set_armed_timer(mono_ns: u64) {
         r.armed = mono_ns;
         axhal::time::set_oneshot_timer(mono_ns);
     });
+}
+
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+pub(crate) fn request_tick(deadline: u64) {
+    with_current(|r| r.arm_earliest(deadline));
 }
 
 /// Future returned by `sleep` and `sleep_until`.

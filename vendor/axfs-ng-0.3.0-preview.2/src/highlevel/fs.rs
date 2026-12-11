@@ -22,10 +22,68 @@ pub const SYMLINKS_MAX: usize = 40;
 /// Global root filesystem context, initialized once during [`init_filesystems`](crate::init_filesystems).
 pub static ROOT_FS_CONTEXT: Once<FsContext> = Once::new();
 
+/// Readers can pin a coherent root/cwd pair without holding the updater's
+/// mutex while they traverse the VFS. CLONE_FS shares this publication point.
+pub struct SharedFsContext {
+    published: kspin::SpinNoPreempt<Arc<FsContext>>,
+    writers: Mutex<()>,
+}
+
+impl SharedFsContext {
+    fn new(ctx: FsContext) -> Self {
+        Self { published: kspin::SpinNoPreempt::new(Arc::new(ctx)), writers: Mutex::new(()) }
+    }
+
+    pub fn snapshot(&self) -> Arc<FsContext> {
+        self.published.lock().clone()
+    }
+
+    pub fn lock(&self) -> FsContextGuard<'_> {
+        let writer = self.writers.lock();
+        self.guard(writer)
+    }
+
+    pub fn try_lock(&self) -> Option<FsContextGuard<'_>> {
+        Some(self.guard(self.writers.try_lock()?))
+    }
+
+    fn guard<'a>(&'a self, writer: axsync::MutexGuard<'a, ()>) -> FsContextGuard<'a> {
+        FsContextGuard { owner: self, snapshot: self.snapshot(), changed: false, _writer: writer }
+    }
+}
+
+pub struct FsContextGuard<'a> {
+    owner: &'a SharedFsContext,
+    snapshot: Arc<FsContext>,
+    changed: bool,
+    _writer: axsync::MutexGuard<'a, ()>,
+}
+
+impl core::ops::Deref for FsContextGuard<'_> {
+    type Target = FsContext;
+    fn deref(&self) -> &FsContext { &self.snapshot }
+}
+
+impl core::ops::DerefMut for FsContextGuard<'_> {
+    fn deref_mut(&mut self) -> &mut FsContext {
+        self.changed = true;
+        Arc::make_mut(&mut self.snapshot)
+    }
+}
+
+impl Drop for FsContextGuard<'_> {
+    fn drop(&mut self) {
+        if self.changed {
+            // The old snapshot may own the last reference to a mount.
+            core::mem::swap(&mut *self.owner.published.lock(), &mut self.snapshot);
+        }
+    }
+}
+
 scope_local::scope_local! {
     /// Task-local filesystem context, defaulting to a clone of [`ROOT_FS_CONTEXT`].
-    pub static FS_CONTEXT: Arc<Mutex<FsContext>> =
-        Arc::new(Mutex::new(
+    pub static FS_CONTEXT: Arc<SharedFsContext> =
+        Arc::new(SharedFsContext::new(
             ROOT_FS_CONTEXT
                 .get()
                 .expect("Root FS context not initialized")

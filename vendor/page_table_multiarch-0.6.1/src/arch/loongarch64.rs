@@ -52,8 +52,8 @@ impl PagingMetaData for LA64MetaData {
 
     type VirtAddr = VirtAddr;
 
-    fn root_allocated(root: PhysAddr) {
-        local_asid::root_allocated(root);
+    fn root_released(root: PhysAddr) {
+        local_asid::release(root);
     }
 
     fn flush_root(root: PhysAddr, vaddr: Option<VirtAddr>) {

@@ -84,8 +84,8 @@ impl<VA: SvVirtAddr> PagingMetaData for Sv39MetaData<VA> {
     type VirtAddr = VA;
 
     #[cfg(target_arch = "riscv64")]
-    fn root_allocated(root: memory_addr::PhysAddr) {
-        crate::local_asid::root_allocated(root);
+    fn root_released(root: memory_addr::PhysAddr) {
+        crate::local_asid::release(root);
     }
     fn flush_root(root: memory_addr::PhysAddr, va: Option<VA>) {
         VA::flush_root(root, va);

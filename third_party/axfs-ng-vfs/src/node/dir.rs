@@ -239,37 +239,9 @@ impl DirNode {
     ) -> VfsResult<DirEntry> {
         use hashbrown::hash_map::EntryRef;
         let epoch = self.ops.namespace_epoch();
-        let mut absent = children.absent_at(name, epoch);
-        if !absent
-            && epoch.is_some()
-            && options.is_some_and(|opts| opts.create)
-            && self.ops.is_cacheable()
-            && !children.entries.contains_key(name)
-        {
-            let mut names = HashSet::new();
-            let mut overflow = false;
-            if self
-                .ops
-                .read_dir(0, &mut |entry_name: &str, _, _, _| {
-                    if entry_name != DOT && entry_name != DOTDOT {
-                        if names.len() >= 4096 {
-                            overflow = true;
-                            return false;
-                        }
-                        names.insert(entry_name.to_owned());
-                    }
-                    true
-                })
-                .is_ok()
-                && !overflow
-                && self.ops.namespace_epoch() == epoch
-            {
-                children.listed = names;
-                children.complete_at = epoch;
-                children.scan = None;
-                absent = children.absent_at(name, epoch);
-            }
-        }
+        // mkdir or a completed readdir can prove absence. A create on
+        // an unscanned directory needs only the named entry, not a listing.
+        let absent = children.absent_at(name, epoch);
         let existing = match children.entries.entry_ref(name) {
             EntryRef::Occupied(e) => {
                 #[cfg(feature = "profile")]

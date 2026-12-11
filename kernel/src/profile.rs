@@ -97,6 +97,12 @@ mod imp {
 
     pub struct ThreadProfileState(spin::Mutex<ExecutionContext>);
 
+    impl Default for ThreadProfileState {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
     impl ThreadProfileState {
         pub const fn new() -> Self {
             Self(spin::Mutex::new(ExecutionContext::new()))
@@ -505,6 +511,10 @@ mod imp {
             });
         }
 
+        let [retained_evictions, materialized_file_limit, materialized_byte_limit, materialized_other] =
+            axfs::profile::ext4_pressure_counts();
+        let (ext4_page_limit, ext4_file_limit) = axfs::profile::ext4_last_mount_limits();
+        let pool_overflow_drains = axalloc::profile::pool_overflow_drains();
         let blk_read_ops = axfs::profile::blk_read_ops();
         let blk_read_ticks = axfs::profile::blk_read_ticks();
         let blk_write_ops = axfs::profile::blk_write_ops();
@@ -613,9 +623,14 @@ mod imp {
                  {cache_hit}, \"cache_miss\": {cache_miss},\n\x20     \"block_cache_hit\": \
                  {blk_cache_hit}, \"block_cache_miss\": {blk_cache_miss},\n\x20     \
                  \"page_cache_hit\": {page_cache_hit}, \"page_cache_miss\": \
-                 {page_cache_miss}\n\x20   }},\n\x20   \"mm\": {{\n\x20     \"tlb_flush_all\": \
+                 {page_cache_miss},\n\x20     \"ext4_last_mount_page_limit\": {ext4_page_limit}, \
+                 \"ext4_last_mount_file_limit\": {ext4_file_limit}, \
+                 \"ext4_retained_lru_evictions\": {retained_evictions}, \
+                 \"ext4_materialized_file_limit\": {materialized_file_limit}, \
+                 \"ext4_materialized_byte_limit\": {materialized_byte_limit}, \
+                 \"ext4_materialized_other\": {materialized_other}\n\x20   }},\n\x20   \"mm\": {{\n\x20     \"tlb_flush_all\": \
                  {tlb_flush_all}, \"tlb_flush_asid\": {tlb_flush_asid}, \"tlb_flush_page\": {tlb_flush_page},\n\x20     \
-                 \"frame_alloc\": {frame_alloc}, \"frame_dealloc\": {frame_dealloc},\n\x20     \
+                 \"pool_overflow_drains\": {pool_overflow_drains}, \"frame_alloc\": {frame_alloc}, \"frame_dealloc\": {frame_dealloc},\n\x20     \
                  \"pf_cow\": {pf_cow}, \"pf_anon\": {pf_anon}, \"pf_file\": {pf_file}\n\x20   \
                  }},\n\x20   \"vfs\": {{\n\x20     \"vfs_lookup_ops\": {vfs_lookup_ops}, \
                  \"vfs_lookup_ticks\": {vfs_lookup_ticks}, \"vfs_lookup_ms\": {:.9},\n\x20     \

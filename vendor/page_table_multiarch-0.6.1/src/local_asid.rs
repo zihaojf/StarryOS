@@ -1,86 +1,111 @@
-//! Single-CPU ASID cache. The architecture code performs all hardware fences.
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+//! Hardware-sized tag pool for a single CPU. Zero is reserved for untagged roots.
+use core::sync::atomic::{AtomicBool, Ordering};
+use kspin::SpinNoIrq;
 use memory_addr::PhysAddr;
 
-// Tags 1..=224 fit the eight-bit minimum on both architectures while giving
-// seven ways per set to avoid conflict evictions up to 96+ active processes.
-const WAYS: usize = 7;
-const SETS: usize = 32;
-const SLOTS: usize = SETS * WAYS;
+const BITS: usize = if cfg!(target_arch = "loongarch64") { 10 } else { 16 };
+const TAGS: usize = 1 << BITS;
+const BUCKETS: usize = TAGS / 4;
+
+// Buckets index owners, not available ASIDs. Colliding roots coexist in a
+// chain. A free slot reuses its chain link for the free stack.
+struct Pool {
+    roots: [usize; TAGS],
+    links: [u16; TAGS],
+    heads: [u16; BUCKETS],
+    free: u16,
+    fresh: usize,
+    limit: usize,
+    victim: usize,
+}
+
+impl Pool {
+    fn bucket(root: usize) -> usize {
+        let page = root >> 12;
+        (page ^ (page >> 12)) & (BUCKETS - 1)
+    }
+
+    fn find(&self, root: usize) -> usize {
+        let mut id = self.heads[Self::bucket(root)] as usize;
+        while id != 0 && self.roots[id] != root {
+            id = self.links[id] as usize;
+        }
+        id
+    }
+
+    fn unlink(&mut self, id: usize) {
+        let bucket = Self::bucket(self.roots[id]);
+        let next = self.links[id];
+        let mut link = &mut self.heads[bucket];
+        while usize::from(*link) != id {
+            link = &mut self.links[usize::from(*link)];
+        }
+        *link = next;
+    }
+
+    fn claim(&mut self, root: usize) -> (usize, bool) {
+        let found = self.find(root);
+        if found != 0 { return (found, false); }
+        let id = if self.free != 0 {
+            let id = usize::from(self.free);
+            self.free = self.links[id];
+            id
+        } else if self.fresh < self.limit {
+            self.fresh += 1;
+            self.fresh
+        } else {
+            self.victim = self.victim % self.limit + 1;
+            let id = self.victim;
+            self.unlink(id);
+            id
+        };
+        let bucket = Self::bucket(root);
+        self.roots[id] = root;
+        self.links[id] = self.heads[bucket];
+        self.heads[bucket] = id as u16;
+        (id, true)
+    }
+}
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static OWNERS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+static POOL: SpinNoIrq<Pool> = SpinNoIrq::new(Pool {
+    roots: [0; TAGS], links: [0; TAGS], heads: [0; BUCKETS],
+    free: 0, fresh: 0, limit: 0, victim: 0,
+});
 
-static NEXT: [AtomicUsize; SETS] = [const { AtomicUsize::new(0) }; SETS];
+pub fn enabled() -> bool { ENABLED.load(Ordering::Acquire) }
 
-fn set(root: PhysAddr) -> usize {
-    let page = root.as_usize() >> 12;
-    (page ^ (page >> 5)) & (SETS - 1)
-}
-
-fn ways(root: PhysAddr) -> core::ops::Range<usize> {
-    let first = set(root) * WAYS;
-    first..first + WAYS
-}
-
-/// Whether context switches can retain tagged translations on this machine.
-pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Acquire)
-}
-
-/// Enable after checking hardware and flushing old translations.
-///
 /// # Safety
-/// The system must have one CPU and at least eight writable ASID bits.
-pub unsafe fn enable() {
-    ENABLED.store(true, Ordering::Release);
+/// Enable once, after flushing old translations on a single CPU. The mask
+/// must consist of the writable low bits of the hardware ASID field.
+pub unsafe fn enable(mask: usize) {
+    if mask != 0 {
+        POOL.lock().limit = mask.min(TAGS - 1);
+        ENABLED.store(true, Ordering::Release);
+    }
 }
 
-/// Find the tag for a targeted invalidation. An unclaimed root has no
-/// usable translations and its next claim always issues an ASID fence.
 pub fn tag(root: PhysAddr) -> usize {
-    if root.as_usize() == 0 {
-        return 0;
-    }
-    ways(root)
-        .find(|&i| OWNERS[i].load(Ordering::Relaxed) == root.as_usize())
-        .map_or(0, |i| i + 1)
+    if root.as_usize() == 0 || !enabled() { return 0; }
+    POOL.lock().find(root.as_usize())
 }
 
-/// Claim a tag for a root. Fence on every new assignment, even an empty
-/// slot: a recycled physical root can leave old translations in hardware.
-///
 /// # Safety
-/// Called on the single enabled CPU with IRQs disabled during installation.
+/// The caller serializes root installation and fences a newly assigned tag
+/// before executing any user instructions under the new root.
 pub unsafe fn claim(root: PhysAddr) -> (usize, bool) {
-    if root.as_usize() == 0 {
-        return (0, false);
-    }
-    let mut unused = None;
-    for i in ways(root) {
-        let owner = OWNERS[i].load(Ordering::Relaxed);
-        if owner == root.as_usize() {
-            return (i + 1, false);
-        }
-        if owner == 0 && unused.is_none() {
-            unused = Some(i);
-        }
-    }
-    let index = unused.unwrap_or_else(|| {
-        let bucket = set(root);
-        let way = NEXT[bucket].load(Ordering::Relaxed);
-        NEXT[bucket].store((way + 1) % WAYS, Ordering::Relaxed);
-        bucket * WAYS + way
-    });
-    OWNERS[index].store(root.as_usize(), Ordering::Relaxed);
-    (index + 1, true)
+    if root.as_usize() == 0 { return (0, false); }
+    POOL.lock().claim(root.as_usize())
 }
 
-/// A newly allocated root page denotes a new address space, even on frame reuse.
-pub fn root_allocated(root: PhysAddr) {
-    let tag = tag(root);
-    if tag != 0 {
-        let _ = OWNERS[tag - 1].compare_exchange(
-            root.as_usize(), 0, Ordering::Relaxed, Ordering::Relaxed,
-        );
+pub fn release(root: PhysAddr) {
+    if !enabled() { return; }
+    let mut pool = POOL.lock();
+    let id = pool.find(root.as_usize());
+    if id != 0 {
+        pool.unlink(id);
+        pool.roots[id] = 0;
+        pool.links[id] = pool.free;
+        pool.free = id as u16;
     }
 }

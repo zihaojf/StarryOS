@@ -9,6 +9,7 @@ use crate::task::AX_FILE_LIMIT;
 #[derive(Clone, Default)]
 pub struct FileTable {
     slots: Vec<Option<FileDescriptor>>,
+    first_free: usize,
     occupied: Bitmap<AX_FILE_LIMIT>,
     always_ready: Bitmap<AX_FILE_LIMIT>,
 }
@@ -49,16 +50,21 @@ impl FileTable {
         min: usize,
         limit: usize,
     ) -> AxResult<usize> {
-        if min >= limit || min >= AX_FILE_LIMIT {
-            return Err(AxError::TooManyOpenFiles);
-        }
-        let fd = match min.checked_sub(1) {
-            None => self.occupied.first_false_index(),
-            Some(prev) => self.occupied.next_false_index(prev),
-        }
-        .filter(|&fd| fd < limit)
-        .ok_or(AxError::TooManyOpenFiles)?;
+        let fd = self.available_fd(min, limit)?;
         self.add_at(fd, entry)
+    }
+
+    pub(super) fn available_fd(&self, min: usize, limit: usize) -> AxResult<usize> {
+        let start = min.max(self.first_free);
+        let fd = if start >= limit.min(AX_FILE_LIMIT) {
+            return Err(AxError::TooManyOpenFiles);
+        } else if !self.occupied.get(start) {
+            start
+        } else {
+            self.occupied.next_false_index(start)
+                .filter(|&fd| fd < limit).ok_or(AxError::TooManyOpenFiles)?
+        };
+        Ok(fd)
     }
 
     pub fn add_at(&mut self, fd: usize, entry: FileDescriptor) -> AxResult<usize> {
@@ -72,16 +78,25 @@ impl FileTable {
             .set(fd, entry.inner.as_file().always_read_write_ready());
         self.slots[fd] = Some(entry);
         self.occupied.set(fd, true);
+        if fd == self.first_free {
+            self.first_free = if fd + 1 >= self.slots.len() || !self.occupied.get(fd + 1) {
+                fd + 1
+            } else {
+                self.occupied.next_false_index(fd).unwrap_or(AX_FILE_LIMIT)
+            };
+        }
         Ok(fd)
     }
 
     pub fn remove(&mut self, fd: usize) -> Option<FileDescriptor> {
         let old = self.slots.get_mut(fd)?.take()?;
+        self.first_free = self.first_free.min(fd);
         self.occupied.set(fd, false);
         self.always_ready.set(fd, false);
         if fd + 1 == self.slots.len() {
-            self.slots
-                .truncate(self.occupied.last_index().map_or(0, |last| last + 1));
+            while self.slots.last().is_some_and(Option::is_none) {
+                self.slots.pop();
+            }
         }
         Some(old)
     }

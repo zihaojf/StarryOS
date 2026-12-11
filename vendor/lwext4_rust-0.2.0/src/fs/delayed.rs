@@ -1,14 +1,53 @@
-use alloc::collections::BTreeMap;
+use core::{hash::{Hash, Hasher}, ops::Deref};
+use hashbrown::{Equivalent, HashMap};
 
 use super::*;
 
 const FIRST: u32 = 1 << 31;
-const LIMIT: usize = 8192;
-const BYTES: usize = 64 << 20;
+#[derive(Clone, Eq, PartialEq)]
+enum Name {
+    Inline { len: u8, bytes: [u8; 15] },
+    Long(Arc<str>),
+}
+
+impl From<&str> for Name {
+    fn from(name: &str) -> Self {
+        if name.len() > 15 { return Self::Long(Arc::from(name)); }
+        let mut bytes = [0; 15];
+        bytes[..name.len()].copy_from_slice(name.as_bytes());
+        Self::Inline { len: name.len() as u8, bytes }
+    }
+}
+
+impl Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            // Copied verbatim from a str in From<&str>.
+            Self::Inline { len, bytes } => unsafe {
+                core::str::from_utf8_unchecked(&bytes[..usize::from(*len)])
+            },
+            Self::Long(name) => name,
+        }
+    }
+}
+
+impl Hash for Name {
+    fn hash<S: Hasher>(&self, state: &mut S) { self.deref().hash(state); }
+}
+
+#[derive(Hash)]
+struct Lookup<'a>(u32, &'a str);
+
+impl Equivalent<(u32, Name)> for Lookup<'_> {
+    fn equivalent(&self, key: &(u32, Name)) -> bool {
+        self.0 == key.0 && self.1 == key.1.deref()
+    }
+}
 
 pub(super) struct Pending {
-    pub(super) parent: u32,
-    pub(super) name: Arc<str>,
+    parent: u32,
+    name: Name,
     pub(super) attr: FileAttr,
     pub(super) data: Vec<u8>,
     allocated: bool,
@@ -19,11 +58,12 @@ pub(super) struct Pending {
 #[derive(Default)]
 pub(super) struct Delayed {
     pub(super) next: u32,
-    oldest: Option<u32>,
+    pub(super) oldest: Option<u32>,
     newest: Option<u32>,
-    by_parent: BTreeMap<(u32, u32), Arc<str>>,
+    file_limit: usize,
+    pub(super) byte_limit: usize,
     pub(super) nodes: InoMap<Pending>,
-    pub(super) names: BTreeMap<u32, BTreeMap<Arc<str>, u32>>,
+    names: HashMap<(u32, Name), u32>,
     // Keep a stable VFS identity for all aliases until the physical inode is freed.
     pub(super) disk: InoMap<u32>,
     pub(super) visible: InoMap<u32>,
@@ -32,6 +72,10 @@ pub(super) struct Delayed {
 }
 
 impl Delayed {
+    pub(super) fn new(file_limit: usize, byte_limit: usize) -> Self {
+        Self { file_limit: file_limit.max(1), byte_limit: byte_limit.max(1), ..Self::default() }
+    }
+
     fn detach(&mut self, id: u32, prev: Option<u32>, next: Option<u32>) {
         if let Some(prev) = prev {
             self.nodes.get_mut(prev).unwrap().next = next;
@@ -70,16 +114,15 @@ impl Delayed {
 
             self.bytes -= p.data.len();
             if !p.allocated { self.unallocated -= 1; }
-            let dir = self.names.get_mut(&p.parent).unwrap();
-            dir.remove(&p.name);
-            if dir.is_empty() {
-                self.names.remove(&p.parent);
-            }
         }
     }
 }
 
 impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
+    pub(super) fn has_pending_children(&self, parent: u32) -> bool {
+        self.delayed.names.keys().any(|key| key.0 == parent)
+    }
+
     pub fn visible_ino(&self, disk: u32) -> u32 {
         self.delayed.visible.get(disk).copied().unwrap_or(disk)
     }
@@ -89,30 +132,32 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     }
 
     pub fn pending_name(&self, parent: u32, name: &str) -> Option<u32> {
-        self.delayed.names.get(&parent)?.get(name).copied()
+        let id = *self.delayed.names.get(&Lookup(parent, name))?;
+        self.delayed.nodes.get(id).map(|_| id)
     }
 
     /// A materialized entry keeps its enumeration cookie until it is renamed
     /// or removed. Writeback between two getdents calls cannot skip it.
     pub fn has_cookie(&self, parent: u32, id: u32, name: &str) -> bool {
-        self.delayed
-            .by_parent
-            .get(&(parent, id))
-            .is_some_and(|n| n.as_ref() == name)
+        self.delayed.names.get(&Lookup(parent, name)) == Some(&id)
     }
 
     pub(super) fn forget_cookie(&mut self, parent: u32, id: u32, name: &str) {
         if self.has_cookie(parent, id, name) {
-            self.delayed.by_parent.remove(&(parent, id));
+            self.delayed.names.remove(&Lookup(parent, name));
         }
     }
 
-    pub fn pending_entries(&self, parent: u32, after: u32) -> impl Iterator<Item = (u32, &str)> {
-        use core::ops::Bound::{Excluded, Included};
-        self.delayed
-            .by_parent
-            .range((Excluded((parent, after)), Included((parent, u32::MAX))))
-            .map(|(&(_, id), name)| (id, name.as_ref()))
+    pub fn pending_entries(&self, parent: u32, after: u32) -> Ext4Result<Vec<(u32, &str)>> {
+        let mut entries = Vec::new();
+        for ((dir, name), &id) in &self.delayed.names {
+            if *dir == parent && id > after {
+                entries.try_reserve(1).map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
+                entries.push((id, name.deref()));
+            }
+        }
+        entries.sort_unstable_by_key(|&(id, _)| id);
+        Ok(entries)
     }
 
     pub fn defer_regular(
@@ -133,20 +178,18 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if self.pending_name(parent, name).is_some() {
             return Err((EEXIST as i32).into());
         }
-        if self.delayed.nodes.len() >= LIMIT {
-            for _ in 0..32 {
-                if let Some(id) = self.delayed.oldest {
-                    self.materialize(id)?;
-                }
-            }
+        if self.delayed.nodes.len() >= self.delayed.file_limit
+            && let Some(id) = self.delayed.oldest {
+            self.materialize_for(id, MaterializeReason::FileLimit)?;
         }
-        // Bound long-lived virtual-to-disk aliases independently of pending data.
-        if self.delayed.disk.len() >= LIMIT {
+        if self.delayed.disk.len() >= self.delayed.file_limit {
             return Ok(None);
         }
         if self.delayed.unallocated >= u32::from_le(self.inner.sb.free_inodes_count) {
             return Err((ENOSPC as i32).into());
         }
+        self.delayed.names.try_reserve(1)
+            .map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
         let id = FIRST + self.delayed.next;
         self.delayed.next += 1;
         let now = H::now().unwrap_or_default();
@@ -164,18 +207,14 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             ctime: now,
             ..Default::default()
         };
-        let name: Arc<str> = Arc::from(name);
-        self.delayed
-            .names
-            .entry(parent)
-            .or_default()
-            .insert(name.clone(), id);
+        let name = Name::from(name);
+        self.delayed.names.insert((parent, name.clone()), id);
         self.delayed.unallocated += 1;
         self.delayed.nodes.insert(
             id,
             Pending {
                 parent,
-                name: name.clone(),
+                name,
                 attr: attr.clone(),
                 data: Vec::new(),
                 allocated:false,
@@ -183,12 +222,15 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
                 next: None,
             },
         );
-        self.delayed.by_parent.insert((parent, id), name);
         self.delayed.touch(id);
         Ok(Some(attr))
     }
 
     pub fn materialize(&mut self, id: u32) -> Ext4Result<()> {
+        self.materialize_for(id, MaterializeReason::Other)
+    }
+
+    pub(super) fn materialize_for(&mut self, id: u32, reason: MaterializeReason) -> Ext4Result<()> {
         let Some(p) = self.delayed.nodes.get(id) else {
             return Ok(());
         };
@@ -236,6 +278,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             Err(err) => return Err(err),
         }
         self.delayed.remove(id);
+        H::inode_materialized(reason);
         Ok(())
     }
 
@@ -255,19 +298,18 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             .checked_add(buf.len() as u64)
             .ok_or(Ext4Error::new(EFBIG as _, None))?;
         let extra = (end as usize).saturating_sub(p.data.len());
-        if end > BYTES as u64 || (end > SMALL_BYTES as u64 && extra > BYTES - self.delayed.bytes) {
-            self.materialize(id)?;
-            return Ok(false);
-        }
-        while extra > BYTES - self.delayed.bytes {
-            let victim = self
-                .delayed
-                .oldest
-                .expect("pending write has a recency entry");
-            self.materialize(victim)?;
-            if victim == id {
-                return Ok(false);
-            }
+        let available = self.delayed.byte_limit - self.delayed.bytes;
+        if end > self.delayed.byte_limit as u64 || extra > available {
+            // A byte shortage must not materialize a run of empty inodes.
+            // Evict one old payload only if it can cover the entire deficit;
+            // otherwise send this write to its own backing inode.
+            let deficit = extra.saturating_sub(available);
+            let victim = self.delayed.oldest.filter(|&old| {
+                end <= SMALL_BYTES as u64 && end <= self.delayed.byte_limit as u64
+                    && self.delayed.nodes.get(old).is_some_and(|p| p.data.len() >= deficit)
+            }).unwrap_or(id);
+            self.materialize_for(victim, MaterializeReason::ByteLimit)?;
+            if victim == id { return Ok(false); }
         }
         let p = self.delayed.nodes.get_mut(id).unwrap();
         p.data

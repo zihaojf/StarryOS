@@ -285,18 +285,59 @@ pub fn vm_load_string(ptr: *const c_char) -> AxResult<String> {
 // exception fixups let the caller retry after dropping the fd table guard.
 pub(crate) fn try_read_resident(src: *const u8, dst: &mut [u8]) -> bool {
     check_access(src.addr(), dst.len()).is_ok()
-        && unsafe { copy_without_faults(dst.as_mut_ptr(), src, dst.len()) }
+        && unsafe { copy_without_faults::<true>(dst.as_mut_ptr(), src, dst.len()) }
 }
 
 pub(crate) fn try_write_resident(dst: *mut u8, src: &[u8]) -> bool {
     check_access(dst.addr(), src.len()).is_ok()
-        && unsafe { copy_without_faults(dst, src.as_ptr(), src.len()) }
+        && unsafe { copy_without_faults::<false>(dst, src.as_ptr(), src.len()) }
 }
 
 // The kernel slice is valid for len bytes and the user range has been checked.
-unsafe fn copy_without_faults(dst: *mut u8, src: *const u8, len: usize) -> bool {
+unsafe fn copy_without_faults<const FROM_USER: bool>(dst: *mut u8, src: *const u8, len: usize) -> bool {
     if current().as_thread().is_accessing_user_memory() { return false; }
     let _guard = IrqSave::new();
+    // A naturally aligned user word cannot cross a page boundary. The kernel
+    // operand is a byte slice and need not have the same alignment.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if len == 4 {
+        let user = if FROM_USER { src } else { dst.cast_const() };
+        if user.addr() & 3 == 0 {
+            let ok: usize;
+            let mut word: usize = if FROM_USER { 0 } else {
+                unsafe { src.cast::<u32>().read_unaligned() as usize }
+            };
+            macro_rules! user_word {
+                ($op:literal, $success:literal, $jump:literal, $fault:literal) => {
+                    unsafe {
+                        core::arch::asm!(
+                            $op, $success, $jump, $fault, "4:",
+                            ".pushsection __ex_table, \"a\"", ".balign 8",
+                            ".quad 2b, 3b", ".popsection",
+                            addr = in(reg) user, word = inout(reg) word,
+                            ok = lateout(reg) ok, options(nostack),
+                        );
+                    }
+                }
+            }
+            #[cfg(target_arch = "riscv64")]
+            if FROM_USER {
+                user_word!("2: lw {word}, 0({addr})", "li {ok}, 1", "j 4f", "3: li {ok}, 0");
+            } else {
+                user_word!("2: sw {word}, 0({addr})", "li {ok}, 1", "j 4f", "3: li {ok}, 0");
+            }
+            #[cfg(target_arch = "loongarch64")]
+            if FROM_USER {
+                user_word!("2: ld.w {word}, {addr}, 0", "addi.d {ok}, $zero, 1", "b 4f", "3: addi.d {ok}, $zero, 0");
+            } else {
+                user_word!("2: st.w {word}, {addr}, 0", "addi.d {ok}, $zero, 1", "b 4f", "3: addi.d {ok}, $zero, 0");
+            }
+            if FROM_USER && ok != 0 {
+                unsafe { dst.cast::<u32>().write_unaligned(word as u32) };
+            }
+            return ok != 0;
+        }
+    }
     unsafe { user_copy(dst, src, len) == 0 }
 }
 

@@ -11,9 +11,10 @@ use page_table_multiarch::local_asid;
 /// # Safety
 /// Call only during initialization of a system configured for a single CPU.
 pub unsafe fn enable_local_asids() {
-    if loongArch64::register::asid::read().asid_width() >= 8 {
+    let bits = loongArch64::register::asid::read().asid_width().min(10);
+    if bits != 0 {
         flush_tlb(None);
-        unsafe { local_asid::enable() };
+        unsafe { local_asid::enable((1 << bits) - 1) };
     }
 }
 

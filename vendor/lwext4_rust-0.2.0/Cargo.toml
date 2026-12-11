@@ -41,6 +41,11 @@ std = []
 name = "lwext4_rust"
 path = "src/lib.rs"
 
+[dependencies.hashbrown]
+version = "0.16"
+default-features = false
+features = ["default-hasher", "inline-more"]
+
 [dependencies.log]
 version = "0.4"
 

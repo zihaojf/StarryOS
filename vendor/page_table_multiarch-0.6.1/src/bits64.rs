@@ -43,7 +43,6 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     /// It will allocate a new page for the root page table.
     pub fn try_new() -> PagingResult<Self> {
         let root_paddr = Self::alloc_table()?;
-        M::root_allocated(root_paddr);
         Ok(Self {
             root_paddr,
             #[cfg(feature = "copy-from")]
@@ -407,6 +406,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Drop for PageTable64<
                 self.dealloc_tree(entry.paddr(), 1);
             }
         }
+        M::root_released(self.root_paddr());
         H::dealloc_frame(self.root_paddr());
     }
 }

@@ -30,16 +30,16 @@ pub unsafe fn enable_local_asids() {
     disable_irqs();
     let old = satp::read();
     unsafe {
-        satp::set(old.mode(), 255, old.ppn());
+        satp::set(old.mode(), 0xffff, old.ppn());
     }
-    let supported = satp::read().asid() == 255;
+    let mask = satp::read().asid();
     unsafe {
         satp::set(old.mode(), old.asid(), old.ppn());
     }
     flush_tlb(None);
-    if supported {
+    if mask != 0 {
         unsafe {
-            page_table_multiarch::local_asid::enable();
+            page_table_multiarch::local_asid::enable(mask);
         }
     }
     if was_enabled {

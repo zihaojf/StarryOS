@@ -28,9 +28,10 @@ const CACHED_FILES: usize = 8;
 const PAGES_PER_FILE: usize = 256;
 const PAGE_BYTES: usize = 4096;
 // Keep recently closed files' page caches alive across close/reopen,
-// bounded by both file count (for lat_fs small files) and total pages (64 MiB).
-const RETAINED_FILES: usize = 8192;
-const RETAINED_MAX_PAGES: usize = 16384;
+// bounded by both file count (for lat_fs small files) and the mount-time page budget.
+const MAX_DELAYED_FILES: usize = 32768;
+const ACTIVE_SWEEP_INTERVAL: usize = 8192;
+const MAX_RETAINED_PAGES: usize = (128 << 20) / 4096;
 
 struct InoMap<V> {
     slots: Vec<Option<(u32, V)>>,
@@ -212,14 +213,18 @@ pub struct Ext4Filesystem {
 struct RetainedCache {
     files: lru::LruCache<u32, (usize, Arc<CachedFileShared>)>,
     total_pages: usize,
+    file_limit: usize,
+    page_limit: usize,
     // On an I/O error keep both the dirty cache and its inode alive for retry.
     failed: BTreeMap<u32, (Arc<CachedFileShared>, Arc<()>)>,
 }
 
 impl RetainedCache {
-    fn new() -> Self {
+    fn new(file_limit: usize, page_limit: usize) -> Self {
         Self {
-            files: lru::LruCache::new(NonZeroUsize::new(RETAINED_FILES).unwrap()),
+            files: lru::LruCache::unbounded(),
+            file_limit,
+            page_limit,
             total_pages: 0,
             failed: BTreeMap::new(),
         }
@@ -237,7 +242,7 @@ impl Ext4Filesystem {
             active.retain(|_, (_, cache)| cache.strong_count() != 0);
             // Retained dirty files can all still be live. Amortize sweeping
             // the registry even when a sweep cannot reclaim any entries.
-            self.active_gc_threshold.store(active.len() + RETAINED_FILES, Ordering::Relaxed);
+            self.active_gc_threshold.store(active.len() + ACTIVE_SWEEP_INTERVAL, Ordering::Relaxed);
         }
         let cache=Arc::new(CachedFileShared::new());
         active.insert(id,(Arc::downgrade(node),Arc::downgrade(&cache)));
@@ -245,9 +250,19 @@ impl Ext4Filesystem {
     }
 
     pub fn new(dev: AxBlockDevice) -> VfsResult<Filesystem> {
-        let ext4 =
-            lwext4_rust::Ext4Filesystem::new(Ext4Disk::new(dev), EXT4_CONFIG).map_err(into_vfs_err)?;
-
+        // Budget the retained page cache and delayed inode data separately.
+        // Each can consume at most one quarter of the mount-time free RAM.
+        let free_pages = axalloc::global_allocator().available_pages();
+        let page_limit = (free_pages / 4).clamp(1, MAX_RETAINED_PAGES);
+        let file_limit = (free_pages / 2).clamp(1, MAX_DELAYED_FILES);
+        let ext4 = lwext4_rust::Ext4Filesystem::new_with_delayed_limits(
+            Ext4Disk::new(dev), EXT4_CONFIG, file_limit, page_limit * 4096,
+        ).map_err(into_vfs_err)?;
+        #[cfg(feature = "profile")]
+        {
+            crate::profile::LAST_MOUNT_PAGE_LIMIT.store(page_limit as u64, Ordering::Relaxed);
+            crate::profile::LAST_MOUNT_FILE_LIMIT.store(file_limit as u64, Ordering::Relaxed);
+        }
         let fs = Arc::new(Self {
             inner: Mutex::new(ext4),
             missing_name: Mutex::new(MissingName {
@@ -266,9 +281,9 @@ impl Ext4Filesystem {
             metadata_cache: Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
             pending_sizes: spin::Mutex::new(InoMap::new()),
             pending_sizes_len: AtomicUsize::new(0),
-            retained_files: Mutex::new(RetainedCache::new()),
+            retained_files: Mutex::new(RetainedCache::new(file_limit, page_limit)),
             active: Default::default(),
-            active_gc_threshold: AtomicUsize::new(RETAINED_FILES),
+            active_gc_threshold: AtomicUsize::new(ACTIVE_SWEEP_INTERVAL),
             retained_io: Default::default(),
             #[cfg(feature = "times")]
             pending_closes: Default::default(),
@@ -362,24 +377,25 @@ impl Ext4Filesystem {
         if retained.failed.contains_key(&ino) {
             return Vec::new();
         }
-        if let Some((old_pages, _)) = retained.files.get_mut(&ino) {
-            let prev = core::mem::replace(old_pages, pages);
-            retained.total_pages = retained.total_pages.saturating_sub(prev) + pages;
-            return Vec::new();
+        let previous = retained.files.peek(&ino).map_or(0, |(count, _)| *count);
+        if pages > 4 && retained.total_pages - previous + pages > retained.page_limit {
+            // A single large close must not detach a whole working set of
+            // small files. Write the incoming cache through the same retry path.
+            retained.files.pop(&ino);
+            retained.total_pages -= previous;
+            return alloc::vec![(ino, shared)];
         }
         let mut evicted = Vec::new();
-        while retained.files.len() >= RETAINED_FILES
-            || (retained.total_pages + pages > RETAINED_MAX_PAGES && !retained.files.is_empty())
-        {
-            if let Some((ev_ino, (ev_pages, ev_shared))) = retained.files.pop_lru() {
-                retained.total_pages = retained.total_pages.saturating_sub(ev_pages);
-                evicted.push((ev_ino, ev_shared));
-            } else {
-                break;
-            }
-        }
-        retained.files.put(ino, (pages, shared));
+        let replaced = retained.files.put(ino, (pages, shared));
         retained.total_pages += pages;
+        if let Some((old_pages, _)) = replaced { retained.total_pages -= old_pages; }
+        while retained.files.len() > retained.file_limit || retained.total_pages > retained.page_limit {
+            let Some((id, (count, cache))) = retained.files.pop_lru() else { break };
+            #[cfg(feature = "profile")]
+            crate::profile::RETAINED_LRU_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+            retained.total_pages -= count;
+            evicted.push((id, cache));
+        }
         evicted
     }
 

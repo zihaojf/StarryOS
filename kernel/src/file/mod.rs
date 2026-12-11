@@ -195,21 +195,21 @@ impl_downcast!(sync FileLike);
 
 #[derive(Clone)]
 pub(crate) enum DescriptorFile {
-    Pipe(Arc<Pipe>),
+    Pipe(pipe::PipeDescriptor),
     Other(Arc<dyn FileLike>),
 }
 
 impl DescriptorFile {
     pub(crate) fn as_file(&self) -> &dyn FileLike {
         match self {
-            Self::Pipe(pipe) => pipe.as_ref(),
+            Self::Pipe(pipe) => &*pipe.endpoint,
             Self::Other(file) => file.as_ref(),
         }
     }
 
     pub(crate) fn clone_file(&self) -> Arc<dyn FileLike> {
         match self {
-            Self::Pipe(pipe) => pipe.clone(),
+            Self::Pipe(pipe) => pipe.endpoint.clone(),
             Self::Other(file) => file.clone(),
         }
     }
@@ -239,28 +239,45 @@ pub fn get_file_like(fd: c_int) -> AxResult<Arc<dyn FileLike>> {
         .ok_or(AxError::BadFileDescriptor)
 }
 
+// Private tables need only the handle guard. A fork with CLONE_FILES, or a
+// concurrent observer holding the Arc, uses the shared table's own writer.
+fn with_current_table_mut<R>(f: impl FnOnce(&mut FileTable) -> R) -> R {
+    let curr = current();
+    let mut handle = curr.as_thread().file_table.write();
+    if let Some(private) = Arc::get_mut(&mut *handle) {
+        return f(private.get_mut());
+    }
+    if let Some(mut table) = handle.try_write() {
+        return f(&mut table);
+    }
+    let shared = handle.clone();
+    drop(handle);
+    f(&mut shared.write())
+}
+
 /// Add a file to the file descriptor table.
 pub fn add_file_like(f: Arc<dyn FileLike>, cloexec: bool) -> AxResult<c_int> {
-    let max_nofile = current().as_thread().proc_data.rlim.read()[RLIMIT_NOFILE].current;
-    let files = current_files();
-    let mut table = files.write();
-    if table.count() as u64 >= max_nofile {
-        return Err(AxError::TooManyOpenFiles);
-    }
+    let curr = current();
+    let thread = curr.as_thread();
+    let limit = thread.proc_data.rlim.read()[RLIMIT_NOFILE].current;
     let inner = match f.downcast_arc::<Pipe>() {
-        Ok(pipe) => DescriptorFile::Pipe(pipe),
+        Ok(pipe) => DescriptorFile::Pipe(pipe::PipeDescriptor::new(pipe)),
         Err(file) => DescriptorFile::Other(file),
     };
-    let fd = FileDescriptor { inner, cloexec };
-    Ok(table.add(fd).map_err(|_| AxError::TooManyOpenFiles)? as c_int)
+    let mut descriptor = Some(FileDescriptor { inner, cloexec });
+    with_current_table_mut(|table| {
+        // An EMFILE return drops the unopened descriptor outside both locks.
+        let slot = table.available_fd(0, limit as usize)?;
+        table.add_at(slot, descriptor.take().unwrap()).map(|fd| fd as c_int)
+    })
 }
 
 /// Close a file by `fd`.
 pub fn close_file_like(fd: c_int) -> AxResult {
-    let _file = current_files()
-        .write()
-        .remove(fd as usize)
+    // The last file reference may flush or wake a task. Drop it after both guards.
+    let file = with_current_table_mut(|table| table.remove(fd as usize))
         .ok_or(AxError::BadFileDescriptor)?;
+    drop(file);
     debug!("close_file_like <= fd: {fd}");
     Ok(())
 }

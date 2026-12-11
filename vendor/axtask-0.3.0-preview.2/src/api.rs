@@ -13,7 +13,7 @@ pub(crate) use crate::run_queue::{current_run_queue, select_run_queue};
 pub use crate::task::{AxTaskExt, TaskExt};
 #[doc(cfg(all(feature = "multitask", feature = "irq")))]
 #[cfg(feature = "irq")]
-pub use crate::timers::register_timer_callback;
+pub use crate::timers::{register_timer_callback, register_timer_irq_callback};
 #[doc(cfg(feature = "multitask"))]
 pub use crate::{
     task::{CurrentTask, SCHED_FIFO, SCHED_OTHER, SCHED_RR, TaskId, TaskInner, TaskState},
@@ -147,6 +147,32 @@ pub fn park_with<T>(
     parked
 }
 
+/// True when IRQ and preemption exclusion serialize access across the whole system.
+pub const SINGLE_CPU: bool = !cfg!(feature = "smp");
+
+/// On a single CPU, inspect the pipe and publish a waiter with IRQs masked.
+/// The closure must release all borrows and guards before requesting a switch.
+pub fn local_pipe_wait<T>(prepare: impl FnOnce(&AxTaskRef) -> (bool, T)) -> Option<T> {
+    #[cfg(feature = "smp")]
+    {
+        let _ = prepare;
+        None
+    }
+    #[cfg(not(feature = "smp"))]
+    {
+        let curr = current();
+        let mut rq = current_run_queue::<NoPreemptIrqSave>();
+        let (block, value) = prepare(&curr);
+        if block {
+            let _pin = curr.clone();
+            rq.block_local_pipe();
+        }
+        drop(rq);
+        if block { crate::run_queue::reap_exited_tasks(); }
+        Some(value)
+    }
+}
+
 /// Unblocks a blocked task and places it back into its run queue.
 pub fn unblock_task(task: &AxTaskRef) {
     unblock_owned_task(task.clone());
@@ -161,16 +187,6 @@ pub fn unblock_owned_task(task: AxTaskRef) {
 /// Wake the reader after a successful short-pipe payload handoff.
 pub fn unblock_pipe_reader(task: AxTaskRef) {
     select_run_queue::<NoPreemptIrqSave>(&task).unblock_pipe_reader(task);
-}
-
-/// Switch immediately when a short pipe write made the only peer runnable.
-pub fn handoff_pipe_reader(task: AxTaskRef) {
-    #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-    let task = match current_run_queue::<NoPreemptIrqSave>().handoff_pipe_reader(task) {
-        None => return,
-        Some(task) => task,
-    };
-    unblock_pipe_reader(task);
 }
 
 /// Handles periodic timer ticks for the task manager.
@@ -201,6 +217,15 @@ pub fn scheduler_tick() {
     // Since irq and preemption are both disabled here,
     // we can get current run queue with the default `kernel_guard::NoOp`.
     current_run_queue::<NoOp>().scheduler_timer_tick();
+}
+
+/// Returns the next scheduling deadline, coalescing ticks on an uncontended CPU.
+#[cfg(feature = "irq")]
+pub fn scheduler_deadline(normal: u64, _now: u64) -> u64 {
+    #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    return current_run_queue::<NoPreemptIrqSave>().tick_deadline(normal, _now);
+    #[cfg(not(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs"))))]
+    normal
 }
 
 pub use crate::future::{next_deadline, set_armed_timer};

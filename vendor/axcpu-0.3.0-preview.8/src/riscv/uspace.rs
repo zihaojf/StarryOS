@@ -52,7 +52,7 @@ impl UserContext {
     /// This function returns when an exception or syscall occurs.
     pub fn run(&mut self) -> ReturnReason {
         extern "C" {
-            fn enter_user(uctx: &mut UserContext);
+            fn enter_user(uctx: &mut UserContext) -> usize;
         }
 
         crate::asm::disable_irqs();
@@ -82,9 +82,23 @@ impl UserContext {
                     false
                 }
             };
-            unsafe { enter_user(self) };
-
-            let scause = scause::read();
+            let raw = unsafe { enter_user(self) };
+            // Restore logical FS in TrapFrame while in kernel mode so
+            // signal frames (handle_signal / rt_sigreturn) never capture FS::Off.
+            #[cfg(feature = "fp-simd")]
+            if entered_lazy {
+                let pending = super::context::pending_fp_restore();
+                if pending == super::context::LAZY_FP_CLEAR_SENTINEL {
+                    self.sstatus.set_fs(FS::Initial);
+                } else if pending != 0 {
+                    self.sstatus.set_fs(FS::Clean);
+                }
+            }
+            if raw == E::UserEnvCall as usize {
+                self.sepc += 4;
+                break ReturnReason::Syscall;
+            }
+            let scause = scause::Scause::from_bits(raw);
             if let Ok(cause) = scause.cause().try_into::<I, E>() {
                 #[cfg(feature = "fp-simd")]
                 if matches!(cause, Trap::Exception(E::IllegalInstruction)) {
@@ -104,25 +118,10 @@ impl UserContext {
                         continue;
                     }
                 }
-                // Restore logical FS in TrapFrame while in kernel mode so
-                // signal frames (handle_signal / rt_sigreturn) never capture FS::Off.
-                #[cfg(feature = "fp-simd")]
-                if entered_lazy {
-                    let pending = super::context::pending_fp_restore();
-                    if pending == super::context::LAZY_FP_CLEAR_SENTINEL {
-                        self.sstatus.set_fs(FS::Initial);
-                    } else if pending != 0 {
-                        self.sstatus.set_fs(FS::Clean);
-                    }
-                }
                 break match cause {
                     Trap::Interrupt(_) => {
                         handle_trap!(IRQ, scause.bits());
                         ReturnReason::Interrupt
-                    }
-                    Trap::Exception(E::UserEnvCall) => {
-                        self.sepc += 4;
-                        ReturnReason::Syscall
                     }
                     Trap::Exception(E::LoadPageFault) => ReturnReason::PageFault(
                         va!(stval::read()),

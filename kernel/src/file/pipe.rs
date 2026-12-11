@@ -154,17 +154,63 @@ enum ShortWriteWake {
 }
 
 impl ShortWriteWake {
-    fn wake(self, switch: bool) {
+    fn wake(self) {
         match self {
             Self::None => {}
-            Self::Reader(task) if switch => axtask::handoff_pipe_reader(task),
             Self::Reader(task) => axtask::unblock_pipe_reader(task),
             Self::Buffered(shared, reader, enrolled) => {
-                if let Some(task) = reader { axtask::unblock_owned_task(task); }
+                if let Some(task) = reader { axtask::unblock_pipe_reader(task); }
                 shared.wake_buffered_readers(enrolled);
             }
         }
     }
+}
+
+// A blocked read owns its endpoint even if a sibling closes or replaces the
+// descriptor. Lend a pre-counted reference on UP and return it after the read.
+pub(crate) struct PipeDescriptor {
+    pub(super) endpoint: Arc<Pipe>,
+    read_pin: kspin::SpinNoIrq<Option<Arc<Pipe>>>,
+}
+
+impl PipeDescriptor {
+    pub(super) fn new(endpoint: Arc<Pipe>) -> Self {
+        let pin = (axtask::SINGLE_CPU && endpoint.is_read()).then(|| endpoint.clone());
+        Self { endpoint, read_pin: kspin::SpinNoIrq::new(pin) }
+    }
+}
+
+impl Clone for PipeDescriptor {
+    fn clone(&self) -> Self { Self::new(self.endpoint.clone()) }
+}
+
+impl core::ops::Deref for PipeDescriptor {
+    type Target = Pipe;
+    fn deref(&self) -> &Pipe { &self.endpoint }
+}
+
+// SAFETY: UP, IRQs and preemption disabled. A suspended writer can own either
+// lock; retry after leaving this section in that case. No reference escapes.
+unsafe fn local_descriptor<T>(
+    fd: i32, op: impl FnOnce(&DescriptorFile) -> T,
+) -> Option<T> {
+    debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+    let curr = current();
+    let outer = &curr.as_thread().file_table;
+    if outer.writer_count() != 0 { return None; }
+    core::sync::atomic::compiler_fence(Ordering::Acquire);
+    let inner = unsafe { &*outer.as_mut_ptr() };
+    if inner.writer_count() != 0 { return None; }
+    core::sync::atomic::compiler_fence(Ordering::Acquire);
+    unsafe { &*inner.as_mut_ptr() }.get(fd as usize).map(|entry| op(&entry.inner))
+}
+
+enum LocalRead {
+    Copied(usize),
+    Wait(Arc<Pipe>),
+    SlowPipe(Arc<Pipe>),
+    Other(Arc<dyn FileLike>),
+    Retry,
 }
 
 enum ShortFd<T> {
@@ -175,6 +221,21 @@ enum ShortFd<T> {
 // The borrowed operation must neither sleep nor resolve user faults. Pin the
 // original descriptor before releasing the guards when either is necessary.
 fn short_fd<T>(fd: i32, op: impl FnOnce(&Pipe) -> AxResult<Option<T>>) -> AxResult<ShortFd<T>> {
+    let mut op = Some(op);
+    let mut visit = |file: &DescriptorFile| {
+        if let DescriptorFile::Pipe(pipe) = file
+            && let Some(done) = op.take().unwrap()(pipe)?
+        {
+            return Ok(ShortFd::Done(done));
+        }
+        Ok(ShortFd::Slow(file.clone()))
+    };
+    if axtask::SINGLE_CPU {
+        let _irq = kernel_guard::NoPreemptIrqSave::new();
+        if let Some(result) = unsafe { local_descriptor(fd, &mut visit) } {
+            return result;
+        }
+    }
     let curr = current();
     // Restore preemption only after both fd guards are gone: releasing the
     // inner tiny-pipe lock can otherwise schedule a concurrent close here.
@@ -183,16 +244,80 @@ fn short_fd<T>(fd: i32, op: impl FnOnce(&Pipe) -> AxResult<Option<T>>) -> AxResu
     let table = handle.read();
     _no_preempt = kernel_guard::NoPreempt::new();
     let file = &table.get(fd as usize).ok_or(AxError::BadFileDescriptor)?.inner;
-    if let DescriptorFile::Pipe(pipe) = file
-        && let Some(done) = op(pipe)?
-    {
-        return Ok(ShortFd::Done(done));
-    }
-    Ok(ShortFd::Slow(file.clone()))
+    visit(file)
 }
 
 impl Pipe {
     pub(crate) fn read_short_fd(fd: i32, buf: *mut u8, len: usize) -> AxResult<usize> {
+        if let Some(result) = axtask::local_pipe_wait(|curr| {
+            // local_pipe_wait keeps IRQs off through the transition to Blocked.
+            let result = unsafe { local_descriptor(fd, |file| {
+                let DescriptorFile::Pipe(pipe) = file else {
+                    return Ok(LocalRead::Other(file.clone_file()));
+                };
+                if !pipe.is_read() { return Err(AxError::BadFileDescriptor); }
+                let mut tiny = pipe.shared.tiny.lock();
+                if !tiny.bulk_active && tiny.len != 0 {
+                    if curr.take_interrupt() { return Err(AxError::Interrupted); }
+                    let old_len = usize::from(tiny.len);
+                    let n = len.min(old_len);
+                    if !crate::mm::try_write_resident(buf, &tiny.buf[..n]) {
+                        return Ok(LocalRead::SlowPipe(pipe.endpoint.clone()));
+                    }
+                    tiny.buf.copy_within(n..old_len, 0);
+                    tiny.len -= n as u8;
+                    return Ok(LocalRead::Copied(n));
+                }
+                if tiny.bulk_active || tiny.reader.is_some() || pipe.closed() || pipe.nonblocking() {
+                    return Ok(LocalRead::SlowPipe(pipe.endpoint.clone()));
+                }
+                if curr.take_interrupt() { return Err(AxError::Interrupted); }
+                let pin = pipe.read_pin.lock().take().unwrap_or_else(|| pipe.endpoint.clone());
+                tiny.reader_capacity = len;
+                tiny.reader = Some(curr.clone());
+                Ok(LocalRead::Wait(pin))
+            }) }.unwrap_or(Ok(LocalRead::Retry));
+            (matches!(result, Ok(LocalRead::Wait(_))), result)
+        }) {
+            match result? {
+                LocalRead::Copied(n) => return Ok(n),
+                LocalRead::Other(file) => return file.read(&mut crate::mm::VmBytesMut::new(buf, len)),
+                LocalRead::SlowPipe(pipe) => return pipe.read(&mut crate::mm::VmBytesMut::new(buf, len)),
+                LocalRead::Wait(pipe) => {
+                    let curr = current();
+                    let thread = curr.as_thread();
+                    let token = thread.take_pipe_bytes().or_else(|| {
+                        let mut tiny = pipe.shared.tiny.lock();
+                        if tiny.reader.as_ref().is_some_and(|reader| Arc::ptr_eq(reader, &curr)) {
+                            tiny.reader = None;
+                        }
+                        thread.take_pipe_bytes()
+                    });
+                    let result = if let Some((bytes, n)) = token {
+                        if crate::mm::try_write_resident(buf, &bytes[..n]) { Ok(n) }
+                        else { starry_vm::vm_write_slice(buf, &bytes[..n]).map(|_| n).map_err(Into::into) }
+                    } else {
+                        pipe.read(&mut crate::mm::VmBytesMut::new(buf, len))
+                    };
+                    // The slot might have been closed, duplicated or replaced.
+                    let endpoint = Arc::as_ptr(&pipe);
+                    let mut pin = Some(pipe);
+                    {
+                        let _irq = kernel_guard::NoPreemptIrqSave::new();
+                        unsafe { local_descriptor(fd, |file| {
+                            if let DescriptorFile::Pipe(entry) = file
+                                && Arc::as_ptr(&entry.endpoint) == endpoint
+                            {
+                                let mut slot = entry.read_pin.lock();
+                                if slot.is_none() { *slot = pin.take(); }
+                            }
+                        }) };
+                    }
+                    return result;
+                }
+                LocalRead::Retry => {}
+            }
+        }
         let result = short_fd(fd, |pipe| {
             if !pipe.is_read() { return Err(AxError::BadFileDescriptor); }
             let mut tiny = pipe.shared.tiny.lock();
@@ -231,7 +356,7 @@ impl Pipe {
             Ok(pipe.publish_short(bytes, len))
         })?;
         match result {
-            ShortFd::Done(wake) => wake.wake(true),
+            ShortFd::Done(wake) => wake.wake(),
             ShortFd::Slow(file) => return file.as_file().write(&mut crate::mm::VmBytes::new(buf, len)),
         }
         Ok(len)
@@ -551,7 +676,7 @@ impl FileLike for Pipe {
                 return Ok(0);
             }
             if let Some(wake) = self.publish_short(bytes, written) {
-                wake.wake(false);
+                wake.wake();
                 if written == size || self.nonblocking() {
                     return Ok(written);
                 }

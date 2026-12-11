@@ -10,7 +10,16 @@ use crate::{
     util::get_block_size,
 };
 
+/// Trigger for successfully publishing a previously delayed inode.
+#[derive(Clone, Copy)]
+pub enum MaterializeReason {
+    FileLimit,
+    ByteLimit,
+    Other,
+}
+
 pub trait SystemHal {
+    fn inode_materialized(_reason: MaterializeReason) {}
     fn now() -> Option<Duration>;
 }
 
@@ -231,6 +240,12 @@ pub struct Ext4Filesystem<Hal: SystemHal, Dev: BlockDevice> {
 
 impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn new(dev: Dev, config: FsConfig) -> Ext4Result<Self> {
+        Self::new_with_delayed_limits(dev, config, 8192, 64 << 20)
+    }
+
+    pub fn new_with_delayed_limits(
+        dev: Dev, config: FsConfig, file_limit: usize, byte_limit: usize,
+    ) -> Ext4Result<Self> {
         let mut bdev = Ext4BlockDevice::new(dev)?;
         let mut fs = Box::new(unsafe { mem::zeroed() });
         unsafe {
@@ -249,7 +264,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
             let mut result = Self {
                 inner: fs,
-                delayed: Delayed::default(),
+                delayed: Delayed::new(file_limit, byte_limit),
                 pending: (0..SMALL_SLOTS).map(|_| None).collect(),
                 closed: VecDeque::new(),
                 reserved: 0,
@@ -616,7 +631,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         self.inode_ref(ino)?.write_at(buf, offset)
     }
     pub fn ensure_len(&mut self, ino: u32, end: u64, on_growth: impl FnOnce()) -> Ext4Result<()> {
-        if end > 64 << 20 { self.materialize(ino)?; }
+        if end > self.delayed.byte_limit as u64 { self.materialize_for(ino, MaterializeReason::ByteLimit)?; }
         if let Some(p)=self.delayed.nodes.get_mut(ino) {
             if end>p.attr.size {on_growth();p.attr.size=end;} return Ok(());
         }
@@ -683,7 +698,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn set_len(&mut self, ino: u32, len: u64) -> Ext4Result<()> {
-        if len > 64 << 20 { self.materialize(ino)?; }
+        if len > self.delayed.byte_limit as u64 { self.materialize_for(ino, MaterializeReason::ByteLimit)?; }
         if let Some(p)=self.delayed.nodes.get_mut(ino) {
             if len < p.data.len() as u64 { self.delayed.bytes-=p.data.len()-len as usize;
                 p.data.truncate(len as usize);p.data.shrink_to_fit();}
@@ -850,7 +865,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         let mut child_ref = self.inode_ref(child)?;
         if child_ref.is_dir() {
             drop(found);
-            if self.delayed.names.contains_key(&child) || self.clone_ref(&child_ref).has_children()? {
+            if self.has_pending_children(child) || self.clone_ref(&child_ref).has_children()? {
                 return Err(Ext4Error::new(ENOTEMPTY as _, None));
             }
             // According to `ext4_trunc_dir`
@@ -890,7 +905,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn flush(&mut self) -> Ext4Result<()> {
-        while let Some(id)=self.delayed.names.values().next().and_then(|dir|dir.values().next()).copied() { self.materialize(id)?; }
+        while let Some(id)=self.delayed.oldest { self.materialize(id)?; }
 
         self.reap_orphans()?;
         while !self.closed.is_empty() { self.flush_closed_at(0)?; }

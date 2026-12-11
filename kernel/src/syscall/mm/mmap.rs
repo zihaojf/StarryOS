@@ -161,10 +161,10 @@ pub fn sys_mmap(
         let preferred = if addr == 0 && page_size == PageSize::Size4K && length >= 16384
             && map_type == MmapFlags::PRIVATE && map_flags.contains(MmapFlags::ANONYMOUS)
         {
-            // A 16 KiB MTLB entry covers a 32 KiB pair. Only the gap search
-            // is rounded; mmap exposes exactly the requested number of pages.
-            length.checked_next_multiple_of(32768)
-                .and_then(|span| aspace.find_mmap_area(hint, span, 32768))
+            // Reserve padding for the 32 KiB TLB pair only in the gap search.
+            const PAIR: usize = 32 * 1024;
+            length.checked_add(PAIR - align).and_then(|span| aspace.find_mmap_area(hint, span, align))
+                .map(|gap| gap.align_up(PAIR))
         } else { None };
         #[cfg(not(target_arch = "loongarch64"))]
         let preferred = None;

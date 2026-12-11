@@ -30,16 +30,60 @@ const PAGE_CACHE_CAP: usize = 2048;
 const PAGE_CACHE_REFILL: usize = 16;
 
 #[cfg(not(feature = "level-1"))]
-struct PageCache4K {
-    pages: [usize; PAGE_CACHE_CAP],
+struct PageStack<const N: usize> {
+    pages: [usize; N],
     len: usize,
+}
+
+#[cfg(not(feature = "level-1"))]
+struct PageCache4K {
+    general: PageStack<PAGE_CACHE_CAP>,
+    file: PageStack<512>,
 }
 
 #[cfg(not(feature = "level-1"))]
 impl PageCache4K {
     const fn new() -> Self {
+        Self { general: PageStack::new(), file: PageStack::new() }
+    }
+
+    fn len(&self) -> usize { self.general.len + self.file.len }
+
+    // SpinNoIrq compiles to a local IRQ/preemption guard on UP. File-page
+    // churn reuses its own LIFO; other users can borrow every free frame.
+    #[inline]
+    fn pop(&mut self, kind: UsageKind) -> Option<usize> {
+        if matches!(kind, UsageKind::PageCache) {
+            self.file.pop().or_else(|| self.general.pop())
+        } else {
+            self.general.pop().or_else(|| self.file.pop())
+        }
+    }
+
+    #[inline]
+    fn try_push(&mut self, addr: usize, kind: UsageKind) -> bool {
+        (matches!(kind, UsageKind::PageCache) && self.file.try_push(addr))
+            || self.general.try_push(addr)
+    }
+
+    fn drain_overflow(&mut self, palloc: &mut BitmapPageAllocator<PAGE_SIZE>) {
+        #[cfg(feature = "profile")]
+        crate::profile::POOL_OVERFLOW_DRAINS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.drain_to(palloc, PAGE_CACHE_CAP / 2);
+    }
+
+    fn drain_to(&mut self, palloc: &mut BitmapPageAllocator<PAGE_SIZE>, count: usize) {
+        let general = count.min(self.general.len);
+        self.general.drain_to(palloc, general);
+        self.file.drain_to(palloc, count - general);
+    }
+}
+
+#[cfg(not(feature = "level-1"))]
+impl<const N: usize> PageStack<N> {
+    const fn new() -> Self {
         Self {
-            pages: [0; PAGE_CACHE_CAP],
+            pages: [0; N],
             len: 0,
         }
     }
@@ -56,7 +100,7 @@ impl PageCache4K {
 
     #[inline]
     fn try_push(&mut self, addr: usize) -> bool {
-        if self.len < PAGE_CACHE_CAP {
+        if self.len < N {
             self.pages[self.len] = addr;
             self.len += 1;
             true
@@ -289,7 +333,7 @@ impl GlobalAllocator {
         {
             let addr = if num_pages == 1 && align_pow2 <= PAGE_SIZE {
                 let mut cache = self.page_cache_4k.lock();
-                if let Some(cached) = cache.pop() {
+                if let Some(cached) = cache.pop(kind) {
                     cached
                 } else {
                     drop(cache);
@@ -309,7 +353,7 @@ impl GlobalAllocator {
                     if got > 0 {
                         let mut cache = self.page_cache_4k.lock();
                         for (idx, &p) in batch[..got].iter().enumerate() {
-                            if !cache.try_push(p) {
+                            if !cache.try_push(p, kind) {
                                 drop(cache);
                                 let mut palloc = self.palloc.lock();
                                 for &rem in &batch[idx..got] {
@@ -328,7 +372,7 @@ impl GlobalAllocator {
                     Err(_) => {
                         let mut cache = self.page_cache_4k.lock();
                         let mut palloc = self.palloc.lock();
-                        let len = cache.len;
+                        let len = cache.len();
                         cache.drain_to(&mut palloc, len);
                         palloc.alloc_pages(num_pages, align_pow2)?
                     }
@@ -364,16 +408,13 @@ impl GlobalAllocator {
         }
         #[cfg(not(feature = "level-1"))]
         {
-            let addr = match self
-                .palloc
-                .lock()
-                .alloc_pages_at(start, num_pages, align_pow2)
-            {
+            let attempt = self.palloc.lock().alloc_pages_at(start, num_pages, align_pow2);
+            let addr = match attempt {
                 Ok(addr) => addr,
                 Err(_) => {
                     let mut cache = self.page_cache_4k.lock();
                     let mut palloc = self.palloc.lock();
-                    let len = cache.len;
+                    let len = cache.len();
                     cache.drain_to(&mut palloc, len);
                     palloc.alloc_pages_at(start, num_pages, align_pow2)?
                 }
@@ -408,12 +449,12 @@ impl GlobalAllocator {
         {
             if num_pages == 1 {
                 let mut cache = self.page_cache_4k.lock();
-                if cache.try_push(pos) {
+                if cache.try_push(pos, kind) {
                     return;
                 }
                 let mut palloc = self.palloc.lock();
-                cache.drain_to(&mut palloc, PAGE_CACHE_CAP / 2);
-                let pushed = cache.try_push(pos);
+                cache.drain_overflow(&mut palloc);
+                let pushed = cache.try_push(pos, kind);
                 debug_assert!(pushed);
             } else {
                 self.palloc.lock().dealloc_pages(pos, num_pages);
@@ -443,10 +484,10 @@ impl GlobalAllocator {
         {
             let mut cache = self.page_cache_4k.lock();
             for &pos in addrs {
-                if !cache.try_push(pos) {
+                if !cache.try_push(pos, kind) {
                     let mut palloc = self.palloc.lock();
-                    cache.drain_to(&mut palloc, PAGE_CACHE_CAP / 2);
-                    let pushed = cache.try_push(pos);
+                    cache.drain_overflow(&mut palloc);
+                    let pushed = cache.try_push(pos, kind);
                     debug_assert!(pushed);
                 }
             }
@@ -483,7 +524,8 @@ impl GlobalAllocator {
         }
         #[cfg(not(feature = "level-1"))]
         {
-            self.palloc.lock().available_pages() + self.page_cache_4k.lock().len
+            let cached = self.page_cache_4k.lock().len();
+            self.palloc.lock().available_pages() + cached
         }
     }
 

@@ -24,6 +24,18 @@ pub use highlevel::*;
 pub mod profile {
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    // Mount-time configuration gauges survive a profiling interval reset.
+    pub(crate) static LAST_MOUNT_PAGE_LIMIT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static LAST_MOUNT_FILE_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+    pub fn ext4_last_mount_limits() -> (u64, u64) {
+        (LAST_MOUNT_PAGE_LIMIT.load(Ordering::Relaxed), LAST_MOUNT_FILE_LIMIT.load(Ordering::Relaxed))
+    }
+
+    pub(crate) static RETAINED_LRU_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static MATERIALIZED_FILE_LIMIT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static MATERIALIZED_BYTE_LIMIT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static MATERIALIZED_OTHER: AtomicU64 = AtomicU64::new(0);
     static BLK_READ_OPS: AtomicU64 = AtomicU64::new(0);
     static BLK_READ_TICKS: AtomicU64 = AtomicU64::new(0);
     static BLK_WRITE_OPS: AtomicU64 = AtomicU64::new(0);
@@ -113,7 +125,17 @@ pub mod profile {
         VFS_LOOKUP_TICKS.load(Ordering::Relaxed)
     }
 
+    /// Retained LRU victims and completed delayed-inode publications by cause.
+    pub fn ext4_pressure_counts() -> [u64; 4] {
+        [&RETAINED_LRU_EVICTIONS, &MATERIALIZED_FILE_LIMIT, &MATERIALIZED_BYTE_LIMIT, &MATERIALIZED_OTHER]
+            .map(|counter| counter.load(Ordering::Relaxed))
+    }
+
     pub fn reset() {
+        RETAINED_LRU_EVICTIONS.store(0, Ordering::Relaxed);
+        MATERIALIZED_FILE_LIMIT.store(0, Ordering::Relaxed);
+        MATERIALIZED_BYTE_LIMIT.store(0, Ordering::Relaxed);
+        MATERIALIZED_OTHER.store(0, Ordering::Relaxed);
         BLK_READ_OPS.store(0, Ordering::Relaxed);
         BLK_READ_TICKS.store(0, Ordering::Relaxed);
         BLK_WRITE_OPS.store(0, Ordering::Relaxed);
