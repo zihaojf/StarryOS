@@ -1852,11 +1852,19 @@ impl Drop for File {
             }
             #[cfg(feature = "ext4")]
             if flags & 2 != 0
-                && let FileBackend::Cached(cache) = self.inner.active()
-                && cache.shared.can_retain()
-                && let Ok(inode) = cache.inner.entry().downcast::<crate::fs::ext4::Inode>()
-                && inode.defer_close(&cache.shared, update.atime, now)
+                && let Ok(inode) = self.inner.location().entry().downcast::<crate::fs::ext4::Inode>()
             {
+                if let FileBackend::Cached(cache) = self.inner.active()
+                    && cache.shared.can_retain()
+                    && inode.defer_close(&cache.shared, update.atime, now)
+                {
+                    return;
+                }
+                // One close event supplies both mtime and ctime, even when
+                // the inode is ineligible for deferred timestamp writeback.
+                if let Err(err) = inode.write_close_times(update.atime, now) {
+                    warn!("Failed to update ext4 close times: {err:?}");
+                }
                 return;
             }
             if let Err(err) = self.inner.location().update_metadata(update) {

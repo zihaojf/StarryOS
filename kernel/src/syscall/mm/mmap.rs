@@ -156,9 +156,19 @@ pub fn sys_mmap(
         dst_addr
     } else {
         let align = page_size as usize;
-        aspace
-            .find_mmap_area(VirtAddr::from(start), length, align)
-            .ok_or(AxError::NoMemory)?
+        let hint = VirtAddr::from(start);
+        #[cfg(target_arch = "loongarch64")]
+        let preferred = if addr == 0 && page_size == PageSize::Size4K && length >= 16384
+            && map_type == MmapFlags::PRIVATE && map_flags.contains(MmapFlags::ANONYMOUS)
+        {
+            // A 16 KiB MTLB entry covers a 32 KiB pair. Only the gap search
+            // is rounded; mmap exposes exactly the requested number of pages.
+            length.checked_next_multiple_of(32768)
+                .and_then(|span| aspace.find_mmap_area(hint, span, 32768))
+        } else { None };
+        #[cfg(not(target_arch = "loongarch64"))]
+        let preferred = None;
+        preferred.or_else(|| aspace.find_mmap_area(hint, length, align)).ok_or(AxError::NoMemory)?
     };
 
     let file = if fd > 0 {

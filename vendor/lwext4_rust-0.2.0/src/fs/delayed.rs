@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, string::String};
+use alloc::collections::BTreeMap;
 
 use super::*;
 
@@ -8,7 +8,7 @@ const BYTES: usize = 64 << 20;
 
 pub(super) struct Pending {
     pub(super) parent: u32,
-    pub(super) name: String,
+    pub(super) name: Arc<str>,
     pub(super) attr: FileAttr,
     pub(super) data: Vec<u8>,
     allocated: bool,
@@ -21,9 +21,9 @@ pub(super) struct Delayed {
     pub(super) next: u32,
     oldest: Option<u32>,
     newest: Option<u32>,
-    by_parent: BTreeMap<(u32, u32), String>,
+    by_parent: BTreeMap<(u32, u32), Arc<str>>,
     pub(super) nodes: InoMap<Pending>,
-    pub(super) names: BTreeMap<u32, BTreeMap<String, u32>>,
+    pub(super) names: BTreeMap<u32, BTreeMap<Arc<str>, u32>>,
     // Keep a stable VFS identity for all aliases until the physical inode is freed.
     pub(super) disk: InoMap<u32>,
     pub(super) visible: InoMap<u32>,
@@ -98,7 +98,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         self.delayed
             .by_parent
             .get(&(parent, id))
-            .is_some_and(|n| n == name)
+            .is_some_and(|n| n.as_ref() == name)
     }
 
     pub(super) fn forget_cookie(&mut self, parent: u32, id: u32, name: &str) {
@@ -112,7 +112,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         self.delayed
             .by_parent
             .range((Excluded((parent, after)), Included((parent, u32::MAX))))
-            .map(|(&(_, id), name)| (id, name.as_str()))
+            .map(|(&(_, id), name)| (id, name.as_ref()))
     }
 
     pub fn defer_regular(
@@ -164,17 +164,18 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             ctime: now,
             ..Default::default()
         };
+        let name: Arc<str> = Arc::from(name);
         self.delayed
             .names
             .entry(parent)
             .or_default()
-            .insert(name.into(), id);
+            .insert(name.clone(), id);
         self.delayed.unallocated += 1;
         self.delayed.nodes.insert(
             id,
             Pending {
                 parent,
-                name: name.into(),
+                name: name.clone(),
                 attr: attr.clone(),
                 data: Vec::new(),
                 allocated:false,
@@ -182,7 +183,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
                 next: None,
             },
         );
-        self.delayed.by_parent.insert((parent, id), name.into());
+        self.delayed.by_parent.insert((parent, id), name);
         self.delayed.touch(id);
         Ok(Some(attr))
     }
@@ -254,7 +255,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             .checked_add(buf.len() as u64)
             .ok_or(Ext4Error::new(EFBIG as _, None))?;
         let extra = (end as usize).saturating_sub(p.data.len());
-        if end > BYTES as u64 {
+        if end > BYTES as u64 || (end > SMALL_BYTES as u64 && extra > BYTES - self.delayed.bytes) {
             self.materialize(id)?;
             return Ok(false);
         }

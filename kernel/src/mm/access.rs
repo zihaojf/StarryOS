@@ -281,28 +281,47 @@ pub fn vm_load_string(ptr: *const c_char) -> AxResult<String> {
     String::from_utf8(bytes).map_err(|_| AxError::IllegalBytes)
 }
 
-/// Loads a short NUL-terminated user string onto the stack without heap allocation,
-/// falling back to [`vm_load_string`] if it crosses a page boundary or exceeds 128 bytes.
+// A descriptor borrow may not span a blocking page fault. user_copy's
+// exception fixups let the caller retry after dropping the fd table guard.
+pub(crate) fn try_read_resident(src: *const u8, dst: &mut [u8]) -> bool {
+    check_access(src.addr(), dst.len()).is_ok()
+        && unsafe { copy_without_faults(dst.as_mut_ptr(), src, dst.len()) }
+}
+
+pub(crate) fn try_write_resident(dst: *mut u8, src: &[u8]) -> bool {
+    check_access(dst.addr(), src.len()).is_ok()
+        && unsafe { copy_without_faults(dst, src.as_ptr(), src.len()) }
+}
+
+// The kernel slice is valid for len bytes and the user range has been checked.
+unsafe fn copy_without_faults(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if current().as_thread().is_accessing_user_memory() { return false; }
+    let _guard = IrqSave::new();
+    unsafe { user_copy(dst, src, len) == 0 }
+}
+
+/// Load short paths on the stack, including paths straddling a page boundary.
 pub fn with_vm_string<R>(
     ptr: *const c_char,
     f: impl FnOnce(&str) -> AxResult<R>,
 ) -> AxResult<R> {
-    let start = ptr as usize;
-    let to_page_end = (PAGE_SIZE_4K - (start & (PAGE_SIZE_4K - 1))).min(128);
-    if to_page_end > 0 && check_access(start, to_page_end).is_ok() {
-        let mut buf = [0u8; 128];
+    let mut buf = [0u8; 128];
+    let mut used = 0;
+    while used < buf.len() {
+        let start = ptr.addr().wrapping_add(used);
+        let n = (PAGE_SIZE_4K - (start & (PAGE_SIZE_4K - 1))).min(buf.len() - used);
+        check_access(start, n)?;
         let failed = access_user_memory(|| unsafe {
-            user_copy(buf.as_mut_ptr(), start as *const u8, to_page_end)
+            user_copy(buf[used..].as_mut_ptr(), start as *const u8, n)
         });
-        if failed == 0
-            && let Some(nul) = buf[..to_page_end].iter().position(|&b| b == 0)
-        {
-            let s = core::str::from_utf8(&buf[..nul]).map_err(|_| AxError::IllegalBytes)?;
+        if failed != 0 { break; }
+        if let Some(nul) = buf[used..used + n].iter().position(|&b| b == 0) {
+            let s = core::str::from_utf8(&buf[..used + nul]).map_err(|_| AxError::IllegalBytes)?;
             return f(s);
         }
+        used += n;
     }
-    let s = vm_load_string(ptr)?;
-    f(&s)
+    f(&vm_load_string(ptr)?)
 }
 
 #[allow(dead_code)]

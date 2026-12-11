@@ -55,6 +55,7 @@ struct ZeroTail {
 // collision, larger file or explicit flush writes the complete logical image.
 const SMALL_BYTES: usize = 16 * 1024;
 const SMALL_SLOTS: usize = 256;
+const SMALL_WAYS: usize = 4;
 
 // CachedFile submits complete pages, plus an optional short final page.
 struct ClosedPage {
@@ -271,8 +272,12 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     fn pending_slot(&self, ino: u32) -> Option<usize> {
-        let slot = ino as usize % SMALL_SLOTS;
-        self.pending[slot].as_ref().filter(|p| p.ino == ino).map(|_| slot)
+        let base = Self::pending_base(ino);
+        (base..base + SMALL_WAYS).find(|&slot| self.pending[slot].as_ref().is_some_and(|p| p.ino == ino))
+    }
+
+    fn pending_base(ino: u32) -> usize {
+        (ino as usize % (SMALL_SLOTS / SMALL_WAYS)) * SMALL_WAYS
     }
 
     fn writeback(&mut self, slot: usize) -> Ext4Result<()> {
@@ -281,7 +286,9 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         let result = (|| {
             let mut inode = self.inode_ref(file.ino)?;
             inode.set_len(len)?;
-            inode.write_at(&file.data, 0)?;
+            if inode.write_at(&file.data, 0)? != file.data.len() {
+                return Err((EIO as i32).into());
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -455,9 +462,21 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     ) -> Ext4Result<R> {
         self.materialize(ino)?;
         let ino=self.disk_ino(ino);
-        self.drain_pending()?;
+        self.flush_inode_data(ino)?;
         let mut inode = self.inode_ref(ino)?;
         f(&mut inode)
+    }
+
+    fn flush_inode_data(&mut self, ino: u32) -> Ext4Result<()> {
+        if let Some(slot) = self.pending_slot(ino) {
+            self.writeback(slot)?;
+        }
+        self.flush_closed_inode(ino)
+    }
+
+    pub fn sync_inode_data(&mut self, ino: u32) -> Ext4Result<()> {
+        self.materialize(ino)?;
+        self.flush_inode_data(self.disk_ino(ino))
     }
 
     pub(crate) fn alloc_inode(&mut self, ty: InodeType) -> Ext4Result<InodeRef<Hal>> {
@@ -603,10 +622,10 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         }
         let ino=self.disk_ino(ino);
 
-        let slot = ino as usize % SMALL_SLOTS;
         let mut on_growth = Some(on_growth);
         if end != 0 && end <= SMALL_BYTES as u64 {
-            let old = self.pending_slot(ino).map(|i| self.pending[i].as_ref().unwrap().data.len());
+            let existing = self.pending_slot(ino);
+            let old = existing.map(|i| self.pending[i].as_ref().unwrap().data.len());
             if old.is_some_and(|n| end <= n as u64) { return Ok(()); }
             if old.is_some() || {
                 let inode = self.load_inode(ino)?;
@@ -614,6 +633,11 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             } {
                 let needed = self.blocks_for(end) - self.blocks_for(old.unwrap_or(0) as u64);
                 if self.stat()?.free_blocks_count > needed + 64 {
+                    let slot = existing.unwrap_or_else(|| {
+                        let base = Self::pending_base(ino);
+                        (base..base + SMALL_WAYS).find(|&i| self.pending[i].is_none())
+                            .unwrap_or(base + (ino as usize / (SMALL_SLOTS / SMALL_WAYS)) % SMALL_WAYS)
+                    });
                     if old.is_none() {
                         self.writeback(slot)?;
                     }

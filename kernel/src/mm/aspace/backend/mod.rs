@@ -91,13 +91,21 @@ struct FrameRun {
 }
 
 #[cfg(target_arch = "loongarch64")]
+fn alloc_frame_block() -> Option<PhysAddr> {
+    let base = global_allocator().alloc_splittable_pages(4, UsageKind::VirtMem)?;
+    Some(virt_to_phys(VirtAddr::from(base)))
+}
+
+#[cfg(target_arch = "loongarch64")]
 impl FrameRun {
     fn take(&mut self, va: VirtAddr, available: usize) -> Option<PhysAddr> {
         if self.left != 0 && self.next_va != va.as_usize() { *self = Self::default(); }
         if self.left == 0 {
-            let pages = [32, 8].into_iter().find(|n| available >= *n && va.as_usize() % (n * PAGE_SIZE_4K) == 0)?;
-            let base = global_allocator().alloc_splittable_pages(pages, UsageKind::VirtMem)?;
-            self.next_pa = virt_to_phys(VirtAddr::from(base)).as_usize();
+            let pages = 4;
+            if available < pages || va.as_usize() % (pages * PAGE_SIZE_4K) != 0 {
+                return None;
+            }
+            self.next_pa = alloc_frame_block()?.as_usize();
             self.next_va = va.as_usize();
             self.left = pages;
         }

@@ -163,6 +163,16 @@ pub fn unblock_pipe_reader(task: AxTaskRef) {
     select_run_queue::<NoPreemptIrqSave>(&task).unblock_pipe_reader(task);
 }
 
+/// Switch immediately when a short pipe write made the only peer runnable.
+pub fn handoff_pipe_reader(task: AxTaskRef) {
+    #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    let task = match current_run_queue::<NoPreemptIrqSave>().handoff_pipe_reader(task) {
+        None => return,
+        Some(task) => task,
+    };
+    unblock_pipe_reader(task);
+}
+
 /// Handles periodic timer ticks for the task manager.
 ///
 /// For example, advance scheduler states, checks timed events, etc.

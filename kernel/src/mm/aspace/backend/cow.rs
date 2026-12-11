@@ -151,9 +151,77 @@ impl Drop for ElfEntryPage {
 }
 
 /// Keep a bounded set of immutable, refcounted copies of resident ELF pages.
+#[cfg(not(target_arch = "loongarch64"))]
 pub(crate) type ElfPages = Arc<Mutex<BTreeMap<usize, Option<ElfEntryPage>>>>;
 
+// Reserve the four physical slots together, even when faults or read-ahead
+// supply individual pages out of order. Only initialized slots reach a PTE.
+#[cfg(target_arch = "loongarch64")]
+pub(crate) type ElfPages = Arc<Mutex<BTreeMap<usize, ElfBlock>>>;
+
+#[cfg(target_arch = "loongarch64")]
+pub(crate) struct ElfBlock {
+    base: PhysAddr,
+    // Absolute file offset of slot zero, modulo u64 for a leading partial block.
+    offset: u64,
+    snapshots: [Option<u64>; 4],
+}
+
+#[cfg(target_arch = "loongarch64")]
+impl Drop for ElfBlock {
+    fn drop(&mut self) {
+        for lane in 0..4 {
+            release_frame(self.base + lane * 4096, PageSize::Size4K);
+        }
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn acquire_elf_page(
+    pages: &ElfPages,
+    va: VirtAddr,
+    offset: u64,
+    id: u64,
+    bytes: &[u8],
+) -> AxResult<PhysAddr> {
+    use alloc::collections::btree_map::Entry;
+
+    debug_assert_eq!(bytes.len(), 4096);
+    let lane = (va.as_usize() >> 12) & 3;
+    let start = offset.wrapping_sub((lane * 4096) as u64);
+    let key = (start / 4096) as usize % ELF_PAGES_SLOTS;
+    let mut pages = pages.lock();
+    let new_block = || -> AxResult<ElfBlock> {
+        Ok(ElfBlock {
+            base: super::alloc_frame_block().ok_or(AxError::NoMemory)?,
+            offset: start,
+            snapshots: [None; 4],
+        })
+    };
+    let block = match pages.entry(key) {
+        Entry::Vacant(slot) => slot.insert(new_block()?),
+        Entry::Occupied(slot) => {
+            let block = slot.into_mut();
+            if block.offset != start || block.snapshots[lane].is_some_and(|old| old != id) {
+                // Existing mappings keep their references to the previous generation.
+                *block = new_block()?;
+            }
+            block
+        }
+    };
+    let frame = block.base + lane * 4096;
+    if block.snapshots[lane].is_none() {
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), phys_to_virt(frame).as_mut_ptr(), 4096);
+        }
+        block.snapshots[lane] = Some(id);
+    }
+    share_frame(frame)?;
+    Ok(frame)
+}
+
 const SHARED_RO_FILE_LIMIT: usize = 16;
+const RO_PREFAULT_PAGES: usize = 16;
 const ELF_PAGES_SLOTS: usize = 256;
 
 static RO_FILE_PAGES: Mutex<BTreeMap<u64, ElfPages>> = Mutex::new(BTreeMap::new());
@@ -280,15 +348,44 @@ impl CowBackend {
             && let Some(backing) = &self.file
             && let Some(pages) = &backing.elf_pages
             && let FileBackend::Cached(cache) = &backing.file
+            && vaddr >= self.start
             && let Some(offset) = backing.file_start.checked_add((vaddr - self.start) as u64)
             && backing.file_end.is_none_or(|end| end.saturating_sub(offset) >= 4096)
         {
-            let mut mapped = false;
-            cache.with_resident_snapshot(offset, 4096, |id, bytes| {
-                let mut pages = pages.lock();
-                let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
-                mapped = ElfEntryPage::install(slot, (id, offset), bytes, 0, vaddr, flags, pt).is_ok();
-            });
+            #[cfg(target_arch = "loongarch64")]
+            let mapped = {
+                let acquire = || {
+                    let mut frame = None;
+                    cache.with_resident_snapshot(offset, 4096, |id, bytes| {
+                        frame = Some(acquire_elf_page(pages, vaddr, offset, id, bytes));
+                    });
+                    frame
+                };
+                // A cold single-page fault can precede a fault on a full block.
+                // Give it the same slot as grouped read-ahead.
+                let frame = acquire().or_else(|| {
+                    if cache.read_at(&mut [0u8; 1][..], offset) == Ok(1) { acquire() } else { None }
+                });
+                if let Some(Ok(frame)) = frame {
+                    if let Err(err) = pt.map(vaddr, frame, PageSize::Size4K, flags) {
+                        release_frame(frame, PageSize::Size4K);
+                        return Err(err.into());
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(target_arch = "loongarch64"))]
+            let mapped = {
+                let mut mapped = false;
+                cache.with_resident_snapshot(offset, 4096, |id, bytes| {
+                    let mut pages = pages.lock();
+                    let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
+                    mapped = ElfEntryPage::install(slot, (id, offset), bytes, 0, vaddr, flags, pt).is_ok();
+                });
+                mapped
+            };
             if mapped {
                 crate::profile::inc_pf_file();
                 return Ok(());
@@ -345,7 +442,54 @@ impl CowBackend {
         Ok(())
     }
 
-    pub(crate) fn map_ro_file_followers(
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn prefault_elf_block(&self, base: VirtAddr, flags: MappingFlags, pt: &mut PageTableCursor) -> bool {
+        let Some(backing) = &self.file else { return false; };
+        if backing.elf_pages.is_none() || base < self.start { return false; }
+        let Some(offset) = backing.file_start.checked_add((base - self.start) as u64) else { return false; };
+        if backing.file_end.is_some_and(|end| end.saturating_sub(offset) < 16384) {
+            return false;
+        }
+        let FileBackend::Cached(cache) = &backing.file else { return false; };
+        // A preceding read-ahead or a split VMA may have installed part of this
+        // block. Preserve those PTEs (including any private contents) and fill
+        // only missing spans from the same snapshot cache as single-page faults.
+        let mut missing = [false; 4];
+        for (i, slot) in missing.iter_mut().enumerate() {
+            match pt.query(base + i * 4096) {
+                Err(PagingError::NotMapped) => *slot = true,
+                Ok((_, perm, PageSize::Size4K)) if perm.contains(flags) => (),
+                _ => return false,
+            }
+        }
+        let mut i = 0;
+        while i < 4 {
+            if !missing[i] {
+                i += 1;
+                continue;
+            }
+            let first = i;
+            while i < 4 && missing[i] { i += 1; }
+            let count = i - first;
+            let off = offset + first as u64 * 4096;
+            let mut resident = 0;
+            cache.visit_resident_snapshots(off, count, |_, _| {
+                resident += 1;
+                true
+            });
+            for j in resident..count {
+                if cache.read_at(&mut [0u8; 1][..], off + j as u64 * 4096) != Ok(1) {
+                    return false;
+                }
+            }
+            if self.map_ro_file_followers::<1>(base + first * 4096, count, flags, pt) != count {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn map_ro_file_followers<const GROUP_PAGES: usize>(
         &self,
         first: VirtAddr,
         max_pages: usize,
@@ -371,8 +515,8 @@ impl CowBackend {
             return 0;
         };
         let end = backing.file_end.unwrap_or(u64::MAX);
-        let count = max_pages.min(128).min((end.saturating_sub(start) / 4096) as usize);
-        let mut frames = [PhysAddr::from(0); 128];
+        let count = max_pages.min(RO_PREFAULT_PAGES).min((end.saturating_sub(start) / 4096) as usize);
+        let mut frames = [PhysAddr::from(0); RO_PREFAULT_PAGES];
         let mut len = 0;
         #[cfg(target_arch = "loongarch64")]
         let mut run = super::FrameRun::default();
@@ -387,9 +531,14 @@ impl CowBackend {
                 alloc_frame(false, PageSize::Size4K)
             };
             let result = if let Some(pages) = &backing.elf_pages {
-                let mut pages = pages.lock();
-                let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
-                ElfEntryPage::acquire(slot, (id, offset), bytes, 0, allocate)
+                #[cfg(target_arch = "loongarch64")]
+                { acquire_elf_page(pages, first + index * 4096, offset, id, bytes) }
+                #[cfg(not(target_arch = "loongarch64"))]
+                {
+                    let mut pages = pages.lock();
+                    let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
+                    ElfEntryPage::acquire(slot, (id, offset), bytes, 0, allocate)
+                }
             } else {
                 let mut allocate = allocate;
                 allocate().inspect(|&frame| {
@@ -401,10 +550,13 @@ impl CowBackend {
             len += 1;
             true
         });
+        // A cache miss may truncate an eager window mid-group. Leave its
+        // tail for demand faults and release the unused snapshot references.
+        let ready = len / GROUP_PAGES * GROUP_PAGES;
         let mut mapped = 0;
-        while mapped < len {
-            let mut frames = frames[mapped..len].iter().copied();
-            match pt.map_4k_run(first + mapped * 4096, len - mapped, flags, || frames.next()) {
+        while mapped < ready {
+            let mut frames = frames[mapped..ready].iter().copied();
+            match pt.map_4k_run(first + mapped * 4096, ready - mapped, flags, || frames.next()) {
                 Ok(n) if n > 0 => mapped += n,
                 _ => break,
             }
@@ -436,6 +588,57 @@ impl CowBackend {
             return Err(e.into());
         }
         Ok(())
+    }
+
+    /// The caller holds the address space exclusively and has checked the entire
+    /// intersection being populated belongs to a writable anonymous VMA.
+    #[cfg(target_arch = "loongarch64")]
+    pub(crate) fn populate_private_block(&self, base: VirtAddr, area: VirtAddrRange, flags: MappingFlags, pt: &mut PageTableCursor) -> bool {
+        let mut old = [None; 4];
+        let start = (base.max(area.start) - base) / 4096;
+        let end = ((base + 16384usize).min(area.end) - base) / 4096;
+        for (i, slot) in old.iter_mut().enumerate().take(end).skip(start) {
+            match pt.query(base + i * 4096) {
+                Ok((pa, perm, PageSize::Size4K)) if !perm.contains(MappingFlags::WRITE) => *slot = Some(pa),
+                Err(PagingError::NotMapped) => (),
+                _ => return false,
+            }
+        }
+        if let Some(first) = old[start]
+            && first.as_usize() % 16384 == start * 4096
+            && old[start..end].iter().enumerate().all(|(i, &pa)| {
+                pa == Some(first + i * 4096)
+                    && frame_counter(first + i * 4096).load(Ordering::Acquire) == 0
+            })
+        {
+            // The sibling may already have exec'd or exited. Reuse the
+            // private, contiguous run instead of copying four pages again.
+            return (start..end).all(|i| pt.protect(base + i * 4096usize, flags).is_ok());
+        }
+        let mut run = super::FrameRun::default();
+        for (i, old) in old.into_iter().enumerate() {
+            let va = base + i * 4096;
+            let Some(frame) = run.take(va, 4 - i) else { return false; };
+            if !(start..end).contains(&i) {
+                // Keep holes and neighbouring mappings untouched.
+                dealloc_frame(frame, PageSize::Size4K);
+                continue;
+            }
+            let dst = phys_to_virt(frame).as_mut_ptr();
+            let result = if let Some(pa) = old {
+                unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(pa).as_ptr(), dst, 4096) };
+                pt.remap(va, frame, flags).map(|_| ())
+            } else {
+                unsafe { super::zero_page_4k(dst) };
+                pt.map(va, frame, PageSize::Size4K, flags)
+            };
+            if result.is_err() {
+                dealloc_frame(frame, PageSize::Size4K);
+                return false;
+            }
+            if let Some(pa) = old { release_frame(pa, PageSize::Size4K); }
+        }
+        true
     }
 
     fn handle_cow_fault(
@@ -487,10 +690,19 @@ impl BackendOps for CowBackend {
             && !flags.contains(MappingFlags::WRITE)
             && self.file.as_ref().is_some_and(|file| file.elf_pages.is_some())
         {
-            let first = range.start.max(self.start).align_up_4k();
+            // Leave ragged edges to demand faults. Only prefault complete
+            // 16 KiB groups inside both the VMA and the initialized segment.
+            let first = range.start.max(self.start).align_up(16 * 1024usize);
             if first < range.end {
-                let pages = ((range.end - first) / 4096).min(128);
-                self.map_ro_file_followers(first, pages, flags, pt);
+                let backing = self.file.as_ref().unwrap();
+                let file_bytes = backing.file_end.unwrap_or(u64::MAX)
+                    .saturating_sub(backing.file_start)
+                    .saturating_sub((first - self.start) as u64);
+                let available = (range.end - first).min(file_bytes as usize);
+                let pages = (available / 16384 * 4).min(RO_PREFAULT_PAGES);
+                #[cfg(target_arch = "loongarch64")]
+                let pages = if backing.file_end.is_some() { pages.min(4) } else { pages };
+                self.map_ro_file_followers::<4>(first, pages, flags, pt);
             }
         }
         Ok(())

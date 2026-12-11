@@ -431,6 +431,30 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         self.inner.resched();
     }
 
+    #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    pub fn handoff_pipe_reader(&mut self, task: AxTaskRef) -> Option<AxTaskRef> {
+        let curr = &self.current_task;
+        #[cfg(feature = "preempt")]
+        let switchable = curr.can_preempt(1);
+        #[cfg(not(feature = "preempt"))]
+        let switchable = true;
+        if switchable && !curr.is_idle() && !curr.is_realtime()
+            && !task.is_idle() && !task.is_realtime()
+            && !self.inner.rt_occupied.load(Ordering::Relaxed)
+            && self.inner.next_handoff.is_none() && self.inner.scheduler.get_mut().ready_empty()
+        {
+            if task.transition_state(TaskState::Blocked, TaskState::Ready) {
+                task.reset_time_slice();
+                curr.set_state(TaskState::Ready);
+                self.inner.next_handoff = Some(curr.clone());
+                self.inner.switch_to(crate::current(), task);
+            }
+            None
+        } else {
+            Some(task)
+        }
+    }
+
     /// Migrate the current task to a new run queue matching its CPU affinity and reschedule.
     /// This function will spawn a new `migration_task` to perform the migration, which will set
     /// current task to `Ready` state and select a proper run queue for it according to its CPU affinity,

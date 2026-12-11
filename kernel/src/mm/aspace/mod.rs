@@ -411,10 +411,12 @@ impl AddrSpace {
                         1
                     };
                     #[cfg(target_arch = "loongarch64")]
-                    let max_pages = if access_flags.contains(MappingFlags::WRITE) {
-                        let available = (area.end() - fault_page) / PAGE_SIZE_4K;
-                        [32, 8].into_iter().find(|n| available >= *n && fault_page.as_usize() % (n * PAGE_SIZE_4K) == 0).unwrap_or(max_pages)
-                    } else { max_pages };
+                    if access_flags.contains(MappingFlags::WRITE) {
+                        let base = VirtAddr::from(fault_page.as_usize() & !0x3fff);
+                        if cow.populate_private_block(base, VirtAddrRange::new(area.start(), area.end()), flags, &mut self.pt.cursor()) {
+                            return true;
+                        }
+                    }
                     return match cow.populate_anon_batch(
                         fault_page,
                         max_pages,
@@ -442,6 +444,16 @@ impl AddrSpace {
                     };
                 }
                 let page_size = area.backend().page_size();
+                #[cfg(target_arch = "loongarch64")]
+                if let Backend::Cow(cow) = area.backend()
+                    && !flags.contains(MappingFlags::WRITE) && page_size == PageSize::Size4K {
+                    let base = VirtAddr::from(vaddr.as_usize() & !0x3fff);
+                    if base >= area.start() && base + 16384 <= area.end()
+                        && cow.prefault_elf_block(base, flags, &mut self.pt.cursor())
+                    {
+                        return true;
+                    }
+                }
                 let populate_result = area.backend().populate(
                     VirtAddrRange::from_start_size(vaddr.align_down(page_size), page_size as _),
                     flags,
@@ -480,7 +492,7 @@ impl AddrSpace {
                             let extra = if self.next_file_fault == Some(page) {
                                 let count = ((area.end() - first) / PAGE_SIZE_4K)
                                     .min(self.file_window - 1);
-                                let mapped = cow.map_ro_file_followers(
+                                let mapped = cow.map_ro_file_followers::<1>(
                                     first,
                                     count,
                                     flags,
@@ -507,6 +519,14 @@ impl AddrSpace {
                             cb(self);
                         }
                         if n == 0 {
+                            // LA can cache the invalid half of an adjacent TLB pair.
+                            // A subsequent eager mapping (e.g. shared memory) needs
+                            // no demand population. The invalid-entry trap already
+                            // evicted the pair; retry only if the real PTE permits it.
+                            #[cfg(target_arch = "loongarch64")]
+                            if self.pt.query(vaddr).is_ok_and(|(_, perm, _)| perm.contains(access_flags)) {
+                                return true;
+                            }
                             warn!("No pages populated for {vaddr:?} ({flags:?})");
                             false
                         } else {

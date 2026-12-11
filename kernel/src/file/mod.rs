@@ -194,8 +194,30 @@ pub trait FileLike: Pollable + DowncastSync {
 impl_downcast!(sync FileLike);
 
 #[derive(Clone)]
+pub(crate) enum DescriptorFile {
+    Pipe(Arc<Pipe>),
+    Other(Arc<dyn FileLike>),
+}
+
+impl DescriptorFile {
+    pub(crate) fn as_file(&self) -> &dyn FileLike {
+        match self {
+            Self::Pipe(pipe) => pipe.as_ref(),
+            Self::Other(file) => file.as_ref(),
+        }
+    }
+
+    pub(crate) fn clone_file(&self) -> Arc<dyn FileLike> {
+        match self {
+            Self::Pipe(pipe) => pipe.clone(),
+            Self::Other(file) => file.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct FileDescriptor {
-    pub inner: Arc<dyn FileLike>,
+    pub(crate) inner: DescriptorFile,
     pub cloexec: bool,
 }
 
@@ -213,7 +235,7 @@ pub fn get_file_like(fd: c_int) -> AxResult<Arc<dyn FileLike>> {
         .read()
         .read()
         .get(fd as usize)
-        .map(|fd| fd.inner.clone())
+        .map(|fd| fd.inner.clone_file())
         .ok_or(AxError::BadFileDescriptor)
 }
 
@@ -225,17 +247,21 @@ pub fn add_file_like(f: Arc<dyn FileLike>, cloexec: bool) -> AxResult<c_int> {
     if table.count() as u64 >= max_nofile {
         return Err(AxError::TooManyOpenFiles);
     }
-    let fd = FileDescriptor { inner: f, cloexec };
+    let inner = match f.downcast_arc::<Pipe>() {
+        Ok(pipe) => DescriptorFile::Pipe(pipe),
+        Err(file) => DescriptorFile::Other(file),
+    };
+    let fd = FileDescriptor { inner, cloexec };
     Ok(table.add(fd).map_err(|_| AxError::TooManyOpenFiles)? as c_int)
 }
 
 /// Close a file by `fd`.
 pub fn close_file_like(fd: c_int) -> AxResult {
-    let f = current_files()
+    let _file = current_files()
         .write()
         .remove(fd as usize)
         .ok_or(AxError::BadFileDescriptor)?;
-    debug!("close_file_like <= count: {}", Arc::strong_count(&f.inner));
+    debug!("close_file_like <= fd: {fd}");
     Ok(())
 }
 
@@ -252,19 +278,19 @@ pub fn add_stdio(fd_table: &mut FileTable) -> AxResult<()> {
     let tty_out = open(OpenOptions::new().read(false).write(true))?;
     fd_table
         .add(FileDescriptor {
-            inner: tty_in,
+            inner: DescriptorFile::Other(tty_in),
             cloexec: false,
         })
         .map_err(|_| AxError::TooManyOpenFiles)?;
     fd_table
         .add(FileDescriptor {
-            inner: tty_out.clone(),
+            inner: DescriptorFile::Other(tty_out.clone()),
             cloexec: false,
         })
         .map_err(|_| AxError::TooManyOpenFiles)?;
     fd_table
         .add(FileDescriptor {
-            inner: tty_out,
+            inner: DescriptorFile::Other(tty_out),
             cloexec: false,
         })
         .map_err(|_| AxError::TooManyOpenFiles)?;

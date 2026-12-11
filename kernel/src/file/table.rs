@@ -69,7 +69,7 @@ impl FileTable {
             self.slots.resize_with(fd + 1, || None);
         }
         self.always_ready
-            .set(fd, entry.inner.always_read_write_ready());
+            .set(fd, entry.inner.as_file().always_read_write_ready());
         self.slots[fd] = Some(entry);
         self.occupied.set(fd, true);
         Ok(fd)

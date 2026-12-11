@@ -103,6 +103,16 @@ impl Inode {
         true
     }
 
+    #[cfg(feature = "times")]
+    pub(crate) fn write_close_times(
+        &self, atime: Option<core::time::Duration>, mtime: core::time::Duration,
+    ) -> VfsResult<()> {
+        let mut fs = self.fs.lock_for_update();
+        self.fs.flush_times(&mut fs, self.ino)?;
+        self.fs.invalidate_metadata_inode(self.ino);
+        fs.write_close_times(self.ino, atime, mtime).map_err(into_vfs_err)
+    }
+
     pub(crate) fn flush_and_evict_retained(&self) -> VfsResult<()> {
         let _io = self.fs.retained_io.lock();
         if let Some(shared) = self.fs.pop_retained(self.ino) {
@@ -220,9 +230,10 @@ impl NodeOps for Inode {
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
-        self.fs.lock().materialize(self.ino).map_err(into_vfs_err)?;
+        let mut fs = self.fs.lock();
+        fs.sync_inode_data(self.ino).map_err(into_vfs_err)?;
         #[cfg(feature = "times")]
-        self.fs.flush_times(&mut self.fs.lock(), self.ino)?;
+        self.fs.flush_times(&mut fs, self.ino)?;
         Ok(())
     }
 
@@ -302,20 +313,24 @@ impl DirNodeOps for Inode {
         const PENDING_COOKIE: u64 = 1 << 62;
         let mut count = 0;
         if offset < PENDING_COOKIE {
-        let mut reader = fs.read_dir(self.ino, offset).map_err(into_vfs_err)?;
-        while let Some(entry) = reader.current() {
-            let name = core::str::from_utf8(entry.name())
-                .map_err(|_| VfsError::InvalidData)?
-                .to_owned();
-            let ino = fs.visible_ino(entry.ino()) as u64;
-            let node_type = into_vfs_type(entry.inode_type());
-            reader.step().map_err(into_vfs_err)?;
-            if fs.has_cookie(self.ino,ino as u32,&name) { continue; }
-            if !sink.accept(&name, ino, node_type, reader.offset()) {
-                return Ok(count);
+            let mut reader = fs.read_dir(self.ino, offset).map_err(into_vfs_err)?;
+            // Advancing the ext4 iterator invalidates its entry. Keep the name
+            // on the stack while obtaining the next getdents cookie.
+            let mut scratch = [0u8; 255];
+            while let Some(entry) = reader.current() {
+                let raw = entry.name();
+                let bytes = scratch.get_mut(..raw.len()).ok_or(VfsError::InvalidData)?;
+                bytes.copy_from_slice(raw);
+                let name = core::str::from_utf8(bytes).map_err(|_| VfsError::InvalidData)?;
+                let ino = fs.visible_ino(entry.ino()) as u64;
+                let node_type = into_vfs_type(entry.inode_type());
+                reader.step().map_err(into_vfs_err)?;
+                if fs.has_cookie(self.ino,ino as u32,name) { continue; }
+                if !sink.accept(name, ino, node_type, reader.offset()) {
+                    return Ok(count);
+                }
+                count += 1;
             }
-            count += 1;
-        }
         }
         for (id,name) in fs.pending_entries(self.ino,offset.saturating_sub(PENDING_COOKIE) as u32) {
             if !sink.accept(name,id as u64,NodeType::RegularFile,PENDING_COOKIE + id as u64) { break; }

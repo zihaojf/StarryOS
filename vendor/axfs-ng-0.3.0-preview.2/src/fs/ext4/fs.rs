@@ -200,6 +200,7 @@ pub struct Ext4Filesystem {
     // without synchronous writeback + re-read. Never locked while holding page_cache.
     retained_files: Mutex<RetainedCache>,
     active: Mutex<BTreeMap<u32, (alloc::sync::Weak<Inode>, alloc::sync::Weak<CachedFileShared>)>>,
+    active_gc_threshold: AtomicUsize,
     // Serializes detached writeback with last unlink and inode-number reuse.
     pub(super) retained_io: axsync::Mutex<()>,
     #[cfg(feature = "times")]
@@ -232,7 +233,12 @@ impl Ext4Filesystem {
             if inode.strong_count()==0 { *inode=Arc::downgrade(node); }
             return shared;
         }
-        if active.len() >= RETAINED_FILES { active.retain(|_,(_,v)|v.strong_count()!=0); }
+        if active.len() >= self.active_gc_threshold.load(Ordering::Relaxed) {
+            active.retain(|_, (_, cache)| cache.strong_count() != 0);
+            // Retained dirty files can all still be live. Amortize sweeping
+            // the registry even when a sweep cannot reclaim any entries.
+            self.active_gc_threshold.store(active.len() + RETAINED_FILES, Ordering::Relaxed);
+        }
         let cache=Arc::new(CachedFileShared::new());
         active.insert(id,(Arc::downgrade(node),Arc::downgrade(&cache)));
         cache
@@ -262,6 +268,7 @@ impl Ext4Filesystem {
             pending_sizes_len: AtomicUsize::new(0),
             retained_files: Mutex::new(RetainedCache::new()),
             active: Default::default(),
+            active_gc_threshold: AtomicUsize::new(RETAINED_FILES),
             retained_io: Default::default(),
             #[cfg(feature = "times")]
             pending_closes: Default::default(),

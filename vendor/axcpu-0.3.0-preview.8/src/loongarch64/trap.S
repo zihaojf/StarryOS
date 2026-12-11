@@ -139,70 +139,36 @@ handle_tlb_refill:
     b       .Ltlb_fill_pair
 
 .Ltlb_invalid:
-    csrrd   $t0, LA_CSR_TLBREHI
-    ori     $t0, $t0, 0xC   // 4 KiB
+    csrrd   $t0, LA_CSR_TLBRBADV
+    bstrins.d $t0, $zero, 12, 0
+    ori     $t0, $t0, 12
     csrwr   $t0, LA_CSR_TLBREHI
 
-    rotri.d $t0, $t0, 61
-    ori     $t0, $t0, 3     // NR NX
-    rotri.d $t0, $t0, 3
-
-    csrwr   $t0, LA_CSR_TLBRELO0
-    csrrd   $t0, LA_CSR_TLBRELO0
-    csrwr   $t0, LA_CSR_TLBRELO1
-
+    // A missing page-table level must produce two invalid, non-global
+    // entries. No bits of the faulting VPN belong in either EntryLo.
+    csrwr   $zero, LA_CSR_TLBRELO0
+    csrwr   $zero, LA_CSR_TLBRELO1
     b       .Ltlb_refill
 
-// The page table remains a 4 KiB table. Coalesce only complete user pairs
-// with contiguous PFNs and exactly identical access and memory attributes.
-.macro try_large_pair ps, fail
-    csrrd   $t1, LA_CSR_TLBRBADV
-    bstrpick.d $t1, $t1, 20, (\ps + 1)
-    slli.d  $t1, $t1, (\ps - 8)
-    add.d   $t1, $t0, $t1
+// Validate one aligned half. Comparing full PTEs also checks attributes.
+.macro half16 fail
     ld.d    $t2, $t1, 0
-    andi    $t3, $t2, 0x4d
-    xori    $t3, $t3, 0x0d
+    li.d    $t3, 0x304d
+    and     $t3, $t2, $t3
+    xori    $t3, $t3, 0xd
     bnez    $t3, \fail
-    bstrpick.d $t3, $t2, (\ps - 1), 12
-    bnez    $t3, \fail
-    move    $t3, $t2
-    li.d    $t4, 4096
-    addi.d  $t5, $t1, (1 << (\ps - 8))
-1:
-    ld.d    $t6, $t1, 0
-    bne     $t6, $t3, \fail
-    add.d   $t3, $t3, $t4
-    addi.d  $t1, $t1, 8
-    bne     $t1, $t5, 1b
-
-    // Remove any overlapping small translations for this ASID.
-    csrrd   $t1, LA_CSR_TLBRBADV
-    bstrins.d $t1, $zero, \ps, 0
-    csrrd   $t3, 0x18
-    andi    $t3, $t3, 0x3ff
-    li.d    $t4, 8192
-    li.d    $t5, (2 << \ps)
-    add.d   $t5, $t1, $t5
-2:
-    invtlb  0x5, $t3, $t1
-    add.d   $t1, $t1, $t4
-    bne     $t1, $t5, 2b
-    li.d    $t3, (1 << \ps)
+    lu12i.w $t3, 1
     add.d   $t3, $t2, $t3
-    csrwr   $t2, LA_CSR_TLBRELO0
-    csrwr   $t3, LA_CSR_TLBRELO1
-    csrrd   $t1, LA_CSR_TLBREHI
-    li.d    $t2, \ps
-    bstrins.d $t1, $t2, 5, 0
-    csrwr   $t1, LA_CSR_TLBREHI
-    tlbfill
-    // The normal refill path expects PS=12 on entry.
-    csrrd   $t1, LA_CSR_TLBREHI
-    li.d    $t2, 12
-    bstrins.d $t1, $t2, 5, 0
-    csrwr   $t1, LA_CSR_TLBREHI
-    b       .Llarge_done
+    ld.d    $t4, $t1, 8
+    bne     $t4, $t3, \fail
+    lu12i.w $t3, 2
+    add.d   $t3, $t2, $t3
+    ld.d    $t4, $t1, 16
+    bne     $t4, $t3, \fail
+    lu12i.w $t3, 3
+    add.d   $t3, $t2, $t3
+    ld.d    $t4, $t1, 24
+    bne     $t4, $t3, \fail
 .endm
 
 .balign 4096
@@ -224,11 +190,72 @@ handle_large_tlb_refill:
     csrwr   $t2, 0x33
     csrwr   $t3, 0x34
     csrwr   $t4, 0x35
-    csrwr   $t5, 0x36
-    csrwr   $t6, 0x37
-    try_large_pair 16, .Ltry16k
-.Ltry16k:
-    try_large_pair 14, .Llarge_small
+mtlb16_attempt:
+    csrrd   $t1, LA_CSR_TLBRBADV
+    bstrpick.d $t1, $t1, 20, 14
+    slli.d  $t1, $t1, 5
+    add.d   $t1, $t1, $t0
+    half16  .Llarge_small
+    // t0 no longer needs to hold the leaf table on this path.
+    csrwr   $t2, LA_CSR_TLBRELO0
+    xori    $t1, $t1, 32
+    half16  .Linvalid_sibling
+    b       .Lplace_halves
+.Linvalid_sibling:
+    // A partially present sibling has live base-page translations. An invalid
+    // large half would shadow those and force repeated invalid-page traps.
+    ld.d    $t2, $t1, 0
+    ld.d    $t3, $t1, 8
+    or      $t2, $t2, $t3
+    ld.d    $t3, $t1, 16
+    or      $t2, $t2, $t3
+    ld.d    $t3, $t1, 24
+    or      $t2, $t2, $t3
+    andi    $t2, $t2, 1
+    bnez    $t2, .Llarge_small
+.Lplace_halves:
+    csrrd   $t0, LA_CSR_TLBRELO0
+    andi    $t3, $t1, 32
+    beqz    $t3, .Lfault_odd
+    csrwr   $t0, LA_CSR_TLBRELO0
+    csrwr   $t2, LA_CSR_TLBRELO1
+    b       .Lpromote16
+.Lfault_odd:
+    csrwr   $t2, LA_CSR_TLBRELO0
+    csrwr   $t0, LA_CSR_TLBRELO1
+.Lpromote16:
+    // Search the other base-page pairs before invalidating. An invtlb on
+    // a missing entry also flushes QEMU's SoftMMU translation cache.
+    csrrd   $t0, 0x10
+    csrrd   $t1, LA_CSR_TLBRBADV
+    bstrins.d $t1, $zero, 14, 0
+    csrrd   $t2, 0x18
+    andi    $t2, $t2, 1023
+    li.d    $t3, 8192
+    .rept 4
+    move    $t4, $t1
+    csrwr   $t4, LA_CSR_TLBREHI
+    tlbsrch
+    csrrd   $t4, 0x10
+    bstrpick.d $t4, $t4, 31, 31
+    bnez    $t4, 1f
+    invtlb  0x5, $t2, $t1
+1:
+    add.d   $t1, $t1, $t3
+    .endr
+    csrwr   $t0, 0x10
+    csrrd   $t1, LA_CSR_TLBRBADV
+    bstrins.d $t1, $zero, 14, 0
+    li.d    $t2, 14
+    bstrins.d $t1, $t2, 5, 0
+    csrwr   $t1, LA_CSR_TLBREHI
+mtlb16_fill:
+    tlbfill
+    csrrd   $t1, LA_CSR_TLBREHI
+    li.d    $t2, 12
+    bstrins.d $t1, $t2, 5, 0
+    csrwr   $t1, LA_CSR_TLBREHI
+    b       .Llarge_done
 .Llarge_small:
     ldpte   $t0, 0
     ldpte   $t0, 1
@@ -238,8 +265,6 @@ handle_large_tlb_refill:
     csrrd   $t2, 0x33
     csrrd   $t3, 0x34
     csrrd   $t4, 0x35
-    csrrd   $t5, 0x36
-    csrrd   $t6, 0x37
     csrrd   $t0, LA_CSR_TLBRSAVE
     ertn
 .Llarge_kernel:

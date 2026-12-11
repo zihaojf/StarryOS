@@ -49,6 +49,9 @@ pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
 /// Return the read size if success.
 pub fn sys_read(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     debug!("sys_read <= fd: {fd}, buf: {buf:p}, len: {len}");
+    if (1..=8).contains(&len) {
+        return Pipe::read_short_fd(fd, buf, len).map(|n| n as _);
+    }
     Ok(get_file_like(fd)?.read(&mut VmBytesMut::new(buf, len))? as _)
 }
 
@@ -73,6 +76,9 @@ pub fn sys_readv(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
 /// Return the written size if success.
 pub fn sys_write(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     debug!("sys_write <= fd: {fd}, buf: {buf:p}, len: {len}");
+    if (1..=8).contains(&len) {
+        return Pipe::write_short_fd(fd, buf, len).map(|n| n as _);
+    }
     Ok(get_file_like(fd)?.write(&mut VmBytes::new(buf, len))? as _)
 }
 

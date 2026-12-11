@@ -20,11 +20,11 @@ pub unsafe fn enable_local_asids() {
 /// Install the coalescing refill handler on a single CPU with spare scratch CSRs.
 ///
 /// # Safety
-/// The caller must supply the kernel's physical address translation and own KS2..KS7.
+/// The caller must supply the kernel's physical address translation and own KS2..KS5.
 pub unsafe fn enable_large_refill(to_phys: impl Fn(VirtAddr) -> PhysAddr) {
     use loongArch64::register::{prcfg1, prcfg2, tlbrentry};
-    const LARGE_SIZES: usize = (1 << 14) | (1 << 16);
-    if prcfg1::read().save_num() < 8 || prcfg2::read().psval() & LARGE_SIZES != LARGE_SIZES {
+    const LARGE_SIZES: usize = 1 << 14;
+    if prcfg1::read().save_num() < 6 || prcfg2::read().psval() & LARGE_SIZES != LARGE_SIZES {
         return;
     }
     unsafe extern "C" {

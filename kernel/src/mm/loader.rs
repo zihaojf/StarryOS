@@ -119,7 +119,7 @@ fn map_elf<'a>(
             ph.offset,
             Some(ph.offset + ph.file_size),
         );
-        let backend = if static_exec && !ph.flags.is_write() && seg_pad == 0 {
+        let backend = if (static_exec || cfg!(target_arch = "loongarch64")) && !ph.flags.is_write() && seg_pad == 0 {
             backend.with_elf_pages(entry.borrow_pages().clone())
         } else {
             backend
@@ -133,7 +133,9 @@ fn map_elf<'a>(
         )?;
 
         let pc = elf_parser.entry();
-        if static_exec
+        if static_exec && (!cfg!(target_arch = "loongarch64")
+            || (pc & !0x3fff) < vaddr
+            || ((pc & !0x3fff) - vaddr).saturating_add(16384) > ph.file_size as usize)
             && ph.flags.is_execute()
             && !ph.flags.is_write()
             && pc.checked_sub(vaddr).is_some_and(|off| (off as u64) < ph.file_size)
@@ -142,6 +144,12 @@ fn map_elf<'a>(
             let mut slots = entry.borrow_entry_page().borrow_mut();
             for (index, slot) in slots.iter_mut().enumerate() {
                 let page = first + index * PAGE_SIZE_4K;
+                // The entry may be in a partial leading group. Leave the next
+                // complete group to the block cache, including its first page.
+                #[cfg(target_arch = "loongarch64")]
+                if page.as_usize() >> 14 != first.as_usize() >> 14 {
+                    break;
+                }
                 if page.as_usize().saturating_sub(vaddr) as u64 >= ph.file_size {
                     break;
                 }
@@ -370,6 +378,10 @@ pub fn load_user_app(
 
     let stack_data = app_stack_region(args, envs, &auxv, ustack_top.into());
     let user_sp = ustack_top - stack_data.len();
+    #[cfg(target_arch = "loongarch64")]
+    if ustack_top.as_usize() % 16384 == 0 && ustack_size >= 16384 {
+        uspace.handle_page_fault(ustack_top - 1, MappingFlags::WRITE | MappingFlags::USER);
+    }
     let user_sp_aligned = user_sp.align_down_4k();
     uspace.populate_area(
         user_sp_aligned,

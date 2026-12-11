@@ -21,7 +21,7 @@ use ringbuf::{
 use starry_signal::{SignalInfo, Signo};
 use starry_vm::VmMutPtr;
 
-use super::{FileLike, Kstat};
+use super::{DescriptorFile, FileLike, Kstat};
 use crate::{
     file::{IoDst, IoSrc},
     task::{AsThread, send_signal_to_process},
@@ -109,7 +109,11 @@ impl Shared {
     fn notify_buffered_readers(&self) {
         // Bit zero denotes an enrolled reader. A publisher racing enrollment
         // either sees that bit or makes the reader's compare_exchange fail.
-        if self.read_generation.fetch_add(2, Ordering::AcqRel) & 1 != 0 {
+        self.wake_buffered_readers(self.read_generation.fetch_add(2, Ordering::AcqRel) & 1 != 0);
+    }
+
+    fn wake_buffered_readers(&self, enrolled: bool) {
+        if enrolled {
             let reader = {
                 let mut slot = self.sleeping_reader.lock();
                 self.read_generation.fetch_and(!1, Ordering::Relaxed);
@@ -143,7 +147,119 @@ impl Drop for Pipe {
     }
 }
 
+enum ShortWriteWake {
+    None,
+    Reader(axtask::AxTaskRef),
+    Buffered(Arc<Shared>, Option<axtask::AxTaskRef>, bool),
+}
+
+impl ShortWriteWake {
+    fn wake(self, switch: bool) {
+        match self {
+            Self::None => {}
+            Self::Reader(task) if switch => axtask::handoff_pipe_reader(task),
+            Self::Reader(task) => axtask::unblock_pipe_reader(task),
+            Self::Buffered(shared, reader, enrolled) => {
+                if let Some(task) = reader { axtask::unblock_owned_task(task); }
+                shared.wake_buffered_readers(enrolled);
+            }
+        }
+    }
+}
+
+enum ShortFd<T> {
+    Done(T),
+    Slow(DescriptorFile),
+}
+
+// The borrowed operation must neither sleep nor resolve user faults. Pin the
+// original descriptor before releasing the guards when either is necessary.
+fn short_fd<T>(fd: i32, op: impl FnOnce(&Pipe) -> AxResult<Option<T>>) -> AxResult<ShortFd<T>> {
+    let curr = current();
+    // Restore preemption only after both fd guards are gone: releasing the
+    // inner tiny-pipe lock can otherwise schedule a concurrent close here.
+    let _no_preempt;
+    let handle = curr.as_thread().file_table.read();
+    let table = handle.read();
+    _no_preempt = kernel_guard::NoPreempt::new();
+    let file = &table.get(fd as usize).ok_or(AxError::BadFileDescriptor)?.inner;
+    if let DescriptorFile::Pipe(pipe) = file
+        && let Some(done) = op(pipe)?
+    {
+        return Ok(ShortFd::Done(done));
+    }
+    Ok(ShortFd::Slow(file.clone()))
+}
+
 impl Pipe {
+    pub(crate) fn read_short_fd(fd: i32, buf: *mut u8, len: usize) -> AxResult<usize> {
+        let result = short_fd(fd, |pipe| {
+            if !pipe.is_read() { return Err(AxError::BadFileDescriptor); }
+            let mut tiny = pipe.shared.tiny.lock();
+            if tiny.bulk_active || tiny.len == 0 { return Ok(None); }
+            if current().take_interrupt() { return Err(AxError::Interrupted); }
+            let old_len = usize::from(tiny.len);
+            let n = len.min(old_len);
+            if !crate::mm::try_write_resident(buf, &tiny.buf[..n]) { return Ok(None); }
+            tiny.buf.copy_within(n..old_len, 0);
+            tiny.len -= n as u8;
+            Ok(Some(n))
+        })?;
+        let (bytes, n) = match result {
+            ShortFd::Done(n) => return Ok(n),
+            ShortFd::Slow(file) => {
+                if let DescriptorFile::Pipe(pipe) = &file
+                    && let Some(token) = pipe.read_token(len)?
+                {
+                    token
+                } else {
+                    return file.as_file().read(&mut crate::mm::VmBytesMut::new(buf, len));
+                }
+            }
+        };
+        starry_vm::vm_write_slice(buf, &bytes[..n])?;
+        Ok(n)
+    }
+
+    pub(crate) fn write_short_fd(fd: i32, buf: *const u8, len: usize) -> AxResult<usize> {
+        let result = short_fd(fd, |pipe| {
+            if !pipe.is_write() { return Err(AxError::BadFileDescriptor); }
+            if pipe.closed() { return Ok(None); }
+            let mut bytes = [0; 8];
+            if !crate::mm::try_read_resident(buf, &mut bytes[..len]) { return Ok(None); }
+            if current().take_interrupt() { return Err(AxError::Interrupted); }
+            Ok(pipe.publish_short(bytes, len))
+        })?;
+        match result {
+            ShortFd::Done(wake) => wake.wake(true),
+            ShortFd::Slow(file) => return file.as_file().write(&mut crate::mm::VmBytes::new(buf, len)),
+        }
+        Ok(len)
+    }
+
+    fn publish_short(&self, bytes: [u8; 8], len: usize) -> Option<ShortWriteWake> {
+        let mut tiny = self.shared.tiny.lock();
+        let start = usize::from(tiny.len);
+        if tiny.bulk_active || start + len > 8 { return None; }
+        let reader = tiny.reader.take();
+        if start == 0 && len <= tiny.reader_capacity
+            && let Some(thread) = reader.as_ref().and_then(|task| task.try_as_thread())
+        {
+            thread.deliver_pipe_bytes(bytes, len as u8);
+            return reader.map(ShortWriteWake::Reader);
+        }
+        tiny.buf[start..start + len].copy_from_slice(&bytes[..len]);
+        tiny.len += len as u8;
+        // Pair publication with enrollment even when nobody needs waking.
+        // The caller releases the pipe and fd locks before waking anyone.
+        let enrolled = self.shared.read_generation.fetch_add(2, Ordering::AcqRel) & 1 != 0;
+        Some(if enrolled || reader.is_some() || self.shared.poll_rx_waiters.load(Ordering::Acquire) {
+            ShortWriteWake::Buffered(self.shared.clone(), reader, enrolled)
+        } else {
+            ShortWriteWake::None
+        })
+    }
+
     fn blocking_io<T>(
         &self, events: IoEvents, mut op: impl FnMut(Option<&Waker>) -> AxResult<T>,
     ) -> AxResult<T> {
@@ -247,6 +363,84 @@ fn raise_pipe() {
 }
 
 impl Pipe {
+    fn read_token(&self, capacity: usize) -> AxResult<Option<([u8; 8], usize)>> {
+        let curr = current();
+        loop {
+            if curr.take_interrupt() {
+                return Err(AxError::Interrupted);
+            }
+            // Single-lock fast path for tiny pipe tokens (<= 8 bytes).
+            let mut tiny_bytes = [0u8; 8];
+            let mut tiny_read = 0usize;
+            let mut need_bulk = false;
+            let mut enrolled_tiny = false;
+            if !self.nonblocking() {
+                axtask::park_with(&self.shared.tiny, |task, tiny| {
+                    if tiny.bulk_active {
+                        need_bulk = true;
+                        return false;
+                    }
+                    if tiny.len > 0 {
+                        let n = (tiny.len as usize).min(capacity);
+                        tiny_bytes[..n].copy_from_slice(&tiny.buf[..n]);
+                        let rem = tiny.len as usize - n;
+                        if rem > 0 {
+                            tiny.buf.copy_within(n..n + rem, 0);
+                        }
+                        tiny.len = rem as u8;
+                        tiny_read = n;
+                        return false;
+                    }
+                    if self.closed() || tiny.reader.is_some() {
+                        need_bulk = true;
+                        return false;
+                    }
+                    tiny.reader_capacity = capacity;
+                    tiny.reader = Some(task.clone());
+                    enrolled_tiny = true;
+                    true
+                });
+                if tiny_read > 0 {
+                    return Ok(Some((tiny_bytes, tiny_read)));
+                }
+                if enrolled_tiny {
+                    let thread = curr.try_as_thread();
+                    if let Some((bytes, n)) = thread.and_then(|t| t.take_pipe_bytes()) {
+                        return Ok(Some((bytes, n)));
+                    }
+                    // A signal may wake us while a writer is publishing.
+                    let mut tiny = self.shared.tiny.lock();
+                    if let Some((bytes, n)) = thread.and_then(|t| t.take_pipe_bytes()) {
+                        drop(tiny);
+                        return Ok(Some((bytes, n)));
+                    }
+                    if tiny.reader.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
+                        tiny.reader = None;
+                    }
+                    if !tiny.bulk_active && tiny.len > 0 {
+                        let n = (tiny.len as usize).min(capacity);
+                        tiny_bytes[..n].copy_from_slice(&tiny.buf[..n]);
+                        let rem = tiny.len as usize - n;
+                        if rem > 0 {
+                            tiny.buf.copy_within(n..n + rem, 0);
+                        }
+                        tiny.len = rem as u8;
+                        drop(tiny);
+                        return Ok(Some((tiny_bytes, n)));
+                    }
+                    if !tiny.bulk_active && !self.closed() {
+                        continue;
+                    }
+                }
+                if !need_bulk && !enrolled_tiny {
+                    continue;
+                }
+            }
+
+            return Ok(None);
+        }
+    }
+
     fn try_read(&self, dst: &mut IoDst, waiter: Option<&Waker>) -> AxResult<usize> {
         let mut cons = self.shared.buffer.lock();
         // Tiny producers publish without taking the ring mutex. Subscribe before
@@ -290,76 +484,8 @@ impl FileLike for Pipe {
         }
         let curr = current();
         loop {
-            if curr.take_interrupt() {
-                return Err(AxError::Interrupted);
-            }
-
-            // Single-lock fast path for tiny pipe tokens (<= 8 bytes).
-            let mut tiny_bytes = [0u8; 8];
-            let mut tiny_read = 0usize;
-            let mut need_bulk = false;
-            let mut enrolled_tiny = false;
-            if !self.nonblocking() {
-                axtask::park_with(&self.shared.tiny, |task, tiny| {
-                    if tiny.bulk_active {
-                        need_bulk = true;
-                        return false;
-                    }
-                    if tiny.len > 0 {
-                        let n = (tiny.len as usize).min(dst.remaining_mut());
-                        tiny_bytes[..n].copy_from_slice(&tiny.buf[..n]);
-                        let rem = tiny.len as usize - n;
-                        if rem > 0 {
-                            tiny.buf.copy_within(n..n + rem, 0);
-                        }
-                        tiny.len = rem as u8;
-                        tiny_read = n;
-                        return false;
-                    }
-                    if self.closed() || tiny.reader.is_some() {
-                        need_bulk = true;
-                        return false;
-                    }
-                    tiny.reader_capacity = dst.remaining_mut();
-                    tiny.reader = Some(task.clone());
-                    enrolled_tiny = true;
-                    true
-                });
-                if tiny_read > 0 {
-                    return dst.write(&tiny_bytes[..tiny_read]);
-                }
-                if enrolled_tiny {
-                    let thread = curr.try_as_thread();
-                    if let Some((bytes, n)) = thread.and_then(|t| t.take_pipe_bytes()) {
-                        return dst.write(&bytes[..n]);
-                    }
-                    // A signal may wake us while a writer is publishing.
-                    let mut tiny = self.shared.tiny.lock();
-                    if let Some((bytes, n)) = thread.and_then(|t| t.take_pipe_bytes()) {
-                        drop(tiny);
-                        return dst.write(&bytes[..n]);
-                    }
-                    if tiny.reader.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
-                        tiny.reader = None;
-                    }
-                    if !tiny.bulk_active && tiny.len > 0 {
-                        let n = (tiny.len as usize).min(dst.remaining_mut());
-                        tiny_bytes[..n].copy_from_slice(&tiny.buf[..n]);
-                        let rem = tiny.len as usize - n;
-                        if rem > 0 {
-                            tiny.buf.copy_within(n..n + rem, 0);
-                        }
-                        tiny.len = rem as u8;
-                        drop(tiny);
-                        return dst.write(&tiny_bytes[..n]);
-                    }
-                    if !tiny.bulk_active && !self.closed() {
-                        continue;
-                    }
-                }
-                if !need_bulk && !enrolled_tiny {
-                    continue;
-                }
+            if let Some((bytes, n)) = self.read_token(dst.remaining_mut())? {
+                return dst.write(&bytes[..n]);
             }
 
             let observed = self.shared.read_generation.load(Ordering::Acquire);
@@ -424,34 +550,12 @@ impl FileLike for Pipe {
             if written == 0 {
                 return Ok(0);
             }
-            // Single-lock fast path when the bulk ring buffer is empty and tiny buffer fits.
-            {
-                let mut tiny = self.shared.tiny.lock();
-                if !tiny.bulk_active && (tiny.len as usize) + written <= 8 {
-                    let start = tiny.len as usize;
-                    let reader = tiny.reader.take();
-                    let receiver = reader.as_ref().and_then(|task| task.try_as_thread());
-                    let recipient = receiver.filter(|_| start == 0 && written <= tiny.reader_capacity);
-                    let buffered = recipient.is_none();
-                    if let Some(thread) = recipient {
-                        thread.deliver_pipe_bytes(bytes, written as u8);
-                    } else {
-                        tiny.buf[start..start + written].copy_from_slice(&bytes[..written]);
-                        tiny.len = (start + written) as u8;
-                    }
-                    drop(tiny);
-                    if let Some(task) = reader {
-                        if buffered { axtask::unblock_owned_task(task); }
-                        else { axtask::unblock_pipe_reader(task); }
-                    }
-                    if buffered {
-                        self.shared.notify_buffered_readers();
-                    }
-                    if written == size || self.nonblocking() {
-                        return Ok(written);
-                    }
-                    return self.write_remaining(src, size, written);
+            if let Some(wake) = self.publish_short(bytes, written) {
+                wake.wake(false);
+                if written == size || self.nonblocking() {
+                    return Ok(written);
                 }
+                return self.write_remaining(src, size, written);
             }
             let mut ring = self.shared.buffer.lock();
             self.shared.flush_tiny_into(&mut ring);

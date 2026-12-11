@@ -75,7 +75,7 @@ where
             interest.set(IoEvents::OUT, write.get(index));
             interest.set(IoEvents::ERR, except.get(index));
             files.0.push(SelectFile {
-                file: file.inner.clone(),
+                file: file.inner.clone_file(),
                 index,
                 interest,
             });
