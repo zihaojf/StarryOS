@@ -45,9 +45,17 @@ impl Equivalent<(u32, Name)> for Lookup<'_> {
     }
 }
 
+pub(super) enum StagedUnlink {
+    Removed(u32),
+    Pinned(u32),
+    Allocated(u32),
+}
+
 pub(super) struct Pending {
     parent: u32,
     name: Name,
+    // A staged inode owns its live VFS/writeback pins until publication.
+    pub(super) pins: InodePins,
     pub(super) attr: FileAttr,
     pub(super) data: Vec<u8>,
     allocated: bool,
@@ -108,13 +116,15 @@ impl Delayed {
         self.newest = Some(id);
     }
 
-    pub(super) fn remove(&mut self, id: u32) {
+    pub(super) fn remove(&mut self, id: u32) -> Option<InodePins> {
         if let Some(p) = self.nodes.remove(id) {
             self.detach(id, p.prev, p.next);
 
             self.bytes -= p.data.len();
             if !p.allocated { self.unallocated -= 1; }
+            return Some(p.pins);
         }
+        None
     }
 }
 
@@ -134,6 +144,31 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     pub fn pending_name(&self, parent: u32, name: &str) -> Option<u32> {
         let id = *self.delayed.names.get(&Lookup(parent, name))?;
         self.delayed.nodes.get(id).map(|_| id)
+    }
+
+    /// Consume the name entry in place for a closed, never-published file.
+    /// If a VFS/writeback pin survives or an allocation must be unwound,
+    /// leave the entry and callback intact for the disk-aware unlink path.
+    pub(super) fn unlink_staged(
+        &mut self, parent: u32, name: &str, invalidate: &mut Option<impl FnOnce(u32)>,
+    ) -> Option<StagedUnlink> {
+        let hashbrown::hash_map::EntryRef::Occupied(entry) =
+            self.delayed.names.entry_ref(&Lookup(parent, name))
+        else {
+            return None;
+        };
+        let id = *entry.get();
+        let node = self.delayed.nodes.get(id)?;
+        if node.pins.is_live() {
+            return Some(StagedUnlink::Pinned(id));
+        }
+        if node.allocated {
+            return Some(StagedUnlink::Allocated(id));
+        }
+        invalidate.take().unwrap()(id);
+        entry.remove();
+        let _ = self.delayed.remove(id);
+        Some(StagedUnlink::Removed(id))
     }
 
     /// A materialized entry keeps its enumeration cookie until it is renamed
@@ -170,6 +205,28 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         mode: u32,
         owner: Option<(u32, u32)>,
     ) -> Ext4Result<Option<FileAttr>> {
+        if self.pending_name(parent, name).is_some() {
+            return Err((EEXIST as i32).into());
+        }
+        self.stage_regular(parent, name, mode, owner, |_, attr| attr.clone())
+    }
+
+    /// The caller has checked the namespace under this filesystem's lock.
+    /// Construct the VFS node while inserting its staged inode, without a
+    /// second inode-table lookup or a copy of FileAttr.
+    pub fn defer_regular_node<T: core::any::Any + Send + Sync>(
+        &mut self, parent: u32, name: &str, mode: u32, owner: Option<(u32, u32)>,
+        create: impl FnOnce(u32) -> Arc<T>,
+    ) -> Ext4Result<Option<Arc<T>>> {
+        self.stage_regular(parent, name, mode, owner, |pins, attr| {
+            pins.file_node(|| create(attr.ino))
+        })
+    }
+
+    fn stage_regular<T>(
+        &mut self, parent: u32, name: &str, mode: u32, owner: Option<(u32, u32)>,
+        publish: impl FnOnce(&mut InodePins, &FileAttr) -> T,
+    ) -> Ext4Result<Option<T>> {
         if self.inner.read_only
             || name.is_empty()
             || name.len() > 255
@@ -177,9 +234,6 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             || self.delayed.next == FIRST - 1
         {
             return Ok(None);
-        }
-        if self.pending_name(parent, name).is_some() {
-            return Err((EEXIST as i32).into());
         }
         if self.delayed.nodes.len() >= self.delayed.file_limit
             && let Some(id) = self.delayed.oldest {
@@ -193,6 +247,12 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         }
         self.delayed.names.try_reserve(1)
             .map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
+        let name = Name::from(name);
+        let hashbrown::hash_map::Entry::Vacant(slot) =
+            self.delayed.names.entry((parent, name.clone()))
+        else {
+            return Err((EEXIST as i32).into());
+        };
         let id = FIRST + self.delayed.next;
         self.delayed.next += 1;
         let now = H::now().unwrap_or_default();
@@ -210,23 +270,36 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             ctime: now,
             ..Default::default()
         };
-        let name = Name::from(name);
-        self.delayed.names.insert((parent, name.clone()), id);
+        let mut pins = InodePins::default();
+        let result = publish(&mut pins, &attr);
+        slot.insert(id);
         self.delayed.unallocated += 1;
         self.delayed.nodes.insert(
             id,
             Pending {
                 parent,
                 name,
-                attr: attr.clone(),
+                attr,
+                pins,
                 data: Vec::new(),
                 allocated:false,
-                prev: None,
+                prev: self.delayed.newest,
                 next: None,
             },
         );
-        self.delayed.touch(id);
-        Ok(Some(attr))
+        if let Some(last) = self.delayed.newest {
+            self.delayed.nodes.get_mut(last).unwrap().next = Some(id);
+        } else {
+            self.delayed.oldest = Some(id);
+        }
+        self.delayed.newest = Some(id);
+        Ok(Some(result))
+    }
+
+    /// Borrow authoritative metadata until the inode is published to disk.
+    pub fn staged_attr(&mut self, ino: u32) -> Option<&FileAttr> {
+        self.delayed.touch(ino);
+        self.delayed.nodes.get(ino).map(|p| &p.attr)
     }
 
     pub fn materialize(&mut self, id: u32) -> Ext4Result<()> {
@@ -280,7 +353,13 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             }
             Err(err) => return Err(err),
         }
-        self.delayed.remove(id);
+        // No fallible work after the move. A failed materialization keeps
+        // both the staged entry and its pins intact for retry.
+        if let Some(pins) = self.delayed.remove(id)
+            && pins.is_live()
+        {
+            self.publish_pins(id, pins);
+        }
         H::inode_materialized(reason);
         Ok(())
     }

@@ -124,13 +124,30 @@ user_copy:
      * t0 - end of aligned dst
      */
     addi    t0, t0, -(8*XLENB) /* not to over run */
+    // Group reads before writes to avoid alternating conflicting translations.
+    // Load faults replay this group; stores have already committed a prefix.
+    .macro copy_four w0, w1, w2, w3
+7:  LDR a4, a1, \w0
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR a5, a1, \w1
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR a6, a1, \w2
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR a7, a1, \w3
+    _asm_extable 7b, .Lretry_group\w0
+8:  STR a4, a0, \w0
+    _asm_extable 8b, .Lword_fault\w0
+8:  STR a5, a0, \w1
+    _asm_extable 8b, .Lword_fault\w1
+8:  STR a6, a0, \w2
+    _asm_extable 8b, .Lword_fault\w2
+8:  STR a7, a0, \w3
+    _asm_extable 8b, .Lword_fault\w3
+    .endm
 2:
-    .irp word,0,1,2,3,4,5,6,7
-7:  LDR a4, a1, \word
-8:  STR a4, a0, \word
-    _asm_extable 7b, .Lword_fault\word
-    _asm_extable 8b, .Lword_fault\word
-    .endr
+    copy_four 0, 1, 2, 3
+    copy_four 4, 5, 6, 7
+    .purgem copy_four
     addi    a0, a0, 8*XLENB
     addi    a1, a1, 8*XLENB
     bleu    a0, t0, 2b
@@ -240,6 +257,13 @@ user_copy:
 .Lout_copy_user:
     li  a0, 0
     ret
+.Lretry_group4:
+    addi a0, a0, 4*XLENB
+    addi a1, a1, 4*XLENB
+.Lretry_group0:
+    // Replay scalar loads up to the fault to preserve the valid prefix.
+    mv t0, t5
+    j .Laligned_tail
 .Lerr_copy_user:
     sub a0, t5, a0
     ret

@@ -20,6 +20,34 @@ mod uspace_common;
 pub mod profile {
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    // Updated by the single-CPU, non-interruptible LA refill handler.
+    #[cfg(target_arch = "loongarch64")]
+    #[unsafe(no_mangle)]
+    static AXCPU_LA_REFILLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    /// LA large fills with and without a conflict scan, then small fallbacks.
+    pub fn la_refills() -> (u64, u64, u64) {
+        #[cfg(target_arch = "loongarch64")]
+        {
+            let [hits, probes, small] = AXCPU_LA_REFILLS.each_ref().map(|c| c.load(Ordering::Relaxed));
+            (hits, probes, small)
+        }
+        #[cfg(not(target_arch = "loongarch64"))]
+        { (0, 0, 0) }
+    }
+
+    static CTX_ROOT_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+    #[inline(always)]
+    pub(crate) fn inc_ctx_root_change() {
+        CTX_ROOT_CHANGES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Context switches installing a different address space on RV or LA.
+    pub fn ctx_root_changes() -> u64 {
+        CTX_ROOT_CHANGES.load(Ordering::Relaxed)
+    }
+
     static TLB_FLUSH_ALL: AtomicU64 = AtomicU64::new(0);
     static TLB_FLUSH_ASID: AtomicU64 = AtomicU64::new(0);
     static TLB_FLUSH_PAGE: AtomicU64 = AtomicU64::new(0);
@@ -56,6 +84,11 @@ pub mod profile {
 
     /// Resets `axcpu` profiling counters.
     pub fn reset() {
+        #[cfg(target_arch = "loongarch64")]
+        for count in &AXCPU_LA_REFILLS {
+            count.store(0, Ordering::Relaxed);
+        }
+        CTX_ROOT_CHANGES.store(0, Ordering::Relaxed);
         TLB_FLUSH_ASID.store(0, Ordering::Relaxed);
         TLB_FLUSH_ALL.store(0, Ordering::Relaxed);
         TLB_FLUSH_PAGE.store(0, Ordering::Relaxed);

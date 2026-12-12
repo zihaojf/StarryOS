@@ -1,5 +1,7 @@
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <sys/wait.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -221,7 +223,174 @@ static void verify_delayed_closes(void) {
     }
 }
 
+static void verify_staged_identity(void) {
+    const char *path = "./growth-staged";
+    const char *alias = "./growth-staged-link";
+    struct stat before, after;
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0 && fstat(fd, &before) == 0);
+    assert(open(path, O_CREAT | O_EXCL | O_WRONLY, 0600) == -1 && errno == EEXIST);
+    memset(data, 0x73, sizeof(data));
+    assert(write(fd, data, sizeof(data)) == sizeof(data));
+    // Keep an active writer across the staged -> physical inode transition.
+    assert(link(path, alias) == 0);
+    assert(stat(alias, &after) == 0 && after.st_ino == before.st_ino);
+    assert(after.st_size == (off_t)sizeof(data) && after.st_nlink == 2);
+    int other = open(alias, O_WRONLY | O_TRUNC | O_APPEND);
+    assert(other >= 0 && fstat(fd, &after) == 0 && after.st_size == 0);
+    assert(pread(fd, data, 1, 0) == 0);
+    assert(write(other, "new", 3) == 3 && close(other) == 0);
+    assert(unlink(alias) == 0 && unlink(path) == 0);
+    assert(fstat(fd, &after) == 0 && after.st_nlink == 0);
+    assert(pread(fd, data, sizeof(data), 0) == 3 && memcmp(data, "new", 3) == 0);
+    assert(close(fd) == 0);
+    assert(symlink("growth-no-such-target", path) == 0);
+    assert(open(path, O_CREAT | O_EXCL | O_WRONLY, 0600) == -1 && errno == EEXIST);
+    assert(unlink(path) == 0);
+}
+
+static void verify_concurrent_append(void) {
+    const char *path = "./growth-append";
+    enum { records = 128, width = 16 };
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_APPEND, 0600);
+    assert(fd >= 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        // Separate open description, not a duplicate of the parent's cursor.
+        close(fd);
+        fd = open(path, O_WRONLY | O_APPEND);
+        assert(fd >= 0);
+    }
+    unsigned char record[width];
+    memset(record, child ? 'a' : 'b', width);
+    for (int i = 0; i < records; i++) assert(write(fd, record, width) == width);
+    if (!child) {
+        assert(close(fd) == 0);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(pread(fd, data, sizeof(data), 0) == 2 * records * width);
+    int a = 0;
+    for (int i = 0; i < 2 * records * width; i += width) {
+        assert(data[i] == 'a' || data[i] == 'b');
+        a += data[i] == 'a';
+        for (int j = 1; j < width; j++) assert(data[i + j] == data[i]);
+    }
+    assert(a == records && close(fd) == 0 && unlink(path) == 0);
+}
+
+static void verify_discard_batches(void) {
+    const char *path = "./growth-discard";
+    for (int round = 0; round < 3; round++) {
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        assert(fd >= 0);
+        memset(data, 0x51 + round, block);
+        // Cross a batch boundary, leave holes and populate the overflow tree.
+        for (int i = 0; i < 17; i++)
+            assert(pwrite(fd, data, block, (off_t)i * 2 * block) == block);
+        assert(pwrite(fd, data, block, (off_t)520 * block) == block);
+        assert(close(fd) == 0 && unlink(path) == 0);
+    }
+}
+
+// Keep sparse survivors while repeatedly refilling holes in the inode table.
+// One open, unlinked file and a hard link must outlive slot reuse.
+static void verify_inode_reuse(void) {
+    enum { count = 263 };
+    ino_t ids[count];
+    char path[64];
+    int pinned = -1;
+    const char *alias = "./growth-alias-keep";
+    for (int round = 0; round < 3; ++round) {
+        for (int i = 0; i < count; ++i) {
+            snprintf(path, sizeof(path), "./growth-slot-%d", i);
+            if (round && i % 37 == 0) continue;
+            int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+            struct stat st;
+            assert(fd >= 0 && fstat(fd, &st) == 0 && st.st_size == 0);
+            ids[i] = st.st_ino;
+            int marker = round * count + i;
+            assert(write(fd, &marker, sizeof(marker)) == sizeof(marker));
+            if (round == 0 && i == 19) pinned = fd;
+            else assert(close(fd) == 0);
+            if (round == 0 && i == 61) assert(link(path, alias) == 0);
+        }
+        // Visit every slot in a different order from insertion.
+        for (int n = 0; n < count; ++n) {
+            int i = (n * 47) % count;
+            snprintf(path, sizeof(path), "./growth-slot-%d", i);
+            struct stat st;
+            assert(stat(path, &st) == 0 && st.st_ino == ids[i]);
+            int fd = open(path, O_RDONLY);
+            int marker = -1;
+            assert(fd >= 0 && read(fd, &marker, sizeof(marker)) == sizeof(marker));
+            assert(marker == (i % 37 == 0 ? i : round * count + i));
+            assert(close(fd) == 0);
+            if (round == 2 || i % 37 != 0) assert(unlink(path) == 0);
+        }
+        int marker;
+        assert(pread(pinned, &marker, sizeof(marker), 0) == sizeof(marker) && marker == 19);
+        int fd = open(alias, O_RDONLY);
+        assert(fd >= 0 && read(fd, &marker, sizeof(marker)) == sizeof(marker) && marker == 61);
+        assert(close(fd) == 0);
+    }
+    assert(close(pinned) == 0 && unlink(alias) == 0);
+}
+
+// Mix empty and dirty files. Reopen the oldest, middle and newest, change
+// charges, unlink out of order, then force retained writeback through rename.
+static void verify_retained_reopen(void) {
+    enum { count = 97 };
+    char path[64];
+    for (int i = 0; i < count; i++) {
+        snprintf(path, sizeof(path), "./growth-lru-%d", i);
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        assert(fd >= 0);
+        if (i % 5) assert(write(fd, &i, sizeof(i)) == sizeof(i));
+        assert(close(fd) == 0);
+    }
+    for (int n = 0; n < count; n++) {
+        int i = (n * 41) % count;
+        snprintf(path, sizeof(path), "./growth-lru-%d", i);
+        int fd = open(path, O_RDWR);
+        int marker = -1;
+        assert(fd >= 0);
+        if (i % 5) {
+            assert(read(fd, &marker, sizeof(marker)) == sizeof(marker) && marker == i);
+        } else {
+            assert(read(fd, &marker, sizeof(marker)) == 0);
+        }
+        if (i % 3 == 0) {
+            assert(close(fd) == 0 && unlink(path) == 0);
+        } else {
+            assert(pwrite(fd, &i, sizeof(i), 2 * block) == sizeof(i));
+            assert(close(fd) == 0);
+        }
+    }
+    assert(rename("./growth-lru-1", "./growth-lru-0") == 0);
+    sync();
+    for (int i = 1; i < count; i++) {
+        if (i % 3 == 0) continue;
+        snprintf(path, sizeof(path), "./growth-lru-%d", i == 1 ? 0 : i);
+        int fd = open(path, O_RDONLY);
+        struct stat st;
+        int marker = -1;
+        assert(fd >= 0 && fstat(fd, &st) == 0 && st.st_size == 2 * block + (off_t)sizeof(i));
+        assert(pread(fd, &marker, sizeof(marker), 2 * block) == sizeof(marker) && marker == i);
+        assert(pread(fd, &marker, sizeof(marker), block) == sizeof(marker) && marker == 0);
+        assert(pread(fd, &marker, sizeof(marker), 0) == sizeof(marker) && marker == (i % 5 ? i : 0));
+        assert(close(fd) == 0 && unlink(path) == 0);
+    }
+}
+
 int main(void) {
+    verify_retained_reopen();
+    verify_inode_reuse();
+    verify_staged_identity();
+    verify_concurrent_append();
+    verify_discard_batches();
     verify_cached_names();
     verify_delayed_closes();
     const char *path = "./file-growth-check";

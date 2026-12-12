@@ -23,6 +23,10 @@ pub struct MContext {
     sc_flags: u32,
 }
 
+// The compact sigreturn read relies on this integer prefix.
+const _: () = assert!(core::mem::offset_of!(MContext, sc_pc) == 0);
+const _: () = assert!(core::mem::offset_of!(MContext, sc_regs) == size_of::<usize>());
+
 impl MContext {
     pub fn new(uctx: &UserContext) -> Self {
         Self {

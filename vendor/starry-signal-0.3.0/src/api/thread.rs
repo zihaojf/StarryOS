@@ -15,10 +15,49 @@ use crate::{
     SignalInfo, SignalOSAction, SignalSet, SignalStack, Signo, arch::UContext,
 };
 
+// RV64 and LA64 carry the PC and GPRs in the handler-visible mcontext.
+// Keep supervisor return state in the live kernel trap frame.
+#[cfg_attr(any(target_arch = "riscv64", target_arch = "loongarch64"), repr(C))]
 struct SignalFrame {
-    ucontext: UContext,
     siginfo: SignalInfo,
+    ucontext: UContext,
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
     uctx: UserContext,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+fn restore_frame(uctx: &mut UserContext) -> starry_vm::VmResult<u64> {
+    use starry_vm::{VmError, vm_read_slice};
+
+    // One checked read, from uc_sigmask through the last GPR. The reserved
+    // FP area is not part of the task's lazy FP save/restore protocol.
+    const MASK: usize = offset_of!(UContext, sigmask);
+    const PC: usize = offset_of!(UContext, mcontext) - MASK;
+    #[repr(C)]
+    struct Restore {
+        mask: SignalSet,
+        reserved: [u8; PC - size_of::<SignalSet>()],
+        pc: usize,
+        regs: axcpu::GeneralRegisters,
+    }
+    const _: () = assert!(offset_of!(Restore, pc) == PC);
+    const _: () = assert!(offset_of!(Restore, regs) == PC + size_of::<usize>());
+
+    let sp = uctx.sp();
+    if sp & (align_of::<SignalFrame>() - 1) != 0 {
+        return Err(VmError::BadAddress);
+    }
+    let addr = sp.checked_add(offset_of!(SignalFrame, ucontext) + MASK)
+        .ok_or(VmError::BadAddress)?;
+    let mut block = core::mem::MaybeUninit::<Restore>::uninit();
+    vm_read_slice(addr as *const Restore, core::slice::from_mut(&mut block))?;
+    // SAFETY: all fields contain only integer words or bytes, and the read
+    // initialized the entire block before any trap-frame fields are changed.
+    let saved = unsafe { block.assume_init_ref() };
+    let trap: &mut axcpu::TrapFrame = uctx;
+    trap.set_ip(saved.pc);
+    trap.regs.clone_from(&saved.regs);
+    Ok(saved.mask.as_u64())
 }
 
 /// Thread-level signal manager.
@@ -100,20 +139,27 @@ impl ThreadSignalManager {
                     uctx.sp()
                 } else {
                     let stack = self.stack.lock();
-                    if stack.disabled() {
+                    if stack.disabled() || uctx.sp().wrapping_sub(stack.sp) < stack.size {
+                        // Nested delivery must not overwrite an outer handler's frame.
                         uctx.sp()
+                    } else if let Some(top) = stack.sp.checked_add(stack.size) {
+                        top
                     } else {
-                        stack.sp + stack.size
+                        return Some(SignalOSAction::CoreDump);
                     }
                 };
 
-                let aligned_sp = (sp - layout.size()) & !(layout.align() - 1);
+                let Some(base) = sp.checked_sub(layout.size()) else {
+                    return Some(SignalOSAction::CoreDump);
+                };
+                let aligned_sp = base & !(layout.align() - 1);
 
                 let frame_ptr = aligned_sp as *mut SignalFrame;
                 if frame_ptr
                     .vm_write(SignalFrame {
                         ucontext: UContext::new(uctx, restore_blocked),
                         siginfo: sig.clone(),
+                        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
                         uctx: *uctx,
                     })
                     .is_err()
@@ -214,22 +260,23 @@ impl ThreadSignalManager {
     }
 
     /// Restores the signal frame. Called by `sigreturn`.
-    pub fn restore(&self, uctx: &mut UserContext) {
-        let frame_ptr = uctx.sp() as *const SignalFrame;
-        // FIXME: remove this `unsafe`
-        let frame = unsafe { &*frame_ptr };
+    pub fn restore(&self, uctx: &mut UserContext) -> starry_vm::VmResult {
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        let mask = restore_frame(uctx)?;
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        let mask = {
+            let frame_ptr = uctx.sp() as *const SignalFrame;
+            let frame = unsafe { &*frame_ptr };
+            *uctx = frame.uctx;
+            frame.ucontext.mcontext.restore(uctx);
+            frame.ucontext.sigmask.as_u64()
+        };
 
-        *uctx = frame.uctx;
-        frame.ucontext.mcontext.restore(uctx);
-
-        let old = self
-            .blocked
-            .swap(frame.ucontext.sigmask.as_u64(), Ordering::AcqRel);
-        if (old & !frame.ucontext.sigmask.as_u64()) != 0
-            && self.has_pending_local.load(Ordering::Acquire)
-        {
+        let old = self.blocked.swap(mask, Ordering::AcqRel);
+        if (old & !mask) != 0 && self.has_pending_local.load(Ordering::Acquire) {
             self.possibly_has_signal.store(true, Ordering::Release);
         }
+        Ok(())
     }
 
     /// Sends a signal to the thread.

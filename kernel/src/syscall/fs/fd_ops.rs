@@ -270,14 +270,13 @@ pub fn sys_openat(
             // The new inode's mode governs subsequent opens.
             if !created {
                 who.check_location(&loc, required)?;
-                if flags & O_TRUNC != 0 && loc.node_type() == NodeType::RegularFile {
-                    loc.entry().as_file()?.set_len(0)?;
-                }
             }
         }
         let opts = flags_to_options(flags);
         let opened = if created {
             opts.open_loc_created(loc)?
+        } else if flags & (O_PATH | O_TRUNC) == O_TRUNC && loc.node_type() == NodeType::RegularFile {
+            opts.open_loc_truncated(loc)?
         } else {
             opts.open_loc(loc)?
         };

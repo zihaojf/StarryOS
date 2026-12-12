@@ -78,13 +78,34 @@ struct PendingFile {
     data: Vec<u8>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct InodePins {
     file: Option<Weak<dyn core::any::Any + Send + Sync>>,
     writeback: Weak<()>,
 }
 
 impl InodePins {
+    fn file_node<T: core::any::Any + Send + Sync>(
+        &mut self, create: impl FnOnce() -> Arc<T>,
+    ) -> Arc<T> {
+        if let Some(node) = self.file.as_ref().and_then(Weak::upgrade) {
+            return node.downcast().expect("inconsistent VFS inode type");
+        }
+        let node = create();
+        let weak: Weak<dyn core::any::Any + Send + Sync> = Arc::<T>::downgrade(&node);
+        self.file = Some(weak);
+        node
+    }
+
+    fn writeback_pin(&mut self) -> Arc<()> {
+        if let Some(pin) = self.writeback.upgrade() {
+            return pin;
+        }
+        let pin = Arc::new(());
+        self.writeback = Arc::downgrade(&pin);
+        pin
+    }
+
     fn is_live(&self) -> bool {
         self.writeback.strong_count() != 0
             || self.file.as_ref().is_some_and(|node| node.strong_count() != 0)
@@ -343,25 +364,28 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn file_node<T: core::any::Any + Send + Sync>(
         &mut self, ino: u32, create: impl FnOnce() -> Arc<T>,
     ) -> Arc<T> {
-        let mut pins = self.live.get(ino).cloned().unwrap_or_default();
-        if let Some(node) = pins.file.as_ref().and_then(Weak::upgrade) {
-            return node.downcast().expect("inconsistent VFS inode type");
+        if let Some(staged) = self.delayed.nodes.get_mut(ino) {
+            return staged.pins.file_node(create);
         }
-        let node = create();
-        let erased: Arc<dyn core::any::Any + Send + Sync> = node.clone();
-        pins.file = Some(Arc::downgrade(&erased));
+        if let Some(pins) = self.live.get_mut(ino) {
+            return pins.file_node(create);
+        }
+        let mut pins = InodePins::default();
+        let node = pins.file_node(create);
         self.publish_pins(ino, pins);
         node
     }
 
     /// Hold an inode through writeback independently of its VFS handles.
     pub fn pin(&mut self, ino: u32) -> Arc<()> {
-        let mut pins = self.live.get(ino).cloned().unwrap_or_default();
-        if let Some(pin) = pins.writeback.upgrade() {
-            return pin;
+        if let Some(staged) = self.delayed.nodes.get_mut(ino) {
+            return staged.pins.writeback_pin();
         }
-        let pin = Arc::new(());
-        pins.writeback = Arc::downgrade(&pin);
+        if let Some(pins) = self.live.get_mut(ino) {
+            return pins.writeback_pin();
+        }
+        let mut pins = InodePins::default();
+        let pin = pins.writeback_pin();
         self.publish_pins(ino, pins);
         pin
     }
@@ -841,30 +865,33 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn unlink_with_status(
         &mut self, dir: u32, name: &str, invalidate: impl FnOnce(u32),
     ) -> Ext4Result<(u32, bool)> {
-        if let Some(id)=self.pending_name(dir,name) {
-            if !self.live.get(id).is_some_and(InodePins::is_live) {
-                if let Some(&disk)=self.delayed.disk.get(id) {
-                    let mut inode=self.inode_ref(disk)?;
-                    match self.lookup(dir,name) {
-                        Ok(mut found) => {
-                            if found.entry().ino()!=disk {return Err((EEXIST as i32).into());}
-                            if inode.nlink()==0 {inode.inc_nlink();}
-                            found.remove(&mut inode)?;
-                        }
-                        Err(err) if err.code == ENOENT as i32 => {},
-                        Err(err) => return Err(err),
+        use delayed::StagedUnlink;
+        let mut invalidate = Some(invalidate);
+        match self.unlink_staged(dir, name, &mut invalidate) {
+            Some(StagedUnlink::Removed(id)) => return Ok((id, false)),
+            Some(StagedUnlink::Pinned(id)) => self.materialize(id)?,
+            Some(StagedUnlink::Allocated(id)) => {
+                // A failed materialization may already have published a link.
+                let disk = *self.delayed.disk.get(id).ok_or_else(|| Ext4Error::new(EIO as _, None))?;
+                let mut inode = self.inode_ref(disk)?;
+                match self.lookup(dir, name) {
+                    Ok(mut found) => {
+                        if found.entry().ino() != disk { return Err((EEXIST as i32).into()); }
+                        if inode.nlink() == 0 { inode.inc_nlink(); }
+                        found.remove(&mut inode)?;
                     }
-                    self.release_inode(&mut inode)?;
+                    Err(err) if err.code == ENOENT as i32 => {}
+                    Err(err) => return Err(err),
                 }
-                invalidate(id);
-                self.forget_cookie(dir,id,name);
-                self.delayed.remove(id);
-                self.live.remove(id);
-                return Ok((id,false));
+                self.release_inode(&mut inode)?;
+                invalidate.take().unwrap()(id);
+                self.forget_cookie(dir, id, name);
+                let _ = self.delayed.remove(id);
+                return Ok((id, false));
             }
-            self.materialize(id)?;
+            None => {}
         }
-
+        let invalidate = invalidate.unwrap();
         self.reap_orphans()?;
         let dir_ref = self.inode_ref(dir)?;
         if !dir_ref.is_dir() {

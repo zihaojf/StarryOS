@@ -540,7 +540,12 @@ mod imp {
         let dentry_hit = axfs_ng_vfs::profile::dentry_hit();
         let dentry_miss = axfs_ng_vfs::profile::dentry_miss();
 
+        let (reap_passes, reap_scanned, reap_requeued) = axtask::profile::reap_stats();
+        let (asid_hits, asid_misses) = axhal::profile::asid_lookups();
+        let (la_reuse, la_probe, la_small) = axhal::profile::la_refills();
         let ctx_switch_count = axtask::profile::ctx_switch_count();
+        let ctx_root_changes = axhal::profile::ctx_root_changes();
+        let (pipe_blocks, pipe_reserved, pipe_dispatched) = axtask::profile::pipe_handoffs();
         let task_yield_count = axtask::profile::task_yield_count();
 
         drop(irq);
@@ -636,6 +641,11 @@ mod imp {
                  \"vfs_lookup_ticks\": {vfs_lookup_ticks}, \"vfs_lookup_ms\": {:.9},\n\x20     \
                  \"dentry_hit\": {dentry_hit}, \"dentry_miss\": {dentry_miss}\n\x20   }},\n\x20   \
                  \"sched\": {{\n\x20     \"ctx_switch_count\": {ctx_switch_count},\n\x20     \
+                 \"ctx_root_changes\": {ctx_root_changes}, \"pipe_local_blocks\": {pipe_blocks}, \
+                 \"pipe_reader_reserved\": {pipe_reserved}, \"pipe_reader_dispatched\": {pipe_dispatched},\n\x20     \
+                 \"reap_passes\": {reap_passes}, \"reap_scanned\": {reap_scanned}, \"reap_requeued\": {reap_requeued},\n\x20     \
+                 \"asid_hits\": {asid_hits}, \"asid_misses\": {asid_misses},\n\x20     \
+                 \"la_refill_reuse\": {la_reuse}, \"la_refill_probe\": {la_probe}, \"la_refill_small\": {la_small},\n\x20     \
                  \"task_yield_count\": {task_yield_count},\n\x20     \"spinlock_contended\": \
                  null,\n\x20     \"spinlock_note\": \"N/A (lock contention is not instrumented)\"\n\x20   }}\n\x20 }}\n",
                 ticks_to_ms(blk_read_ticks, freq),

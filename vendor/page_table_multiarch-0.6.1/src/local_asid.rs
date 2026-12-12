@@ -1,11 +1,24 @@
 //! Hardware-sized tag pool for a single CPU. Zero is reserved for untagged roots.
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use kspin::SpinNoIrq;
 use memory_addr::PhysAddr;
 
 const BITS: usize = if cfg!(target_arch = "loongarch64") { 10 } else { 16 };
 const TAGS: usize = 1 << BITS;
 const BUCKETS: usize = TAGS / 4;
+
+// A hint contains the complete physical page number and the tag as one
+// atomic word. Only used by the serialized single-CPU root installer.
+// Collisions cost a pool lookup. Every ownership change goes through unlink,
+// which revokes the hint before a tag or a root frame can be reused.
+const HINT_COUNT: usize = 512;
+static HINTS: [AtomicUsize; HINT_COUNT] = [const { AtomicUsize::new(0) }; HINT_COUNT];
+
+#[inline]
+fn hint(root: usize) -> &'static AtomicUsize {
+    let page = root >> 12;
+    &HINTS[(page ^ (page >> 9)) & (HINT_COUNT - 1)]
+}
 
 // Buckets index owners, not available ASIDs. Colliding roots coexist in a
 // chain. A free slot reuses its chain link for the free stack.
@@ -34,6 +47,7 @@ impl Pool {
     }
 
     fn unlink(&mut self, id: usize) {
+        hint(self.roots[id]).store(0, Ordering::Relaxed);
         let bucket = Self::bucket(self.roots[id]);
         let next = self.links[id];
         let mut link = &mut self.heads[bucket];
@@ -93,9 +107,28 @@ pub fn tag(root: PhysAddr) -> usize {
 /// # Safety
 /// The caller serializes root installation and fences a newly assigned tag
 /// before executing any user instructions under the new root.
+#[inline]
 pub unsafe fn claim(root: PhysAddr) -> (usize, bool) {
-    if root.as_usize() == 0 { return (0, false); }
-    POOL.lock().claim(root.as_usize())
+    let root = root.as_usize();
+    if root == 0 { return (0, false); }
+    // Both supported platforms use 4 KiB-aligned roots with <= 56 PA bits.
+    // Keep unrepresentable inputs out of the packed cache.
+    if root & 0xf000_0000_0000_0fff != 0 {
+        return POOL.lock().claim(root);
+    }
+    let slot = hint(root);
+    let cached = slot.load(Ordering::Relaxed);
+    if cached >> 16 == root >> 12 {
+        #[cfg(feature = "profile")]
+        crate::profile::ASID_HITS.fetch_add(1, Ordering::Relaxed);
+        return (cached & 0xffff, false);
+    }
+    #[cfg(feature = "profile")]
+    crate::profile::ASID_MISSES.fetch_add(1, Ordering::Relaxed);
+    let mut pool = POOL.lock();
+    let (id, replace) = pool.claim(root);
+    slot.store((root << 4) | id, Ordering::Relaxed);
+    (id, replace)
 }
 
 pub fn release(root: PhysAddr) {

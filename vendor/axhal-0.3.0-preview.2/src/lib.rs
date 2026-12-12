@@ -124,6 +124,24 @@ pub mod profile {
         call_hook(&IDLE_EXIT_HOOK);
     }
 
+    /// Number of address-space changes made by the context switch path.
+    pub fn ctx_root_changes() -> u64 {
+        axcpu::profile::ctx_root_changes()
+    }
+
+    /// Single-CPU ASID cache hits and misses.
+    pub fn asid_lookups() -> (u64, u64) {
+        #[cfg(feature = "paging")]
+        { page_table_multiarch::profile::asid_lookups() }
+        #[cfg(not(feature = "paging"))]
+        { (0, 0) }
+    }
+
+    /// LA large refill conflict-cache hits, scans and base fills.
+    pub fn la_refills() -> (u64, u64, u64) {
+        axcpu::profile::la_refills()
+    }
+
     pub fn tlb_flush_asid() -> u64 {
         axcpu::profile::tlb_flush_asid()
     }

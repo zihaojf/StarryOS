@@ -68,16 +68,39 @@ impl<T, const S: usize> Deref for RRTask<T, S> {
 /// [Round-Robin]: https://en.wikipedia.org/wiki/Round-robin_scheduling
 /// [`FifoScheduler`]: crate::FifoScheduler
 pub struct RRScheduler<T, const MAX_TIME_SLICE: usize> {
+    // A synchronous wake into an empty queue already owns the first turn.
+    // New arrivals join the list behind it, even across ticks and yields.
+    reserved: Option<Arc<RRTask<T, MAX_TIME_SLICE>>>,
     ready_queue: List<Arc<RRTask<T, MAX_TIME_SLICE>>>,
 }
 
 impl<T, const S: usize> RRScheduler<T, S> {
     /// Whether a direct wake can take the next turn without overtaking queued work.
-    pub fn ready_empty(&self) -> bool { self.ready_queue.is_empty() }
+    pub fn ready_empty(&self) -> bool {
+        self.reserved.is_none() && self.ready_queue.is_empty()
+    }
+
+    /// Whether the next dispatch will consume a synchronous wake.
+    pub fn has_reservation(&self) -> bool {
+        self.reserved.is_some()
+    }
+
+    /// Give a synchronous wake the first turn if there is no older work.
+    pub fn reserve_next(&mut self, task: Arc<RRTask<T, S>>) -> bool {
+        task.reset_time_slice();
+        if self.ready_empty() {
+            self.reserved = Some(task);
+            true
+        } else {
+            self.ready_queue.push_back(task);
+            false
+        }
+    }
 
     /// Creates a new empty [`RRScheduler`].
     pub const fn new() -> Self {
         Self {
+            reserved: None,
             ready_queue: List::new(),
         }
     }
@@ -97,15 +120,22 @@ impl<T, const S: usize> BaseScheduler for RRScheduler<T, S> {
     }
 
     fn remove_task(&mut self, task: &Self::SchedItem) -> Option<Self::SchedItem> {
+        if self.reserved.as_ref().is_some_and(|t| Arc::ptr_eq(t, task)) {
+            return self.reserved.take();
+        }
         unsafe { self.ready_queue.remove(task) }
     }
 
     fn pick_next_task(&mut self) -> Option<Self::SchedItem> {
-        self.ready_queue.pop_front()
+        self.reserved.take().or_else(|| self.ready_queue.pop_front())
     }
 
     fn put_prev_task(&mut self, prev: Self::SchedItem, preempt: bool) {
         if prev.time_slice() > 0 && preempt {
+            // A preempted task with budget goes in front of the reservation.
+            if let Some(next) = self.reserved.take() {
+                self.ready_queue.push_front(next);
+            }
             self.ready_queue.push_front(prev)
         } else {
             prev.reset_time_slice();

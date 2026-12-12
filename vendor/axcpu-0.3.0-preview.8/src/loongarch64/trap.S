@@ -171,25 +171,60 @@ handle_tlb_refill:
     bne     $t4, $t3, \fail
 .endm
 
+// Only installed on UP, after the last switch from the base handler.
+// A slot proves that a particular (ASID, 32 KiB region) had no base pairs
+// left after promotion. It never stores a translation or PTE permissions.
+// Every subsequent small fill (including invalid pairs) revokes the slot.
+// TLB invalidation and ASID recycling can only remove entries; the next
+// small fill for that tag still revokes it. Hash collisions only cause misses.
+// Refill runs in direct address mode: use PC-relative, image-local storage.
+.pushsection .bss,"aw",@nobits
+.balign 64
+.Lpromoted_pairs:
+    .zero 8192
+.popsection
+
+// t1 = aligned region, t2 = ASID. Clobber t0, return t3 = slot, t4 = key.
+.macro pair_slot
+    srli.d  $t4, $t1, 5
+    or      $t4, $t4, $t2
+    srli.d  $t0, $t1, 15
+    xor     $t0, $t0, $t2
+    slli.d  $t3, $t2, 4
+    xor     $t0, $t0, $t3
+    andi    $t0, $t0, 1023
+    la.pcrel $t3, .Lpromoted_pairs
+    alsl.d  $t3, $t0, $t3, 3
+.endm
+
+.macro count_refill offset
+    .if {profile_refill}
+    la.pcrel $t3, AXCPU_LA_REFILLS
+    ld.d    $t4, $t3, \offset
+    addi.d  $t4, $t4, 1
+    st.d    $t4, $t3, \offset
+    .endif
+.endm
+
 .balign 4096
 .global handle_large_tlb_refill
 handle_large_tlb_refill:
     csrwr   $t0, LA_CSR_TLBRSAVE
     csrrd   $t0, LA_CSR_PGD
     lddir   $t0, $t0, 3
-    beqz    $t0, .Ltlb_invalid
+    beqz    $t0, .Llarge_invalid
     lddir   $t0, $t0, 2
-    beqz    $t0, .Ltlb_invalid
+    beqz    $t0, .Llarge_invalid
     lddir   $t0, $t0, 1
-    beqz    $t0, .Ltlb_invalid
+    beqz    $t0, .Llarge_invalid
     csrwr   $t1, 0x32
     csrrd   $t1, LA_CSR_TLBRBADV
     bltz    $t1, .Llarge_kernel
-    andi    $t1, $t0, 0x40
-    bnez    $t1, .Llarge_kernel
     csrwr   $t2, 0x33
     csrwr   $t3, 0x34
     csrwr   $t4, 0x35
+    andi    $t1, $t0, 0x40
+    bnez    $t1, .Llarge_small
 mtlb16_attempt:
     csrrd   $t1, LA_CSR_TLBRBADV
     bstrpick.d $t1, $t1, 20, 14
@@ -226,11 +261,19 @@ mtlb16_attempt:
 .Lpromote16:
     // Search the other base-page pairs before invalidating. An invtlb on
     // a missing entry also flushes QEMU's SoftMMU translation cache.
-    csrrd   $t0, 0x10
     csrrd   $t1, LA_CSR_TLBRBADV
     bstrins.d $t1, $zero, 14, 0
     csrrd   $t2, 0x18
     andi    $t2, $t2, 1023
+    pair_slot
+    ld.d    $t0, $t3, 0
+    beqz    $t4, .Lprobe_pairs  // zero is the empty slot
+    beq     $t0, $t4, .Lreuse_pairs
+.Lprobe_pairs:
+    // Direct mode, no nested fills, IRQs masked. Commit in this same
+    // non-interruptible sequence before reusing the address registers.
+    st.d    $t4, $t3, 0
+    csrrd   $t0, 0x10
     li.d    $t3, 8192
     .rept 4
     move    $t4, $t1
@@ -244,8 +287,14 @@ mtlb16_attempt:
     add.d   $t1, $t1, $t3
     .endr
     csrwr   $t0, 0x10
-    csrrd   $t1, LA_CSR_TLBRBADV
-    bstrins.d $t1, $zero, 14, 0
+    addi.d  $t2, $zero, 1
+    slli.d  $t2, $t2, 15
+    sub.d   $t1, $t1, $t2
+    count_refill 8
+    b       .Linstall16
+.Lreuse_pairs:
+    count_refill 0
+.Linstall16:
     li.d    $t2, 14
     bstrins.d $t1, $t2, 5, 0
     csrwr   $t1, LA_CSR_TLBREHI
@@ -256,9 +305,29 @@ mtlb16_fill:
     bstrins.d $t1, $t2, 5, 0
     csrwr   $t1, LA_CSR_TLBREHI
     b       .Llarge_done
+.Llarge_invalid:
+    csrwr   $t1, 0x32
+    csrwr   $t2, 0x33
+    csrwr   $t3, 0x34
+    csrwr   $t4, 0x35
+    csrrd   $t0, LA_CSR_TLBRBADV
+    bstrins.d $t0, $zero, 12, 0
+    ori     $t0, $t0, 12
+    csrwr   $t0, LA_CSR_TLBREHI
+    csrwr   $zero, LA_CSR_TLBRELO0
+    csrwr   $zero, LA_CSR_TLBRELO1
+    b       .Lrevoke_pair
 .Llarge_small:
     ldpte   $t0, 0
     ldpte   $t0, 1
+.Lrevoke_pair:
+    csrrd   $t1, LA_CSR_TLBRBADV
+    bstrins.d $t1, $zero, 14, 0
+    csrrd   $t2, 0x18
+    andi    $t2, $t2, 1023
+    pair_slot
+    st.d    $zero, $t3, 0
+    count_refill 16
     tlbfill
 .Llarge_done:
     csrrd   $t1, 0x32

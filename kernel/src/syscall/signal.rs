@@ -217,8 +217,13 @@ pub fn sys_rt_tgsigqueueinfo(
 }
 
 pub fn sys_rt_sigreturn(uctx: &mut UserContext) -> AxResult<isize> {
+    let task = current();
+    let thread = task.as_thread();
+    if let Err(err) = thread.signal.restore(uctx) {
+        crate::task::raise_signal_fatal(thread, SignalInfo::new_kernel(Signo::SIGSEGV));
+        return Err(err.into());
+    }
     block_next_signal();
-    current().as_thread().signal.restore(uctx);
     Ok(uctx.retval() as isize)
 }
 

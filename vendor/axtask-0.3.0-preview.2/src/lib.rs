@@ -36,6 +36,33 @@ mod tests;
 pub mod profile {
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    pub(crate) static PIPE_RESERVED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static PIPE_DISPATCHED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static REAP_PASSES: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static REAP_SCANNED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static REAP_REQUEUED: AtomicU64 = AtomicU64::new(0);
+
+    /// Slow passes (including GC), tasks examined and tasks still pinned.
+    pub fn reap_stats() -> (u64, u64, u64) {
+        (
+            REAP_PASSES.load(Ordering::Relaxed),
+            REAP_SCANNED.load(Ordering::Relaxed),
+            REAP_REQUEUED.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) static LOCAL_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+    /// Local blocks, reservations, and direct dispatches. A reservation may
+    /// cross a sampling boundary or be returned to the normal ready queue.
+    pub fn pipe_handoffs() -> (u64, u64, u64) {
+        (
+            LOCAL_BLOCKS.load(Ordering::Relaxed),
+            PIPE_RESERVED.load(Ordering::Relaxed),
+            PIPE_DISPATCHED.load(Ordering::Relaxed),
+        )
+    }
+
     static CTX_SWITCH_COUNT: AtomicU64 = AtomicU64::new(0);
     static TASK_YIELD_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -58,6 +85,12 @@ pub mod profile {
     }
 
     pub fn reset() {
+        PIPE_RESERVED.store(0, Ordering::Relaxed);
+        PIPE_DISPATCHED.store(0, Ordering::Relaxed);
+        LOCAL_BLOCKS.store(0, Ordering::Relaxed);
+        REAP_PASSES.store(0, Ordering::Relaxed);
+        REAP_SCANNED.store(0, Ordering::Relaxed);
+        REAP_REQUEUED.store(0, Ordering::Relaxed);
         CTX_SWITCH_COUNT.store(0, Ordering::Relaxed);
         TASK_YIELD_COUNT.store(0, Ordering::Relaxed);
     }

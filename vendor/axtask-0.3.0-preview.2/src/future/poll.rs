@@ -18,22 +18,33 @@ pub async fn poll_io<P: Pollable, F: FnMut() -> AxResult<T>, T>(
     pollable: &P,
     events: IoEvents,
     non_blocking: bool,
-    mut f: F,
+    f: F,
 ) -> AxResult<T> {
-    super::interruptible(poll_fn(move |cx| match f() {
-        Ok(value) => Poll::Ready(Ok(value)),
-        Err(AxError::WouldBlock) => {
-            if non_blocking {
-                return Poll::Ready(Err(AxError::WouldBlock));
-            }
-            pollable.register(cx, events);
+    poll_io_inner(pollable, events, non_blocking, f, false).await
+}
+
+async fn poll_io_inner<P: Pollable, F: FnMut() -> AxResult<T>, T>(
+    pollable: &P,
+    events: IoEvents,
+    non_blocking: bool,
+    mut f: F,
+    mut already_blocked: bool,
+) -> AxResult<T> {
+    super::interruptible(poll_fn(move |cx| {
+        // blocking_io already tried once. On subsequent wakes try the ready
+        // path first, so we don't arm a new waker for completed operations.
+        if !core::mem::take(&mut already_blocked) {
             match f() {
-                Ok(value) => Poll::Ready(Ok(value)),
-                Err(AxError::WouldBlock) => Poll::Pending,
-                Err(e) => Poll::Ready(Err(e)),
+                Err(AxError::WouldBlock) if !non_blocking => {}
+                result => return Poll::Ready(result),
             }
         }
-        Err(e) => Poll::Ready(Err(e)),
+        pollable.register(cx, events);
+        // Never skip this check: readiness may have changed before registration.
+        match f() {
+            Err(AxError::WouldBlock) => Poll::Pending,
+            result => Poll::Ready(result),
+        }
     }))
     .await?
 }
@@ -50,7 +61,7 @@ pub fn blocking_io<P: Pollable, F: FnMut() -> AxResult<T>, T>(
     }
     match f() {
         Err(AxError::WouldBlock) if !non_blocking => {
-            super::block_on(poll_io(pollable, events, false, f))
+            super::block_on(poll_io_inner(pollable, events, false, f, true))
         }
         result => result,
     }

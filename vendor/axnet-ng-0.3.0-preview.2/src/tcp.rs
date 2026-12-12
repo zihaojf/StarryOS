@@ -387,8 +387,11 @@ impl SocketOps for TcpSocket {
         let mut local = false;
         let mut sent = 0;
         let result = self.general.send_poller(self, || {
-            let before = sent;
+            let mut polled_through = sent;
             let result = crate::try_io(|| {
+                // try_io polls the stack before retrying. Only bytes queued
+                // by the last attempt still need an explicit dispatch.
+                polled_through = sent;
                 self.with_smol_socket(|socket| {
                     if !socket.may_send() {
                         return Err(AxError::NotConnected);
@@ -420,7 +423,7 @@ impl SocketOps for TcpSocket {
                     }
                 })
             });
-            if sent != before {
+            if sent != polled_through {
                 // Deliver the queued prefix even if this write will block or return short.
                 poll_interfaces();
             }

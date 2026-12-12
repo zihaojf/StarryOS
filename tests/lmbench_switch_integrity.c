@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -34,7 +36,56 @@ static void check_registers(uint64_t value) {
     }
 }
 
+// Alternating wakeups must preserve separate mappings of the same VA.
+// Split a candidate large translation, use a base pair, then restore its
+// permissions and touch both halves again. Repeat after the child exits.
+static void verify_switch_mappings(void) {
+    enum { page = 4096, region = 8 * page };
+    unsigned char *raw = mmap(NULL, 2 * region, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(raw != MAP_FAILED);
+    volatile unsigned char *base = (void *)(((uintptr_t)raw + region - 1) &
+                                            ~(uintptr_t)(region - 1));
+    for (unsigned i = 0; i < 8; ++i) base[i * page] = 0x10 + i;
+    for (unsigned round = 0; round < 12; ++round) {
+        int request[2], reply[2];
+        assert(pipe(request) == 0 && pipe(reply) == 0);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        int child = pid == 0;
+        int rx = child ? request[0] : reply[0];
+        int tx = child ? reply[1] : request[1];
+        close(child ? request[1] : reply[1]);
+        close(child ? reply[0] : request[0]);
+        unsigned char marker = child ? 0x40 + round : 0x10;
+        for (unsigned i = 0; i < 8; ++i) {
+            assert(base[i * page] == 0x10 + i);
+            if (child) base[i * page] = marker + i;
+        }
+        for (uint32_t n = 0; n < 32; ++n) {
+            uint32_t token = n;
+            if (!child) assert(write(tx, &token, sizeof(token)) == sizeof(token));
+            assert(read(rx, &token, sizeof(token)) == sizeof(token) && token == n);
+            void *split = (void *)(base + (n % 8) * page);
+            assert(mprotect(split, page, PROT_READ) == 0);
+            for (unsigned i = 0; i < 8; ++i) assert(base[i * page] == marker + i);
+            assert(mprotect(split, page, PROT_READ | PROT_WRITE) == 0);
+            base[(n % 8) * page] = marker + n % 8;
+            if (child) assert(write(tx, &token, sizeof(token)) == sizeof(token));
+            if (n % 4 == 0) assert(sched_yield() == 0);
+        }
+        close(rx);
+        close(tx);
+        if (child) _exit(0);
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        for (unsigned i = 0; i < 8; ++i) assert(base[i * page] == 0x10 + i);
+    }
+    assert(munmap(raw, 2 * region) == 0);
+}
+
 int main(void) {
+    verify_switch_mappings();
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGUSR1);

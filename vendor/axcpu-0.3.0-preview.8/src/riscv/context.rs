@@ -434,6 +434,8 @@ impl TaskContext {
         }
         #[cfg(feature = "uspace")]
         if self.satp != next_ctx.satp {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_ctx_root_change();
             let tagged = unsafe { crate::asm::switch_user_root(next_ctx.satp) };
             if !tagged { crate::asm::flush_tlb(None); }
         }

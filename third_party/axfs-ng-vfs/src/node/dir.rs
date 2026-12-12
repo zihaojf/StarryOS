@@ -110,6 +110,10 @@ pub trait DirNodeOps: NodeOps {
         Ok(entry)
     }
 
+    /// The backend checks staged and persistent names under one namespace
+    /// lock and rejects existing entries, including dangling symlinks.
+    fn supports_exclusive_create(&self) -> bool { false }
+
     /// A namespace version shared by every alias of this directory. Opt-in
     /// filesystems increment it once under their lock before each namespace edit.
     fn namespace_epoch(&self) -> Option<usize> {
@@ -251,7 +255,12 @@ impl DirNode {
             EntryRef::Vacant(e) => {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_dentry_miss();
-                match if absent { Err(VfsError::NotFound) } else { self.ops.lookup(name) } {
+                // Delegate an exclusive create on a cold name to the backend.
+                // Only a complete, versioned snapshot can prove absence below.
+                let exclusive = options.is_some_and(|o| {
+                    o.create && o.create_new && o.node_type == NodeType::RegularFile
+                }) && self.ops.supports_exclusive_create();
+                match if absent || exclusive { Err(VfsError::NotFound) } else { self.ops.lookup(name) } {
                     Ok(node) => {
                         if self.ops.is_cacheable() {
                             e.insert(node.clone());

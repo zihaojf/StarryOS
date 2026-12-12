@@ -75,7 +75,7 @@ impl Inode {
             }
             return;
         }
-        self.flush_detached(self.fs.retain_shared(self.ino, shared));
+        self.flush_detached(self.fs.retain_shared(self.ino, &shared));
     }
 
     fn flush_detached(&self, caches: impl IntoIterator<Item = (u32, Arc<crate::highlevel::CachedFileShared>)>) {
@@ -98,17 +98,17 @@ impl Inode {
         let detached = {
             let mut fs = self.fs.lock();
             if fs.is_orphan(self.ino) { return false; }
-            let Some(detached) = self.fs.try_retain_on_close(self.ino, shared, pages) else {
-                return false;
-            };
-            // A staged inode is itself the authoritative in-memory metadata.
-            // Keep pending_closes only for times that require a disk inode.
-            if fs.stage_close_times(self.ino, atime, mtime) {
-                self.fs.invalidate_metadata_inode(self.ino);
-            } else {
+            let detached = self.fs.try_retain_on_close(self.ino, shared, pages);
+            // Another open may still own the cache. Its eventual last close
+            // handles retention, but this close must publish timestamps now.
+            if self.has_delayed_id() && fs.stage_close_times(self.ino, atime, mtime) {
+                detached.unwrap_or_default()
+            } else if let Some(detached) = detached {
                 self.fs.defer_times(self.ino, shared, atime, mtime);
+                detached
+            } else {
+                return false;
             }
-            detached
         };
         self.flush_detached(detached);
         true
@@ -206,6 +206,13 @@ impl NodeOps for Inode {
             return Ok(metadata);
         }
         let mut fs = self.fs.lock();
+        // Do not duplicate a staged inode in the disk metadata LRU. Close
+        // updates its times in place, and a later stat observes them directly.
+        if self.has_delayed_id() && let Some(attr) = fs.staged_attr(self.ino) {
+            let mut metadata = Self::metadata_from_attr(attr);
+            metadata.size = metadata.size.max(self.fs.pending_size(self.ino).unwrap_or(0));
+            return Ok(metadata);
+        }
         let mut attr = FileAttr::default();
         fs.get_attr(self.ino, &mut attr).map_err(into_vfs_err)?;
         let mut metadata = Self::metadata_from_attr(&attr);
@@ -379,6 +386,8 @@ impl DirNodeOps for Inode {
         self.create_at_epoch(name, node_type, permission, owner, None)
     }
 
+    fn supports_exclusive_create(&self) -> bool { true }
+
     fn namespace_epoch(&self) -> Option<usize> {
         Some(self.fs.namespace_epoch())
     }
@@ -423,28 +432,26 @@ impl DirNodeOps for Inode {
                 Err(err) => return Err(err),
             }
         }
-        let staged = if node_type == NodeType::RegularFile {
-            fs.defer_regular(self.ino, name, permission.bits() as _, owner).map_err(into_vfs_err)?
-        } else { None };
-        let ino = if let Some(attr) = staged {
-            // Delayed IDs are monotonic and never reused within a mount.
-            // Only the parent can have stale state. Let the first stat fill
-            // the metadata LRU instead of evicting it on every short-lived file.
-            self.fs.invalidate_metadata_inode(self.ino);
-            attr.ino
-        } else {
-            let attr = fs.create_with_attrs(self.ino, name, inode_type, permission.bits() as _, owner)
-                .map_err(into_vfs_err)?;
-            self.fs.clear_pending_size(attr.ino);
-            self.fs.invalidate_pages(attr.ino);
-            self.fs.replace_metadata_inodes(self.ino, attr.ino, Self::metadata_from_attr(&attr));
-            attr.ino
-        };
-
         let reference = Reference::from_name(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
             name,
         );
+        if node_type == NodeType::RegularFile
+            && let Some(node) = fs.defer_regular_node(
+                self.ino, name, permission.bits() as _, owner,
+                |id| Self::new(self.fs.clone(), id, None),
+            ).map_err(into_vfs_err)?
+        {
+            self.fs.invalidate_metadata_inode(self.ino);
+            drop(fs);
+            return Ok(DirEntry::new_file(FileNode::new(node), node_type, reference));
+        }
+        let attr = fs.create_with_attrs(self.ino, name, inode_type, permission.bits() as _, owner)
+            .map_err(into_vfs_err)?;
+        let ino = attr.ino;
+        self.fs.clear_pending_size(ino);
+        self.fs.invalidate_pages(ino);
+        self.fs.replace_metadata_inodes(self.ino, ino, Self::metadata_from_attr(&attr));
         Ok(if node_type == NodeType::Directory {
             DirEntry::new_dir(
                 |this| DirNode::new(Inode::new(self.fs.clone(), ino, Some(this))),
@@ -485,18 +492,23 @@ impl DirNodeOps for Inode {
             } else {
                 let live = fs.is_orphan(child);
                 let pin = live.then(|| fs.pin(child));
-                if !live {
-                    self.fs.forget_buffered(child);
+                let shared = if live {
+                    self.fs.pop_retained(child)
+                } else {
                     #[cfg(feature = "times")]
                     self.fs.discard_times(child);
-                }
-                self.fs.pop_retained(child).map(|shared| (child, shared, pin))
+                    self.fs.forget_unlinked(child)
+                };
+                shared.map(|shared| (child, shared, pin))
             }
         };
         if let Some((ino, shared, pin)) = detached {
             if pin.is_some() {
                 self.fs.flush_retained_shared(ino, &shared)?;
             } else {
+                // Neither a namespace entry nor a live pin can reach this
+                // detached cache. Release the mount before returning frames.
+                drop(_io);
                 shared.discard_dirty();
             }
         }

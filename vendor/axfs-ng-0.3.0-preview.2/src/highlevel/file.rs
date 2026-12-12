@@ -21,7 +21,6 @@ use axio::{SeekFrom, prelude::*};
 use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
 use intrusive_collections::{LinkedList, LinkedListAtomicLink, intrusive_adapter};
-use spin::RwLock;
 
 use super::FsContext;
 
@@ -227,24 +226,12 @@ impl OpenOptions {
             || loc.flags().contains(NodeFlags::NON_CACHEABLE);
         let use_cache = !direct || loc.flags().contains(NodeFlags::ALWAYS_CACHE);
 
-        if self.truncate {
-            if use_cache {
-                CachedFile::get_or_create(loc.clone()).set_len(0)?;
-            } else {
-                #[cfg(feature = "ext4")]
-                if let Ok(inode) = loc.entry().downcast::<crate::fs::ext4::Inode>() {
-                    inode.flush_and_evict_retained()?;
-                }
-                loc.entry().as_file()?.set_len(0)?;
-            }
-        } else if !use_cache {
-            #[cfg(feature = "ext4")]
-            if let Ok(inode) = loc.entry().downcast::<crate::fs::ext4::Inode>() {
-                inode.flush_and_evict_retained()?;
-            }
+        #[cfg(feature = "ext4")]
+        if !use_cache && let Ok(inode) = loc.entry().downcast::<crate::fs::ext4::Inode>() {
+            inode.flush_and_evict_retained()?;
         }
 
-        if use_cache && fresh {
+        if use_cache && fresh && !self.truncate {
             return Ok(OpenResult::File(File::from_backend(
                 OpenBackend::Lazy(loc, spin::Once::new()), flags,
             )));
@@ -254,6 +241,11 @@ impl OpenOptions {
         } else {
             FileBackend::new_direct(loc)
         };
+        if self.truncate {
+            // Resize via the same backend that the caller will keep. In
+            // particular, invalidate shared pages before exposing the fd.
+            backend.set_len(0)?;
+        }
         Ok(OpenResult::File(File::new(backend, flags)))
     }
 
@@ -263,6 +255,17 @@ impl OpenOptions {
             return Err(VfsError::InvalidInput);
         }
         self._open_inner(loc, false)
+    }
+
+    /// Open an existing regular file after the syscall layer has authorized
+    /// O_TRUNC independently of the requested access mode (including append).
+    pub fn open_loc_truncated(&self, loc: Location) -> VfsResult<OpenResult> {
+        if !self.is_valid() || self.path || loc.node_type() != NodeType::RegularFile {
+            return Err(VfsError::InvalidInput);
+        }
+        let mut options = self.clone();
+        options.truncate = true;
+        options._open_inner(loc, false)
     }
 
     /// Opens a freshly created file at the given [`Location`], skipping
@@ -584,15 +587,29 @@ impl PageMap {
         keys
     }
 
-    fn clear_dirty_flags(&mut self) {
-        for slot in &mut self.direct {
-            if let Some(page) = slot {
-                page.dirty = false;
+    /// Final unlink without open or mapped users. Transfer frame ownership
+    /// directly to the allocator in bounded batches, bypassing dirty writeback.
+    #[cfg(feature = "ext4")]
+    fn discard_unlinked(&mut self) {
+        let mut batch = [0usize; 16];
+        let mut used = 0;
+        let pages = self.direct.drain(..).flatten()
+            .chain(core::mem::take(&mut self.overflow).into_values());
+        for page in pages {
+            // The only resource owned by PageCache is its single 4K frame.
+            // Do not run its single-page destructor after transferring it.
+            batch[used] = core::mem::ManuallyDrop::new(page).addr.as_usize();
+            used += 1;
+            if used == batch.len() {
+                global_allocator().dealloc_pages_4k_batch(&batch, UsageKind::PageCache);
+                used = 0;
             }
         }
-        for page in self.overflow.values_mut() {
-            page.dirty = false;
+        if used != 0 {
+            global_allocator().dealloc_pages_4k_batch(&batch[..used], UsageKind::PageCache);
         }
+        self.count = 0;
+        self.evict_cursor = 0;
     }
 
     fn clear(&mut self) {
@@ -670,8 +687,7 @@ impl CachedFileShared {
     #[cfg(feature = "ext4")]
     pub(crate) fn discard_dirty(&self) {
         let mut guard = self.page_cache.lock();
-        guard.clear_dirty_flags();
-        guard.clear();
+        guard.discard_unlinked();
         self.cached_len.store(0, Ordering::Release);
         self.on_disk_len.store(0, Ordering::Release);
     }
@@ -782,9 +798,6 @@ pub struct CachedFile {
     inner: Location,
     shared: Arc<CachedFileShared>,
     in_memory: bool,
-    /// Only one thread can append to the file at a time, while multiple writers
-    /// are permitted.
-    append_lock: RwLock<()>,
 }
 
 impl Clone for CachedFile {
@@ -793,7 +806,6 @@ impl Clone for CachedFile {
             inner: self.inner.clone(),
             shared: self.shared.clone(),
             in_memory: self.in_memory,
-            append_lock: RwLock::new(()),
         }
     }
 }
@@ -813,32 +825,10 @@ impl FileUserData {
 }
 
 impl CachedFile {
-    /// Creates a cached file handle for a freshly created inode without
-    /// querying retained caches.
+    /// A concurrent open can already have installed a cache between namespace
+    /// publication and the creating descriptor's first I/O.
     pub fn new_fresh(location: Location) -> Self {
-        let in_memory = location.filesystem().name() == "tmpfs";
-        let mut guard = location.user_data();
-        let shared = if let Some(shared) = guard.get::<FileUserData>().and_then(|data| data.get()) {
-            shared
-        } else {
-            let (shared, user_data) = if in_memory {
-                let shared = Arc::new(CachedFileShared::new_unbounded());
-                (shared.clone(), FileUserData::Strong(shared))
-            } else {
-                let shared = Arc::new(CachedFileShared::new());
-                let user_data = FileUserData::Weak(Arc::downgrade(&shared));
-                (shared, user_data)
-            };
-            guard.insert(user_data);
-            shared
-        };
-        drop(guard);
-        Self {
-            inner: location,
-            shared,
-            in_memory,
-            append_lock: RwLock::new(()),
-        }
+        Self::get_or_create(location)
     }
 
     /// Returns an existing cached file for `location`, or creates a new one.
@@ -846,7 +836,7 @@ impl CachedFile {
         #[cfg(feature = "ext4")]
         if let Ok(inode)=location.entry().downcast::<crate::fs::ext4::Inode>()
             && let Some(shared)=inode.delayed_cache() {
-            return Self {inner:location,shared,in_memory:false,append_lock:RwLock::new(())};
+            return Self { inner: location, shared, in_memory: false };
         }
         let in_memory = location.filesystem().name() == "tmpfs";
 
@@ -893,7 +883,6 @@ impl CachedFile {
             inner: location,
             shared,
             in_memory,
-            append_lock: RwLock::new(()),
         }
     }
 
@@ -1200,14 +1189,40 @@ impl CachedFile {
         Ok((pos - offset) as usize)
     }
 
-    fn write_at_locked(&self, mut buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        let end = offset.checked_add(buf.remaining() as u64).ok_or(VfsError::InvalidInput)?;
-        if offset == end {
-            return Ok(0);
+    // The page map is shared by all cached opens of this inode. Select EOF
+    // while holding its lock, in the same critical section as the writes.
+    fn write_cached(&self, mut buf: impl Read + IoBuf, position: Option<u64>) -> VfsResult<(usize, u64)> {
+        let remaining = buf.remaining() as u64;
+        if remaining == 0 && let Some(offset) = position {
+            return Ok((0, offset));
         }
         let file = self.inner.entry().as_file()?;
         let mut cache = self.shared.page_cache.lock();
         let (mut cached_len, _) = self.ensure_lengths(file)?;
+        let offset = position.unwrap_or(cached_len);
+        let end = offset.checked_add(remaining).ok_or(VfsError::InvalidInput)?;
+        // Publish a single ext4 size extension before unlocking the page map,
+        // including when a later page fails. Eviction still needs the current
+        // cached length after every successfully written page.
+        #[cfg(feature = "ext4")]
+        struct PendingExtension {
+            inode: Arc<crate::fs::ext4::Inode>,
+            end: u64,
+        }
+        #[cfg(feature = "ext4")]
+        impl Drop for PendingExtension {
+            fn drop(&mut self) {
+                if self.end != 0 {
+                    self.inode.set_pending_size(self.end);
+                }
+            }
+        }
+        #[cfg(feature = "ext4")]
+        let mut extension = if end > cached_len {
+            self.inner.entry().downcast().ok().map(|inode| PendingExtension { inode, end: 0 })
+        } else {
+            None
+        };
         let mut written = 0;
         while buf.remaining() != 0 {
             let pos = offset + written as u64;
@@ -1273,39 +1288,29 @@ impl CachedFile {
             let new_end = offset + written as u64;
             if new_end > cached_len {
                 #[cfg(feature = "ext4")]
-                if let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
-                    inode.set_pending_size(new_end);
+                if let Some(pending) = &mut extension {
+                    pending.end = new_end;
                     self.shared.cached_len.store(new_end, Ordering::Release);
-                } else {
-                    file.ensure_len(new_end)?;
-                    self.shared.cached_len.store(new_end, Ordering::Release);
-                    self.shared.on_disk_len.store(new_end, Ordering::Release);
+                    cached_len = new_end;
+                    continue;
                 }
-                #[cfg(not(feature = "ext4"))]
-                {
-                    file.ensure_len(new_end)?;
-                    self.shared.cached_len.store(new_end, Ordering::Release);
-                    self.shared.on_disk_len.store(new_end, Ordering::Release);
-                }
+                file.ensure_len(new_end)?;
+                self.shared.cached_len.store(new_end, Ordering::Release);
+                self.shared.on_disk_len.store(new_end, Ordering::Release);
                 cached_len = new_end;
             }
         }
-        Ok(written)
+        Ok((written, offset + written as u64))
     }
 
     /// Writes `buf` to the file at `offset`.
     pub fn write_at(&self, buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        let _guard = self.append_lock.read();
-        self.write_at_locked(buf, offset)
+        self.write_cached(buf, Some(offset)).map(|(n, _)| n)
     }
 
     /// Appends `buf` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, buf: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        let _guard = self.append_lock.write();
-        let file = self.inner.entry().as_file()?;
-        let (len, _) = self.ensure_lengths(file)?;
-        self.write_at_locked(buf, len)
-            .map(|written| (written, len + written as u64))
+        self.write_cached(buf, None)
     }
 
     /// Truncates or extends the file to `len` bytes.

@@ -194,8 +194,6 @@ pub(crate) struct AxRunQueue {
     /// Since irq and preempt are preserved by the kernel guard hold by `AxRunQueueRef`,
     /// we just use a simple raw spin lock here.
     scheduler: SpinRaw<Scheduler>,
-    #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-    pending_reader: Option<AxTaskRef>,
     /// Ready real-time tasks, bucketed by priority. A task in a higher bucket is
     /// always picked before the normal scheduler is consulted.
     rt: SpinRaw<RtReadyQueue>,
@@ -331,11 +329,6 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         prio: u8,
         reset_on_fork: bool,
     ) {
-        #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-        if self.inner.pending_reader.as_ref().is_some_and(|t| Arc::ptr_eq(t, task)) {
-            let pending = self.inner.pending_reader.take().unwrap();
-            self.inner.scheduler.get_mut().add_task(pending);
-        }
         let was_ready = task.is_ready();
         let removed = if was_ready {
             if task.is_realtime() {
@@ -375,11 +368,13 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
 
     pub fn unblock_pipe_reader(&mut self, task: AxTaskRef) {
         #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-        if !task.is_idle() && !task.is_realtime() && self.inner.pending_reader.is_none()
-            && self.inner.scheduler.get_mut().ready_empty() {
+        if !task.is_idle() && !task.is_realtime() {
             if task.transition_state(TaskState::Blocked, TaskState::Ready) {
-                task.reset_time_slice();
-                self.inner.pending_reader = Some(task);
+                let _reserved = self.inner.scheduler.get_mut().reserve_next(task);
+                #[cfg(feature = "profile")]
+                if _reserved {
+                    crate::profile::PIPE_RESERVED.fetch_add(1, Ordering::Relaxed);
+                }
                 peer_ready();
             }
             return;
@@ -423,8 +418,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
 impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
     pub fn has_ready_tasks(&mut self) -> bool {
-        self.inner.pending_reader.is_some()
-            || self.inner.rt_occupied.load(Ordering::Relaxed)
+        self.inner.rt_occupied.load(Ordering::Relaxed)
             || !self.inner.scheduler.get_mut().ready_empty()
     }
 
@@ -441,7 +435,6 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
 
     #[cfg(feature = "irq")]
     pub fn scheduler_timer_tick(&mut self) {
-        self.inner.return_pending_reader();
         let curr = &self.current_task;
         // Real-time tasks are not time-sliced by the round-robin scheduler: they
         // keep the CPU until they block or a higher priority task becomes ready.
@@ -462,11 +455,10 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         trace!("task yield: {}", curr.id_name());
         assert!(curr.is_running());
 
-        self.inner.return_pending_reader();
         self.inner
             .put_task_with_state(curr.clone(), TaskState::Running, false);
 
-        self.inner.resched();
+        self.inner.dispatch();
     }
 
     /// Migrate the current task to a new run queue matching its CPU affinity and reschedule.
@@ -520,7 +512,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         if can_preempt {
             self.inner
                 .put_task_with_state(curr.clone(), TaskState::Running, true);
-            self.inner.resched();
+            self.inner.dispatch();
         } else {
             curr.set_preempt_pending(true);
         }
@@ -559,7 +551,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
             }
 
             // Schedule to next task.
-            self.inner.resched();
+            self.inner.dispatch();
         }
         unreachable!("task exited!");
     }
@@ -591,7 +583,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         // see `unblock_task()` for details.
 
         debug!("task block: {}", curr.id_name());
-        self.inner.resched();
+        self.inner.dispatch();
     }
 
     #[cfg(not(feature = "smp"))]
@@ -605,6 +597,8 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         if curr.is_interrupted_seqcst() {
             curr.set_state(TaskState::Running);
         } else {
+            #[cfg(feature = "profile")]
+            crate::profile::LOCAL_BLOCKS.fetch_add(1, Ordering::Relaxed);
             self.inner.dispatch();
         }
         curr.set_direct_parked(false);
@@ -628,7 +622,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         drop(guard);
 
         debug!("task block: {}", curr.id_name());
-        self.inner.resched();
+        self.inner.dispatch();
         true
     }
 
@@ -658,8 +652,6 @@ impl AxRunQueue {
         Self {
             cpu_id,
             scheduler: SpinRaw::new(scheduler),
-            #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-            pending_reader: None,
             rt: SpinRaw::new(RtReadyQueue {
                 buckets: [const { VecDeque::new() }; RT_PRIO_LEVELS],
                 occupied: 0,
@@ -739,10 +731,6 @@ impl AxRunQueue {
                 // of every normal task.
                 self.rt_push(task);
             } else {
-                #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-                if preempt && let Some(pending) = self.pending_reader.take() {
-                    self.scheduler.get_mut().add_task(pending);
-                }
                 self.scheduler.lock().put_prev_task(task, preempt);
             }
             true
@@ -751,20 +739,7 @@ impl AxRunQueue {
         }
     }
 
-    fn return_pending_reader(&mut self) {
-        #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-        if let Some(reader) = self.pending_reader.take() {
-            self.scheduler.get_mut().add_task(reader);
-        }
-    }
-
-    /// Core reschedule subroutine.
-    /// Pick the next task to run and switch to it.
-    fn resched(&mut self) {
-        self.return_pending_reader();
-        self.dispatch();
-    }
-
+    // A reserved wake is already the first normal RR task. RT wins below.
     fn dispatch(&mut self) {
         // Real-time tasks always win, the normal scheduler is consulted only
         // when no real-time task is ready.
@@ -780,19 +755,21 @@ impl AxRunQueue {
         } else {
             None
         };
-        #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-        let rt_task = rt_task.or_else(|| self.pending_reader.take());
-        let next = if let Some(task) = rt_task {
-            task
-        } else {
-            self.scheduler
-                .lock()
-                .pick_next_task()
-                .unwrap_or_else(|| unsafe {
-                    // Safety: IRQs must be disabled at this time.
-                    IDLE_TASK.current_ref_raw().get_unchecked().clone()
-                })
-        };
+        let next = rt_task.or_else(|| {
+            // On UP the run queue guard already excludes every other accessor.
+            #[cfg(not(feature = "smp"))]
+            let scheduler = self.scheduler.get_mut();
+            #[cfg(feature = "smp")]
+            let mut scheduler = self.scheduler.lock();
+            #[cfg(all(feature = "profile", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+            if scheduler.has_reservation() {
+                crate::profile::PIPE_DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            }
+            scheduler.pick_next_task()
+        }).unwrap_or_else(|| unsafe {
+            // Safety: IRQs must be disabled at this time.
+            IDLE_TASK.current_ref_raw().get_unchecked().clone()
+        });
         debug_assert!(
             next.is_ready(),
             "next {} is not ready: {:?}",
@@ -888,6 +865,8 @@ pub(crate) fn reap_exited_tasks() {
 
 #[inline(never)]
 fn reap_exited_tasks_slow() {
+    #[cfg(feature = "profile")]
+    crate::profile::REAP_PASSES.fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "smp")]
     let n = EXITED_TASKS.with_current(|tasks| tasks.len());
     // On UP this counter already bounds the local queue. A concurrent
@@ -917,9 +896,13 @@ fn reap_exited_tasks_slow() {
         };
         #[cfg(not(feature = "smp"))]
         if sole_owner {
+            #[cfg(feature = "profile")]
+            crate::profile::REAP_SCANNED.fetch_add(1, Ordering::Relaxed);
             drop(task);
             continue;
         }
+        #[cfg(feature = "profile")]
+        crate::profile::REAP_SCANNED.fetch_add(1, Ordering::Relaxed);
         match Arc::try_unwrap(task) {
             Ok(task) => {
                 EXITED_PENDING.fetch_sub(1, Ordering::Release);
@@ -929,6 +912,8 @@ fn reap_exited_tasks_slow() {
             Err(task) => {
                 // Otherwise (e.g, `switch_to` is not completed, held by the
                 // joiner, etc), push it back and wait for them to drop first.
+                #[cfg(feature = "profile")]
+                crate::profile::REAP_REQUEUED.fetch_add(1, Ordering::Relaxed);
                 EXITED_TASKS.with_current(|exited_tasks| exited_tasks.push_back(task));
             }
         }

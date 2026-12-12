@@ -17,6 +17,14 @@ pub mod local_asid;
 pub mod profile {
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    pub(crate) static ASID_HITS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static ASID_MISSES: AtomicU64 = AtomicU64::new(0);
+
+    /// Root installs served directly and root installs requiring a pool lookup.
+    pub fn asid_lookups() -> (u64, u64) {
+        (ASID_HITS.load(Ordering::Relaxed), ASID_MISSES.load(Ordering::Relaxed))
+    }
+
     static TLB_FLUSH_ALL: AtomicU64 = AtomicU64::new(0);
     static TLB_FLUSH_PAGE: AtomicU64 = AtomicU64::new(0);
 
@@ -39,6 +47,8 @@ pub mod profile {
     }
 
     pub fn reset() {
+        ASID_HITS.store(0, Ordering::Relaxed);
+        ASID_MISSES.store(0, Ordering::Relaxed);
         TLB_FLUSH_ALL.store(0, Ordering::Relaxed);
         TLB_FLUSH_PAGE.store(0, Ordering::Relaxed);
     }
