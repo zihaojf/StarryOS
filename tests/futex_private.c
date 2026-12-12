@@ -34,6 +34,13 @@ static int private_waiter(void *arg)
     return waiter(arg, PRIVATE);
 }
 
+static int direct_waiter(void *arg)
+{
+    if (write(ready[1], "r", 1) != 1)
+        return 2;
+    return futex(arg, WAIT | PRIVATE, 0, NULL) == 0 ? 0 : 3;
+}
+
 static int wait_ready(void)
 {
     char c;
@@ -87,5 +94,13 @@ int main(void)
     int vm_wake = wake_one(&private_word, PRIVATE);
     int vm_ok = joined(child);
     printf("CLONE_VM: private wake=%d child=%d\n", vm_wake, vm_ok);
-    return !(private_count == 0 && shared_wake && child_ok && vm_wake && vm_ok);
+    child = clone(direct_waiter, child_stack + sizeof(child_stack), CLONE_VM | SIGCHLD, &private_word);
+    if (child < 0 || !wait_ready())
+        return 1;
+    int direct = wake_one(&private_word, PRIVATE);
+    if (!direct)
+        kill(child, SIGKILL);
+    int direct_ok = joined(child);
+    return !(private_count == 0 && shared_wake && child_ok && vm_wake && vm_ok
+             && direct && direct_ok && futex(&private_word, WAKE | PRIVATE, 1, NULL) == 0);
 }

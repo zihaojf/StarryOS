@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -18,6 +19,40 @@
 #include <time.h>
 #include <unistd.h>
 static void *thread_main(void *arg) { return arg; }
+static unsigned group_ready;
+static int group_gate;
+
+static void *group_waiter(void *arg)
+{
+    long tid = syscall(SYS_gettid);
+    assert(tid > 0 && syscall(SYS_tgkill, getpid(), tid, 0) == 0);
+    __atomic_add_fetch(&group_ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&group_gate, __ATOMIC_ACQUIRE)) {
+        long ret = syscall(SYS_futex, &group_gate, 128 /* WAIT_PRIVATE */, 0, NULL, NULL, 0);
+        assert(ret == 0 || (ret == -1 && (errno == EAGAIN || errno == EINTR)));
+    }
+    return arg;
+}
+
+static void test_group_join(void)
+{
+    enum { workers = 24 };
+    pthread_t threads[workers];
+    for (unsigned i = 0; i < workers; ++i)
+        assert(pthread_create(&threads[i], NULL, group_waiter, &threads[i]) == 0);
+    while (__atomic_load_n(&group_ready, __ATOMIC_ACQUIRE) != workers)
+        sched_yield();
+    __atomic_store_n(&group_gate, 1, __ATOMIC_RELEASE);
+    long woke = syscall(SYS_futex, &group_gate, 129 /* WAKE_PRIVATE */, workers, NULL, NULL, 0);
+    assert(woke >= 0 && woke <= workers);
+    for (unsigned i = 0; i < workers; ++i) {
+        void *result = NULL;
+        assert(pthread_join(threads[i], &result) == 0 && result == &threads[i]);
+    }
+    assert(syscall(SYS_futex, &group_gate, 129, 1, NULL, NULL, 0) == 0);
+    puts("PASS thread registration, shared futex queue and group join");
+}
+
 /* A hardware exception belongs to the faulting thread even when other
  * threads in the same process have the signal unblocked. */
 static _Thread_local sigjmp_buf fault_env;
@@ -185,6 +220,7 @@ int main(void) {
         assert(pthread_join(thread, &result) == 0 && result == &word);
     }
     puts("PASS futex timeout and 256 pthread joins");
+    test_group_join();
     test_fault_delivery();
     test_self_kill();
     return 0;

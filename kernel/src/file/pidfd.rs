@@ -36,10 +36,11 @@ impl PidFd {
     }
 
     pub fn new_thread(thread: &Thread, tid: u32) -> Self {
+        let watch = thread.watch_exit();
         Self {
             proc_data: Arc::downgrade(&thread.proc_data),
-            exit_event: thread.exit_event.clone(),
-            thread_exit: Some(thread.exit.clone()),
+            exit_event: watch.event,
+            thread_exit: Some(watch.exited),
             target_tid: tid,
 
             non_blocking: AtomicBool::new(false),
@@ -78,16 +79,13 @@ impl FileLike for PidFd {
 
 impl Pollable for PidFd {
     fn poll(&self) -> IoEvents {
-        let mut events = IoEvents::empty();
-        events.set(
-            IoEvents::IN,
-            self.proc_data.strong_count() > 0
-                && self
-                    .thread_exit
-                    .as_ref()
-                    .is_none_or(|it| !it.load(Ordering::Acquire)),
-        );
-        events
+        // The process may still have live references after its last
+        // thread exited. A thread pidfd follows only the selected thread.
+        let exited = match &self.thread_exit {
+            Some(flag) => flag.load(Ordering::Acquire),
+            None => self.proc_data.upgrade().is_none_or(|p| p.proc.is_zombie()),
+        };
+        if exited { IoEvents::IN } else { IoEvents::empty() }
     }
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {

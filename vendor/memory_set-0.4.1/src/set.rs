@@ -42,22 +42,15 @@ impl<B: MappingBackend> MemorySet<B> {
 
     /// Returns whether the given address range overlaps with any existing area.
     pub fn overlaps(&self, range: AddrRange<B::Addr>) -> bool {
-        if let Some((_, before)) = self.areas.range(..range.start).last() {
-            if before.va_range().overlaps(range) {
-                return true;
-            }
-        }
-        if let Some((_, after)) = self.areas.range(range.start..).next() {
-            if after.va_range().overlaps(range) {
-                return true;
-            }
-        }
-        false
+        // Areas are disjoint and ordered. Only the last one starting
+        // before the requested end can reach into the requested interval.
+        !range.is_empty() && self.areas.range(..range.end).next_back()
+            .is_some_and(|(_, area)| area.end() > range.start)
     }
 
     /// Finds the memory area that contains the given address.
     pub fn find(&self, addr: B::Addr) -> Option<&MemoryArea<B>> {
-        let candidate = self.areas.range(..=addr).last().map(|(_, a)| a);
+        let candidate = self.areas.range(..=addr).next_back().map(|(_, a)| a);
         candidate.filter(|a| a.va_range().contains(addr))
     }
 
@@ -88,7 +81,7 @@ impl<B: MappingBackend> MemorySet<B> {
         }
         // brute force: try each area's end address as the start.
         let mut last_end: <B as MappingBackend>::Addr = hint.max(limit.start).align_up(align);
-        if let Some((_, area)) = self.areas.range(..last_end).last() {
+        if let Some((_, area)) = self.areas.range(..last_end).next_back() {
             last_end = last_end.max(area.end()).align_up(align);
         }
         for (&addr, area) in self.areas.range(last_end..) {
@@ -138,6 +131,20 @@ impl<B: MappingBackend> MemorySet<B> {
         Ok(())
     }
 
+    /// Append a mapping already installed by its backend, in ascending
+    /// virtual address order. Used when cloning a populated address space:
+    /// the backend must have installed any required PTEs before this call.
+    pub fn append_mapped(&mut self, area: MemoryArea<B>) -> MappingResult {
+        if area.va_range().is_empty() {
+            return Err(MappingError::InvalidParam);
+        }
+        if self.areas.last_key_value().is_some_and(|(_, last)| last.end() > area.start()) {
+            return Err(MappingError::AlreadyExists);
+        }
+        self.areas.insert(area.start(), area);
+        Ok(())
+    }
+
     /// Extends the immediately preceding area in-place if it ends at `start`,
     /// satisfies `can_extend(prev)`, and `[start, start + size)` does not overlap
     /// any following area. Returns `Ok(true)` if extended, `Ok(false)` if not
@@ -157,7 +164,7 @@ impl<B: MappingBackend> MemorySet<B> {
                 return Err(MappingError::AlreadyExists);
             }
         }
-        if let Some((_, prev)) = self.areas.range_mut(..start).last() {
+        if let Some((_, prev)) = self.areas.range_mut(..start).next_back() {
             if prev.end() == start && can_extend(prev) {
                 prev.set_end(end);
                 return Ok(true);
@@ -186,6 +193,16 @@ impl<B: MappingBackend> MemorySet<B> {
 
         let end = range.end;
 
+        // A complete mmap/munmap pair requires just one tree descent.
+        // Leave the mapping in place if its backend rejects the unmap.
+        if let alloc::collections::btree_map::Entry::Occupied(entry) = self.areas.entry(start) {
+            if entry.get().end() == end {
+                entry.get().unmap_area(page_table)?;
+                entry.remove();
+                return Ok(());
+            }
+        }
+
         // Unmap entire areas contained in [start, end) in O(log N + k).
         let mut cursor = start;
         while let Some((&area_start, area)) = self.areas.range(cursor..end).next() {
@@ -200,7 +217,7 @@ impl<B: MappingBackend> MemorySet<B> {
         }
 
         // Shrink right if the area intersects with the left boundary.
-        if let Some((&before_start, before)) = self.areas.range_mut(..start).last() {
+        if let Some((&before_start, before)) = self.areas.range_mut(..start).next_back() {
             let before_end = before.end();
             if before_end > start {
                 if before_end <= end {
@@ -316,7 +333,7 @@ impl<B: MappingBackend> MemorySet<B> {
             return Ok(());
         }
         let mut to_insert = Vec::new();
-        if let Some((&area_start, area)) = self.areas.range_mut(..start).last() {
+        if let Some((&area_start, area)) = self.areas.range_mut(..start).next_back() {
             if area.end() > start {
                 Self::protect_area_entry(
                     area_start,

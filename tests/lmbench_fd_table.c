@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/syscall.h>
@@ -37,12 +38,23 @@ static void *private_table(void *unused) {
 }
 
 static int exec_child(void *program) {
-    execl(program, program, "check-exec", (char *)NULL);
+    char text[2201];
+    memset(text, 'x', sizeof(text) - 1);
+    text[sizeof(text) - 1] = 0;
+    CHECK(setenv("STACK_PAYLOAD", text, 1) == 0);
+    CHECK(setenv("STACK_EMPTY", "", 1) == 0);
+    execl(program, (char *)program, "check-exec", "", text, "tail", (char *)NULL);
     _exit(3);
 }
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "check-exec")) {
+        CHECK(argc == 5 && !argv[2][0] && !strcmp(argv[4], "tail") && !argv[5]);
+        CHECK(strlen(argv[3]) == 2200 && strspn(argv[3], "x") == 2200);
+        CHECK(getenv("STACK_PAYLOAD") && !strcmp(argv[3], getenv("STACK_PAYLOAD")));
+        CHECK(getenv("STACK_EMPTY") && !*getenv("STACK_EMPTY"));
+        CHECK(getauxval(AT_PAGESZ) == 4096 && getauxval(AT_RANDOM) != 0);
+        CHECK(getauxval(AT_EXECFN) && !strcmp((char *)getauxval(AT_EXECFN), argv[0]));
         CHECK(fcntl(121, F_GETFD) == -1 && errno == EBADF);
         CHECK(fcntl(120, F_GETFD) == 0);
         return 0;
@@ -101,9 +113,19 @@ int main(int argc, char **argv) {
     CHECK(pidfd >= 0);
     CHECK(syscall(SYS_pidfd_getfd, pidfd, 120, 0) == -1 && errno == EBADF);
     int copy = syscall(SYS_pidfd_getfd, pidfd, f, 0);
-    CHECK(copy >= 0 && close(copy) == 0 && close(pidfd) == 0);
+    CHECK(copy >= 0 && close(copy) == 0);
+    FD_ZERO(&r);
+    FD_SET(pidfd, &r);
+    CHECK(ready(pidfd + 1, &r, NULL, NULL) == 0);
     atomic_store(&inspected, 1);
+    FD_SET(pidfd, &r);
+    struct timespec limit = {.tv_sec = 2};
+    CHECK(syscall(SYS_pselect6, pidfd + 1, &r, NULL, NULL, &limit, NULL) == 1);
+    CHECK(FD_ISSET(pidfd, &r));
     CHECK(pthread_join(worker, NULL) == 0);
+    CHECK(ready(pidfd + 1, &r, NULL, NULL) == 1);
+    CHECK(syscall(SYS_pidfd_getfd, pidfd, f, 0) == -1 && errno == ESRCH);
+    CHECK(close(pidfd) == 0);
     puts("PASS fd table/select");
     return 0;
 }

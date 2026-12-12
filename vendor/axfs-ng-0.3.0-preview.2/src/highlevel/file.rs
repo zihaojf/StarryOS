@@ -487,16 +487,6 @@ impl PageMap {
     }
 
     #[inline]
-    fn contains(&self, pn: u32) -> bool {
-        let idx = pn as usize;
-        if idx < DIRECT_PAGES {
-            self.direct.get(idx).is_some_and(Option::is_some)
-        } else {
-            self.overflow.contains_key(&pn)
-        }
-    }
-
-    #[inline]
     fn get_mut(&mut self, pn: u32) -> Option<&mut PageCache> {
         let idx = pn as usize;
         if idx < DIRECT_PAGES {
@@ -1009,17 +999,29 @@ impl CachedFile {
         Ok(())
     }
 
-    fn page_or_insert<'a>(
+    #[inline]
+    fn visit_page<R>(
+        &self,
+        file: &FileNode,
+        cache: &mut PageMap,
+        pn: u32,
+        f: impl FnOnce(&mut PageCache, Option<(u32, PageCache)>) -> VfsResult<R>,
+    ) -> VfsResult<R> {
+        if let Some(page) = cache.get_mut(pn) {
+            #[cfg(feature = "profile")]
+            crate::profile::inc_page_cache_hit();
+            return f(page, None);
+        }
+        let (page, evicted) = self.load_missing_page(file, cache, pn)?;
+        f(page, evicted)
+    }
+
+    fn load_missing_page<'a>(
         &self,
         file: &FileNode,
         cache: &'a mut PageMap,
         pn: u32,
     ) -> VfsResult<(&'a mut PageCache, Option<(u32, PageCache)>)> {
-        if cache.contains(pn) {
-            #[cfg(feature = "profile")]
-            crate::profile::inc_page_cache_hit();
-            return Ok((cache.get_mut(pn).unwrap(), None));
-        }
         #[cfg(feature = "profile")]
         crate::profile::inc_page_cache_miss();
         let evicted = self.make_room(file, cache)?;
@@ -1149,8 +1151,7 @@ impl CachedFile {
         f: impl FnOnce(&mut PageCache, Option<(u32, PageCache)>) -> VfsResult<R>,
     ) -> VfsResult<R> {
         let mut guard = self.shared.page_cache.lock();
-        let (page, evicted) = self.page_or_insert(self.inner.entry().as_file()?, &mut guard, pn)?;
-        f(page, evicted)
+        self.visit_page(self.inner.entry().as_file()?, &mut guard, pn, f)
     }
 
     /// Reads data from the file at `offset` into `dst`.
@@ -1187,8 +1188,9 @@ impl CachedFile {
                 }
             }
             let count = remaining.min(PAGE_SIZE - within);
-            let copied = match self.page_or_insert(file, &mut guard, pn)
-                .and_then(|(page,_)| dst.write(&page.bytes()[within..within+count])) {
+            let copied = match self.visit_page(file, &mut guard, pn, |page, _| {
+                dst.write(&page.bytes()[within..within + count])
+            }) {
                 Err(_) if pos != offset => break,
                 result => result?,
             };
@@ -1213,8 +1215,20 @@ impl CachedFile {
             let start = (pos % PAGE_SIZE as u64) as usize;
             let count = buf.remaining().min(PAGE_SIZE - start);
             let page_start = pn as u64 * PAGE_SIZE as u64;
-            let on_disk_len = self.shared.on_disk_len.load(Ordering::Acquire);
-            let n = if count == PAGE_SIZE && !cache.contains(pn) {
+            let mut overwrite = |page: &mut PageCache| -> VfsResult<usize> {
+                let n = buf.read(&mut page.data()[start..start + count])?;
+                if n != 0 {
+                    page.dirty |= !self.in_memory;
+                }
+                Ok(n)
+            };
+            // A resident page needs neither the backing length nor another
+            // page-map probe. In particular this is the common sub-page write.
+            let n = if let Some(page) = cache.get_mut(pn) {
+                #[cfg(feature = "profile")]
+                crate::profile::inc_page_cache_hit();
+                overwrite(page)?
+            } else if count == PAGE_SIZE {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_page_cache_miss();
                 // The old bytes are all replaced. Publish only after the input
@@ -1225,9 +1239,7 @@ impl CachedFile {
                 page.dirty = !self.in_memory;
                 cache.put(pn, page);
                 count
-            } else if !cache.contains(pn)
-                && (self.in_memory || (on_disk_len != LEN_UNKNOWN && page_start >= on_disk_len))
-            {
+            } else if self.in_memory || page_start >= self.shared.on_disk_len.load(Ordering::Acquire) {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_page_cache_miss();
                 // Brand-new page past the on-disk EOF: avoid reading zeros from disk.
@@ -1251,14 +1263,12 @@ impl CachedFile {
                 cache.put(pn, page);
                 n
             } else {
-                let page = self.page_or_insert(file, &mut cache, pn)?.0;
-                let n = buf.read(&mut page.data()[start..start + count])?;
-                if n == 0 {
-                    break;
-                }
-                page.dirty |= !self.in_memory;
-                n
+                let page = self.load_missing_page(file, &mut cache, pn)?.0;
+                overwrite(page)?
             };
+            if n == 0 {
+                break;
+            }
             written += n;
             let new_end = offset + written as u64;
             if new_end > cached_len {

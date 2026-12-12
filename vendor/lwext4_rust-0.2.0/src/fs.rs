@@ -371,10 +371,22 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         self.orphans.contains(&ino)
     }
 
+    /// Record close timestamps directly in an unmaterialized inode.
+    /// Return false when applying the update would require backing-store I/O.
+    pub fn stage_close_times(&mut self, ino: u32, atime: Option<Duration>, mtime: Duration) -> bool {
+        let Some(p) = self.delayed.nodes.get_mut(ino) else { return false };
+        if let Some(time) = atime {
+            p.attr.atime = time;
+        }
+        p.attr.mtime = mtime;
+        p.attr.ctime = mtime;
+        true
+    }
+
     /// Persist close-time timestamps without moving ctime to the later flush.
     pub fn write_close_times(&mut self, ino: u32, atime: Option<Duration>, mtime: Duration) -> Ext4Result<()> {
-        if let Some(p)=self.delayed.nodes.get_mut(ino) {
-            if let Some(t)=atime {p.attr.atime=t;} p.attr.mtime=mtime; p.attr.ctime=mtime; return Ok(());
+        if self.stage_close_times(ino, atime, mtime) {
+            return Ok(());
         }
         let ino=self.disk_ino(ino);
 

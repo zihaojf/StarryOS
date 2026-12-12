@@ -1856,7 +1856,7 @@ impl<'a> Socket<'a> {
         }
         let end = start + payload.len();
         let at = self.shared_rx.head.wrapping_add(self.rx_buffer.len());
-        if payload.len() < 4096 || self.bulk_read_phase != Some(start.wrapping_add(bytes.as_ptr().addr()).wrapping_sub(at) & 7) {
+        if self.bulk_read_phase != Some(start.wrapping_add(bytes.as_ptr().addr()).wrapping_sub(at) & 7) {
             return false;
         }
         if let Some(last) = self.shared_rx.spans.back_mut() {
@@ -1867,7 +1867,9 @@ impl<'a> Socket<'a> {
                 return true;
             }
         }
-        if !self.shared_rx.reserve_slot() {
+        // A short final segment can extend the previous read without pinning
+        // any new storage. Never start a new shared range for a short payload.
+        if payload.len() < 4096 || !self.shared_rx.reserve_slot() {
             return false;
         }
         self.shared_rx.spans.push_back(SharedSpan { at, bytes: bytes.clone(), start, end });
@@ -2604,6 +2606,14 @@ impl<'a> Socket<'a> {
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
+        // Polls also visit the receiving half of every local stream. With
+        // nothing unsent there is no need to calculate the MSS or send window.
+        // ACKs, window updates and timer-driven sends are checked separately.
+        if self.state == State::Established
+            && self.remote_last_seq == self.local_seq_no + self.tx_buffer.len()
+        {
+            return false;
+        }
         let tuple = self.tuple.unwrap();
         let ip_header_len = match tuple.local.addr {
             #[cfg(feature = "proto-ipv4")]
@@ -2757,7 +2767,7 @@ impl<'a> Socket<'a> {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
-        } else if !self.seq_to_transmit(cx) && self.timer.should_retransmit(cx.now()) {
+        } else if self.timer.should_retransmit(cx.now()) && !self.seq_to_transmit(cx) {
             // If a retransmit timer expired, we should resend data starting at the last ACK.
             net_debug!("retransmitting");
 
@@ -2994,7 +3004,7 @@ impl<'a> Socket<'a> {
         let fresh_data = self.state == State::Established
             && !is_keep_alive && !is_zero_window_probe && !retransmitted;
         #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-        let backing = if fresh_data && repr.payload.len() >= 4096 && !self.shared_tx.spans.is_empty() {
+        let backing = if fresh_data && !repr.payload.is_empty() && !self.shared_tx.spans.is_empty() {
             self.shared_tx.locate(self.remote_last_seq - self.local_seq_no, 1).ok().map(|(bytes, _)| bytes)
         } else { None };
         #[cfg(not(all(feature = "alloc", target_has_atomic = "ptr")))]

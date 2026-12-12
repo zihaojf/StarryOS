@@ -94,6 +94,10 @@ pub type BitAlloc256M = BitAllocCascade16<BitAlloc16M>;
 pub struct BitAllocCascade16<T: BitAlloc> {
     /// for each bit, 1 indicates available, 0 indicates inavailable
     bitset: u16,
+    // Negative cache for aligned four-page requests. A failed subtree
+    // stays exhausted until a page is returned to it. This avoids rescanning
+    // a fragmented prefix on every block fault.
+    exhausted4: u16,
     sub: [T; 16],
 }
 
@@ -102,6 +106,7 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
 
     const DEFAULT: Self = BitAllocCascade16 {
         bitset: 0,
+        exhausted4: 0,
         sub: [T::DEFAULT; 16],
     };
 
@@ -122,6 +127,29 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
         size: usize,
         align_log2: usize,
     ) -> Option<usize> {
+        // An aligned block fitting in one alignment unit cannot straddle
+        // children when their boundaries are also aligned. Descend once per
+        // candidate subtree instead of restarting at the root for every bit.
+        if base.is_none() && align_log2 < usize::BITS as usize {
+            let align = 1usize << align_log2;
+            if size != 0 && size <= align && T::CAP % align == 0 {
+                let block4 = size == 4 && align == 4;
+                let mut candidates = if block4 { self.bitset & !self.exhausted4 } else { self.bitset };
+                while candidates != 0 {
+                    let i = candidates.trailing_zeros() as usize;
+                    let sub = &mut self.sub[i];
+                    if let Some(offset) = sub.alloc_contiguous(None, size, align_log2) {
+                        self.bitset.set_bit(i, !sub.is_empty());
+                        return Some(i * T::CAP + offset);
+                    }
+                    if block4 {
+                        self.exhausted4.set_bit(i, true);
+                    }
+                    candidates &= candidates - 1;
+                }
+                return None;
+            }
+        }
         match base {
             Some(base) => check_contiguous(self, base, Self::CAP, size, align_log2).then(|| {
                 self.remove(base..base + size);
@@ -136,6 +164,7 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
     fn dealloc(&mut self, key: usize) -> bool {
         let i = key / T::CAP;
         self.bitset.set_bit(i, true);
+        self.exhausted4.set_bit(i, false);
         self.sub[i].dealloc(key % T::CAP)
     }
 
@@ -159,6 +188,7 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
             } else {
                 T::CAP
             };
+            self.exhausted4.set_bit(i, false);
             success = success && self.sub[i].dealloc_contiguous(begin, end - begin);
             self.bitset.set_bit(i, !self.sub[i].is_empty());
         }
@@ -209,6 +239,7 @@ impl<T: BitAlloc> BitAllocCascade16<T> {
             } else {
                 T::CAP
             };
+            self.exhausted4.set_bit(i, false);
             f(&mut self.sub[i], begin..end);
             self.bitset.set_bit(i, !self.sub[i].is_empty());
         }
@@ -262,6 +293,17 @@ impl BitAlloc for BitAlloc16 {
         size: usize,
         align_log2: usize,
     ) -> Option<usize> {
+        if base.is_none() && align_log2 <= 4 && size != 0 && size <= (1 << align_log2) {
+            let low_bits = u16::MAX >> (Self::CAP - size);
+            for offset in (0..Self::CAP).step_by(1 << align_log2) {
+                let mask = low_bits << offset;
+                if self.0 & mask == mask {
+                    self.0 &= !mask;
+                    return Some(offset);
+                }
+            }
+            return None;
+        }
         match base {
             Some(base) => check_contiguous(self, base, Self::CAP, size, align_log2).then(|| {
                 self.remove(base..base + size);
@@ -393,6 +435,44 @@ fn is_aligned_log2(base: usize, align_log2: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_block_becomes_available_again() {
+        let mut ba = BitAlloc4K::default();
+        ba.insert(0..3);
+        ba.insert(256..260);
+        assert_eq!(ba.alloc_contiguous(None, 4, 2), Some(256));
+        assert_eq!(ba.alloc_contiguous(None, 4, 2), None);
+        assert!(ba.dealloc(3));
+        assert_eq!(ba.alloc_contiguous(None, 4, 2), Some(0));
+        ba.insert(0..1);
+        assert_eq!(ba.alloc_contiguous(None, 4, 2), None);
+        assert!(ba.dealloc_contiguous(1, 3));
+        assert_eq!(ba.alloc_contiguous(None, 4, 2), Some(0));
+        ba.insert(0..1);
+        assert_eq!(ba.alloc_contiguous(None, 4, 2), None);
+        ba.insert(12..16);
+        assert_eq!(ba.alloc_contiguous(None, 4, 2), Some(12));
+    }
+
+    #[test]
+    fn aligned_first_fit_on_fragmented_tree() {
+        for (size, align) in [(1, 0), (2, 1), (3, 2), (4, 2), (8, 3), (16, 4), (19, 5)] {
+            let mut ba = BitAlloc4K::default();
+            ba.insert(3..513);
+            ba.insert(1022..1088);
+            ba.insert(4051..4096);
+            for i in (7..490).step_by(13) {
+                ba.remove(i..i + 1);
+            }
+            loop {
+                let expected = find_contiguous(&ba, BitAlloc4K::CAP, size, align);
+                assert_eq!(ba.alloc_contiguous(None, size, align), expected);
+                let Some(base) = expected else { break };
+                assert!((base..base + size).all(|index| !ba.test(index)));
+            }
+        }
+    }
 
     #[test]
     fn bitalloc16() {

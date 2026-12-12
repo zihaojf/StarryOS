@@ -16,6 +16,7 @@ use kernel_elf_parser::{
 };
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ouroboros::self_referencing;
+use smallvec::SmallVec;
 use uluru::LRUCache;
 
 use crate::{
@@ -153,6 +154,11 @@ fn map_elf<'a>(
                 if page.as_usize().saturating_sub(vaddr) as u64 >= ph.file_size {
                     break;
                 }
+                // The aligned ELF prefault may already cover the entry.
+                // Do not build a second private copy of the same snapshot.
+                if uspace.page_table().query(page).is_ok() {
+                    continue;
+                }
                 let start = vaddr.max(page.as_usize());
                 let pad = start - page.as_usize();
                 let file_offset = ph.offset + (start - vaddr) as u64;
@@ -219,18 +225,16 @@ impl ElfCacheEntry {
 
 struct ElfLoader(LRUCache<ElfCacheEntry, 32>);
 
-type LoadResult = Result<(VirtAddr, Vec<AuxEntry>), Vec<u8>>;
+type LoadResult = Result<(VirtAddr, SmallVec<[AuxEntry; 12]>), Vec<u8>>;
 
 impl ElfLoader {
     const fn new() -> Self {
         Self(LRUCache::new())
     }
 
-    fn load(&mut self, uspace: &mut AddrSpace, path: &str) -> AxResult<LoadResult> {
-        let loc = FS_CONTEXT.lock().resolve(path)?;
-
-        if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
-            match ElfCacheEntry::load(loc)? {
+    fn load(&mut self, uspace: &mut AddrSpace, loc: &Location) -> AxResult<LoadResult> {
+        if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(loc)) {
+            match ElfCacheEntry::load(loc.clone())? {
                 Ok(e) => {
                     self.0.insert(e);
                 }
@@ -291,7 +295,7 @@ impl ElfLoader {
         );
         let mut auxv = elf
             .aux_vector(PAGE_SIZE_4K, ldso.map(|elf| elf.base()))
-            .collect::<Vec<_>>();
+            .collect::<SmallVec<[_; 12]>>();
         auxv.extend([
             AuxEntry::new(AuxType::UID, 0),
             AuxEntry::new(AuxType::EUID, 0),
@@ -334,6 +338,19 @@ pub fn load_user_app(
         .or_else(|| args.first().map(String::as_str))
         .ok_or(AxError::InvalidInput)?;
 
+    let loc = FS_CONTEXT.lock().resolve(path)?;
+    load_user_app_at(uspace, path, &loc, args, envs)
+}
+
+/// Use the same executable for the ELF lookup and the process metadata.
+/// Interpreter paths are resolved separately.
+pub(crate) fn load_user_app_at(
+    uspace: &mut AddrSpace,
+    path: &str,
+    loc: &Location,
+    args: &[String],
+    envs: &[String],
+) -> AxResult<(VirtAddr, VirtAddr)> {
     // FIXME: impl `/proc/self/exe` to let busybox retry running
     if path.ends_with(".sh") {
         let new_args: Vec<String> = iter::once("/bin/sh".to_owned())
@@ -342,7 +359,9 @@ pub fn load_user_app(
         return load_user_app(uspace, None, &new_args, envs);
     }
 
-    let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, path)? } {
+    // Drop the loader guard before a possible recursive shebang load.
+    let loaded = ELF_LOADER.lock().load(uspace, loc)?;
+    let (entry, auxv) = match loaded {
         Ok((entry, auxv)) => (entry, auxv),
         Err(data) => {
             if data.starts_with(b"#!") {
@@ -365,30 +384,8 @@ pub fn load_user_app(
 
     let ustack_top = VirtAddr::from_usize(crate::config::USER_STACK_TOP);
     let ustack_size = crate::config::USER_STACK_SIZE;
-    let ustack_start = ustack_top - ustack_size;
-    debug!("Mapping user stack: {ustack_start:#x?} -> {ustack_top:#x?}");
-
-    uspace.map(
-        ustack_start,
-        ustack_size,
-        MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
-        false,
-        Backend::new_alloc(ustack_start, PageSize::Size4K),
-    )?;
-
     let stack_data = app_stack_region(args, envs, &auxv, ustack_top.into());
-    let user_sp = ustack_top - stack_data.len();
-    #[cfg(target_arch = "loongarch64")]
-    if ustack_top.as_usize() % 16384 == 0 && ustack_size >= 16384 {
-        uspace.handle_page_fault(ustack_top - 1, MappingFlags::WRITE | MappingFlags::USER);
-    }
-    let user_sp_aligned = user_sp.align_down_4k();
-    uspace.populate_area(
-        user_sp_aligned,
-        (ustack_top - user_sp_aligned).align_up_4k(),
-        MappingFlags::READ | MappingFlags::WRITE,
-    )?;
-    uspace.write(user_sp, stack_data.as_slice())?;
+    let user_sp = uspace.map_initial_stack(ustack_top, ustack_size, &stack_data)?;
 
     let heap_start = VirtAddr::from_usize(crate::config::USER_HEAP_BASE);
     let heap_size = crate::config::USER_HEAP_SIZE;

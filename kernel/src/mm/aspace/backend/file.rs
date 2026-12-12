@@ -141,15 +141,8 @@ impl BackendOps for FileBackend {
     }
 
     fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
-        let _ = pages_in(range, PageSize::Size4K)?;
-        let mut next = range.start;
-        while let Some((first, end)) = pt.next_occupied_run(next, range.end) {
-            // The file cache owns the frames. Only clear the leaf entries and
-            // record their invalidations in the page-table cursor.
-            let count = (end - first) / PAGE_SIZE_4K;
-            let scanned = pt.unmap_4k_run(first, count, |_| {})?;
-            next = first + scanned * PAGE_SIZE_4K;
-        }
+        // The file cache retains ownership of mapped frames.
+        pt.unmap_4k_range(range.start, range.end, |_| {})?;
         Ok(())
     }
 

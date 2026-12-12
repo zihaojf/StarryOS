@@ -143,8 +143,11 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     }
 
     pub(super) fn forget_cookie(&mut self, parent: u32, id: u32, name: &str) {
-        if self.has_cookie(parent, id, name) {
-            self.delayed.names.remove(&Lookup(parent, name));
+        if let hashbrown::hash_map::EntryRef::Occupied(entry) =
+            self.delayed.names.entry_ref(&Lookup(parent, name))
+            && *entry.get() == id
+        {
+            entry.remove();
         }
     }
 
@@ -315,11 +318,20 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         p.data
             .try_reserve_exact(extra)
             .map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
-        if extra != 0 {
-            p.data.resize(end as usize, 0);
+        let start = offset as usize;
+        if extra == 0 {
+            p.data[start..end as usize].copy_from_slice(buf);
+        } else {
+            // Initialize only the sparse gap. The write itself initializes
+            // the entire new tail, including a partial last page.
+            if start > p.data.len() {
+                p.data.resize(start, 0);
+            }
+            let overlap = p.data.len() - start;
+            p.data[start..].copy_from_slice(&buf[..overlap]);
+            p.data.extend_from_slice(&buf[overlap..]);
             self.delayed.bytes += extra;
         }
-        p.data[offset as usize..end as usize].copy_from_slice(buf);
         p.attr.size = p.attr.size.max(end);
         Ok(true)
     }

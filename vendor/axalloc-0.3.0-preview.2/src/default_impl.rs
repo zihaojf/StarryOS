@@ -98,6 +98,24 @@ impl<const N: usize> PageStack<N> {
         }
     }
 
+    // Batched unmap returns frames in virtual address order. An intact
+    // aligned tail can satisfy another block fault without touching the
+    // bitmap. A partially recycled block stays available for single pages.
+    fn pop_aligned_run(&mut self, pages: usize, align: usize) -> Option<usize> {
+        let start = self.len.checked_sub(pages)?;
+        let base = self.pages[start];
+        if base & (align - 1) != 0 {
+            return None;
+        }
+        for i in 1..pages {
+            if self.pages[start + i] != base + i * PAGE_SIZE {
+                return None;
+            }
+        }
+        self.len = start;
+        Some(base)
+    }
+
     #[inline]
     fn try_push(&mut self, addr: usize) -> bool {
         if self.len < N {
@@ -110,10 +128,25 @@ impl<const N: usize> PageStack<N> {
     }
 
     fn drain_to(&mut self, palloc: &mut BitmapPageAllocator<PAGE_SIZE>, count: usize) {
-        let n = count.min(self.len);
-        for _ in 0..n {
+        // Coalesce runs in either stack order. A sequential unmap often
+        // returns an entire group to the cache, and refills reverse it.
+        let stop = self.len.saturating_sub(count);
+        while self.len > stop {
             self.len -= 1;
-            palloc.dealloc_pages(self.pages[self.len], 1);
+            let mut first = self.pages[self.len];
+            let mut last = first;
+            while self.len > stop {
+                let next = self.pages[self.len - 1];
+                if next.checked_add(PAGE_SIZE) == Some(first) {
+                    first = next;
+                } else if last.checked_add(PAGE_SIZE) == Some(next) {
+                    last = next;
+                } else {
+                    break;
+                }
+                self.len -= 1;
+            }
+            palloc.dealloc_pages(first, (last - first) / PAGE_SIZE + 1);
         }
     }
 }
@@ -303,7 +336,18 @@ impl GlobalAllocator {
     /// Allocate an aligned run whose pages may subsequently be freed individually.
     pub fn alloc_splittable_pages(&self, pages: usize, kind: UsageKind) -> Option<usize> {
         if cfg!(feature = "level-1") || !pages.is_power_of_two() { return None; }
-        self.alloc_pages(pages, pages.checked_mul(PAGE_SIZE)?, kind).ok()
+        let align = pages.checked_mul(PAGE_SIZE)?;
+        #[cfg(not(feature = "level-1"))]
+        if kind == UsageKind::VirtMem && (2..=PAGE_CACHE_REFILL).contains(&pages) {
+            let run = self.page_cache_4k.lock().general.pop_aligned_run(pages, align);
+            if let Some(addr) = run {
+                self.record_usage_alloc(kind, align);
+                #[cfg(feature = "profile")]
+                crate::profile::record_alloc(kind, pages);
+                return Some(addr);
+            }
+        }
+        self.alloc_pages(pages, align, kind).ok()
     }
 
     /// Allocates contiguous pages.

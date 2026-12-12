@@ -17,6 +17,7 @@ pub fn new_user_task(name: &str, uctx: UserContext, set_child_tid: usize) -> Tas
 }
 
 /// Create a new user task reusing a shared task name handle.
+#[inline]
 pub fn new_user_task_shared(
     name: Arc<str>,
     mut uctx: UserContext,

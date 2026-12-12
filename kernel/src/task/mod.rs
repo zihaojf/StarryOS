@@ -80,7 +80,7 @@ pub struct Thread {
     oom_score_adj: AtomicI32,
 
     /// Ready to exit
-    pub exit: Arc<AtomicBool>,
+    exit: AtomicBool,
 
     /// Indicates whether the thread is currently accessing user memory.
     accessing_user_memory: AtomicBool,
@@ -89,12 +89,18 @@ pub struct Thread {
     pipe_word: AtomicU64,
     pipe_len: AtomicU8,
 
-    /// Self exit event
-    pub exit_event: Arc<PollSet>,
+    /// Only a thread pidfd needs exit state that outlives the task.
+    exit_watch: SpinNoIrq<Option<ThreadExitWatch>>,
 
     /// Per-thread profiling state (zero-sized when `profile` feature is disabled).
     #[allow(dead_code)]
     pub(crate) profile: crate::profile::ThreadProfileState,
+}
+
+#[derive(Clone)]
+pub(crate) struct ThreadExitWatch {
+    pub exited: Arc<AtomicBool>,
+    pub event: Arc<PollSet>,
 }
 
 impl Thread {
@@ -113,12 +119,12 @@ impl Thread {
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
             time: AssumeSync(RefCell::new(TimeManager::new())),
-            exit: Arc::new(AtomicBool::new(false)),
+            exit: AtomicBool::new(false),
             oom_score_adj: AtomicI32::new(200),
             accessing_user_memory: AtomicBool::new(false),
             pipe_word: AtomicU64::new(0),
             pipe_len: AtomicU8::new(0),
-            exit_event: Arc::default(),
+            exit_watch: SpinNoIrq::new(None),
             profile: crate::profile::ThreadProfileState::new(),
         })
     }
@@ -184,9 +190,30 @@ impl Thread {
         self.exit.load(Ordering::Acquire)
     }
 
-    /// Set the thread to exit.
+    pub(crate) fn watch_exit(&self) -> ThreadExitWatch {
+        self.exit_watch
+            .lock()
+            .get_or_insert_with(|| ThreadExitWatch {
+                exited: Arc::new(AtomicBool::new(self.pending_exit())),
+                event: Arc::default(),
+            })
+            .clone()
+    }
+
+    /// Serialize first pidfd creation with exit, and publish the flag before
+    /// waking pollers. No callback runs while the watch lock is held.
     pub fn set_exit(&self) {
-        self.exit.store(true, Ordering::Release);
+        let watch = {
+            let mut slot = self.exit_watch.lock();
+            if let Some(watch) = slot.as_ref() {
+                watch.exited.store(true, Ordering::Release);
+            }
+            self.exit.store(true, Ordering::Release);
+            slot.take()
+        };
+        if let Some(watch) = watch {
+            watch.event.wake();
+        }
     }
 
     /// Check if the thread is accessing user memory.
@@ -257,7 +284,7 @@ pub struct ProcessData {
     pub rlim: RwLock<Rlimits>,
 
     /// The child exit wait event
-    pub child_exit_event: Arc<PollSet>,
+    pub child_exit_event: PollSet,
     // Only the currently enrolled pipe writer may publish to this mailbox.
     pipe_word: AtomicU64,
     pipe_len: AtomicU8,
@@ -298,7 +325,7 @@ impl ProcessData {
 
             rlim: RwLock::default(),
 
-            child_exit_event: Arc::default(),
+            child_exit_event: PollSet::new(),
             pipe_word: AtomicU64::new(0),
             pipe_len: AtomicU8::new(0),
             exit_event: Arc::default(),

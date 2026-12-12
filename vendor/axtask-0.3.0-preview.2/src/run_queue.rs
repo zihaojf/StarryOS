@@ -422,12 +422,15 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
 /// Core functions of run queue.
 impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    pub fn has_ready_tasks(&mut self) -> bool {
+        self.inner.pending_reader.is_some()
+            || self.inner.rt_occupied.load(Ordering::Relaxed)
+            || !self.inner.scheduler.get_mut().ready_empty()
+    }
+
+    #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
     pub fn tick_deadline(&mut self, normal: u64, now: u64) -> u64 {
-        if self.inner.pending_reader.is_none()
-            && !self.inner.rt_occupied.load(Ordering::Relaxed)
-            && self.inner.scheduler.get_mut().ready_empty()
-            && !crate::timers::needs_periodic_tick()
-        {
+        if !self.has_ready_tasks() && !crate::timers::needs_periodic_tick() {
             DEFERRED_TICK.store(normal, Ordering::Relaxed);
             normal.max(now.saturating_add(50_000_000))
         } else {
@@ -592,7 +595,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     }
 
     #[cfg(not(feature = "smp"))]
-    pub fn block_local_pipe(&mut self) {
+    pub fn block_local(&mut self) {
         let curr = &self.current_task;
         debug_assert!(curr.is_running() && !curr.is_idle());
         #[cfg(feature = "preempt")]
@@ -885,12 +888,38 @@ pub(crate) fn reap_exited_tasks() {
 
 #[inline(never)]
 fn reap_exited_tasks_slow() {
-    let n = EXITED_TASKS.with_current(|exited_tasks| exited_tasks.len());
+    #[cfg(feature = "smp")]
+    let n = EXITED_TASKS.with_current(|tasks| tasks.len());
+    // On UP this counter already bounds the local queue. A concurrent
+    // preemption can drain it, so still handle an empty pop below.
+    #[cfg(not(feature = "smp"))]
+    let n = EXITED_PENDING.load(Ordering::Acquire);
     for _ in 0..n {
-        // Do not do the slow drops in the critical section.
-        let Some(task) = EXITED_TASKS.with_current(|exited_tasks| exited_tasks.pop_front()) else {
+        #[cfg(feature = "smp")]
+        let Some(task) = EXITED_TASKS.with_current(|tasks| tasks.pop_front()) else {
             break;
         };
+        #[cfg(not(feature = "smp"))]
+        let (task, sole_owner) = {
+            let _guard = kernel_guard::NoPreemptIrqSave::new();
+            // SAFETY: IRQs and preemption exclude all other local queue
+            // users. No reference to the queue escapes this guard.
+            let Some(task) = (unsafe { EXITED_TASKS.current_ref_mut_raw() }).pop_front() else {
+                break;
+            };
+            // Each task holds self_weak. With no other weak or strong handle
+            // it cannot be acquired again while we release it outside the guard.
+            let sole_owner = Arc::strong_count(&task) == 1 && Arc::weak_count(&task) == 1;
+            if sole_owner {
+                EXITED_PENDING.fetch_sub(1, Ordering::Release);
+            }
+            (task, sole_owner)
+        };
+        #[cfg(not(feature = "smp"))]
+        if sole_owner {
+            drop(task);
+            continue;
+        }
         match Arc::try_unwrap(task) {
             Ok(task) => {
                 EXITED_PENDING.fetch_sub(1, Ordering::Release);

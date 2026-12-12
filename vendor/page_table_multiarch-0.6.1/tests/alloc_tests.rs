@@ -10,6 +10,19 @@ use page_table_entry::{GenericPTE, MappingFlags};
 use page_table_multiarch::{PageSize, PageTable64, PagingHandler, PagingMetaData, PagingResult};
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 
+#[test]
+fn clear_only_the_requested_prefix() {
+    #[repr(align(4096))]
+    struct Page([u8; 4096]);
+    for len in [0, 1, 255, 256, 257, 3840, 4095, 4096] {
+        let mut page = Page([0xa5; 4096]);
+        // SAFETY: the complete aligned page is private to this test.
+        unsafe { page_table_multiarch::zero_page_prefix(page.0.as_mut_ptr(), len) };
+        assert!(page.0[..len].iter().all(|&b| b == 0));
+        assert!(page.0[len..].iter().all(|&b| b == 0xa5));
+    }
+}
+
 /// Creates a layout for allocating `num` pages with alignment of `2^align_pow2`
 /// pages.
 const fn pages_layout(num: usize, align: usize) -> Layout {
@@ -196,6 +209,67 @@ fn test_dealloc_arm32() -> PagingResult<()> {
         page_table_multiarch::arm::A32PagingMetaData,
         page_table_entry::arm::A32PTE,
     >()?;
+    Ok(())
+}
+
+#[test]
+#[cfg(all(feature = "copy-from", any(target_arch = "x86_64", target_arch = "riscv64")))]
+fn copy_sparse_root_groups() -> PagingResult<()> {
+    #[cfg(target_arch = "riscv64")]
+    use page_table_entry::riscv::Rv64PTE as TestPte;
+    #[cfg(target_arch = "x86_64")]
+    use page_table_entry::x86_64::X64PTE as TestPte;
+
+    // Model a three-level root without issuing privileged TLB instructions.
+    struct ThreeLevels;
+    impl PagingMetaData for ThreeLevels {
+        const LEVELS: usize = 3;
+        const PA_MAX_BITS: usize = 52;
+        const VA_MAX_BITS: usize = 39;
+        type VirtAddr = memory_addr::VirtAddr;
+        fn flush_tlb(_: Option<Self::VirtAddr>) {}
+    }
+    type Table = PageTable64<ThreeLevels, TestPte, TrackPagingHandler<ThreeLevels>>;
+    const SLOT: usize = 1 << 30;
+    const SIZE: usize = 33 * SLOT;
+    const BASE: usize = usize::MAX - (SIZE - 1);
+    let va = |i: usize| VirtAddr::from_usize(BASE + i * SLOT);
+    let pa = PhysAddr::from_usize(4096);
+    let flags = MappingFlags::READ;
+
+    let mut source = Table::try_new()?;
+    let empty = Table::try_new()?;
+    let outside = VirtAddr::from_usize(BASE - SLOT);
+    source.cursor().map(va(7), pa, PageSize::Size4K, flags)?;
+    source
+        .cursor()
+        .map(va(29), PhysAddr::from_usize(0), PageSize::Size1G, flags)?;
+    source.cursor().map(va(32), pa, PageSize::Size4K, flags)?;
+    let before_child = ALLOCATED.with_borrow(Clone::clone);
+
+    let mut child = Table::try_new()?;
+    child.cursor().map(outside, pa, PageSize::Size4K, flags)?;
+    child.cursor().map(va(20), pa, PageSize::Size4K, flags)?;
+
+    child.cursor().copy_from(&source, va(0), SIZE);
+    assert_eq!(child.query(outside)?.0, pa);
+    assert_eq!(child.query(va(7))?.0, pa);
+    assert!(child.query(va(20)).is_err());
+    assert_eq!(child.query(va(29))?.2, PageSize::Size1G);
+    assert_eq!(child.query(va(32))?.0, pa);
+
+    // A skipped group and a removed loan must both accept private subtrees.
+    child.cursor().map(va(12), pa, PageSize::Size4K, flags)?;
+    child.cursor().copy_from(&empty, va(0), 8 * SLOT);
+    assert!(child.query(va(7)).is_err());
+    child.cursor().map(va(7), pa, PageSize::Size4K, flags)?;
+    drop(child);
+    ALLOCATED.with_borrow(|frames| assert_eq!(frames, &before_child));
+    assert_eq!(source.query(va(7))?.0, pa);
+    assert_eq!(source.query(va(32))?.0, pa);
+    drop(source);
+    drop(empty);
+    assert!(ALLOCATED.with_borrow(|frames| frames.is_empty()));
     Ok(())
 }
 

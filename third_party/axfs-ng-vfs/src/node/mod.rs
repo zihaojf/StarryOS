@@ -129,19 +129,38 @@ impl fmt::Debug for Node {
 
 pub type ReferenceKey = (usize, String);
 
+// Keep common names inline in the dentry and its parent's index.
+// Longer components spill to the heap without changing the VFS name limit.
+type NameBytes = SmallVec<[u8; 16]>;
+
 #[derive(Debug)]
 pub struct Reference {
     parent: Option<DirEntry>,
-    name: String,
+    name: NameBytes,
 }
 
 impl Reference {
     pub fn new(parent: Option<DirEntry>, name: String) -> Self {
-        Self { parent, name }
+        Self {
+            parent,
+            name: NameBytes::from_vec(name.into_bytes()),
+        }
+    }
+
+    /// Build a reference directly from a borrowed directory component.
+    pub fn from_name(parent: Option<DirEntry>, name: &str) -> Self {
+        Self {
+            parent,
+            name: NameBytes::from_slice(name.as_bytes()),
+        }
     }
 
     pub fn root() -> Self {
-        Self::new(None, String::new())
+        Self::from_name(None, "")
+    }
+
+    fn name(&self) -> &str {
+        core::str::from_utf8(&self.name).expect("reference names originate from str")
     }
 
     pub fn key(&self) -> ReferenceKey {
@@ -149,7 +168,7 @@ impl Reference {
             .parent
             .as_ref()
             .map_or(0, |it| Arc::as_ptr(&it.0) as usize);
-        (address, self.name.clone())
+        (address, self.name().to_owned())
     }
 }
 
@@ -315,7 +334,7 @@ impl DirEntry {
     }
 
     pub fn name(&self) -> &str {
-        &self.0.reference.name
+        self.0.reference.name()
     }
 
     /// Checks if the entry is a root of a mount point.

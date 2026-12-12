@@ -11,7 +11,7 @@ use starry_process::{Pid, Process};
 
 use crate::{
     file::SharedFileTable,
-    mm::{copy_from_kernel, load_user_app, new_user_aspace_empty},
+    mm::{copy_from_kernel, load_user_app_at, new_user_aspace_empty},
     pseudofs::{self, dev::tty::N_TTY},
     task::{ProcessData, Thread, add_task_to_table, new_user_task, spawn_alarm_task},
 };
@@ -76,7 +76,7 @@ pub fn init(args: &[String], envs: &[String]) {
         }
     }
 
-    let (entry_vaddr, ustack_top) = load_user_app(&mut uspace, None, args, &merged_envs)
+    let (entry_vaddr, ustack_top) = load_user_app_at(&mut uspace, &args[0], &loc, args, &merged_envs)
         .unwrap_or_else(|e| panic!("Failed to load user app: {}", e));
 
     let uctx = UserContext::new(entry_vaddr.into(), ustack_top, 0);

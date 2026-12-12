@@ -161,6 +161,7 @@ impl TaskInner {
 
     /// Create a new task with a shared name reference, avoiding heap copies
     /// when cloning threads.
+    #[inline]
     pub fn new_shared<F>(entry: F, name: Arc<str>, stack_size: usize) -> Self
     where
         F: FnOnce() + Send + 'static,
@@ -374,6 +375,7 @@ impl TaskInner {
 
 // private methods
 impl TaskInner {
+    #[inline(always)]
     fn new_common(id: TaskId, name: Arc<str>) -> Self {
         Self {
             id,
@@ -431,15 +433,17 @@ impl TaskInner {
         t
     }
 
+    #[inline(always)]
     pub(crate) fn into_arc(self) -> AxTaskRef {
-        Arc::new_cyclic(|weak| {
-            // SAFETY: `self` is uniquely owned here and `self_weak` is only
-            // read after `into_arc` finishes constructing the `Arc`.
-            unsafe {
-                *self.self_weak.get() = Some(weak.clone());
-            }
-            AxTask::new(self)
-        })
+        // Build the scheduler object without capturing the entire CPU context
+        // in a new_cyclic closure. Install the back-reference before publication.
+        let task = Arc::new(AxTask::new(self));
+        // SAFETY: this is the only handle to the new task. The cell is written
+        // exactly once and only read after this function returns.
+        unsafe {
+            *task.self_weak.get() = Some(Arc::downgrade(&task));
+        }
+        task
     }
 
     /// Returns the current state of the task.
@@ -656,17 +660,38 @@ impl Drop for TaskInner {
 const KSTACK_POOL_CAP: usize = 32;
 
 struct KstackPool {
-    size: usize,
-    stacks: [usize; KSTACK_POOL_CAP],
+    // Kernel workers and user threads can request different stack sizes.
+    // Never let one cold stack pin the entire pool to its size.
+    stacks: [(usize, usize); KSTACK_POOL_CAP],
     len: usize,
 }
 
 impl KstackPool {
     const fn new() -> Self {
         Self {
-            size: 0,
-            stacks: [0; KSTACK_POOL_CAP],
+            stacks: [(0, 0); KSTACK_POOL_CAP],
             len: 0,
+        }
+    }
+
+    fn take(&mut self, size: usize) -> Option<usize> {
+        let index = self.stacks[..self.len].iter().rposition(|&(_, s)| s == size)?;
+        let (addr, _) = self.stacks[index];
+        self.len -= 1;
+        if index != self.len {
+            self.stacks[index] = self.stacks[self.len];
+        }
+        Some(addr)
+    }
+
+    fn put(&mut self, addr: usize, size: usize) -> Option<(usize, usize)> {
+        if self.len < KSTACK_POOL_CAP {
+            self.stacks[self.len] = (addr, size);
+            self.len += 1;
+            None
+        } else {
+            // Keep the newest stack hot even on a change of size class.
+            Some(core::mem::replace(&mut self.stacks[self.len - 1], (addr, size)))
         }
     }
 }
@@ -681,16 +706,11 @@ struct TaskStack {
 impl TaskStack {
     pub fn alloc(size: usize) -> Self {
         let layout = Layout::from_size_align(size, 16).unwrap();
-        {
-            let mut pool = KSTACK_POOL.lock();
-            if pool.size == size && pool.len > 0 {
-                pool.len -= 1;
-                let addr = pool.stacks[pool.len];
-                return Self {
-                    ptr: unsafe { NonNull::new_unchecked(addr as *mut u8) },
-                    layout,
-                };
-            }
+        if let Some(addr) = KSTACK_POOL.lock().take(size) {
+            return Self {
+                ptr: unsafe { NonNull::new_unchecked(addr as *mut u8) },
+                layout,
+            };
         }
         Self {
             ptr: NonNull::new(unsafe { alloc::alloc::alloc(layout) }).unwrap(),
@@ -705,20 +725,13 @@ impl TaskStack {
 
 impl Drop for TaskStack {
     fn drop(&mut self) {
-        let size = self.layout.size();
-        {
-            let mut pool = KSTACK_POOL.lock();
-            if pool.len == 0 {
-                pool.size = size;
-            }
-            if pool.size == size && pool.len < KSTACK_POOL_CAP {
-                let idx = pool.len;
-                pool.stacks[idx] = self.ptr.as_ptr() as usize;
-                pool.len = idx + 1;
-                return;
-            }
+        let evicted = KSTACK_POOL.lock().put(self.ptr.as_ptr() as usize, self.layout.size());
+        if let Some((addr, size)) = evicted {
+            // All cached allocations used this alignment. The evicted stack
+            // can differ in size from the one being returned.
+            let layout = Layout::from_size_align(size, 16).unwrap();
+            unsafe { alloc::alloc::dealloc(addr as *mut u8, layout) }
         }
-        unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
     }
 }
 

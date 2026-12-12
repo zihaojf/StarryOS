@@ -25,6 +25,8 @@ pub struct AddrSpace {
     pt: PageTable,
     last_anon_fault: VirtAddr,
     anon_fault_streak: u8,
+    #[cfg(target_arch = "loongarch64")]
+    scattered_writes: u8,
     next_file_fault: Option<VirtAddr>,
     file_window: usize,
 }
@@ -75,6 +77,8 @@ impl AddrSpace {
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
             last_anon_fault: VirtAddr::from(0),
             anon_fault_streak: 0,
+            #[cfg(target_arch = "loongarch64")]
+            scattered_writes: 0,
             next_file_fault: None,
             file_window: 4,
         })
@@ -239,6 +243,8 @@ impl AddrSpace {
         if self.last_anon_fault >= start && self.last_anon_fault < start + size {
             self.last_anon_fault = VirtAddr::from(0);
             self.anon_fault_streak = 0;
+            #[cfg(target_arch = "loongarch64")]
+            { self.scattered_writes = 0; }
         }
         Ok(())
     }
@@ -342,6 +348,8 @@ impl AddrSpace {
         self.mmap_hint = self.base();
         self.last_anon_fault = VirtAddr::from(0);
         self.anon_fault_streak = 0;
+        #[cfg(target_arch = "loongarch64")]
+        { self.scattered_writes = 0; }
     }
 
     /// Checks whether an access to the specified memory region is valid.
@@ -397,7 +405,9 @@ impl AddrSpace {
                     && cow.page_size() == PageSize::Size4K
                 {
                     let fault_page = vaddr.align_down_4k();
-                    let sequential = self.last_anon_fault.as_usize() != 0
+                    // Adjacent but distinct reservations do not establish a stream.
+                    let sequential = self.last_anon_fault >= area.start()
+                        && self.last_anon_fault.as_usize() != 0
                         && fault_page == self.last_anon_fault + PAGE_SIZE_4K;
                     let max_pages = if sequential {
                         let avail_pages = (area.end() - fault_page) / PAGE_SIZE_4K;
@@ -411,12 +421,49 @@ impl AddrSpace {
                         1
                     };
                     #[cfg(target_arch = "loongarch64")]
-                    if access_flags.contains(MappingFlags::WRITE) {
-                        let base = VirtAddr::from(fault_page.as_usize() & !0x3fff);
-                        if cow.populate_private_block(base, VirtAddrRange::new(area.start(), area.end()), flags, &mut self.pt.cursor()) {
+                    let max_pages = if access_flags.contains(MappingFlags::WRITE) {
+                        const BLOCK: usize = 4 * PAGE_SIZE_4K;
+                        let base = fault_page.align_down(BLOCK);
+                        let full = base >= area.start() && base + BLOCK <= area.end();
+                        let stack_top = area.end().as_usize() == crate::config::USER_STACK_TOP
+                            && fault_page + PAGE_SIZE_4K == area.end();
+
+                        // A ragged edge cannot form a large translation. Never
+                        // allocate a whole physical block to fill just its tail.
+                        let mapped = full && self.pt.query(fault_page).is_ok();
+                        let initial_heap = area.start().as_usize() == crate::config::USER_HEAP_BASE;
+                        // Repeated first writes to disconnected small blocks
+                        // (e.g. allocator headers) need not zero four pages
+                        // each. Do not train this policy on COW or the stack.
+                        let small = area.size() <= 4 * BLOCK;
+                        if sequential || mapped || stack_top || initial_heap || !small
+                            || self.last_anon_fault.as_usize() == 0
+                        {
+                            self.scattered_writes = 0;
+                        } else if self.last_anon_fault.align_down(BLOCK) != base {
+                            self.scattered_writes = self.scattered_writes.saturating_add(1);
+                        }
+                        let grouped = full
+                            && ((small && self.scattered_writes < 2) || stack_top || mapped);
+                        if grouped && (mapped || fault_page != base)
+                            && cow.populate_private_block(base, flags, &mut self.pt.cursor())
+                        {
+                            self.last_anon_fault = base + BLOCK - PAGE_SIZE_4K;
+                            self.anon_fault_streak = 0;
                             return true;
                         }
-                    }
+                        if grouped && !mapped && fault_page == base {
+                            // Fresh aligned first write: map a run in one leaf
+                            // walk, stopping at any existing PTE in the block.
+                            max_pages.max(4)
+                        } else if sequential && fault_page != base {
+                            max_pages.min((base + BLOCK - fault_page) / PAGE_SIZE_4K)
+                        } else {
+                            max_pages
+                        }
+                    } else {
+                        max_pages
+                    };
                     return match cow.populate_anon_batch(
                         fault_page,
                         max_pages,
@@ -566,7 +613,14 @@ impl AddrSpace {
 
             let new_area = MemoryArea::new(area.start(), area.size(), area.flags(), new_backend);
             let aspace = guard.deref_mut();
-            aspace.areas.map(new_area, &mut aspace.pt, false)?;
+            if matches!(new_area.backend(), Backend::Cow(_)) {
+                // clone_map installed exactly the parent's resident pages.
+                // Replaying the file fault-around hook here could populate
+                // cold pages that the parent never touched.
+                aspace.areas.append_mapped(new_area)?;
+            } else {
+                aspace.areas.map(new_area, &mut aspace.pt, false)?;
+            }
         }
         drop(guard);
 

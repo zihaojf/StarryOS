@@ -682,6 +682,8 @@ impl Interface {
             }
 
             let mut neighbor_addr = None;
+            #[cfg(feature = "socket-tcp")]
+            let local_bulk = core::cell::Cell::new(false);
             let mut emit = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet, _fresh_tcp_data: bool,
                 #[cfg(feature = "socket-tcp")] _backing: crate::socket::tcp::LocalTcpBacking<'_>| {
                 #[cfg(feature = "socket-tcp")]
@@ -689,6 +691,14 @@ impl Interface {
                     if let Some(reply) = inner.deliver_local_tcp(
                         device, before.iter_mut().chain(after.iter_mut()), &response.ip_repr(), tcp, _fresh_tcp_data, _backing,
                     ) {
+                        // The last queued data segment carries PSH. Only batch
+                        // when a direct delivery left more data on this stream.
+                        local_bulk.set(
+                            _fresh_tcp_data
+                                && tcp.control == TcpControl::None
+                                && tcp.payload.len() >= 4096
+                                && reply.is_none(),
+                        );
                         if let Some(reply) = reply {
                             if let Some(token) = device.transmit(inner.now) {
                                 inner.dispatch_ip(token, PacketMeta::default(), reply, &mut self.fragmenter).ok();
@@ -757,14 +767,28 @@ impl Interface {
                     })
                 }
                 #[cfg(feature = "socket-tcp")]
-                Socket::Tcp(socket) => socket.dispatch(&mut self.inner, |inner, (ip, tcp), fresh_data, backing| {
-                    emit(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Tcp(tcp)),
-                        fresh_data, backing,
-                    )
-                }),
+                Socket::Tcp(socket) => {
+                    let mut send_one = || {
+                        socket.dispatch(&mut self.inner, |inner, (ip, tcp), fresh_data, backing| {
+                            emit(
+                                inner,
+                                PacketMeta::default(),
+                                Packet::new(ip, IpPayload::Tcp(tcp)),
+                                fresh_data,
+                                backing,
+                            )
+                        })
+                    };
+                    let first = send_one();
+                    // A pair of segments can trigger a delayed ACK in one pass.
+                    // Re-enter dispatch for all window/Nagle checks, then yield
+                    // to the other sockets even if this stream still has data.
+                    if first.is_ok() && local_bulk.get() {
+                        send_one()
+                    } else {
+                        first
+                    }
+                }
                 #[cfg(feature = "socket-dhcpv4")]
                 Socket::Dhcpv4(socket) => {
                     socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {

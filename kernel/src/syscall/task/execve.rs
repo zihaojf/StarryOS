@@ -10,7 +10,7 @@ use starry_vm::vm_load_until_nul;
 use crate::{
     config::USER_HEAP_BASE,
     file::current_files,
-    mm::{load_user_app, vm_load_string},
+    mm::{load_user_app_at, vm_load_string},
     task::AsThread,
 };
 
@@ -53,15 +53,13 @@ pub fn sys_execve(
         return Err(AxError::WouldBlock);
     }
 
-    let mut aspace = proc_data.aspace.lock();
-    let (entry_point, user_stack_base) =
-        load_user_app(&mut aspace, Some(path.as_str()), &args, &envs)?;
-    drop(aspace);
-
     let loc = FS_CONTEXT.lock().resolve(&path)?;
+    let exe_path = loc.absolute_path()?.to_string();
+    let (entry_point, user_stack_base) =
+        load_user_app_at(&mut proc_data.aspace.lock(), &path, &loc, &args, &envs)?;
     curr.set_name(loc.name());
 
-    *proc_data.exe_path.write() = loc.absolute_path()?.to_string();
+    *proc_data.exe_path.write() = exe_path;
     *proc_data.cmdline.write() = Arc::new(args);
 
     proc_data.set_heap_top(USER_HEAP_BASE);

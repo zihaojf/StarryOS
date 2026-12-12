@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 enum { block = 4096 };
@@ -152,7 +154,76 @@ static void verify_unlinked_file(const char *path) {
     assert(close(next) == 0);
 }
 
+static void verify_cached_names(void) {
+    // The last two names share the entire inline prefix. Keep both live
+    // during growth and remove them in reverse order to exercise both keys.
+    const char *paths[] = {
+        "./growth-01234567",
+        "./growth-012345678",
+        "./growth-0123456789",
+        "./growth-012345678-long",
+    };
+    enum { count = sizeof(paths) / sizeof(paths[0]) };
+    for (int i = 0; i < count; ++i) {
+        int fd = open(paths[i], O_CREAT | O_EXCL | O_RDWR, 0600);
+        assert(fd >= 0);
+        struct stat status;
+        assert(fstat(fd, &status) == 0 && status.st_size == 0);
+        unsigned char marker = i + 1;
+        assert(pwrite(fd, &marker, 1, block + i) == 1);
+        assert(lseek(fd, 0, SEEK_END) == block + i + 1);
+        assert(close(fd) == 0);
+    }
+    for (int i = count - 1; i >= 0; --i) {
+        int fd = open(paths[i], O_RDWR);
+        assert(fd >= 0);
+        struct stat status;
+        assert(stat(paths[i], &status) == 0 && status.st_size == block + i + 1);
+        assert(pread(fd, data, sizeof(data), 0) == block + i + 1);
+        for (int j = 0; j < block + i; ++j) assert(data[j] == 0);
+        assert(data[block + i] == i + 1);
+        assert(close(fd) == 0 && unlink(paths[i]) == 0);
+    }
+}
+
+static void verify_delayed_closes(void) {
+    // Leave many distinct dirty files closed, then interleave unlinks with
+    // reopens. The rest must survive registry removals and inode flush.
+    enum { count = 96 };
+    char path[64];
+    struct stat st;
+    struct timespec old[2] = {{1000000000, 0}, {1000000000, 0}};
+    for (int i = 0; i < count; ++i) {
+        snprintf(path, sizeof(path), "./growth-close-%d", i);
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        assert(fd >= 0 && futimens(fd, old) == 0);
+        assert(fstat(fd, &st) == 0 && st.st_mtime == old[1].tv_sec);
+        memset(data, i, sizeof(data));
+        assert(write(fd, data, block + i) == block + i);
+        assert(close(fd) == 0);
+        assert(stat(path, &st) == 0 && st.st_size == block + i && st.st_mtime != old[1].tv_sec);
+    }
+    for (int i = 0; i < count; i += 2) {
+        snprintf(path, sizeof(path), "./growth-close-%d", i);
+        assert(unlink(path) == 0);
+    }
+    for (int i = 1; i < count; i += 2) {
+        snprintf(path, sizeof(path), "./growth-close-%d", i);
+        int fd = open(path, O_RDWR);
+        assert(fd >= 0 && fstat(fd, &st) == 0 && st.st_size == block + i);
+        assert(st.st_mtime != old[1].tv_sec);
+        assert(pread(fd, data, sizeof(data), 0) == block + i);
+        assert(data[0] == i && data[block + i - 1] == i);
+        assert(ftruncate(fd, 1) == 0);
+        assert(pwrite(fd, "x", 1, 11) == 1 && fstat(fd, &st) == 0 && st.st_size == 12);
+        if (i == 1) assert(fsync(fd) == 0);
+        assert(close(fd) == 0 && unlink(path) == 0);
+    }
+}
+
 int main(void) {
+    verify_cached_names();
+    verify_delayed_closes();
     const char *path = "./file-growth-check";
     verify_growth(path, 0, block);
     verify_growth(path, block, block * 2 + 19);

@@ -6,7 +6,7 @@ use core::{
 
 use hashbrown::{HashMap, HashSet};
 
-use super::DirEntry;
+use super::{DirEntry, NameBytes};
 use crate::{
     MetadataUpdate, Mutex, MutexGuard, NodeOps, NodePermission, NodeType, VfsError, VfsResult,
     path::{DOT, DOTDOT, MAX_NAME_LEN, verify_entry_name},
@@ -32,7 +32,7 @@ impl<F: FnMut(&str, u64, NodeType, u64) -> bool> DirEntrySink for F {
 
 #[derive(Default)]
 struct DirChildren {
-    entries: HashMap<String, DirEntry>,
+    entries: HashMap<NameBytes, DirEntry>,
     complete_at: Option<usize>,
     // readdir supplies names, but does not materialize their dentries.
     listed: HashSet<String>,
@@ -223,7 +223,7 @@ impl DirNode {
     }
 
     fn forget_entry(children: &mut DirChildren, name: &str) {
-        if let Some(entry) = children.entries.remove(name)
+        if let Some(entry) = children.entries.remove(name.as_bytes())
             && let Ok(dir) = entry.as_dir()
         {
             dir.forget();
@@ -242,7 +242,7 @@ impl DirNode {
         // mkdir or a completed readdir can prove absence. A create on
         // an unscanned directory needs only the named entry, not a listing.
         let absent = children.absent_at(name, epoch);
-        let existing = match children.entries.entry_ref(name) {
+        let existing = match children.entries.entry_ref(name.as_bytes()) {
             EntryRef::Occupied(e) => {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_dentry_hit();
@@ -294,7 +294,7 @@ impl DirNode {
     /// Looks up a directory entry by name in cache.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
         if self.ops.is_cacheable() {
-            let hit = self.cache.lock().entries.get(name).cloned();
+            let hit = self.cache.lock().entries.get(name.as_bytes()).cloned();
             #[cfg(feature = "profile")]
             if hit.is_some() {
                 crate::profile::inc_dentry_hit();
@@ -310,7 +310,7 @@ impl DirNode {
     /// Inserts a directory entry into the cache.
     pub fn insert_cache(&self, name: String, entry: DirEntry) -> Option<DirEntry> {
         if self.ops.is_cacheable() {
-            self.cache.lock().entries.insert(name, entry)
+            self.cache.lock().entries.insert(NameBytes::from_vec(name.into_bytes()), entry)
         } else {
             None
         }
@@ -363,7 +363,7 @@ impl DirNode {
         let mut children = self.cache.lock();
         let epoch = self.ops.namespace_epoch();
         self.ops.link(name, node).inspect(|entry| {
-            children.entries.insert(name.to_owned(), entry.clone());
+            children.entries.insert(name.as_bytes().into(), entry.clone());
             children.advance(epoch);
         })
     }
@@ -377,7 +377,7 @@ impl DirNode {
         // until the filesystem mutation and cache removal have both completed.
         let epoch = self.ops.namespace_epoch();
         if !is_dir && self.ops.dentry_pins_inode() {
-            let (removed_key, entry) = if let Some((k, entry)) = children.entries.remove_entry(name) {
+            let (removed_key, entry) = if let Some((k, entry)) = children.entries.remove_entry(name.as_bytes()) {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_dentry_hit();
                 (Some(k), entry)
@@ -407,7 +407,7 @@ impl DirNode {
             drop(entry);
             if let Err(err) = self.ops.unlink(name) {
                 if let Some(entry) = weak.upgrade() {
-                    children.entries.insert(removed_key.unwrap_or_else(|| name.to_owned()), entry);
+                    children.entries.insert(removed_key.unwrap_or_else(|| name.as_bytes().into()), entry);
                 }
                 children.complete_at = None;
                 children.scan = None;
@@ -420,7 +420,7 @@ impl DirNode {
             return Ok(());
         }
         let mut uncached = None;
-        let entry = if let Some(entry) = children.entries.get(name) {
+        let entry = if let Some(entry) = children.entries.get(name.as_bytes()) {
             #[cfg(feature = "profile")]
             crate::profile::inc_dentry_hit();
             entry
@@ -481,11 +481,11 @@ impl DirNode {
         children: &mut DirChildren,
     ) -> VfsResult<DirEntry> {
         let epoch = self.ops.namespace_epoch();
-        let absent = !children.entries.contains_key(name) && children.absent_at(name, epoch);
+        let absent = !children.entries.contains_key(name.as_bytes()) && children.absent_at(name, epoch);
         let entry = self.ops.create_at_epoch(name, node_type, permission, owner, epoch.filter(|_| absent))?;
         Self::mark_created(&entry, epoch);
         children.advance(epoch);
-        children.entries.insert(name.to_owned(), entry.clone());
+        children.entries.insert(name.as_bytes().into(), entry.clone());
         Ok(entry)
     }
 

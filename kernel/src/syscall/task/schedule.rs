@@ -1,9 +1,6 @@
 use axerrno::{AxError, AxResult};
 use axhal::time::TimeValue;
-use axtask::{
-    AxCpuMask, AxTaskRef, current,
-    future::{block_on, interruptible, sleep_until},
-};
+use axtask::{AxCpuMask, AxTaskRef, current, future::sleep_interruptible_until};
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS,
     PRIO_USER, SCHED_FIFO, SCHED_RR, TIMER_ABSTIME, timespec,
@@ -33,7 +30,7 @@ fn sleep_relative(req: TimeValue, rem: *mut timespec) -> AxResult<isize> {
         return Ok(0);
     }
     let deadline = timer_deadline(axhal::time::wall_time().saturating_add(req));
-    if block_on(interruptible(sleep_until(deadline))).is_err() {
+    if sleep_interruptible_until(deadline).is_err() {
         let remaining = deadline.saturating_sub(axhal::time::wall_time());
         if !remaining.is_zero() {
             if let Some(rem) = rem.nullable() {
@@ -77,7 +74,7 @@ pub fn sys_clock_nanosleep(
     });
     // An already-reached absolute deadline requires no waiter or hardware IRQ.
     if deadline > axhal::time::wall_time()
-        && block_on(interruptible(sleep_until(deadline))).is_err()
+        && sleep_interruptible_until(deadline).is_err()
         && deadline > axhal::time::wall_time()
     {
         return Err(AxError::Interrupted);

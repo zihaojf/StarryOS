@@ -32,8 +32,14 @@ const fn p1_index(vaddr: usize) -> usize {
 /// When the [`PageTable64`] itself is dropped.
 pub struct PageTable64<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     root_paddr: PhysAddr,
+    // Most short-lived processes need only a handful of intermediate
+    // tables. Record their frames in allocation order, without a heap
+    // allocation. None selects the recursive walk for larger trees.
+    owned_tables: Option<ArrayVec<PhysAddr, 24>>,
     #[cfg(feature = "copy-from")]
     borrowed_entries: bitmaps::Bitmap<ENTRY_COUNT>,
+    #[cfg(feature = "copy-from")]
+    lent_subtrees: core::sync::atomic::AtomicBool,
     _phantom: PhantomData<(M, PTE, H)>,
 }
 
@@ -45,8 +51,11 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         let root_paddr = Self::alloc_table()?;
         Ok(Self {
             root_paddr,
+            owned_tables: Some(ArrayVec::new()),
             #[cfg(feature = "copy-from")]
             borrowed_entries: bitmaps::Bitmap::new(),
+            #[cfg(feature = "copy-from")]
+            lent_subtrees: core::sync::atomic::AtomicBool::new(false),
             _phantom: PhantomData,
         })
     }
@@ -151,58 +160,59 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     }
 }
 
-#[inline]
-unsafe fn zero_page_4k(ptr: *mut u8) {
-    #[cfg(target_arch = "riscv64")]
-    {
+/// Clear a private base page using integer stores only. A 256-byte loop
+/// body needs 16 branches per page and never touches task FP/vector state.
+///
+/// # Safety
+/// `ptr` must point to a writable, exclusively owned 4 KiB page.
+#[inline(never)]
+pub unsafe fn zero_page_4k(ptr: *mut u8) {
+    unsafe { zero_page_prefix(ptr, PAGE_SIZE_4K) };
+}
+
+/// Clear a prefix of an unpublished page, preserving the remainder.
+///
+/// # Safety
+/// The caller owns a writable, page-aligned 4 KiB frame at `ptr` and
+/// `len` must be no greater than the frame size.
+#[inline(always)]
+pub unsafe fn zero_page_prefix(ptr: *mut u8, len: usize) {
+    debug_assert!(len <= PAGE_SIZE_4K);
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if len >= 256 {
         let p = ptr as usize;
-        let end = p + PAGE_SIZE_4K;
+        let bulk = len & !255;
+        let end = p + bulk;
+        #[cfg(target_arch = "riscv64")]
         unsafe {
             core::arch::asm!(
-                "1:",
-                "sd zero, 0({p})",
-                "sd zero, 8({p})",
-                "sd zero, 16({p})",
-                "sd zero, 24({p})",
-                "sd zero, 32({p})",
-                "sd zero, 40({p})",
-                "sd zero, 48({p})",
-                "sd zero, 56({p})",
-                "addi {p}, {p}, 64",
-                "bltu {p}, {end}, 1b",
-                p = inout(reg) p => _,
-                end = in(reg) end,
-                options(nostack),
+                "2:",
+                ".irp ofs,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248",
+                "sd zero, \\ofs({p})",
+                ".endr",
+                "addi {p}, {p}, 256",
+                "bltu {p}, {end}, 2b",
+                p = inout(reg) p => _, end = in(reg) end, options(nostack),
             );
         }
-    }
-    #[cfg(target_arch = "loongarch64")]
-    {
-        let p = ptr as usize;
-        let end = p + PAGE_SIZE_4K;
+        #[cfg(target_arch = "loongarch64")]
         unsafe {
             core::arch::asm!(
-                "1:",
-                "st.d $r0, {p}, 0",
-                "st.d $r0, {p}, 8",
-                "st.d $r0, {p}, 16",
-                "st.d $r0, {p}, 24",
-                "st.d $r0, {p}, 32",
-                "st.d $r0, {p}, 40",
-                "st.d $r0, {p}, 48",
-                "st.d $r0, {p}, 56",
-                "addi.d {p}, {p}, 64",
-                "bltu {p}, {end}, 1b",
-                p = inout(reg) p => _,
-                end = in(reg) end,
-                options(nostack),
+                "2:",
+                ".irp ofs,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248",
+                "st.d $r0, {p}, \\ofs",
+                ".endr",
+                "addi.d {p}, {p}, 256",
+                "bltu {p}, {end}, 2b",
+                p = inout(reg) p => _, end = in(reg) end, options(nostack),
             );
         }
+        if bulk < len {
+            unsafe { core::ptr::write_bytes(ptr.add(bulk), 0, len - bulk) };
+        }
+        return;
     }
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-    unsafe {
-        core::ptr::write_bytes(ptr, 0, PAGE_SIZE_4K);
-    }
+    unsafe { core::ptr::write_bytes(ptr, 0, len) };
 }
 
 // Private implements.
@@ -247,9 +257,26 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         }
     }
 
-    fn next_table_mut_or_create<'a>(&mut self, entry: &mut PTE) -> PagingResult<&'a mut [PTE]> {
+    fn next_table_mut_or_create<'a>(
+        &mut self,
+        entry: &mut PTE,
+        _addr: usize,
+    ) -> PagingResult<&'a mut [PTE]> {
         if entry.is_unused() {
             let paddr = Self::alloc_table()?;
+            // A borrowed kernel subtree can be reached by several roots.
+            // Its owner alone is responsible for reclaiming its frames.
+            #[cfg(feature = "copy-from")]
+            let borrowed = self.borrowed_entries.get(
+                (_addr >> (12 + 9 * (M::LEVELS - 1))) & (ENTRY_COUNT - 1),
+            );
+            #[cfg(not(feature = "copy-from"))]
+            let borrowed = false;
+            if !borrowed && let Some(tables) = &mut self.owned_tables
+                && tables.try_push(paddr).is_err()
+            {
+                self.owned_tables = None;
+            }
             *entry = GenericPTE::new_table(paddr);
             Ok(self.table_of_mut(paddr))
         } else {
@@ -311,6 +338,49 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         Ok((p1e, PageSize::Size4K))
     }
 
+    /// Walk once to the last-level table for a run of base pages.
+    fn leaf_4k_mut(&mut self, addr: usize, create: bool) -> PagingResult<&mut [PTE]> {
+        let mut table = self.table_of_mut(self.root_paddr);
+        for level in (1..M::LEVELS).rev() {
+            let entry = &mut table[(addr >> (12 + 9 * level)) & (ENTRY_COUNT - 1)];
+            table = if create {
+                self.next_table_mut_or_create(entry, addr)?
+            } else {
+                self.next_table_mut(entry)?
+            };
+        }
+        Ok(table)
+    }
+
+    /// Return the mapped table slice (possibly with empty slots) and its
+    /// first VA. Skip absent subtrees without scanning existing leaves twice.
+    fn next_leaf_4k_mut(
+        &mut self,
+        mut addr: usize,
+        end: usize,
+    ) -> PagingResult<Option<(usize, &mut [PTE])>> {
+        'walk: while addr < end {
+            let mut table = self.table_of_mut(self.root_paddr);
+            for level in (1..M::LEVELS).rev() {
+                let shift = 12 + 9 * level;
+                let entry = &table[(addr >> shift) & (ENTRY_COUNT - 1)];
+                if entry.is_huge() {
+                    return Err(PagingError::MappedToHugePage);
+                }
+                let pa = entry.paddr();
+                if pa.as_usize() == 0 {
+                    addr = (addr | ((1 << shift) - 1)).saturating_add(1);
+                    continue 'walk;
+                }
+                table = self.table_of_mut(pa);
+            }
+            let index = p1_index(addr);
+            let count = ((end - addr) / PAGE_SIZE_4K).min(ENTRY_COUNT - index);
+            return Ok(Some((addr, &mut table[index..index + count])));
+        }
+        Ok(None)
+    }
+
     fn get_entry_mut_or_create(
         &mut self,
         vaddr: M::VirtAddr,
@@ -322,7 +392,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         } else if M::LEVELS == 4 {
             let p4 = self.table_of_mut(self.root_paddr());
             let p4e = &mut p4[p4_index(vaddr)];
-            self.next_table_mut_or_create(p4e)?
+            self.next_table_mut_or_create(p4e, vaddr)?
         } else {
             unreachable!()
         };
@@ -331,13 +401,13 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             return Ok(p3e);
         }
 
-        let p2 = self.next_table_mut_or_create(p3e)?;
+        let p2 = self.next_table_mut_or_create(p3e, vaddr)?;
         let p2e = &mut p2[p2_index(vaddr)];
         if page_size == PageSize::Size2M {
             return Ok(p2e);
         }
 
-        let p1 = self.next_table_mut_or_create(p2e)?;
+        let p1 = self.next_table_mut_or_create(p2e, vaddr)?;
         let p1e = &mut p1[p1_index(vaddr)];
         Ok(p1e)
     }
@@ -395,15 +465,28 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
 
 impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Drop for PageTable64<M, PTE, H> {
     fn drop(&mut self) {
-        let root = self.table_of(self.root_paddr);
-        #[allow(unused_variables)]
-        for (i, entry) in root.iter().enumerate() {
-            #[cfg(feature = "copy-from")]
-            if self.borrowed_entries.get(i) {
-                continue;
+        #[cfg(feature = "copy-from")]
+        if *self.lent_subtrees.get_mut() {
+            // Borrowers may have extended a subtree via a different root.
+            self.owned_tables = None;
+        }
+        if let Some(tables) = &self.owned_tables {
+            // Children are allocated after their parents. Leaf data frames
+            // have already been handled by the owning mapping backend.
+            for &frame in tables.iter().rev() {
+                H::dealloc_frame(frame);
             }
-            if self.next_table(entry).is_ok() {
-                self.dealloc_tree(entry.paddr(), 1);
+        } else {
+            let root = self.table_of(self.root_paddr);
+            #[allow(unused_variables)]
+            for (i, entry) in root.iter().enumerate() {
+                #[cfg(feature = "copy-from")]
+                if self.borrowed_entries.get(i) {
+                    continue;
+                }
+                if self.next_table(entry).is_ok() {
+                    self.dealloc_tree(entry.paddr(), 1);
+                }
             }
         }
         M::root_released(self.root_paddr());
@@ -436,15 +519,19 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
     }
 
     fn push(&mut self, vaddr: M::VirtAddr) {
-        match self.flusher {
+        Self::queue_flush(&mut self.flusher, vaddr);
+    }
+
+    fn queue_flush(flusher: &mut TlbFlusher<M>, vaddr: M::VirtAddr) {
+        match flusher {
             TlbFlusher::None => {
                 let mut arr = ArrayVec::new();
                 arr.push(vaddr);
-                self.flusher = TlbFlusher::Array(arr);
+                *flusher = TlbFlusher::Array(arr);
             }
-            TlbFlusher::Array(ref mut arr) => {
+            TlbFlusher::Array(arr) => {
                 if arr.try_push(vaddr).is_err() {
-                    self.flusher = TlbFlusher::Full;
+                    *flusher = TlbFlusher::Full;
                 }
             }
             TlbFlusher::Full => {}
@@ -493,20 +580,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         if max_pages == 0 || !PageSize::Size4K.is_aligned(vaddr_usize) {
             return Err(PagingError::NotAligned);
         }
-        let p3 = if M::LEVELS == 3 {
-            self.inner.table_of_mut(self.inner.root_paddr())
-        } else if M::LEVELS == 4 {
-            let p4 = self.inner.table_of_mut(self.inner.root_paddr());
-            let p4e = &mut p4[p4_index(vaddr_usize)];
-            self.inner.next_table_mut_or_create(p4e)?
-        } else {
-            unreachable!()
-        };
-        let p3e = &mut p3[p3_index(vaddr_usize)];
-        let p2 = self.inner.next_table_mut_or_create(p3e)?;
-        let p2e = &mut p2[p2_index(vaddr_usize)];
-        let p1 = self.inner.next_table_mut_or_create(p2e)?;
-
+        let p1 = self.inner.leaf_4k_mut(vaddr_usize, true)?;
         let idx = p1_index(vaddr_usize);
         let avail = (ENTRY_COUNT - idx).min(max_pages);
         let mut mapped = 0;
@@ -525,11 +599,64 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             };
             *entry = GenericPTE::new_page(frame.align_down(PageSize::Size4K), flags, false);
             if M::FLUSH_ON_MAP {
-                self.push((vaddr_usize + i * PAGE_SIZE_4K).into());
+                Self::queue_flush(&mut self.flusher, (vaddr_usize + i * PAGE_SIZE_4K).into());
             }
             mapped += 1;
         }
         Ok(mapped)
+    }
+
+    /// Share resident 4K pages with a fresh child. Both address spaces must
+    /// be exclusively held. The error VA excludes the failing slot, so the
+    /// caller can release exactly the prefix already installed in the child.
+    pub fn share_cow_4k_range(
+        &mut self,
+        child: &mut PageTable64Cursor<'_, M, PTE, H>,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
+        flags: MappingFlags,
+        mut retain: impl FnMut(PhysAddr) -> PagingResult,
+    ) -> Result<(), (M::VirtAddr, PagingError)> {
+        let mut addr = start.into();
+        let limit = end.into();
+        if !PageSize::Size4K.is_aligned(addr) || !PageSize::Size4K.is_aligned(limit) {
+            return Err((start, PagingError::NotAligned));
+        }
+        let flags = flags - MappingFlags::WRITE;
+        while let Some((base, src)) = self.inner.next_leaf_4k_mut(addr, limit)
+            .map_err(|err| (addr.into(), err))?
+        {
+            addr = base + src.len() * PAGE_SIZE_4K;
+            // An untouched VMA can share a leaf table with another mapping.
+            // Allocate the child's table only after seeing a resident page.
+            let Some(first) = src.iter().position(|pte| pte.is_present()) else {
+                continue;
+            };
+            let index = p1_index(base);
+            let dst = child.inner.leaf_4k_mut(base, true)
+                .map_err(|err| (base.into(), err))?;
+            for (i, entry) in src.iter_mut().enumerate().skip(first) {
+                if !entry.is_present() {
+                    continue;
+                }
+                let va: M::VirtAddr = (base + i * PAGE_SIZE_4K).into();
+                let slot = &mut dst[index + i];
+                if !slot.is_unused() {
+                    return Err((va, PagingError::AlreadyMapped));
+                }
+                let frame = entry.paddr();
+                retain(frame).map_err(|err| (va, err))?;
+                if entry.flags().contains(MappingFlags::WRITE) {
+                    entry.set_flags(flags, false);
+                    Self::queue_flush(&mut self.flusher, va);
+                }
+                *slot = PTE::new_page(frame, flags, false);
+                if M::FLUSH_ON_MAP {
+                    Self::queue_flush(&mut child.flusher, va);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Remaps the mapping starting at `vaddr`, updates both the physical
@@ -568,6 +695,27 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         Ok(size)
     }
 
+    /// Clear a possibly sparse range of base pages. Visit an existing leaf
+    /// just once, even when occupied slots alternate with holes. On a missing
+    /// level, skip the entire gap using the sparse page-table walk.
+    pub fn unmap_4k_range(
+        &mut self,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
+        mut on_unmap: impl FnMut(PhysAddr),
+    ) -> PagingResult {
+        let mut addr: usize = start.into();
+        let limit: usize = end.into();
+        if !PageSize::Size4K.is_aligned(addr) || !PageSize::Size4K.is_aligned(limit) {
+            return Err(PagingError::NotAligned);
+        }
+        while let Some((base, entries)) = self.inner.next_leaf_4k_mut(addr, limit)? {
+            Self::clear_leaf(&mut self.flusher, base, entries, &mut on_unmap);
+            addr = base + entries.len() * PAGE_SIZE_4K;
+        }
+        Ok(())
+    }
+
     /// Unmaps up to `max_pages` contiguous 4K slots starting at `vaddr` within
     /// a single leaf page table, calling `on_unmap` with each present physical frame.
     pub fn unmap_4k_run(
@@ -580,36 +728,33 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         if max_pages == 0 || !PageSize::Size4K.is_aligned(vaddr_usize) {
             return Err(PagingError::NotAligned);
         }
-        let p3 = if M::LEVELS == 3 {
-            self.inner.table_of_mut(self.inner.root_paddr())
-        } else if M::LEVELS == 4 {
-            let p4 = self.inner.table_of_mut(self.inner.root_paddr());
-            let p4e = &p4[p4_index(vaddr_usize)];
-            self.inner.next_table_mut(p4e)?
-        } else {
-            unreachable!()
-        };
-        let p3e = &p3[p3_index(vaddr_usize)];
-        let p2 = self.inner.next_table_mut(p3e)?;
-        let p2e = &p2[p2_index(vaddr_usize)];
-        let p1 = self.inner.next_table_mut(p2e)?;
-
+        let p1 = self.inner.leaf_4k_mut(vaddr_usize, false)?;
         let idx = p1_index(vaddr_usize);
         let avail = (ENTRY_COUNT - idx).min(max_pages);
-        let mut need_push = !matches!(self.flusher, TlbFlusher::Full);
-        for (i, entry) in p1[idx..idx + avail].iter_mut().enumerate() {
+        Self::clear_leaf(&mut self.flusher, vaddr_usize, &mut p1[idx..idx + avail], &mut on_unmap);
+        Ok(avail)
+    }
+
+    fn clear_leaf(
+        flusher: &mut TlbFlusher<M>,
+        base: usize,
+        entries: &mut [PTE],
+        on_unmap: &mut impl FnMut(PhysAddr),
+    ) {
+        let mut need_push = !matches!(flusher, TlbFlusher::Full);
+        for (i, entry) in entries.iter_mut().enumerate() {
             if entry.is_present() {
-                on_unmap(entry.paddr());
+                let frame = entry.paddr();
                 entry.clear();
+                on_unmap(frame);
                 if need_push {
-                    self.push((vaddr_usize + i * PAGE_SIZE_4K).into());
-                    need_push = !matches!(self.flusher, TlbFlusher::Full);
+                    Self::queue_flush(flusher, (base + i * PAGE_SIZE_4K).into());
+                    need_push = !matches!(flusher, TlbFlusher::Full);
                 }
             } else if !entry.is_unused() {
                 entry.clear();
             }
         }
-        Ok(avail)
     }
 
     /// Unmaps the mapping starting at `vaddr`.
@@ -773,6 +918,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         if size == 0 {
             return;
         }
+        other.lent_subtrees.store(true, core::sync::atomic::Ordering::Relaxed);
         let src_table = self.table_of(other.root_paddr);
         let root_paddr = self.root_paddr;
         let dst_table = self.inner.table_of_mut(root_paddr);
@@ -784,15 +930,41 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             unreachable!()
         };
         let start_idx = index_fn(start.into());
-        let end_idx = index_fn(start.into() + size - 1) + 1;
+        let end_idx = index_fn(start.into() + (size - 1)) + 1;
         assert!(start_idx < ENTRY_COUNT);
         assert!(end_idx <= ENTRY_COUNT);
-        for i in start_idx..end_idx {
-            let entry = &mut dst_table[i];
-            if !self.inner.borrowed_entries.set(i, true) && self.next_table(entry).is_ok() {
-                self.dealloc_tree(entry.paddr(), 1);
+
+        // Fork normally copies a sparse kernel half into a fresh user root.
+        // Check the actual PTEs on both sides, so raw root updates and huge
+        // leaves are visible without maintaining a second occupancy bitmap.
+        // A previously borrowed root still needs every old loan reconciled.
+        const GROUP: usize = 8;
+        let no_borrows = self.inner.borrowed_entries.is_empty();
+        for first in (start_idx..end_idx).step_by(GROUP) {
+            let end = (first + GROUP).min(end_idx);
+            let src = &src_table[first..end];
+            let dst = &mut dst_table[first..end];
+            if no_borrows && src.len() == GROUP {
+                let bits = src.iter().zip(dst.iter()).fold(0, |bits, (from, to)| {
+                    bits | from.bits() | to.bits()
+                });
+                if bits == 0 {
+                    continue;
+                }
             }
-            *entry = src_table[i];
+            for (offset, (from, to)) in src.iter().zip(dst).enumerate() {
+                // An empty source slot lends no table. A later allocation
+                // under that slot belongs to this destination and must be freed.
+                let borrowed = self.next_table(from).is_ok();
+                let was_borrowed = self.inner.borrowed_entries.set(first + offset, borrowed);
+                if !was_borrowed && self.next_table(to).is_ok() {
+                    // This subtree is being freed before drop. Its recorded
+                    // frames must never be reclaimed again via the short list.
+                    self.inner.owned_tables = None;
+                    self.dealloc_tree(to.paddr(), 1);
+                }
+                *to = *from;
+            }
         }
         self.flusher = TlbFlusher::Full;
     }

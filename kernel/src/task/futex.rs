@@ -65,6 +65,17 @@ impl WaitQueue {
         Self::default()
     }
 
+    // Normal departures remove their own entry. A cancelled requeued waiter
+    // can leave a weak reference in its destination. Collect those at growth
+    // boundaries instead of walking every live waiter on each enqueue.
+    fn enqueue(&self, queue: &mut VecDeque<WaiterEntry>, waiter: WaiterEntry) {
+        if !queue.is_empty() && queue.len() == queue.capacity() {
+            queue.retain(WaiterEntry::is_live);
+        }
+        queue.push_back(waiter);
+        self.waiter_count.store(queue.len(), Ordering::Release);
+    }
+
     /// Waits if the condition is met, until an optional absolute wall-clock deadline.
     ///
     /// Returns `false` if the condition is not met and no actual waiting
@@ -89,15 +100,14 @@ impl WaitQueue {
                     return false;
                 }
                 seq = curr.begin_park();
-                if queue.len() >= 16 {
-                    queue.retain(WaiterEntry::is_live);
-                }
-                queue.push_back(WaiterEntry::Direct {
-                    task: curr.weak_ref(),
-                    seq,
-                    bitset,
-                });
-                self.waiter_count.store(queue.len(), Ordering::Release);
+                self.enqueue(
+                    queue,
+                    WaiterEntry::Direct {
+                        task: curr.weak_ref(),
+                        seq,
+                        bitset,
+                    },
+                );
                 true
             });
             if !cond_ok {
@@ -111,7 +121,9 @@ impl WaitQueue {
                 {
                     let mut queue = self.queue.lock();
                     queue.retain(|entry| {
-                        !matches!(entry, WaiterEntry::Direct { seq: s, .. } if *s == seq)
+                        // Park sequence numbers are local to each task.
+                        !matches!(entry, WaiterEntry::Direct { task, seq: s, .. }
+                            if *s == seq && task.as_ptr() == Arc::as_ptr(&curr))
                             && entry.is_live()
                     });
                     self.waiter_count.store(queue.len(), Ordering::Release);
@@ -131,9 +143,7 @@ impl WaitQueue {
             }
             // Register before releasing the lock so an early wake is retained.
             let listener = event.listen();
-            queue.retain(WaiterEntry::is_live);
-            queue.push_back(WaiterEntry::Event(Arc::downgrade(&event), bitset));
-            self.waiter_count.store(queue.len(), Ordering::Release);
+            self.enqueue(&mut queue, WaiterEntry::Event(Arc::downgrade(&event), bitset));
             listener
         };
         let res = block_on(interruptible(future::timeout_at(deadline, listener)));
@@ -156,50 +166,66 @@ impl WaitQueue {
         if count == 0 || self.is_empty() {
             return 0;
         }
+        let mut queue = self.queue.lock();
+        // The usual mutex unlock and clear_child_tid wake one untimed
+        // waiter. Transfer its task reference straight to the run queue
+        // without scanning the other waiters or preparing a wake batch.
+        if count == 1 || queue.len() == 1 {
+            while let Some(WaiterEntry::Direct { task, seq, bitset }) = queue.front()
+                && bitset & mask != 0
+            {
+                let ready = task.upgrade().filter(|task| task.complete_park(*seq));
+                queue.pop_front();
+                if let Some(task) = ready {
+                    self.waiter_count.store(queue.len(), Ordering::Release);
+                    drop(queue);
+                    axtask::unblock_owned_task(task);
+                    return 1;
+                }
+            }
+        }
         let mut to_unblock = [const { None }; 8];
         let mut overflow = Vec::new();
         let mut inline_len = 0;
         let mut woke = 0;
-        {
-            let mut queue = self.queue.lock();
-            queue.retain(|entry| {
-                if woke >= count || (entry.bitset() & mask) == 0 {
-                    return entry.is_live();
-                }
-                match entry {
-                    WaiterEntry::Direct { task, seq, .. } => {
-                        let Some(task) = task.upgrade() else {
-                            return false;
-                        };
-                        if task.complete_park(*seq) {
-                            woke += 1;
-                            if inline_len < to_unblock.len() {
-                                to_unblock[inline_len] = Some(task);
-                                inline_len += 1;
-                            } else {
-                                overflow.push(task);
-                            }
+        queue.retain(|entry| {
+            if woke >= count || (entry.bitset() & mask) == 0 {
+                return entry.is_live();
+            }
+            match entry {
+                WaiterEntry::Direct { task, seq, .. } => {
+                    let Some(task) = task.upgrade() else {
+                        return false;
+                    };
+                    if task.complete_park(*seq) {
+                        woke += 1;
+                        if inline_len < to_unblock.len() {
+                            to_unblock[inline_len] = Some(task);
+                            inline_len += 1;
+                        } else {
+                            overflow.push(task);
                         }
-                        false
                     }
-                    WaiterEntry::Event(event, _) => {
-                        let Some(event) = event.upgrade() else {
-                            return false;
-                        };
-                        woke += event.notify(1);
-                        false
-                    }
+                    false
                 }
-            });
-            self.waiter_count.store(queue.len(), Ordering::Release);
-        }
+                WaiterEntry::Event(event, _) => {
+                    let Some(event) = event.upgrade() else {
+                        return false;
+                    };
+                    woke += event.notify(1);
+                    false
+                }
+            }
+        });
+        self.waiter_count.store(queue.len(), Ordering::Release);
+        drop(queue);
         for slot in &mut to_unblock[..inline_len] {
             if let Some(task) = slot.take() {
-                axtask::unblock_task(&task);
+                axtask::unblock_owned_task(task);
             }
         }
         for task in overflow {
-            axtask::unblock_task(&task);
+            axtask::unblock_owned_task(task);
         }
         woke
     }

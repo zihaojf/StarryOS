@@ -165,7 +165,7 @@ pub fn local_pipe_wait<T>(prepare: impl FnOnce(&AxTaskRef) -> (bool, T)) -> Opti
         let (block, value) = prepare(&curr);
         if block {
             let _pin = curr.clone();
-            rq.block_local_pipe();
+            rq.block_local();
         }
         drop(rq);
         if block { crate::run_queue::reap_exited_tasks(); }
@@ -235,6 +235,16 @@ pub fn spawn_task(task: TaskInner) -> AxTaskRef {
     let task_ref = task.into_arc();
     select_run_queue::<NoPreemptIrqSave>(&task_ref).add_task(task_ref.clone());
     task_ref
+}
+
+/// Registers a task before making it runnable, transferring the initial
+/// strong reference to the run queue. The callback can publish weak handles
+/// without racing a short-lived child's exit.
+#[inline(always)]
+pub fn spawn_registered_task(task: TaskInner, register: impl FnOnce(&AxTaskRef)) {
+    let task = task.into_arc();
+    register(&task);
+    select_run_queue::<NoPreemptIrqSave>(&task).add_task(task);
 }
 
 /// Spawns a new task with the given parameters.
@@ -366,6 +376,10 @@ pub fn run_idle() -> ! {
         trace!("idle task: waiting for IRQs...");
         #[cfg(feature = "irq")]
         {
+            #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+            if crate::future::poll_idle_realtime() {
+                continue;
+            }
             #[cfg(feature = "profile")]
             axhal::profile::on_idle_enter();
             axhal::asm::wait_for_irqs();

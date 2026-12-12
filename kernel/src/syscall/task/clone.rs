@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
 use axhal::uspace::UserContext;
-use axtask::{AxTaskExt, current, spawn_task};
+use axtask::{AxTaskExt, current, spawn_registered_task};
 use bitflags::bitflags;
 use kspin::SpinNoIrq;
 use linux_raw_sys::general::*;
@@ -275,7 +275,7 @@ impl CloneArgs {
         drop(parent_files);
         let thr = Thread::new(
             tid,
-            new_proc_data.clone(),
+            new_proc_data,
             files,
             curr.as_thread().credentials.read().clone(),
         );
@@ -286,7 +286,7 @@ impl CloneArgs {
             let pidfd_obj = if flags.contains(CloneFlags::THREAD) {
                 PidFd::new_thread(&thr, tid)
             } else {
-                PidFd::new_process(&new_proc_data)
+                PidFd::new_process(&thr.proc_data)
             };
             let fd = pidfd_obj.add_to_fd_table(true)?;
             if let Err(err) = (pidfd as *mut i32).vm_write(fd) {
@@ -296,12 +296,13 @@ impl CloneArgs {
         }
         *new_task.task_ext_mut() = Some(AxTaskExt::from_impl(thr));
 
-        let task = spawn_task(new_task);
-        if flags.contains(CloneFlags::THREAD) {
-            add_thread_to_table(&task);
-        } else {
-            add_task_to_table(&task);
-        }
+        spawn_registered_task(new_task, |task| {
+            if flags.contains(CloneFlags::THREAD) {
+                add_thread_to_table(task);
+            } else {
+                add_task_to_table(task);
+            }
+        });
 
         Ok(tid as _)
     }

@@ -27,7 +27,7 @@
 //!
 //! More details can be found in the link: <https://articles.manugarg.com/aboutelfauxiliaryvectors.html>
 
-use alloc::{collections::VecDeque, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use zerocopy::IntoBytes;
 
@@ -50,84 +50,52 @@ use crate::auxv::{AuxEntry, AuxType};
 ///
 /// The detailed format is described in <https://articles.manugarg.com/aboutelfauxiliaryvectors.html>
 pub fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usize) -> Vec<u8> {
-    let mut data = VecDeque::new();
-    let mut push = |src: &[u8]| -> usize {
-        data.extend(src.iter().cloned());
-        data.rotate_right(src.len());
-        sp - data.len()
-    };
+    const WORD: usize = size_of::<usize>();
+    const RANDOM: &[u8; 16] = b"0123456789abcdef";
+    let strings_len = |list: &[String]| list.iter().map(|s| s.len() + 1).sum::<usize>();
+    let random_addr = sp - RANDOM.len();
+    let args_top = random_addr - strings_len(envs);
+    let strings_start = args_top - strings_len(args);
+    let need_random = !auxv.iter().any(|e| e.get_type() == AuxType::RANDOM);
+    let need_execfn = !auxv.iter().any(|e| e.get_type() == AuxType::EXECFN);
+    let need_null = auxv.last().is_none_or(|e| e.get_type() != AuxType::NULL);
+    let aux_count = auxv.len() + need_random as usize + need_execfn as usize + need_null as usize;
+    let table_size = (args.len() + envs.len() + 3) * WORD + aux_count * size_of::<AuxEntry>();
+    let base = (strings_start - table_size) & !15;
 
-    // define a random string with 16 bytes
-    let random_str_pos = push("0123456789abcdef".as_bytes());
-    // Push arguments and environment variables
-    let envs_slice: Vec<_> = envs
-        .iter()
-        .map(|env| {
-            push(b"\0");
-            push(env.as_bytes())
-        })
-        .collect();
-    let argv_slice: Vec<_> = args
-        .iter()
-        .map(|arg| {
-            push(b"\0");
-            push(arg.as_bytes())
-        })
-        .collect();
-    let padding_null = "\0".repeat(8);
-    let sp = push(padding_null.as_bytes());
-
-    push(&b"\0".repeat(sp % 16));
-
-    // Align stack to 16 bytes by padding if needed.
-    // We will push following 8-byte items into stack:
-    // - auxv (each entry is 2 * usize, so item count = auxv.len() * 2)
-    // - envp (len + 1 for NULL terminator)
-    // - argv (len + 1 for NULL terminator)
-    // - argc (1 item)
-    // Total items = auxv.len() * 2 + (envs.len() + 1) + (args.len() + 1) + 1
-    //             = auxv.len() * 2 + envs.len() + args.len() + 3
-    // If odd, the stack top will not be aligned to 16 bytes unless we add 8-byte
-    // padding
-    if (envs.len() + args.len() + 3) & 1 != 0 {
-        push(padding_null.as_bytes());
-    }
-
-    // Push auxiliary vectors
-    let mut has_random = false;
-    let mut has_execfn = false;
-    for entry in auxv.iter() {
-        if entry.get_type() == AuxType::RANDOM {
-            has_random = true;
+    // Generate pointers from the same descending string layout as the
+    // loader, then emit the entire image forwards in one exact-size buffer.
+    let mut data = Vec::with_capacity(sp - base);
+    data.extend_from_slice(args.len().as_bytes());
+    for (list, mut top) in [(args, args_top), (envs, random_addr)] {
+        for value in list {
+            top -= value.len() + 1;
+            data.extend_from_slice(top.as_bytes());
         }
-        if entry.get_type() == AuxType::EXECFN {
-            has_execfn = true;
-        }
-        if has_random && has_execfn {
-            break;
-        }
+        data.extend_from_slice(0usize.as_bytes());
     }
-    push(auxv.as_bytes());
-    if !has_random {
-        push(AuxEntry::new(AuxType::RANDOM, random_str_pos).as_bytes());
+    if need_execfn {
+        // An empty argv has no first pointer. Give AT_EXECFN its own
+        // empty string in the zero value of AT_NULL in that case.
+        let execfn = args.first().map_or(base + table_size - WORD, |arg| {
+            args_top - arg.len() - 1
+        });
+        data.extend_from_slice(AuxEntry::new(AuxType::EXECFN, execfn).as_bytes());
     }
-    if !has_execfn {
-        push(AuxEntry::new(AuxType::EXECFN, argv_slice[0]).as_bytes());
+    if need_random {
+        data.extend_from_slice(AuxEntry::new(AuxType::RANDOM, random_addr).as_bytes());
     }
-
-    // Push the argv and envp pointers
-    push(padding_null.as_bytes());
-    push(envs_slice.as_bytes());
-    push(padding_null.as_bytes());
-    push(argv_slice.as_bytes());
-    // Push argc
-    let sp = push(args.len().as_bytes());
-
-    assert!(sp % 16 == 0);
-
-    let mut result = Vec::with_capacity(data.len());
-    let (first, second) = data.as_slices();
-    result.extend_from_slice(first);
-    result.extend_from_slice(second);
-    result
+    data.extend_from_slice(auxv.as_bytes());
+    if need_null {
+        data.extend_from_slice(AuxEntry::new(AuxType::NULL, 0).as_bytes());
+    }
+    debug_assert_eq!(data.len(), table_size);
+    data.resize(strings_start - base, 0);
+    for value in args.iter().rev().chain(envs.iter().rev()) {
+        data.extend_from_slice(value.as_bytes());
+        data.push(0);
+    }
+    data.extend_from_slice(RANDOM);
+    debug_assert_eq!(data.len(), sp - base);
+    data
 }

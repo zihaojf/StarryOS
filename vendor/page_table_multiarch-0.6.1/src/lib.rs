@@ -59,7 +59,7 @@ pub use self::{
 #[cfg(any(target_pointer_width = "64", doc, docsrs))]
 pub use self::{
     arch::*,
-    bits64::{PageTable64, PageTable64Cursor},
+    bits64::{PageTable64, PageTable64Cursor, zero_page_4k, zero_page_prefix},
 };
 
 /// The error type for page table operation failures.

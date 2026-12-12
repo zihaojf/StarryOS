@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <inttypes.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -91,6 +92,39 @@ static void check_signal(int absolute)
           "signal sender exited");
 }
 
+static int reaches_deadline(uint64_t deadline)
+{
+    struct timespec req = as_ts(deadline);
+    return syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME, &req, NULL) == 0
+        && ns(CLOCK_MONOTONIC) >= deadline;
+}
+
+static void check_realtime_waits(void)
+{
+    struct sched_param param = {.sched_priority = 1};
+    if (syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &param)) {
+        check(0, "set real-time scheduling policy");
+        return;
+    }
+    check_signal(0);
+    check_signal(1);
+    check(reaches_deadline(ns(CLOCK_MONOTONIC) + 120000), "short real-time sleep");
+
+    uint64_t deadline = ns(CLOCK_MONOTONIC) + 50000000;
+    pid_t child = fork();
+    if (child < 0)
+        exit(2);
+    if (!child)
+        _exit(reaches_deadline(deadline) ? 0 : 2);
+    check(reaches_deadline(deadline), "parent reaches shared deadline");
+    int status;
+    check(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status),
+          "child reaches shared deadline");
+    param.sched_priority = 0;
+    check(syscall(SYS_sched_setscheduler, 0, SCHED_OTHER, &param) == 0,
+          "restore normal scheduling policy");
+}
+
 static void check_resolution(clockid_t clock)
 {
     struct timespec res;
@@ -148,6 +182,7 @@ int main(void)
         return 2;
     check_signal(0);
     check_signal(1);
+    check_realtime_waits();
     printf("SLEEP verification failures=%u\n", failures);
     return !!failures;
 }

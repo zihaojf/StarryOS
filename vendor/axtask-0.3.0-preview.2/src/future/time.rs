@@ -16,9 +16,15 @@ struct TimerKey {
     key: u64,
 }
 
+enum TimerWaiter {
+    Future(Waker),
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    Realtime(crate::AxTaskRef),
+}
+
 struct TimerRuntime {
     key: u64,
-    wheel: BTreeMap<TimerKey, Waker>,
+    wheel: BTreeMap<TimerKey, TimerWaiter>,
     /// Monotonic deadline (ns) currently programmed into the hardware timer,
     /// `0` when this runtime has not armed it (e.g. the timer just fired).
     armed: u64,
@@ -52,7 +58,15 @@ impl TimerRuntime {
         axhal::time::set_oneshot_timer(mono_ns);
     }
 
-    fn add(&mut self, deadline: TimeValue) -> Option<TimerKey> {
+    #[cfg(feature = "irq")]
+    fn arm_wall_deadline(&mut self, deadline: TimeValue) {
+        let mono_ns = (deadline.as_nanos() as u64)
+            .saturating_sub(axhal::time::epochoffset_nanos());
+        // Keep a 10 us floor to avoid zero-length IRQ storms from tick rounding.
+        self.arm_earliest(mono_ns.max(axhal::time::monotonic_time_nanos() + 10_000));
+    }
+
+    fn add(&mut self, deadline: TimeValue, waiter: TimerWaiter) -> Option<TimerKey> {
         if deadline <= wall_time() {
             return None;
         }
@@ -61,29 +75,21 @@ impl TimerRuntime {
             deadline,
             key: self.key,
         };
-        self.wheel.insert(key, Waker::noop().clone());
+        self.wheel.insert(key, waiter);
         self.key += 1;
 
         // Pull the hardware timer in so that a sub-tick sleep fires exactly at
         // its deadline instead of at the next periodic tick. `arm_earliest`
         // keeps whatever is already programmed if that is still earlier.
         #[cfg(feature = "irq")]
-        {
-            let mono_ns = (deadline.as_nanos() as u64)
-                .saturating_sub(axhal::time::epochoffset_nanos())
-                // Keep a 10 us floor so an expired deadline fires promptly
-                // without zero-length timer storms from `nanos_to_ticks()`
-                // truncation.
-                .max(axhal::time::monotonic_time_nanos() + 10_000);
-            self.arm_earliest(mono_ns);
-        }
+        self.arm_wall_deadline(deadline);
 
         Some(key)
     }
 
     fn poll(&mut self, key: &TimerKey, cx: &mut Context<'_>) -> Poll<()> {
-        if let Some(w) = self.wheel.get_mut(key) {
-            *w = cx.waker().clone();
+        if let Some(TimerWaiter::Future(w)) = self.wheel.get_mut(key) {
+            w.clone_from(cx.waker());
             Poll::Pending
         } else {
             Poll::Ready(())
@@ -94,22 +100,9 @@ impl TimerRuntime {
         self.wheel.remove(key);
     }
 
-    fn expire(&mut self) -> BTreeMap<TimerKey, Waker> {
-        // The hardware timer has fired, so nothing is armed any more.
-        self.armed = 0;
-
-        if self.wheel.is_empty() {
-            return BTreeMap::new();
-        }
-
-        let now = wall_time();
-
-        let pending = self.wheel.split_off(&TimerKey {
-            deadline: now,
-            key: u64::MAX,
-        });
-
-        core::mem::replace(&mut self.wheel, pending)
+    fn pop_due(&mut self, now: TimeValue) -> Option<TimerWaiter> {
+        let entry = self.wheel.first_entry()?;
+        (entry.key().deadline <= now).then(|| entry.remove())
     }
 }
 
@@ -119,8 +112,27 @@ percpu_static! {
 
 #[allow(dead_code)]
 pub(crate) fn check_timer_events() {
-    for (_, waker) in with_current(TimerRuntime::expire) {
-        waker.wake();
+    let pending = with_current(|r| {
+        r.armed = 0;
+        !r.wheel.is_empty()
+    });
+    if pending {
+        wake_due_timers();
+    }
+}
+
+fn wake_due_timers() {
+    // Retain the tree's root across interrupts. In particular, an early tick
+    // with no due waiter should never allocate a second tree in IRQ context.
+    let now = wall_time();
+    while let Some(waiter) = with_current(|r| r.pop_due(now)) {
+        // Enqueueing a task can itself rearm the scheduler tick. Release the
+        // mutable runtime borrow before invoking either kind of wakeup.
+        match waiter {
+            TimerWaiter::Future(waker) => waker.wake(),
+            #[cfg(all(feature = "irq", not(feature = "smp")))]
+            TimerWaiter::Realtime(task) => crate::unblock_owned_task(task),
+        }
     }
 }
 
@@ -156,6 +168,51 @@ pub(crate) fn request_tick(deadline: u64) {
     with_current(|r| r.arm_earliest(deadline));
 }
 
+/// When the CPU is otherwise idle, let a one-shot interrupt cover the
+/// host's wake-up delay before a real-time deadline. Only the final bounded
+/// interval is polled, with interrupts enabled and runnable work preferred.
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+pub(crate) fn poll_idle_realtime() -> bool {
+    use kernel_guard::NoPreemptIrqSave;
+
+    const POLL_WINDOW: Duration = Duration::from_micros(200);
+    let Some(poll_until) = with_current(|r| {
+        let (&key, TimerWaiter::Realtime(task)) = r.wheel.first_key_value()? else {
+            return None;
+        };
+        if !task.is_realtime() {
+            return None;
+        }
+        // Bound this idle interval in monotonic time even if the wall
+        // clock changes. Expiration still checks the actual wall deadline.
+        let now = axhal::time::monotonic_time_nanos();
+        let deadline = (key.deadline.as_nanos() as u64)
+            .saturating_sub(axhal::time::epochoffset_nanos());
+        if deadline.saturating_sub(now) > POLL_WINDOW.as_nanos() as u64 {
+            // Only advance the idle interrupt. The queued deadline is unchanged.
+            r.arm_wall_deadline(key.deadline - POLL_WINDOW);
+            return None;
+        }
+        Some(deadline)
+    }) else {
+        return false;
+    };
+
+    while axhal::time::monotonic_time_nanos() < poll_until {
+        if crate::current_run_queue::<NoPreemptIrqSave>().has_ready_tasks() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+
+    // An IRQ or signal may already have removed our timer. Drain the live
+    // queue in deadline order, including peers at the same deadline. Leave
+    // the hardware IRQ armed so the scheduler still accounts for its tick.
+    let _guard = NoPreemptIrqSave::new();
+    wake_due_timers();
+    true
+}
+
 /// Future returned by `sleep` and `sleep_until`.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct TimerFuture(TimerKey);
@@ -181,10 +238,44 @@ pub async fn sleep(duration: Duration) {
 
 /// Waits until `deadline` is reached.
 pub async fn sleep_until(deadline: TimeValue) {
-    let key = with_current(|r| r.add(deadline));
+    let key = with_current(|r| r.add(deadline, TimerWaiter::Future(Waker::noop().clone())));
     if let Some(key) = key {
         TimerFuture(key).await;
     }
+}
+
+/// Sleep until an absolute wall-clock deadline or a pending signal.
+///
+/// A single-CPU real-time task can park directly on its timer. The IRQ guard
+/// serializes registration, the blocked state transition and cancellation,
+/// so no separately allocated future waker is needed for this wait.
+pub fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), super::Interrupted> {
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    {
+        let task = crate::current();
+        if task.is_realtime() {
+            let mut rq = crate::current_run_queue::<kernel_guard::NoPreemptIrqSave>();
+            if task.take_interrupt() {
+                return Err(super::Interrupted);
+            }
+            let Some(key) = with_current(|r| r.add(deadline, TimerWaiter::Realtime(task.clone())))
+            else {
+                return Ok(());
+            };
+            loop {
+                rq.block_local();
+                if task.take_interrupt() {
+                    with_current(|r| r.cancel(&key));
+                    return Err(super::Interrupted);
+                }
+                // Only expiration removes this key. Ignore unrelated wakeups.
+                if !with_current(|r| r.wheel.contains_key(&key)) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    super::block_on(super::interruptible(sleep_until(deadline)))
 }
 
 /// Error returned by [`timeout`] and [`timeout_at`].

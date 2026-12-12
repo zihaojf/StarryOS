@@ -1,4 +1,4 @@
-use alloc::{borrow::ToOwned, string::String, sync::Arc};
+use alloc::sync::Arc;
 use core::{
     any::Any,
     sync::atomic::{AtomicU64, Ordering},
@@ -36,8 +36,13 @@ impl Inode {
         })
     }
 
-    pub(crate) fn delayed_cache(self:&Arc<Self>) -> Option<Arc<crate::highlevel::CachedFileShared>> {
-        (self.ino >= 1 << 31).then(|| self.fs.active_cache(self.ino,self))
+    // A delayed file keeps its virtual inode number after materialization.
+    fn has_delayed_id(&self) -> bool {
+        self.ino >= 1 << 31
+    }
+
+    pub(crate) fn delayed_cache(self: &Arc<Self>) -> Option<Arc<crate::highlevel::CachedFileShared>> {
+        self.has_delayed_id().then(|| self.fs.active_cache(self.ino, self))
     }
 
     pub(crate) fn mapping_slot(&self) -> Arc<crate::highlevel::ClosedMapping> {
@@ -70,11 +75,11 @@ impl Inode {
             }
             return;
         }
-        self.retain_locked(shared);
+        self.flush_detached(self.fs.retain_shared(self.ino, shared));
     }
 
-    fn retain_locked(&self, shared: Arc<crate::highlevel::CachedFileShared>) {
-        for (ev_ino, ev_shared) in self.fs.retain_shared(self.ino, shared) {
+    fn flush_detached(&self, caches: impl IntoIterator<Item = (u32, Arc<crate::highlevel::CachedFileShared>)>) {
+        for (ev_ino, ev_shared) in caches {
             if let Err(err) = self.fs.flush_retained_shared(ev_ino, &ev_shared) {
                 log::warn!("Failed to flush evicted cached file {ev_ino}: {err:?}");
             }
@@ -87,19 +92,25 @@ impl Inode {
         atime: Option<core::time::Duration>, mtime: core::time::Duration,
     ) -> bool {
         let _io = self.fs.retained_io.lock();
-        let retained = self.fs.get_retained(self.ino);
-        if retained.as_ref().map_or_else(
-            || Arc::strong_count(shared) != 1,
-            |old| !Arc::ptr_eq(old, shared),
-        ) {
-            return false;
-        }
-        {
-            let fs = self.fs.lock();
+        // A page-cache miss can acquire the filesystem lock. Count the
+        // pages first, without holding either the filesystem or LRU lock.
+        let pages = shared.page_count();
+        let detached = {
+            let mut fs = self.fs.lock();
             if fs.is_orphan(self.ino) { return false; }
-            self.fs.defer_times(self.ino, shared, atime, mtime);
-        }
-        self.retain_locked(shared.clone());
+            let Some(detached) = self.fs.try_retain_on_close(self.ino, shared, pages) else {
+                return false;
+            };
+            // A staged inode is itself the authoritative in-memory metadata.
+            // Keep pending_closes only for times that require a disk inode.
+            if fs.stage_close_times(self.ino, atime, mtime) {
+                self.fs.invalidate_metadata_inode(self.ino);
+            } else {
+                self.fs.defer_times(self.ino, shared, atime, mtime);
+            }
+            detached
+        };
+        self.flush_detached(detached);
         true
     }
 
@@ -144,10 +155,10 @@ impl Inode {
         fs.file_node(ino, || Self::new(self.fs.clone(), ino, None))
     }
 
-    fn create_entry(&self, fs: &mut LwExt4Filesystem, entry: &lwext4_rust::DirEntry, name: impl Into<String>) -> DirEntry {
-        let reference = Reference::new(
+    fn create_entry(&self, fs: &mut LwExt4Filesystem, entry: &lwext4_rust::DirEntry, name: &str) -> DirEntry {
+        let reference = Reference::from_name(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
-            name.into(),
+            name,
         );
         if entry.inode_type() == InodeType::Directory {
             DirEntry::new_dir(
@@ -165,7 +176,7 @@ impl Inode {
 
     fn lookup_locked(&self, fs: &mut LwExt4Filesystem, name: &str) -> VfsResult<DirEntry> {
         if let Some(id) = fs.pending_name(self.ino, name) {
-            let reference = Reference::new(self.this.as_ref().and_then(WeakDirEntry::upgrade), name.into());
+            let reference = Reference::from_name(self.this.as_ref().and_then(WeakDirEntry::upgrade), name);
             return Ok(DirEntry::new_file(FileNode::new(self.pinned(fs,id)),NodeType::RegularFile,reference));
         }
         let mut result = fs.lookup(self.ino, name).map_err(into_vfs_err).inspect_err(|err| {
@@ -222,6 +233,13 @@ impl NodeOps for Inode {
     }
 
     fn len(&self) -> VfsResult<u64> {
+        if self.has_delayed_id() {
+            // Delayed inodes already keep their length in memory. Include
+            // unflushed page-cache growth just as metadata() does.
+            let mut fs = self.fs.lock();
+            let len = fs.length(self.ino).map_err(into_vfs_err)?;
+            return Ok(len.max(self.fs.pending_size(self.ino).unwrap_or(0)));
+        }
         Ok(self.metadata()?.size)
     }
 
@@ -283,11 +301,12 @@ impl FileNodeOps for Inode {
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let mut fs = self.fs.lock_for_update();
-        self.fs.clear_pending_size(self.ino);
         self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_pages(self.ino);
-        fs.set_len(self.ino, len)
-            .map_err(into_vfs_err)
+        // Preserve the length of dirty cached writes on a failed resize.
+        fs.set_len(self.ino, len).map_err(into_vfs_err)?;
+        self.fs.clear_pending_size(self.ino);
+        Ok(())
     }
 
     fn set_symlink(&self, target: &str) -> VfsResult<()> {
@@ -407,19 +426,24 @@ impl DirNodeOps for Inode {
         let staged = if node_type == NodeType::RegularFile {
             fs.defer_regular(self.ino, name, permission.bits() as _, owner).map_err(into_vfs_err)?
         } else { None };
-        let attr = match staged {
-            Some(attr) => attr,
-            None => fs.create_with_attrs(self.ino,name,inode_type,permission.bits() as _,owner)
-                .map_err(into_vfs_err)?,
+        let ino = if let Some(attr) = staged {
+            // Delayed IDs are monotonic and never reused within a mount.
+            // Only the parent can have stale state. Let the first stat fill
+            // the metadata LRU instead of evicting it on every short-lived file.
+            self.fs.invalidate_metadata_inode(self.ino);
+            attr.ino
+        } else {
+            let attr = fs.create_with_attrs(self.ino, name, inode_type, permission.bits() as _, owner)
+                .map_err(into_vfs_err)?;
+            self.fs.clear_pending_size(attr.ino);
+            self.fs.invalidate_pages(attr.ino);
+            self.fs.replace_metadata_inodes(self.ino, attr.ino, Self::metadata_from_attr(&attr));
+            attr.ino
         };
-        let ino = attr.ino;
-        self.fs.clear_pending_size(ino);
-        self.fs.invalidate_pages(ino);
-        self.fs.replace_metadata_inodes(self.ino, ino, Self::metadata_from_attr(&attr));
 
-        let reference = Reference::new(
+        let reference = Reference::from_name(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
-            name.to_owned(),
+            name,
         );
         Ok(if node_type == NodeType::Directory {
             DirEntry::new_dir(
@@ -462,7 +486,7 @@ impl DirNodeOps for Inode {
                 let live = fs.is_orphan(child);
                 let pin = live.then(|| fs.pin(child));
                 if !live {
-                    self.fs.clear_pending_size(child);
+                    self.fs.forget_buffered(child);
                     #[cfg(feature = "times")]
                     self.fs.discard_times(child);
                 }

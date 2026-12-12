@@ -120,15 +120,22 @@ impl PagingMetaData for LA64MetaData {
             Self::flush_root(root, None);
             return;
         }
-        let mut flushed_any = false;
+        let mut last_pair = None;
         for vaddr in addrs {
             if vaddr.as_usize() < (1usize << 47) {
+                // An invalidation covers both EntryLo halves. Even the
+                // smallest supported pair spans two 4 KiB pages. All PTE
+                // updates in this cursor precede the barrier below.
+                let pair = vaddr.as_usize() >> 13;
+                if last_pair == Some(pair) {
+                    continue;
+                }
                 #[cfg(feature = "profile")]
                 crate::profile::inc_flush_page();
-                if !flushed_any {
+                if last_pair.is_none() {
                     unsafe { asm!("dbar 0") };
-                    flushed_any = true;
                 }
+                last_pair = Some(pair);
                 unsafe {
                     asm!(
                         "invtlb 0x06, {tag}, {va}",

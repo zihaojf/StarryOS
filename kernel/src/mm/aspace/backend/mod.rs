@@ -27,58 +27,17 @@ fn divide_page(size: usize, page_size: PageSize) -> usize {
     size >> (page_size as usize).trailing_zeros()
 }
 
-#[inline]
+#[cfg(target_pointer_width = "64")]
+use axhal::paging::{zero_page_4k, zero_page_prefix};
+
+#[cfg(target_pointer_width = "32")]
+unsafe fn zero_page_prefix(ptr: *mut u8, len: usize) {
+    unsafe { core::ptr::write_bytes(ptr, 0, len) };
+}
+
+#[cfg(target_pointer_width = "32")]
 unsafe fn zero_page_4k(ptr: *mut u8) {
-    #[cfg(target_arch = "riscv64")]
-    {
-        let p = ptr as usize;
-        let end = p + PAGE_SIZE_4K;
-        unsafe {
-            core::arch::asm!(
-                "1:",
-                "sd zero, 0({p})",
-                "sd zero, 8({p})",
-                "sd zero, 16({p})",
-                "sd zero, 24({p})",
-                "sd zero, 32({p})",
-                "sd zero, 40({p})",
-                "sd zero, 48({p})",
-                "sd zero, 56({p})",
-                "addi {p}, {p}, 64",
-                "bltu {p}, {end}, 1b",
-                p = inout(reg) p => _,
-                end = in(reg) end,
-                options(nostack),
-            );
-        }
-    }
-    #[cfg(target_arch = "loongarch64")]
-    {
-        let p = ptr as usize;
-        let end = p + PAGE_SIZE_4K;
-        unsafe {
-            core::arch::asm!(
-                "1:",
-                "st.d $r0, {p}, 0",
-                "st.d $r0, {p}, 8",
-                "st.d $r0, {p}, 16",
-                "st.d $r0, {p}, 24",
-                "st.d $r0, {p}, 32",
-                "st.d $r0, {p}, 40",
-                "st.d $r0, {p}, 48",
-                "st.d $r0, {p}, 56",
-                "addi.d {p}, {p}, 64",
-                "bltu {p}, {end}, 1b",
-                p = inout(reg) p => _,
-                end = in(reg) end,
-                options(nostack),
-            );
-        }
-    }
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-    unsafe {
-        core::ptr::write_bytes(ptr, 0, PAGE_SIZE_4K);
-    }
+    unsafe { core::ptr::write_bytes(ptr, 0, PAGE_SIZE_4K) };
 }
 
 // The bitmap allocator permits returning each constituent frame independently.
@@ -143,21 +102,77 @@ fn alloc_frame(zeroed: bool, size: PageSize) -> AxResult<PhysAddr> {
     Ok(paddr)
 }
 
+impl AddrSpace {
+    /// Initialize each new stack frame before publishing its PTE. The data
+    /// ends exactly at top, so only the unused prefix needs to be zeroed.
+    pub(crate) fn map_initial_stack(
+        &mut self,
+        top: VirtAddr,
+        size: usize,
+        data: &[u8],
+    ) -> AxResult<VirtAddr> {
+        if data.len() > size {
+            return Err(AxError::ArgumentListTooLong);
+        }
+        let start = top - size;
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        self.map(start, size, flags, false, Backend::new_alloc(start, PageSize::Size4K))?;
+        let sp = top - data.len();
+        let pages = data.len().div_ceil(PAGE_SIZE_4K);
+        #[cfg(target_arch = "loongarch64")]
+        let mut run = FrameRun::default();
+        #[cfg(target_arch = "loongarch64")]
+        let pages = if pages < 4 && size >= 16384 && top.as_usize() % 16384 == 0
+            && let Some(pa) = alloc_frame_block()
+        {
+            // A full translation is optional. Fall back to the actual stack
+            // footprint when the allocator cannot supply an aligned block.
+            run = FrameRun {
+                next_va: top.as_usize() - 16384,
+                next_pa: pa.as_usize(),
+                left: 4,
+            };
+            4
+        } else {
+            pages
+        };
+        let mut addr = top - pages * PAGE_SIZE_4K;
+        let mut pt = self.pt.cursor();
+        while addr < top {
+            let remaining = (top - addr) / PAGE_SIZE_4K;
+            let first = addr;
+            pt.map_4k_run(first, remaining, flags, || {
+                #[cfg(target_arch = "loongarch64")]
+                let frame = run.take(addr, (top - addr) / PAGE_SIZE_4K);
+                #[cfg(not(target_arch = "loongarch64"))]
+                let frame: Option<PhysAddr> = None;
+                let frame = frame.or_else(|| alloc_frame(false, PageSize::Size4K).ok())?;
+                let dst = phys_to_virt(frame).as_mut_ptr();
+                let pad = sp.as_usize().saturating_sub(addr.as_usize()).min(PAGE_SIZE_4K);
+                // SAFETY: this unpublished frame is exclusively owned. A page
+                // either lies wholly below sp or ends within [sp, top].
+                unsafe {
+                    zero_page_prefix(dst, pad);
+                    if pad < PAGE_SIZE_4K {
+                        let offset = addr + pad - sp;
+                        let src = &data[offset..offset + (PAGE_SIZE_4K - pad)];
+                        core::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(pad), src.len());
+                    }
+                }
+                addr += PAGE_SIZE_4K;
+                crate::profile::inc_pf_anon();
+                Some(frame)
+            })?;
+        }
+        Ok(sp)
+    }
+}
+
 fn dealloc_frame(frame: PhysAddr, align: PageSize) {
     let vaddr = phys_to_virt(frame);
     let page_size: usize = align.into();
     let num_pages = page_size / PAGE_SIZE_4K;
     global_allocator().dealloc_pages(vaddr.as_usize(), num_pages, UsageKind::VirtMem);
-}
-
-fn dealloc_frames_4k_batch(frames: &[PhysAddr]) {
-    let mut vaddrs = [0usize; 64];
-    for chunk in frames.chunks(vaddrs.len()) {
-        for (dst, &frame) in vaddrs.iter_mut().zip(chunk.iter()) {
-            *dst = phys_to_virt(frame).as_usize();
-        }
-        global_allocator().dealloc_pages_4k_batch(&vaddrs[..chunk.len()], UsageKind::VirtMem);
-    }
 }
 
 fn pages_in(range: VirtAddrRange, align: PageSize) -> AxResult<DynPageIter<VirtAddr>> {
