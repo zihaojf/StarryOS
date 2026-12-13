@@ -47,28 +47,24 @@ impl<T> Deref for AssumeSync<T> {
 }
 
 /// The inner data of a thread.
+// Group the per-thread handles, delivery and return flags used at a wake-up.
+#[repr(C)]
 pub struct Thread {
     /// The process data shared by all threads in the process.
     pub proc_data: Arc<ProcessData>,
-
-    pub(crate) credentials: RwLock<Credentials>,
-
     /// CLONE_FILES shares the table. Unsharing replaces only this thread's handle.
     pub file_table: RwLock<SharedFileTable>,
-
-    /// The clear thread tid field
-    ///
-    /// See <https://manpages.debian.org/unstable/manpages-dev/set_tid_address.2.en.html#clear_child_tid>
-    ///
-    /// When the thread exits, the kernel clears the word at this address if it
-    /// is not NULL.
-    clear_child_tid: AtomicUsize,
-
-    /// The head of the robust list
-    robust_list_head: AtomicUsize,
-
     /// The thread-level signal manager
     pub signal: Arc<ThreadSignalManager>,
+    // Only the currently enrolled pipe writer may publish to this mailbox.
+    pipe_word: AtomicU64,
+    pipe_len: AtomicU8,
+    /// Ready to exit
+    exit: AtomicBool,
+    /// Indicates whether the thread is currently accessing user memory.
+    accessing_user_memory: AtomicBool,
+    /// The OOM score adjustment value.
+    oom_score_adj: AtomicI32,
 
     /// Time manager
     ///
@@ -76,22 +72,18 @@ pub struct Thread {
     /// context switches, which is exclusive to the current thread.
     pub time: AssumeSync<RefCell<TimeManager>>,
 
-    /// The OOM score adjustment value.
-    oom_score_adj: AtomicI32,
-
-    /// Ready to exit
-    exit: AtomicBool,
-
-    /// Indicates whether the thread is currently accessing user memory.
-    accessing_user_memory: AtomicBool,
-
-    // Only the currently enrolled pipe writer may publish to this mailbox.
-    pipe_word: AtomicU64,
-    pipe_len: AtomicU8,
-
+    pub(crate) credentials: RwLock<Credentials>,
+    /// The clear thread tid field
+    ///
+    /// See <https://manpages.debian.org/unstable/manpages-dev/set_tid_address.2.en.html#clear_child_tid>
+    ///
+    /// When the thread exits, the kernel clears the word at this address if it
+    /// is not NULL.
+    clear_child_tid: AtomicUsize,
+    /// The head of the robust list
+    robust_list_head: AtomicUsize,
     /// Only a thread pidfd needs exit state that outlives the task.
     exit_watch: SpinNoIrq<Option<ThreadExitWatch>>,
-
     /// Per-thread profiling state (zero-sized when `profile` feature is disabled).
     #[allow(dead_code)]
     pub(crate) profile: crate::profile::ThreadProfileState,

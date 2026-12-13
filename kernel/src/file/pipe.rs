@@ -362,6 +362,7 @@ impl Pipe {
         Ok(len)
     }
 
+    #[unsafe(link_section = ".text.switch.core.publish")]
     fn publish_short(&self, bytes: [u8; 8], len: usize) -> Option<ShortWriteWake> {
         let mut tiny = self.shared.tiny.lock();
         let start = usize::from(tiny.len);

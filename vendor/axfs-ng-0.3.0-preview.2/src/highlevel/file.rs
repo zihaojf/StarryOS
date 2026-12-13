@@ -436,7 +436,7 @@ impl Drop for PageCache {
     }
 }
 
-/// A closed file's frames, without the cache, mappings or inode references.
+/// A file's private frames, without the cache, mappings or inode references.
 /// The delayed inode owns the run exclusively. Keeping the addresses inline
 /// avoids a second allocation and a filesystem -> page-cache lock inversion.
 #[cfg(feature = "ext4")]
@@ -487,6 +487,76 @@ impl Drop for DetachedPages {
     fn drop(&mut self) {
         self.release_from(0);
     }
+}
+
+#[cfg(feature = "ext4")]
+pub(crate) type InitialData = lwext4_rust::StagedData<DetachedPages>;
+
+#[cfg(feature = "ext4")]
+const INITIAL_LIMIT: usize = DetachedPages::CAPACITY * PAGE_SIZE;
+
+// A failed first-write claim must not read a second time from a possibly
+// advancing or faulting source. Replay the copied prefix in one cached write.
+#[cfg(feature = "ext4")]
+struct Replay<'a> {
+    data: &'a InitialData,
+    offset: usize,
+}
+
+#[cfg(feature = "ext4")]
+impl IoBuf for Replay<'_> {
+    fn remaining(&self) -> usize {
+        self.data.len() - self.offset
+    }
+}
+
+#[cfg(feature = "ext4")]
+impl Read for Replay<'_> {
+    fn read(&mut self, out: &mut [u8]) -> axio::Result<usize> {
+        let n = out.len().min(self.remaining());
+        self.data.read(self.offset, &mut out[..n]);
+        self.offset += n;
+        Ok(n)
+    }
+}
+
+#[cfg(feature = "ext4")]
+fn copy_initial(mut src: impl Read + IoBuf, size: usize) -> VfsResult<InitialData> {
+    if size <= PAGE_SIZE / 2 {
+        // Match the byte budget for sub-page files instead of pinning a frame.
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| VfsError::NoMemory)?;
+        bytes.resize(size, 0);
+        let n = src.read(&mut bytes)?;
+        bytes.truncate(n);
+        return Ok(InitialData::Bytes(bytes));
+    }
+
+    let mut owner = DetachedPages { frames: [0; DetachedPages::CAPACITY], count: 0 };
+    let mut len = 0;
+    while len < size {
+        let count = (size - len).min(PAGE_SIZE);
+        // The new page is private until this read succeeds. A later fault
+        // commits only the complete prefix and drops the failed page.
+        let next = PageCache::new().and_then(|mut page| {
+            let n = src.read(&mut page.data()[..count])?;
+            Ok((page, n))
+        });
+        let (mut page, n) = match next {
+            Ok((_, 0)) => break,
+            Ok(pair) => pair,
+            Err(_) if len != 0 => break,
+            Err(err) => return Err(err),
+        };
+        page.data()[n..].fill(0);
+        owner.frames[owner.count] = page.into_frame();
+        owner.count += 1;
+        len += n;
+        if n < count {
+            break;
+        }
+    }
+    Ok(InitialData::Pages { owner, len })
 }
 
 type EvictListenerFn = Box<dyn Fn(u32, &PageCache) + Send + Sync>;
@@ -791,21 +861,15 @@ impl CachedFileShared {
         }
     }
 
-    /// Only LRU eviction may give up the page map. Sync, mappings and
-    /// partially cached files still need the normal writeback protocol.
+    // A complete, dirty, unmapped initial image can become the delayed
+    // inode's backing. Both close and eviction use the same eligibility rules.
     #[cfg(feature = "ext4")]
-    pub(crate) fn donate_on_eviction(
-        self: &Arc<Self>, fs: &crate::fs::ext4::Ext4Filesystem, ino: u32,
-    ) -> bool {
-        if !self.indexed || Arc::strong_count(self) != 1 {
-            return false;
-        }
-        let mut map = self.page_cache.lock();
+    fn transferable_len(&self, map: &PageMap) -> Option<usize> {
         let len = self.cached_len.load(Ordering::Acquire);
         if len == 0 || len > (DetachedPages::CAPACITY * PAGE_SIZE) as u64
             || self.on_disk_len.load(Ordering::Acquire) != 0
         {
-            return false;
+            return None;
         }
         let len = len as usize;
         let pages = len.div_ceil(PAGE_SIZE);
@@ -814,8 +878,22 @@ impl CachedFileShared {
         if pages * PAGE_SIZE > len.next_power_of_two()
             || map.count != pages || map.direct.len() != pages
             || !map.direct.iter().all(|p| p.as_ref().is_some_and(|p| p.dirty && !p.mapped))
-            || !self.can_retain()
         {
+            return None;
+        }
+        Some(len)
+    }
+
+    #[cfg(feature = "ext4")]
+    pub(crate) fn donate_on_eviction(
+        self: &Arc<Self>, fs: &crate::fs::ext4::Ext4Filesystem, ino: u32,
+    ) -> bool {
+        if !self.indexed || Arc::strong_count(self) != 1 {
+            return false;
+        }
+        let mut map = self.page_cache.lock();
+        let Some(len) = self.transferable_len(&map) else { return false };
+        if !self.can_retain() {
             return false;
         }
         // A racing open through the weak index will see either the original
@@ -933,6 +1011,9 @@ pub struct CachedFile {
     inner: Location,
     shared: Arc<CachedFileShared>,
     in_memory: bool,
+    // Only this closing handle gave its pages to the delayed inode.
+    #[cfg(all(feature = "ext4", feature = "times"))]
+    transferred: bool,
 }
 
 impl Clone for CachedFile {
@@ -941,6 +1022,8 @@ impl Clone for CachedFile {
             inner: self.inner.clone(),
             shared: self.shared.clone(),
             in_memory: self.in_memory,
+            #[cfg(all(feature = "ext4", feature = "times"))]
+            transferred: false,
         }
     }
 }
@@ -960,6 +1043,28 @@ impl FileUserData {
 }
 
 impl CachedFile {
+    #[cfg(all(feature = "ext4", feature = "times"))]
+    pub(crate) fn close_shared(&self) -> &Arc<CachedFileShared> {
+        &self.shared
+    }
+
+    // The caller holds retained_io and has ruled out eviction listeners.
+    #[cfg(all(feature = "ext4", feature = "times"))]
+    pub(crate) fn transfer_on_close(
+        &mut self, fs: &crate::fs::ext4::Ext4Filesystem, ino: u32,
+        atime: Option<core::time::Duration>, mtime: core::time::Duration,
+    ) -> bool {
+        if !self.shared.indexed || Arc::strong_count(&self.shared) != 1 {
+            return false;
+        }
+        let mut map = self.shared.page_cache.lock();
+        let Some(len) = self.shared.transferable_len(&map) else { return false };
+        self.transferred = fs.stage_closed(ino, &self.shared, len, atime, mtime, || {
+            DetachedPages::take(&mut map)
+        });
+        self.transferred
+    }
+
     /// A concurrent open can already have installed a cache between namespace
     /// publication and the creating descriptor's first I/O.
     pub fn new_fresh(location: Location) -> Self {
@@ -971,7 +1076,11 @@ impl CachedFile {
         #[cfg(feature = "ext4")]
         if let Ok(inode)=location.entry().downcast::<crate::fs::ext4::Inode>()
             && let Some(shared)=inode.delayed_cache() {
-            return Self { inner: location, shared, in_memory: false };
+            return Self {
+                inner: location, shared, in_memory: false,
+                #[cfg(feature = "times")]
+                transferred: false,
+            };
         }
         let in_memory = location.filesystem().name() == "tmpfs";
 
@@ -1018,6 +1127,8 @@ impl CachedFile {
             inner: location,
             shared,
             in_memory,
+            #[cfg(all(feature = "ext4", feature = "times"))]
+            transferred: false,
         }
     }
 
@@ -1633,6 +1744,10 @@ impl CachedFile {
 
 impl Drop for CachedFile {
     fn drop(&mut self) {
+        #[cfg(all(feature = "ext4", feature = "times"))]
+        if self.transferred {
+            return;
+        }
         if Arc::strong_count(&self.shared) > 1 {
             // An indexed stat can temporarily own a reference under the
             // non-preemptible registry lock. Only another CPU can overlap.
@@ -1872,6 +1987,32 @@ impl File {
 
     /// Writes a number of bytes starting from a given offset.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        #[cfg(feature = "ext4")]
+        if offset == 0
+            && let OpenBackend::Lazy(loc, slot) = &self.inner
+            && slot.get().is_none()
+            && self.flags.contains(FileFlags::WRITE)
+            && !self.flags.intersects(FileFlags::APPEND | FileFlags::PATH)
+            && !self.sync_writes
+            && let size @ 1..=INITIAL_LIMIT = src.remaining()
+            && let Ok(inode) = loc.entry().downcast::<crate::fs::ext4::Inode>()
+            && inode.can_stage_initial()
+        {
+            // Copy outside all ext4 locks. A user fault can itself need ext4.
+            let data = copy_initial(src, size)?;
+            let n = data.len();
+            if n == 0 {
+                return Ok(0);
+            }
+            // A short input may have reserved more storage than its byte
+            // charge. Replay it instead of retaining an oversized buffer.
+            let staged = if n == size { inode.stage_initial(data) } else { Err(data) };
+            if let Err(data) = staged {
+                let replay = Replay { data: &data, offset: 0 };
+                return self.finish_write(self.inner.active().write_at(replay, 0)?);
+            }
+            return Ok(n);
+        }
         let written = self.access(FileFlags::WRITE)?.write_at(src, offset)?;
         self.finish_write(written)
     }
@@ -1882,8 +2023,14 @@ impl File {
     }
 
     fn finish_write(&self, written: usize) -> VfsResult<usize> {
-        if written != 0 && self.sync_writes {
-            self.sync(false)?;
+        if written != 0 {
+            // Only ordinary writes need a deferred timestamp. In particular,
+            // activating the cache after a staged write must not dirty it again.
+            #[cfg(feature = "times")]
+            self.mark_access(3);
+            if self.sync_writes {
+                self.sync(false)?;
+            }
         }
         Ok(written)
     }
@@ -1913,8 +2060,6 @@ impl File {
 
     /// Writes data at the current position (or appends), advancing the cursor.
     pub fn write(&self, src: impl Read + IoBuf) -> axio::Result<usize> {
-        #[cfg(feature = "times")]
-        self.mark_access(3);
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
             if let Ok(f) = self.access(FileFlags::APPEND) {
@@ -2014,9 +2159,13 @@ impl Drop for File {
             if flags & 2 != 0
                 && let Ok(inode) = self.inner.location().entry().downcast::<crate::fs::ext4::Inode>()
             {
-                if let FileBackend::Cached(cache) = self.inner.active()
+                let backend = match &mut self.inner {
+                    OpenBackend::Ready(backend) => Some(backend),
+                    OpenBackend::Lazy(_, slot) => slot.get_mut(),
+                };
+                if let Some(FileBackend::Cached(cache)) = backend
                     && cache.shared.can_retain()
-                    && inode.defer_close(&cache.shared, update.atime, now)
+                    && inode.defer_close(cache, update.atime, now)
                 {
                     return;
                 }

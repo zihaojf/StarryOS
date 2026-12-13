@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -259,6 +260,165 @@ static void verify_lazy_first_io(void) {
         assert(stat(path, &st) == 0 && st.st_size == block * 2 + 1);
         assert(close(fd) == 0 && unlink(path) == 0);
     }
+}
+
+// Close a newly created file without a read or sync, then append from
+// another open description and overwrite across the original EOF.
+static void verify_small_first_write(void) {
+    const char *path = "./growth-first-small";
+    for (int size = block / 4; size <= block; size *= 4) {
+        struct stat st;
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        for (int i = 0; i < size; ++i) data[i] = i % 251 + 1;
+        assert(fd >= 0 && write(fd, data, size) == size);
+        assert(fstat(fd, &st) == 0 && st.st_size == size);
+        assert(lseek(fd, 0, SEEK_CUR) == size && close(fd) == 0);
+        memset(data, 0, sizeof(data));
+        fd = open(path, O_RDWR);
+        assert(fd >= 0 && read(fd, data, sizeof(data)) == size);
+        for (int i = 0; i < size; ++i) assert(data[i] == i % 251 + 1);
+        int peer = open(path, O_WRONLY | O_APPEND);
+        assert(peer >= 0 && write(peer, "abc", 3) == 3 && close(peer) == 0);
+        assert(fstat(fd, &st) == 0 && st.st_size == size + 3);
+        assert(pwrite(fd, "XY", 2, size - 1) == 2);
+        assert(read(fd, data, 3) == 3 && memcmp(data, "Ybc", 3) == 0);
+        assert(fsync(fd) == 0 && close(fd) == 0);
+        fd = open(path, O_RDONLY);
+        assert(fd >= 0 && read(fd, data, sizeof(data)) == size + 3);
+        for (int i = 0; i < size - 1; ++i) assert(data[i] == i % 251 + 1);
+        assert(memcmp(data + size - 1, "XYbc", 4) == 0);
+        assert(close(fd) == 0 && unlink(path) == 0);
+    }
+}
+
+// A staged write must publish mtime immediately. Activating the regular
+// cache with fsync must not replay that write over a later explicit timestamp.
+static void verify_first_write_mtime(void) {
+    const char *path = "./growth-first-mtime";
+    const struct timespec old[2] = {{1000000000, 0}, {1000000001, 0}};
+    const struct timespec fixed[2] = {{1100000000, 0}, {1100000001, 0}};
+    const int sizes[] = {block / 4, block, 2 * block + block / 2};
+    memset(data, 0x56, sizeof(data));
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        for (int flush = 0; flush < 2; ++flush) {
+            struct stat st;
+            int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+            assert(fd >= 0 && utimensat(AT_FDCWD, path, old, 0) == 0);
+            assert(fstat(fd, &st) == 0 && st.st_mtime == old[1].tv_sec);
+            assert(write(fd, data, sizes[i]) == sizes[i]);
+            assert(fstat(fd, &st) == 0 && st.st_size == sizes[i] && st.st_mtime != old[1].tv_sec);
+            assert(utimensat(AT_FDCWD, path, fixed, 0) == 0);
+            assert(fstat(fd, &st) == 0 && st.st_mtime == fixed[1].tv_sec);
+            if (flush) assert(fsync(fd) == 0);
+            assert(close(fd) == 0 && stat(path, &st) == 0 && st.st_mtime == fixed[1].tv_sec);
+            fd = open(path, O_RDONLY);
+            assert(fd >= 0 && fstat(fd, &st) == 0 && st.st_mtime == fixed[1].tv_sec);
+            assert(close(fd) == 0 && unlink(path) == 0);
+        }
+    }
+}
+
+// A fault on the first copy must leave the inode empty. A later fault
+// must report exactly the committed prefix, including on the first write.
+static void verify_first_write_fault(void) {
+    const char *path = "./growth-first-fault";
+    unsigned char *src = mmap(NULL, 3 * block, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(src != MAP_FAILED && mprotect(src + 2 * block, block, PROT_NONE) == 0);
+    memset(src, 'A', block);
+    memset(src + block, 'B', block);
+    for (int good = 0; good <= 2 * block; good += block) {
+        unsigned char *start = src + 2 * block - good;
+        int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0);
+        ssize_t n = write(fd, start, good + block / 2);
+        if (good) assert(n == good);
+        else assert(n == -1 && errno == EFAULT);
+        struct stat st;
+        assert(lseek(fd, 0, SEEK_CUR) == good);
+        assert(stat(path, &st) == 0 && st.st_size == good);
+        assert(close(fd) == 0);
+
+        fd = open(path, O_RDWR);
+        assert(fd >= 0 && pread(fd, data, sizeof(data), 0) == good);
+        if (good) assert(memcmp(data, start, good) == 0);
+        // Extending into the rejected tail must expose only zeroes.
+        assert(pwrite(fd, "!", 1, good + 17) == 1 && fsync(fd) == 0);
+        assert(close(fd) == 0);
+        fd = open(path, O_RDONLY);
+        assert(fd >= 0 && read(fd, data, sizeof(data)) == good + 18);
+        if (good) assert(memcmp(data, start, good) == 0);
+        for (int i = good; i < good + 17; ++i) assert(data[i] == 0);
+        assert(data[good + 17] == '!');
+        assert(close(fd) == 0 && unlink(path) == 0);
+    }
+    assert(munmap(src, 3 * block) == 0);
+}
+
+// Upgrade a fresh, unsynced payload to a writable shared mapping. Publishing
+// a hard link while those pages are mapped must preserve a single live copy.
+static void verify_first_write_mapping(void) {
+    const char *path = "./growth-first-map", *alias = "./growth-first-alias";
+    enum { length = 2 * block + block / 2 };
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    memset(data, 'a', block);
+    memset(data + block, 'b', block);
+    memset(data + 2 * block, 'c', length - 2 * block);
+    assert(fd >= 0 && write(fd, data, length) == length);
+    unsigned char *map = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    assert(map != MAP_FAILED && memcmp(map, data, length) == 0);
+    map[length - 1] = 'Z';
+    assert(link(path, alias) == 0);
+    int peer = open(alias, O_RDWR);
+    assert(peer >= 0 && unlink(path) == 0 && close(fd) == 0);
+    assert(pread(peer, data, 1, length - 1) == 1 && data[0] == 'Z');
+    assert(pwrite(peer, "XY", 2, block - 1) == 2);
+    assert(map[block - 1] == 'X' && map[block] == 'Y');
+    assert(fsync(peer) == 0);
+    map[block + 1] = 'W';
+    assert(munmap(map, length) == 0 && fsync(peer) == 0 && close(peer) == 0);
+
+    fd = open(alias, O_RDWR);
+    assert(fd >= 0 && pread(fd, data, sizeof(data), 0) == length);
+    assert(memcmp(data + block - 2, "aXYWb", 5) == 0 && data[length - 1] == 'Z');
+    assert(ftruncate(fd, block + 2) == 0 && pwrite(fd, "!", 1, length) == 1);
+    assert(fsync(fd) == 0 && close(fd) == 0);
+    fd = open(alias, O_RDONLY);
+    assert(fd >= 0 && read(fd, data, sizeof(data)) == length + 1);
+    assert(memcmp(data + block - 2, "aXYW", 4) == 0 && data[length] == '!');
+    for (int i = block + 2; i < length; ++i) assert(data[i] == 0);
+    assert(close(fd) == 0 && unlink(alias) == 0);
+}
+
+// Exercise last-close handoff without eviction pressure or an early fsync.
+static void verify_staged_last_close(void) {
+    const char *path = "./growth-last-close";
+    enum { length = 2 * block + 7 };
+    memset(data, 'a', block);
+    memset(data + block, 'b', length - block);
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && write(fd, data, length) == length && close(fd) == 0);
+
+    fd = open(path, O_RDWR);
+    assert(fd >= 0 && pread(fd, data, 4, block - 2) == 4 && memcmp(data, "aabb", 4) == 0);
+    int peer = open(path, O_WRONLY);
+    assert(peer >= 0 && pwrite(peer, "XY", 2, block - 1) == 2 && close(peer) == 0);
+    assert(pread(fd, data, 4, block - 2) == 4 && memcmp(data, "aXYb", 4) == 0);
+    assert(close(fd) == 0);
+
+    // Close between shrink and regrowth to catch stale partial and discarded pages.
+    fd = open(path, O_RDWR);
+    assert(fd >= 0 && ftruncate(fd, block + 1) == 0 && close(fd) == 0);
+    fd = open(path, O_RDWR);
+    assert(fd >= 0 && ftruncate(fd, length) == 0 && close(fd) == 0);
+    fd = open(path, O_RDWR);
+    assert(fd >= 0 && fsync(fd) == 0 && close(fd) == 0);
+    fd = open(path, O_RDONLY);
+    assert(fd >= 0 && read(fd, data, sizeof(data)) == length);
+    for (int i = 0; i < block - 1; ++i) assert(data[i] == 'a');
+    assert(data[block - 1] == 'X' && data[block] == 'Y');
+    for (int i = block + 1; i < length; ++i) assert(data[i] == 0);
+    assert(close(fd) == 0 && unlink(path) == 0);
 }
 
 static void verify_staged_identity(void) {
@@ -722,7 +882,54 @@ static void verify_exclusive_race(void) {
     assert(close(fd) == 0 && unlink(path) == 0);
 }
 
-int main(void) {
+// Run only on a disposable ext4 image, e.g. mkfs.ext4 -N 1024.
+// A direct mkdir must never consume a pending regular file's reserved inode.
+static void verify_inode_limit(void) {
+    struct statfs fs;
+    assert(statfs(".", &fs) == 0 && fs.f_files > 0 && fs.f_files <= 65536);
+    assert(fs.f_ffree >= 4 && fs.f_ffree <= fs.f_files);
+    unsigned long free_before = fs.f_ffree;
+    assert(mkdir("growth-inodes", 0700) == 0 && chdir("growth-inodes") == 0);
+    const int flags = O_CREAT | O_EXCL | O_RDWR;
+    int staged = open("pending", flags, 0600);
+    assert(staged >= 0 && write(staged, "kept", 4) == 4);
+    char name[32];
+    for (unsigned long i = 0; i < free_before - 2; ++i) {
+        snprintf(name, sizeof(name), "item%lu", i);
+        int fd = open(name, flags, 0600);
+        assert(fd >= 0 && close(fd) == 0);
+    }
+    assert(statfs(".", &fs) == 0 && fs.f_ffree == 0);
+    assert(open("next", flags, 0600) == -1 && errno == ENOSPC);
+    assert(mkdir("dir", 0700) == -1 && errno == ENOSPC);
+    assert(open("pending", flags, 0600) == -1 && errno == EEXIST);
+    assert(fsync(staged) == 0 && close(staged) == 0);
+    staged = open("pending", O_RDONLY);
+    assert(staged >= 0 && read(staged, data, 4) == 4 && !memcmp(data, "kept", 4));
+    assert(close(staged) == 0 && unlink("pending") == 0);
+    assert(mkdir("dir", 0700) == 0);
+    assert(open("next", flags, 0600) == -1 && errno == ENOSPC);
+    assert(rmdir("dir") == 0);
+    int fd = open("next", flags, 0600);
+    assert(fd >= 0 && close(fd) == 0 && unlink("next") == 0);
+    for (unsigned long i = free_before - 2; i > 0; --i) {
+        snprintf(name, sizeof(name), "item%lu", i - 1);
+        assert(unlink(name) == 0);
+    }
+    assert(chdir("..") == 0 && rmdir("growth-inodes") == 0);
+    assert(statfs(".", &fs) == 0 && fs.f_ffree == free_before);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--inode-limit")) {
+        verify_inode_limit();
+        puts("PASS inode-limit");
+        return 0;
+    }
+    verify_small_first_write();
+    verify_first_write_mtime();
+    verify_first_write_fault();
+    verify_first_write_mapping();
     verify_name_transactions();
     verify_unlinkat_reuse();
     verify_exclusive_race();
@@ -732,6 +939,7 @@ int main(void) {
     verify_retained_reopen();
     verify_inode_reuse();
     verify_lazy_first_io();
+    verify_staged_last_close();
     verify_staged_identity();
     verify_concurrent_append();
     verify_discard_batches();

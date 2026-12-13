@@ -45,10 +45,24 @@ impl Inode {
         })
     }
 
-    // Only the first cache publication can consume this fact. Direct I/O
-    // and resizing invalidate it even if the original fd is still lazy.
+    // First cache publication and first write compete for this fact. Direct
+    // I/O and resizing also revoke it, even if the original fd is still lazy.
     pub(super) fn take_initial_empty(&self) -> bool {
         self.initially_empty.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn can_stage_initial(&self) -> bool {
+        self.initially_empty.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stage_initial(
+        &self, data: crate::highlevel::InitialData,
+    ) -> Result<(), crate::highlevel::InitialData> {
+        // A concurrent active_cache either wins the flag (replay into that
+        // cache), or must obtain the length under this same filesystem lock.
+        // Pending IDs are never reused. An unmaterialized empty inode has
+        // no disk metadata LRU entry or clean page, and no name changes here.
+        self.fs.lock().try_stage_initial(self.ino, data, || self.take_initial_empty())
     }
 
     // A delayed file keeps its virtual inode number after materialization.
@@ -111,10 +125,14 @@ impl Inode {
 
     #[cfg(feature = "times")]
     pub(crate) fn defer_close(
-        &self, shared: &Arc<crate::highlevel::CachedFileShared>,
+        &self, cache: &mut crate::highlevel::CachedFile,
         atime: Option<core::time::Duration>, mtime: core::time::Duration,
     ) -> bool {
         let _io = self.fs.retained_io.lock();
+        if cache.transfer_on_close(&self.fs, self.ino, atime, mtime) {
+            return true;
+        }
+        let shared = cache.close_shared();
         // A page-cache miss can acquire the filesystem lock. Count the
         // pages first, without holding either the filesystem or LRU lock.
         let pages = shared.page_count();

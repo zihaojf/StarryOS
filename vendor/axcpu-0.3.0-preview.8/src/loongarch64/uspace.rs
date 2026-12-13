@@ -53,24 +53,53 @@ impl UserContext {
     /// (saved in `sepc`).
     ///
     /// This function returns when an exception or syscall occurs.
+    #[inline(always)]
     pub fn run(&mut self) -> ReturnReason {
         extern "C" {
             fn enter_user(uctx: &mut UserContext);
         }
 
-        crate::asm::disable_irqs();
+        Self::set_run_irqs(false);
         unsafe { enter_user(self) };
 
         let estat = estat::read();
 
         let ret = match estat.cause() {
-            Trap::Interrupt(_) => {
-                super::trap::dispatch_pending_irqs();
-                ReturnReason::Interrupt
-            }
             Trap::Exception(Exception::Syscall) => {
                 self.era += 4;
                 ReturnReason::Syscall
+            }
+            cause => Self::handle_non_syscall(cause),
+        };
+
+        Self::set_run_irqs(true);
+        ret
+    }
+
+    // Only CRMD.IE changes, with the same compiler memory barrier as
+    // kernel_guard's local_irq_save_and_disable and local_irq_restore.
+    #[inline(always)]
+    fn set_run_irqs(enabled: bool) {
+        const IE: usize = 1 << 2;
+        let value = if enabled { IE } else { 0 };
+        unsafe {
+            core::arch::asm!(
+                "csrxchg {}, {}, 0x0",
+                inout(reg) value => _,
+                in(reg) IE,
+                options(nostack),
+            );
+        }
+    }
+
+    // Keep all exception priority decisions in Estat::cause, including
+    // TLB refill and machine errors. IRQs remain disabled during dispatch.
+    #[inline(never)]
+    fn handle_non_syscall(cause: Trap) -> ReturnReason {
+        match cause {
+            Trap::Interrupt(_) => {
+                super::trap::dispatch_pending_irqs();
+                ReturnReason::Interrupt
             }
             Trap::Exception(Exception::LoadPageFault) => {
                 let vaddr = va!(badv::read().vaddr());
@@ -105,10 +134,7 @@ impl UserContext {
                 badi: badi::read().inst(),
             }),
             _ => ReturnReason::Unknown,
-        };
-
-        crate::asm::enable_irqs();
-        ret
+        }
     }
 }
 

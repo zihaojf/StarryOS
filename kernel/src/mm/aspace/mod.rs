@@ -27,6 +27,8 @@ pub struct AddrSpace {
     anon_fault_streak: u8,
     #[cfg(target_arch = "loongarch64")]
     scattered_writes: u8,
+    #[cfg(target_arch = "loongarch64")]
+    last_group_fault: VirtAddr,
     next_file_fault: Option<VirtAddr>,
     file_window: usize,
 }
@@ -79,6 +81,8 @@ impl AddrSpace {
             anon_fault_streak: 0,
             #[cfg(target_arch = "loongarch64")]
             scattered_writes: 0,
+            #[cfg(target_arch = "loongarch64")]
+            last_group_fault: VirtAddr::from(0),
             next_file_fault: None,
             file_window: 4,
         })
@@ -243,8 +247,11 @@ impl AddrSpace {
         if self.last_anon_fault >= start && self.last_anon_fault < start + size {
             self.last_anon_fault = VirtAddr::from(0);
             self.anon_fault_streak = 0;
-            #[cfg(target_arch = "loongarch64")]
-            { self.scattered_writes = 0; }
+        }
+        #[cfg(target_arch = "loongarch64")]
+        if self.last_group_fault >= start && self.last_group_fault < start + size {
+            self.last_group_fault = VirtAddr::from(0);
+            self.scattered_writes = 0;
         }
         Ok(())
     }
@@ -349,7 +356,10 @@ impl AddrSpace {
         self.last_anon_fault = VirtAddr::from(0);
         self.anon_fault_streak = 0;
         #[cfg(target_arch = "loongarch64")]
-        { self.scattered_writes = 0; }
+        {
+            self.last_group_fault = VirtAddr::from(0);
+            self.scattered_writes = 0;
+        }
     }
 
     /// Checks whether an access to the specified memory region is valid.
@@ -432,19 +442,43 @@ impl AddrSpace {
                         // allocate a whole physical block to fill just its tail.
                         let mapped = full && self.pt.query(fault_page).is_ok();
                         let initial_heap = area.start().as_usize() == crate::config::USER_HEAP_BASE;
-                        // Repeated first writes to disconnected small blocks
-                        // (e.g. allocator headers) need not zero four pages
-                        // each. Do not train this policy on COW or the stack.
-                        let small = area.size() <= 4 * BLOCK;
-                        if sequential || mapped || stack_top || initial_heap || !small
-                            || self.last_anon_fault.as_usize() == 0
-                        {
-                            self.scattered_writes = 0;
-                        } else if self.last_anon_fault.align_down(BLOCK) != base {
-                            self.scattered_writes = self.scattered_writes.saturating_add(1);
+                        // A brk extension can enlarge the initial VMA before its first
+                        // write. Keep the initial heap's grouping policy in that prefix.
+                        let heap_prefix = initial_heap
+                            && base < area.start() + crate::config::USER_HEAP_SIZE;
+                        // A compact reservation has a bounded first-touch cost. Stop
+                        // speculating after repeated disconnected writes, including in
+                        // grown heaps outside the prefix. Large sparse VMAs stay lazy.
+                        let compact = area.size() <= 16 * BLOCK;
+                        // Only full blocks can contribute to a large translation.
+                        // Keep their history across ragged edges and VMA switches.
+                        let previous = self.last_group_fault;
+                        let recent = previous.align_down(BLOCK)
+                            == self.last_anon_fault.align_down(BLOCK);
+                        // A sparse first half cannot be paired with a full block.
+                        // Check its admission history before counting this write.
+                        let same_pair = previous.as_usize() != 0
+                            && self.scattered_writes < 2
+                            && (compact || recent)
+                            && previous >= area.start()
+                            && previous < area.end()
+                            && previous.align_down(2 * BLOCK) == base.align_down(2 * BLOCK)
+                            && previous.align_down(BLOCK) != base;
+                        if full {
+                            if (sequential && recent) || mapped || stack_top || heap_prefix || !compact
+                                || previous.as_usize() == 0
+                            {
+                                self.scattered_writes = 0;
+                            } else if previous.align_down(BLOCK) != base {
+                                self.scattered_writes = self.scattered_writes.saturating_add(1);
+                            }
+                            self.last_group_fault = fault_page;
                         }
+                        // A second half touched out of order can still complete the
+                        // 32 KiB TLB pair. Never map the other half speculatively.
                         let grouped = full
-                            && ((small && self.scattered_writes < 2) || stack_top || mapped);
+                            && (mapped || stack_top || heap_prefix || same_pair
+                                || (compact && self.scattered_writes < 2));
                         if grouped && (mapped || fault_page != base)
                             && cow.populate_private_block(base, flags, &mut self.pt.cursor())
                         {

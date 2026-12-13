@@ -9,9 +9,11 @@ use crate::BaseScheduler;
 /// A task wrapper for the [`RRScheduler`].
 ///
 /// It add a time slice counter to use in round-robin scheduling.
+// Keep the wake-up budget adjacent to the task header, before the saved context.
+#[repr(C)]
 pub struct RRTask<T, const MAX_TIME_SLICE: usize> {
-    inner: T,
     time_slice: AtomicIsize,
+    inner: T,
     links: Links<Self>,
 }
 

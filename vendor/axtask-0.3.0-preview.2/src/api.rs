@@ -184,6 +184,7 @@ pub fn unblock_owned_task(task: AxTaskRef) {
 }
 
 /// Wake the reader after a successful short-pipe payload handoff.
+#[unsafe(link_section = ".text.switch.core.unblock")]
 pub fn unblock_pipe_reader(task: AxTaskRef) {
     select_run_queue::<NoPreemptIrqSave>(&task).unblock_pipe_reader(task);
 }

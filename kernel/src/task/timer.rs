@@ -132,13 +132,16 @@ pub enum TimerState {
 
 // TODO(mivik): preempting does not change the timer state currently
 /// A manager for time-related operations.
+// Reading the armed flag should not require touching the interval timer array.
+#[repr(C)]
 pub struct TimeManager {
     utime_ns: usize,
     stime_ns: usize,
     last_wall_ns: usize,
     state: TimerState,
-    itimers: [ITimer; 3],
     timers_armed: bool,
+
+    itimers: [ITimer; 3],
 }
 
 impl Default for TimeManager {

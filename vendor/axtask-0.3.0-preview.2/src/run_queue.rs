@@ -187,18 +187,21 @@ pub(crate) fn select_run_queue<G: BaseGuard>(task: &AxTaskRef) -> AxRunQueueRef<
 /// normal task, which never enters the real-time buckets).
 pub(crate) const RT_PRIO_LEVELS: usize = 100;
 
+// Keep the normal scheduler and its RT hint ahead of the priority buckets.
+#[repr(C)]
 pub(crate) struct AxRunQueue {
-    /// The ID of the CPU this run queue is associated with.
-    cpu_id: usize,
     /// The core scheduler of this run queue.
     /// Since irq and preempt are preserved by the kernel guard hold by `AxRunQueueRef`,
     /// we just use a simple raw spin lock here.
     scheduler: SpinRaw<Scheduler>,
+    /// The ID of the CPU this run queue is associated with.
+    cpu_id: usize,
+    /// Fast-path hint indicating whether any real-time task is currently queued.
+    rt_occupied: AtomicBool,
+
     /// Ready real-time tasks, bucketed by priority. A task in a higher bucket is
     /// always picked before the normal scheduler is consulted.
     rt: SpinRaw<RtReadyQueue>,
-    /// Fast-path hint indicating whether any real-time task is currently queued.
-    rt_occupied: AtomicBool,
 }
 
 struct RtReadyQueue {
@@ -426,6 +429,7 @@ impl CurrentRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
         &self.current_task
     }
 
+    #[unsafe(link_section = ".text.switch.read.wait")]
     pub fn block_local(&mut self) {
         let curr = &self.current_task;
         debug_assert!(curr.is_running() && !curr.is_idle());
@@ -748,6 +752,7 @@ impl AxRunQueue {
     }
 
     // A reserved wake is already the first normal RR task. RT wins below.
+    #[unsafe(link_section = ".text.switch.core.dispatch")]
     fn dispatch(&mut self, curr: &CurrentTask) {
         // Real-time tasks always win, the normal scheduler is consulted only
         // when no real-time task is ready.

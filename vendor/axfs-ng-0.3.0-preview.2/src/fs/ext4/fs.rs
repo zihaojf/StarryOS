@@ -125,7 +125,11 @@ impl<V> InoMap<V> {
     }
 
     fn remove(&mut self, key: u32) -> Option<V> {
-        let idx = self.slot(key)?;
+        self.remove_at(self.slot(key)?)
+    }
+
+    // Bucket positions are valid only until the next mutation.
+    fn remove_at(&mut self, idx: usize) -> Option<V> {
         let mask = self.slots.len() - 1;
         let removed = self.slots[idx].take().map(|(_, v)| v);
         self.len -= 1;
@@ -596,6 +600,38 @@ impl Ext4Filesystem {
         debug_assert_eq!(ino, 0);
         out.extend(state.failed.iter().map(|(&ino, (shared, _))| (ino, shared.clone())));
         out
+    }
+
+    // Lock order: retained_io -> page map -> filesystem -> registry.
+    // A racing open either owns the original cache (so we decline), or
+    // creates a new cache backed by the pages published under this lock.
+    #[cfg(feature = "times")]
+    pub(crate) fn stage_closed(
+        &self, ino: u32, shared: &Arc<CachedFileShared>, len: usize,
+        atime: Option<core::time::Duration>, mtime: core::time::Duration,
+        take: impl FnOnce() -> crate::highlevel::DetachedPages,
+    ) -> bool {
+        let mut fs = self.lock();
+        let staged = fs.try_stage_closed(ino, len, atime, mtime, || {
+            let mut state = self.retained_files.lock();
+            let slot = state.files.slot(ino)?;
+            let (_, file) = state.files.slots[slot].as_ref()?;
+            // Retained and failed writeback caches hold their own strong
+            // references. Never retire a shared or replaced cache.
+            if file.cache.as_ptr() != Arc::as_ptr(shared) || Arc::strong_count(shared) != 1
+                || file.retained.is_some() || file.pending_size != 0
+            {
+                return None;
+            }
+            state.files.remove_at(slot);
+            Some(take())
+        });
+        if staged {
+            self.revision.fetch_add(1, Ordering::Release);
+            self.invalidate_metadata_inode(ino);
+            self.invalidate_pages(ino);
+        }
+        staged
     }
 
     pub(crate) fn stage_pages(

@@ -47,6 +47,7 @@ pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
 /// Read data from the file indicated by `fd`.
 ///
 /// Return the read size if success.
+#[unsafe(link_section = ".text.switch.read.begin")]
 pub fn sys_read(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     debug!("sys_read <= fd: {fd}, buf: {buf:p}, len: {len}");
     if (1..=8).contains(&len) {
@@ -74,6 +75,7 @@ pub fn sys_readv(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
 /// Write data to the file indicated by `fd`.
 ///
 /// Return the written size if success.
+#[unsafe(link_section = ".text.switch.core.write")]
 pub fn sys_write(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     debug!("sys_write <= fd: {fd}, buf: {buf:p}, len: {len}");
     if (1..=8).contains(&len) {

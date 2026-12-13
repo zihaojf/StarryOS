@@ -73,51 +73,46 @@ pub const SCHED_FIFO: u8 = 1;
 /// Round-robin real-time policy.
 pub const SCHED_RR: u8 = 2;
 
+// Group dispatch state without changing the drop order of the owned resources.
+#[repr(C)]
 pub struct TaskInner {
-    id: TaskId,
-    name: SpinNoIrq<Arc<str>>,
-    is_idle: bool,
-    is_init: bool,
-
+    #[cfg(feature = "preempt")]
+    preempt_disable_count: AtomicUsize,
+    state: AtomicU8,
+    interrupted: AtomicBool,
+    direct_parked: AtomicBool,
+    #[cfg(feature = "preempt")]
+    need_resched: AtomicBool,
     /// Scheduling policy, one of [`SCHED_OTHER`], [`SCHED_FIFO`], [`SCHED_RR`].
     sched_policy: AtomicU8,
     /// Real-time priority in `1..=99`; zero for normal tasks.
     rt_priority: AtomicU8,
-    /// Whether `SCHED_RESET_ON_FORK` is active (reset to `SCHED_OTHER` across fork).
-    sched_reset_on_fork: AtomicBool,
+    is_idle: bool,
+    is_init: bool,
 
-    entry: Cell<Option<Box<dyn FnOnce()>>>,
-    state: AtomicU8,
-
-    /// CPU affinity mask.
-    cpumask: SpinNoIrq<AxCpuMask>,
-
+    id: TaskId,
+    park_state: AtomicU64,
     /// Used to indicate the CPU ID where the task is running or will run.
     cpu_id: AtomicU32,
+    exit_code: AtomicI32,
+    /// Whether `SCHED_RESET_ON_FORK` is active (reset to `SCHED_OTHER` across fork).
+    sched_reset_on_fork: AtomicBool,
     /// Used to indicate whether the task is running on a CPU.
     #[cfg(feature = "smp")]
     on_cpu: AtomicBool,
 
-    #[cfg(feature = "preempt")]
-    need_resched: AtomicBool,
-    #[cfg(feature = "preempt")]
-    preempt_disable_count: AtomicUsize,
-
-    interrupted: AtomicBool,
+    name: SpinNoIrq<Arc<str>>,
+    entry: Cell<Option<Box<dyn FnOnce()>>>,
+    /// CPU affinity mask.
+    cpumask: SpinNoIrq<AxCpuMask>,
     interrupt_waker: AtomicWaker,
-    direct_parked: AtomicBool,
-    park_state: AtomicU64,
     self_weak: UnsafeCell<Option<Weak<crate::AxTask>>>,
-
-    exit_code: AtomicI32,
     wait_for_exit: AtomicWaker,
-
     kstack: Option<TaskStack>,
-    ctx: UnsafeCell<TaskContext>,
 
     #[cfg(feature = "task-ext")]
     task_ext: Option<AxTaskExt>,
-
+    ctx: UnsafeCell<TaskContext>,
     #[cfg(feature = "tls")]
     tls: TlsArea,
 }

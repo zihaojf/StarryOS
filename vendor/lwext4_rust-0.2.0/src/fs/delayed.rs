@@ -33,17 +33,22 @@ pub(super) enum StagedUnlink {
 
 // Keep the usual byte storage for partial writes, sparse files and direct
 // I/O. An evicted, complete cache can instead donate its existing frames.
-pub(super) enum Payload<P> {
+/// Private bytes or exclusively owned frames for a delayed regular file.
+pub enum Payload<P> {
     Bytes(Vec<u8>),
     Pages { owner: P, len: usize },
 }
 
 impl<P: StagedPages> Payload<P> {
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Self::Bytes(data) => data.len(),
             Self::Pages { len, .. } => *len,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn chunk(&self, offset: usize) -> &[u8] {
@@ -57,7 +62,9 @@ impl<P: StagedPages> Payload<P> {
         }
     }
 
-    pub(super) fn read(&self, mut offset: usize, mut out: &mut [u8]) {
+    /// Copy a range wholly within the initialized prefix.
+    pub fn read(&self, mut offset: usize, mut out: &mut [u8]) {
+        assert!(offset <= self.len() && out.len() <= self.len() - offset);
         while !out.is_empty() {
             let bytes = self.chunk(offset);
             let n = out.len().min(bytes.len());
@@ -148,7 +155,7 @@ impl<P> PendingNodes<P> {
     }
 
     // Delayed ids increase monotonically and never reach u32::MAX.
-    fn insert(&mut self, id: u32, node: Pending<P>) {
+    fn reserve(&mut self, id: u32) -> &mut Option<Pending<P>> {
         let block = match self.available {
             Some(i) => i,
             None => {
@@ -168,9 +175,9 @@ impl<P> PendingNodes<P> {
             self.available = b.next.take();
         }
         debug_assert!(b.records[offset].is_none());
-        b.records[offset] = Some(node);
         let old = self.index.insert(id, (block * SLOTS + offset) as u32);
         debug_assert!(old.is_none());
+        &mut b.records[offset]
     }
 
     fn release(&mut self, pos: usize) {
@@ -264,21 +271,31 @@ impl<P: StagedPages> Delayed<P> {
         }
     }
 
-    // Transition only after a successful resize. On failure the old list
-    // and its byte charge remain intact.
-    fn relink(&mut self, id: u32, had_data: bool, has_data: bool) {
-        let p = self.nodes.get(id).unwrap();
-        self.detach(had_data, p.prev, p.next);
+    // The record already points back to the former tail. Finish linking
+    // without probing the index again for the record we just initialized.
+    fn append_tail(&mut self, id: u32, has_data: bool) {
         let queue = if has_data { &mut self.payloads } else { &mut self.metadata };
         if let Some(last) = queue.newest {
             self.nodes.get_mut(last).unwrap().next = Some(id);
         } else {
             queue.oldest = Some(id);
         }
-        let p = self.nodes.get_mut(id).unwrap();
-        p.prev = queue.newest;
-        p.next = None;
         queue.newest = Some(id);
+    }
+
+    // Transition only after a successful resize. On failure the old list
+    // and its byte charge remain intact.
+    fn relink(&mut self, id: u32, had_data: bool, has_data: bool) {
+        let p = self.nodes.get_mut(id).unwrap();
+        let (prev, next) = (p.prev, p.next);
+        let tail = if has_data { self.payloads.newest } else { self.metadata.newest };
+        if tail == Some(id) {
+            return;
+        }
+        p.prev = tail;
+        p.next = None;
+        self.detach(had_data, prev, next);
+        self.append_tail(id, has_data);
     }
 
     pub(super) fn touch(&mut self, id: u32) {
@@ -504,25 +521,17 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         slot.insert(NamedInode { parent, id, name: name.clone() });
         self.delayed.add_name(parent);
         self.delayed.unallocated += 1;
-        self.delayed.nodes.insert(
-            id,
-            Pending {
-                parent,
-                name: name.clone(),
-                attr,
-                pins,
-                data: Payload::Bytes(Vec::new()),
-                allocated:false,
-                prev: self.delayed.metadata.newest,
-                next: None,
-            },
-        );
-        if let Some(last) = self.delayed.metadata.newest {
-            self.delayed.nodes.get_mut(last).unwrap().next = Some(id);
-        } else {
-            self.delayed.metadata.oldest = Some(id);
-        }
-        self.delayed.metadata.newest = Some(id);
+        *self.delayed.nodes.reserve(id) = Some(Pending {
+            parent,
+            name: name.clone(),
+            attr,
+            pins,
+            data: Payload::Bytes(Vec::new()),
+            allocated: false,
+            prev: self.delayed.metadata.newest,
+            next: None,
+        });
+        self.delayed.append_tail(id, false);
         Ok(Some(result))
     }
 
@@ -651,6 +660,73 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             self.publish(old, MaterializeReason::ByteLimit, &mut directory)?;
         }
         Ok(extra <= self.delayed.byte_limit - self.delayed.bytes)
+    }
+
+    /// First write and last close can publish without reclaim or I/O. Validate
+    /// capacity and identity before consuming the caller's only copy.
+    fn stage_empty(
+        &mut self, id: u32, len: usize,
+        take: impl FnOnce(&mut FileAttr) -> Option<Payload<H::Pages>>,
+    ) -> bool {
+        if len == 0 || len > self.delayed.byte_limit - self.delayed.bytes {
+            return false;
+        }
+        let Some(p) = self.delayed.nodes.get_mut(id) else { return false };
+        if p.allocated || p.attr.size != 0 || !p.data.is_empty() {
+            return false;
+        }
+        let Some(data) = take(&mut p.attr) else { return false };
+        p.data = data;
+        p.attr.size = len as u64;
+        self.delayed.bytes += len;
+        // The old and new queues are distinct. Prepare both links while
+        // we still have the validated record borrowed.
+        let prev = mem::replace(&mut p.prev, self.delayed.payloads.newest);
+        let next = p.next.take();
+        self.delayed.detach(false, prev, next);
+        self.delayed.append_tail(id, true);
+        true
+    }
+
+    /// Return the initialized data intact if a cache appeared or the inode
+    /// was materialized while the writer was copying from userspace.
+    pub fn try_stage_initial(
+        &mut self, id: u32, data: Payload<H::Pages>, claim: impl FnOnce() -> bool,
+    ) -> Result<(), Payload<H::Pages>> {
+        let len = data.len();
+        let mut data = Some(data);
+        if self.stage_empty(id, len, |attr| {
+            if !claim() {
+                return None;
+            }
+            // Publish size, contents and the write timestamp together. A
+            // later close must not overwrite a subsequent utimensat.
+            if let Some(now) = H::now() {
+                attr.mtime = now;
+                attr.ctime = now;
+            }
+            data.take()
+        }) {
+            Ok(())
+        } else {
+            Err(data.unwrap())
+        }
+    }
+
+    /// Close can donate a cache only after revalidating its exclusivity.
+    pub fn try_stage_closed(
+        &mut self, id: u32, len: usize, atime: Option<Duration>, mtime: Duration,
+        take: impl FnOnce() -> Option<H::Pages>,
+    ) -> bool {
+        self.stage_empty(id, len, |attr| {
+            let owner = take()?;
+            if let Some(time) = atime {
+                attr.atime = time;
+            }
+            attr.mtime = mtime;
+            attr.ctime = mtime;
+            Some(Payload::Pages { owner, len })
+        })
     }
 
     /// Accept an entire new file atomically. Reclaim before taking the

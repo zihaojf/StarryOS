@@ -50,15 +50,23 @@ impl UserContext {
     /// (saved in `sepc`).
     ///
     /// This function returns when an exception or syscall occurs.
+    #[inline(always)]
     pub fn run(&mut self) -> ReturnReason {
         extern "C" {
             fn enter_user(uctx: &mut UserContext) -> usize;
         }
 
+        #[cfg(not(feature = "fp-simd"))]
         crate::asm::disable_irqs();
         let ret = loop {
             #[cfg(feature = "fp-simd")]
             let entered_lazy = {
+                // Capture FS while clearing only SIE. Sample afresh after a
+                // lazy-FP retry, since the trap may have changed hardware FS.
+                let status: usize;
+                unsafe {
+                    core::arch::asm!("csrrci {}, sstatus, 2", out(reg) status, options(nostack));
+                }
                 let pending = super::context::pending_fp_restore();
                 if pending != 0 {
                     // After execve, UserContext::new() sets FS=Initial; ensure a
@@ -71,7 +79,7 @@ impl UserContext {
                     true
                 } else {
                     if self.sstatus.fs() == FS::Initial
-                        && riscv::register::sstatus::read().fs() != FS::Initial
+                        && Sstatus::from_bits(status).fs() != FS::Initial
                     {
                         // Returning with FS=Initial must not relabel a previous image's
                         // dirty registers as pristine (in particular after exec).
@@ -98,54 +106,64 @@ impl UserContext {
                 self.sepc += 4;
                 break ReturnReason::Syscall;
             }
-            let scause = scause::Scause::from_bits(raw);
-            if let Ok(cause) = scause.cause().try_into::<I, E>() {
-                #[cfg(feature = "fp-simd")]
-                if matches!(cause, Trap::Exception(E::IllegalInstruction)) {
-                    let pending = super::context::take_pending_fp_restore();
-                    if pending != 0 {
-                        unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
-                        if pending == super::context::LAZY_FP_CLEAR_SENTINEL {
-                            crate::FpState::clear();
-                            unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
-                            self.sstatus.set_fs(FS::Initial);
-                        } else {
-                            let fp = unsafe { &*(pending as *const crate::FpState) };
-                            fp.restore();
-                            unsafe { riscv::register::sstatus::set_fs(FS::Clean) };
-                            self.sstatus.set_fs(FS::Clean);
-                        }
-                        continue;
-                    }
-                }
-                break match cause {
-                    Trap::Interrupt(_) => {
-                        handle_trap!(IRQ, scause.bits());
-                        ReturnReason::Interrupt
-                    }
-                    Trap::Exception(E::LoadPageFault) => ReturnReason::PageFault(
-                        va!(stval::read()),
-                        PageFaultFlags::READ | PageFaultFlags::USER,
-                    ),
-                    Trap::Exception(E::StorePageFault) => ReturnReason::PageFault(
-                        va!(stval::read()),
-                        PageFaultFlags::WRITE | PageFaultFlags::USER,
-                    ),
-                    Trap::Exception(E::InstructionPageFault) => ReturnReason::PageFault(
-                        va!(stval::read()),
-                        PageFaultFlags::EXECUTE | PageFaultFlags::USER,
-                    ),
-                    Trap::Exception(e) => {
-                        ReturnReason::Exception(ExceptionInfo { e, stval: stval::read() })
-                    }
-                };
-            } else {
-                break ReturnReason::Unknown;
+            if let Some(reason) = self.handle_non_syscall(raw) {
+                break reason;
             }
         };
 
         crate::asm::enable_irqs();
         ret
+    }
+
+    // Keep the interrupt/exception decoder out of the user task loop.
+    // IRQs are still disabled. None means lazy FP was restored and the
+    // original instruction must be retried without advancing sepc.
+    #[inline(never)]
+    fn handle_non_syscall(&mut self, raw: usize) -> Option<ReturnReason> {
+        let scause = scause::Scause::from_bits(raw);
+        if let Ok(cause) = scause.cause().try_into::<I, E>() {
+            #[cfg(feature = "fp-simd")]
+            if matches!(cause, Trap::Exception(E::IllegalInstruction)) {
+                let pending = super::context::take_pending_fp_restore();
+                if pending != 0 {
+                    unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                    if pending == super::context::LAZY_FP_CLEAR_SENTINEL {
+                        crate::FpState::clear();
+                        unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                        self.sstatus.set_fs(FS::Initial);
+                    } else {
+                        let fp = unsafe { &*(pending as *const crate::FpState) };
+                        fp.restore();
+                        unsafe { riscv::register::sstatus::set_fs(FS::Clean) };
+                        self.sstatus.set_fs(FS::Clean);
+                    }
+                    return None;
+                }
+            }
+            Some(match cause {
+                Trap::Interrupt(_) => {
+                    handle_trap!(IRQ, scause.bits());
+                    ReturnReason::Interrupt
+                }
+                Trap::Exception(E::LoadPageFault) => ReturnReason::PageFault(
+                    va!(stval::read()),
+                    PageFaultFlags::READ | PageFaultFlags::USER,
+                ),
+                Trap::Exception(E::StorePageFault) => ReturnReason::PageFault(
+                    va!(stval::read()),
+                    PageFaultFlags::WRITE | PageFaultFlags::USER,
+                ),
+                Trap::Exception(E::InstructionPageFault) => ReturnReason::PageFault(
+                    va!(stval::read()),
+                    PageFaultFlags::EXECUTE | PageFaultFlags::USER,
+                ),
+                Trap::Exception(e) => {
+                    ReturnReason::Exception(ExceptionInfo { e, stval: stval::read() })
+                }
+            })
+        } else {
+            Some(ReturnReason::Unknown)
+        }
     }
 }
 

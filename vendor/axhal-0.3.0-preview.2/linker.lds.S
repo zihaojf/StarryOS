@@ -11,6 +11,12 @@ SECTIONS
     .text : ALIGN(4K) {
         _stext = .;
         *(.text.boot)
+        /* Group the dispatch and wake-up paths. Keep the larger read
+           path on a separate page without pinning unused functions. */
+        . = ALIGN(4K);
+        *(SORT_BY_NAME(.text.switch.core.*))
+        . = ALIGN(4K);
+        *(SORT_BY_NAME(.text.switch.read.*))
         *(.text .text.*)
         . = ALIGN(4K);
         _etext = .;

@@ -263,6 +263,7 @@ impl TaskContext {
     ///
     /// It first saves the current task's context from CPU to this place, and then
     /// restores the next task's context from `next_ctx` to CPU.
+    #[unsafe(link_section = ".text.switch.core.switch")]
     pub fn switch_to(&mut self, next_ctx: &Self) {
         #[cfg(feature = "tls")]
         {
@@ -373,6 +374,7 @@ pub(super) unsafe extern "C" fn restore_fp_registers(fpu: &FpuState) {
 }
 
 #[unsafe(naked)]
+#[unsafe(link_section = ".text.switch.core.swap")]
 unsafe extern "C" fn context_switch(_current_task: &mut TaskContext, _next_task: &TaskContext) {
     naked_asm!(
         include_asm_macros!(),
