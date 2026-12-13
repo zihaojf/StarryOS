@@ -80,6 +80,8 @@ impl BlockDevice for Ext4Disk {
             crate::profile::inc_blk_cache_hit();
             return Ok(buf.len());
         }
+        let device = &mut self.device;
+        self.cache.prepare_read(block_id, buf.len(), |sec, data| Self::write_raw(device, sec, data))?;
         #[cfg(feature = "profile")]
         crate::profile::inc_blk_cache_miss();
         #[cfg(feature = "profile")]

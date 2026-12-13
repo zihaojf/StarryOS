@@ -41,6 +41,9 @@ std = []
 name = "lwext4_rust"
 path = "src/lib.rs"
 
+[dependencies.fs-name]
+path = "../../third_party/fs-name"
+
 [dependencies.hashbrown]
 version = "0.16"
 default-features = false

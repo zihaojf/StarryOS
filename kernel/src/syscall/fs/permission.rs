@@ -11,9 +11,14 @@ pub(super) struct AccessIdentity<'a> {
 }
 
 pub(super) fn short_relative(path: &str) -> Option<(Option<&str>, &str)> {
-    let valid = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains('/');
+    if path.starts_with('/') {
+        return None;
+    }
+    let valid = |s: &str| !s.is_empty() && !matches!(s, "." | "..");
     match path.split_once('/') {
-        Some((parent, leaf)) if valid(parent) && valid(leaf) => Some((Some(parent), leaf)),
+        Some((parent, leaf)) if valid(parent) && valid(leaf) && !leaf.contains('/') => {
+            Some((Some(parent), leaf))
+        }
         None if valid(path) => Some((None, path)),
         _ => None,
     }

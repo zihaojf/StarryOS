@@ -107,14 +107,14 @@ pub fn tag(root: PhysAddr) -> usize {
 /// # Safety
 /// The caller serializes root installation and fences a newly assigned tag
 /// before executing any user instructions under the new root.
-#[inline]
+#[inline(always)]
 pub unsafe fn claim(root: PhysAddr) -> (usize, bool) {
     let root = root.as_usize();
     if root == 0 { return (0, false); }
     // Both supported platforms use 4 KiB-aligned roots with <= 56 PA bits.
     // Keep unrepresentable inputs out of the packed cache.
     if root & 0xf000_0000_0000_0fff != 0 {
-        return POOL.lock().claim(root);
+        return claim_slow(root, None);
     }
     let slot = hint(root);
     let cached = slot.load(Ordering::Relaxed);
@@ -123,11 +123,20 @@ pub unsafe fn claim(root: PhysAddr) -> (usize, bool) {
         crate::profile::ASID_HITS.fetch_add(1, Ordering::Relaxed);
         return (cached & 0xffff, false);
     }
+    claim_slow(root, Some(slot))
+}
+
+// Keep pool locking, allocation and eviction out of the register-save path.
+// A collision is only a hint miss: the pool may still own the same tag.
+#[inline(never)]
+fn claim_slow(root: usize, slot: Option<&AtomicUsize>) -> (usize, bool) {
     #[cfg(feature = "profile")]
     crate::profile::ASID_MISSES.fetch_add(1, Ordering::Relaxed);
     let mut pool = POOL.lock();
     let (id, replace) = pool.claim(root);
-    slot.store((root << 4) | id, Ordering::Relaxed);
+    if let Some(slot) = slot {
+        slot.store((root << 4) | id, Ordering::Relaxed);
+    }
     (id, replace)
 }
 

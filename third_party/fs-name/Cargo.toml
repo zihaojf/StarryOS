@@ -1,0 +1,9 @@
+[package]
+name = "fs-name"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hashbrown = { version = "0.16", default-features = false, features = ["default-hasher"] }
+spin = { version = "0.10", default-features = false, features = ["lazy"] }

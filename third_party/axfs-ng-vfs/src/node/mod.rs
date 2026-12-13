@@ -20,6 +20,7 @@ use axpoll::{IoEvents, Pollable};
 use bitflags::bitflags;
 pub use dir::*;
 pub use file::*;
+pub use fs_name::{FileName, NameKey};
 use inherit_methods_macro::inherit_methods;
 use smallvec::SmallVec;
 
@@ -129,30 +130,23 @@ impl fmt::Debug for Node {
 
 pub type ReferenceKey = (usize, String);
 
-// Keep common names inline in the dentry and its parent's index.
-// Longer components spill to the heap without changing the VFS name limit.
-type NameBytes = SmallVec<[u8; 16]>;
-
 #[derive(Debug)]
 pub struct Reference {
     parent: Option<DirEntry>,
-    name: NameBytes,
+    name: FileName,
 }
 
 impl Reference {
     pub fn new(parent: Option<DirEntry>, name: String) -> Self {
-        Self {
-            parent,
-            name: NameBytes::from_vec(name.into_bytes()),
-        }
+        Self::from_name(parent, &name)
     }
 
-    /// Build a reference directly from a borrowed directory component.
     pub fn from_name(parent: Option<DirEntry>, name: &str) -> Self {
-        Self {
-            parent,
-            name: NameBytes::from_slice(name.as_bytes()),
-        }
+        Self::from_file_name(parent, NameKey::new(name).owned())
+    }
+
+    pub fn from_file_name(parent: Option<DirEntry>, name: FileName) -> Self {
+        Self { parent, name }
     }
 
     pub fn root() -> Self {
@@ -160,7 +154,7 @@ impl Reference {
     }
 
     fn name(&self) -> &str {
-        core::str::from_utf8(&self.name).expect("reference names originate from str")
+        self.name.as_str()
     }
 
     pub fn key(&self) -> ReferenceKey {

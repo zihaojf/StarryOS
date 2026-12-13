@@ -84,6 +84,17 @@ pub struct DirLookupResult<Hal: SystemHal> {
 }
 impl<Hal: SystemHal> DirLookupResult<Hal> {
     pub(crate) fn remove(mut self, child: &mut InodeRef<Hal>) -> Ext4Result {
+        self.remove_link(child)
+    }
+
+    pub(crate) fn remove_dir(mut self, child: &mut InodeRef<Hal>) -> Ext4Result {
+        self.remove_link(child)?;
+        self.parent.dec_nlink(); // ..
+        child.dec_nlink(); // .
+        Ok(())
+    }
+
+    fn remove_link(&mut self, child: &mut InodeRef<Hal>) -> Ext4Result {
         unsafe {
             ext4_dir_remove_found_entry(&mut self.parent.inner, &mut self.inner)
                 .context("ext4_dir_remove_found_entry")?;

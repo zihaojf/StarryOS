@@ -346,7 +346,11 @@ pub fn with_vm_string<R>(
     ptr: *const c_char,
     f: impl FnOnce(&str) -> AxResult<R>,
 ) -> AxResult<R> {
-    let mut buf = [0u8; 128];
+    // Keep short pathname copies aligned for word-sized prefix comparisons.
+    #[repr(align(8))]
+    struct Buffer([u8; 128]);
+    let mut storage = Buffer([0; 128]);
+    let buf = &mut storage.0;
     let mut used = 0;
     while used < buf.len() {
         let start = ptr.addr().wrapping_add(used);

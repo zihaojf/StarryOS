@@ -147,7 +147,13 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         }
     }
 
-    pub fn write_at(&mut self, mut buf: &[u8], pos: u64) -> Ext4Result<usize> {
+    pub fn write_at(&mut self, buf: &[u8], pos: u64) -> Ext4Result<usize> {
+        self.write_inner(buf, pos, None)
+    }
+
+    pub(crate) fn write_inner(
+        &mut self, mut buf: &[u8], pos: u64, tail: Option<&mut alloc::vec::Vec<u8>>,
+    ) -> Ext4Result<usize> {
         unsafe {
             let mut file_size = self.size();
             if pos > file_size {
@@ -214,7 +220,21 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             assert!(buf.len() < block_size as usize);
             if !buf.is_empty() {
                 let fblock = get_fblock(self, block_end)?;
-                self.write_bytes(fblock * block_size as u64, buf)?;
+                // A fresh last block has no prefix or suffix to preserve.
+                // Supply the full image so it can join adjacent dirty blocks
+                // instead of forcing a partial device write. The logical EOF
+                // below still uses the caller's byte count.
+                if block_end >= block_count && block_size == 4096
+                    && let Some(tail) = tail
+                    && { tail.clear(); tail.try_reserve_exact(block_size as usize).is_ok() }
+                {
+                    tail.extend_from_slice(buf);
+                    tail.resize(block_size as usize, 0);
+                    ext4_blocks_set_direct(bdev, tail.as_ptr() as _, fblock, 1)
+                        .context("write staged tail")?;
+                } else {
+                    self.write_bytes(fblock * block_size as u64, buf)?;
+                }
             }
 
             let end = pos + to_be_written as u64;

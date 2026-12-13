@@ -257,18 +257,21 @@ fn with_current_table_mut<R>(f: impl FnOnce(&mut FileTable) -> R) -> R {
 
 /// Add a file to the file descriptor table.
 pub fn add_file_like(f: Arc<dyn FileLike>, cloexec: bool) -> AxResult<c_int> {
-    let curr = current();
-    let thread = curr.as_thread();
-    let limit = thread.proc_data.rlim.read()[RLIMIT_NOFILE].current;
     let inner = match f.downcast_arc::<Pipe>() {
         Ok(pipe) => DescriptorFile::Pipe(pipe::PipeDescriptor::new(pipe)),
         Err(file) => DescriptorFile::Other(file),
     };
+    add_descriptor(inner, cloexec)
+}
+
+pub(crate) fn add_descriptor(inner: DescriptorFile, cloexec: bool) -> AxResult<c_int> {
+    let curr = current();
+    let limit = curr.as_thread().proc_data.rlim.read()[RLIMIT_NOFILE].current;
     let mut descriptor = Some(FileDescriptor { inner, cloexec });
     with_current_table_mut(|table| {
-        // An EMFILE return drops the unopened descriptor outside both locks.
-        let slot = table.available_fd(0, limit as usize)?;
-        table.add_at(slot, descriptor.take().unwrap()).map(|fd| fd as c_int)
+        table
+            .add_with(0, limit as usize, || descriptor.take().unwrap())
+            .map(|fd| fd as c_int)
     })
 }
 

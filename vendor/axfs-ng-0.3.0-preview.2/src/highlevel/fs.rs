@@ -167,13 +167,17 @@ impl FsContext {
     /// Recheck search permissions on the original ancestor chain on cache hits.
     pub fn checked_prefix<'a>(&self,path:&'a str,check:Option<&dyn Fn(&Location)->bool>)
         -> Option<(Location,&'a str)> {
-        let (prefix, leaf) = path.rsplit_once('/')?;
+        // Scan only the final component. ASCII '/' always ends on a UTF-8 boundary.
+        let sep = path.as_bytes().iter().rposition(|&c| c == b'/')?;
+        let (prefix, leaf) = (&path[..sep], &path[sep + 1..]);
         if prefix.is_empty() || leaf.is_empty() || matches!(leaf, "." | "..") { return None; }
         let base = if path.starts_with('/') { &self.root_dir } else { &self.current_dir };
         let epoch = axfs_ng_vfs::path_epoch();
-        let hit=self.prefixes.lock().iter().find(|p|
-            p.epoch == epoch && p.base.ptr_eq(base) && p.path == prefix
-        ).map(|p|(p.dir.clone(),check.map(|_|p.ancestors.clone())));
+        // Sibling creates and unlinks usually reuse the last inserted parent.
+        let hit = self.prefixes.lock().iter().rev().find(|p| {
+            p.epoch == epoch && p.base.ptr_eq(base)
+                && crate::equal_bytes(p.path.as_bytes(), prefix.as_bytes())
+        }).map(|p| (p.dir.clone(), check.map(|_| p.ancestors.clone())));
         if let Some((dir, ancestors))=hit {
             if let (Some(check),Some(chain))=(check,ancestors) && !chain.iter().all(check) {
                 return None;

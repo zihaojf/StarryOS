@@ -230,9 +230,15 @@ impl Thread {
 
 #[extern_trait]
 impl TaskExt for Box<Thread> {
-    fn scope_key(&self) -> usize { Arc::as_ptr(&self.proc_data) as usize }
-    fn enter_shared(&self) { crate::profile::on_task_enter(self); }
-    fn leave_shared(&self) { crate::profile::on_task_leave(self); }
+    fn on_switch_to(&self, next: &Self) {
+        crate::profile::on_task_leave(self);
+        if !Arc::ptr_eq(&self.proc_data, &next.proc_data) {
+            // Both user tasks own a scope. Replace it directly without
+            // passing through the global scope or querying either key twice.
+            unsafe { ActiveScope::set(&next.proc_data.scope) };
+        }
+        crate::profile::on_task_enter(next);
+    }
 
     fn on_enter(&self) {
         // The running thread owns ProcessData. Its scope is immutable after fork.

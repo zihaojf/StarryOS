@@ -132,10 +132,10 @@ impl FpState {
     ///
     /// Saves the current task's FP state (if needed) and restores the next task's FP state
     pub fn switch_to(&mut self, next_fp_state: &FpState) {
-        #[cfg(target_arch = "riscv64")]
-        let lazy = page_table_multiarch::local_asid::enabled();
-        #[cfg(not(target_arch = "riscv64"))]
-        let lazy = false;
+        self.switch_with_mode(next_fp_state, crate::asm::local_asids_enabled());
+    }
+
+    fn switch_with_mode(&mut self, next_fp_state: &FpState, lazy: bool) {
 
         // get the real FP state of the current task
         let current_fs = sstatus::read().fs();
@@ -432,16 +432,19 @@ impl TaskContext {
             self.tp = crate::asm::read_thread_pointer();
             unsafe { crate::asm::write_thread_pointer(next_ctx.tp) };
         }
+        // Both tagged translation and lazy FP depend on the same UP mode.
+        #[cfg(any(feature = "uspace", feature = "fp-simd"))]
+        let tagged = crate::asm::local_asids_enabled();
         #[cfg(feature = "uspace")]
         if self.satp != next_ctx.satp {
             #[cfg(feature = "profile")]
             crate::profile::inc_ctx_root_change();
-            let tagged = unsafe { crate::asm::switch_user_root(next_ctx.satp) };
+            unsafe { crate::asm::switch_user_root(next_ctx.satp, tagged) };
             if !tagged { crate::asm::flush_tlb(None); }
         }
         #[cfg(feature = "fp-simd")]
         {
-            self.fp_state.switch_to(&next_ctx.fp_state);
+            self.fp_state.switch_with_mode(&next_ctx.fp_state, tagged);
         }
 
         unsafe { context_switch(self, next_ctx) }

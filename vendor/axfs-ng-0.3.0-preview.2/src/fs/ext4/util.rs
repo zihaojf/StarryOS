@@ -6,6 +6,8 @@ use super::Ext4Disk;
 
 pub struct AxHal;
 impl SystemHal for AxHal {
+    type Pages = crate::highlevel::DetachedPages;
+
     #[cfg(feature = "profile")]
     fn inode_materialized(reason: lwext4_rust::MaterializeReason) {
         use crate::profile::*;

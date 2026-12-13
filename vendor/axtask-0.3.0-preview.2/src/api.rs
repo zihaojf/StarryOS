@@ -160,11 +160,10 @@ pub fn local_pipe_wait<T>(prepare: impl FnOnce(&AxTaskRef) -> (bool, T)) -> Opti
     }
     #[cfg(not(feature = "smp"))]
     {
-        let curr = current();
         let mut rq = current_run_queue::<NoPreemptIrqSave>();
-        let (block, value) = prepare(&curr);
+        let (block, value) = prepare(rq.local_task());
         if block {
-            let _pin = curr.clone();
+            let _pin = rq.local_task().clone();
             rq.block_local();
         }
         drop(rq);

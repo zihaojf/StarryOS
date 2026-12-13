@@ -11,8 +11,8 @@ use linux_raw_sys::general::*;
 use super::permission::AccessIdentity;
 use crate::{
     file::{
-        Directory, File, FileLike, Pipe, add_file_like, close_file_like, current_files,
-        get_file_like, with_fs,
+        DescriptorFile, Directory, File, FileLike, Pipe, add_descriptor, add_file_like,
+        close_file_like, current_files, get_file_like, with_fs,
     },
     mm::UserPtr,
     pseudofs::{Device, dev::tty},
@@ -93,7 +93,8 @@ fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
     if flags & O_NONBLOCK != 0 {
         f.set_nonblocking(true)?;
     }
-    add_file_like(f, flags & O_CLOEXEC != 0)
+    // Both OpenResult variants above wrap a File or Directory.
+    add_descriptor(DescriptorFile::Other(f), flags & O_CLOEXEC != 0)
 }
 
 /// Open or create a file.

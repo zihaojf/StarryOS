@@ -366,22 +366,6 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         }
     }
 
-    pub fn unblock_pipe_reader(&mut self, task: AxTaskRef) {
-        #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-        if !task.is_idle() && !task.is_realtime() {
-            if task.transition_state(TaskState::Blocked, TaskState::Ready) {
-                let _reserved = self.inner.scheduler.get_mut().reserve_next(task);
-                #[cfg(feature = "profile")]
-                if _reserved {
-                    crate::profile::PIPE_RESERVED.fetch_add(1, Ordering::Relaxed);
-                }
-                peer_ready();
-            }
-            return;
-        }
-        self.unblock_task(task, false);
-    }
-
     /// Unblock one task by inserting it into the run queue.
     ///
     /// This function does nothing if the task is not in [`TaskState::Blocked`],
@@ -410,6 +394,48 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
                 #[cfg(feature = "preempt")]
                 crate::current().set_preempt_pending(true);
             }
+        }
+    }
+}
+
+// Only these guards exclude interrupts and preemption for the entire
+// transition. The local operations must never run under a weaker guard.
+impl AxRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
+    pub fn unblock_pipe_reader(&mut self, task: AxTaskRef) {
+        #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+        if !task.is_idle() && !task.is_realtime() {
+            // The queue guard excludes interrupts on the only CPU. A
+            // signal may already have queued this task before we entered.
+            if task.try_ready_local() {
+                let _reserved = self.inner.scheduler.get_mut().reserve_next(task);
+                #[cfg(feature = "profile")]
+                if _reserved {
+                    crate::profile::PIPE_RESERVED.fetch_add(1, Ordering::Relaxed);
+                }
+                peer_ready();
+            }
+            return;
+        }
+        self.unblock_task(task, false);
+    }
+}
+
+#[cfg(not(feature = "smp"))]
+impl CurrentRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
+    pub(crate) fn local_task(&self) -> &AxTaskRef {
+        &self.current_task
+    }
+
+    pub fn block_local(&mut self) {
+        let curr = &self.current_task;
+        debug_assert!(curr.is_running() && !curr.is_idle());
+        #[cfg(feature = "preempt")]
+        assert!(curr.can_preempt(1));
+        if curr.begin_local_wait() {
+            #[cfg(feature = "profile")]
+            crate::profile::LOCAL_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            self.inner.dispatch(curr);
+            curr.end_local_wait();
         }
     }
 }
@@ -458,7 +484,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         self.inner
             .put_task_with_state(curr.clone(), TaskState::Running, false);
 
-        self.inner.dispatch();
+        self.inner.dispatch(curr);
     }
 
     /// Migrate the current task to a new run queue matching its CPU affinity and reschedule.
@@ -479,7 +505,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         curr.set_state(TaskState::Ready);
 
         // Call `switch_to` to reschedule to the migration task that performs the migration directly.
-        self.inner.switch_to(crate::current(), migration_task);
+        self.inner.switch_to(curr, migration_task);
     }
 
     /// Preempts the current task and reschedules.
@@ -512,7 +538,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         if can_preempt {
             self.inner
                 .put_task_with_state(curr.clone(), TaskState::Running, true);
-            self.inner.dispatch();
+            self.inner.dispatch(curr);
         } else {
             curr.set_preempt_pending(true);
         }
@@ -551,7 +577,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
             }
 
             // Schedule to next task.
-            self.inner.dispatch();
+            self.inner.dispatch(curr);
         }
         unreachable!("task exited!");
     }
@@ -583,25 +609,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         // see `unblock_task()` for details.
 
         debug!("task block: {}", curr.id_name());
-        self.inner.dispatch();
-    }
-
-    #[cfg(not(feature = "smp"))]
-    pub fn block_local(&mut self) {
-        let curr = &self.current_task;
-        debug_assert!(curr.is_running() && !curr.is_idle());
-        #[cfg(feature = "preempt")]
-        assert!(curr.can_preempt(1));
-        curr.set_direct_parked(true);
-        curr.state_seqcst_block();
-        if curr.is_interrupted_seqcst() {
-            curr.set_state(TaskState::Running);
-        } else {
-            #[cfg(feature = "profile")]
-            crate::profile::LOCAL_BLOCKS.fetch_add(1, Ordering::Relaxed);
-            self.inner.dispatch();
-        }
-        curr.set_direct_parked(false);
+        self.inner.dispatch(curr);
     }
 
     /// Blocks the current task atomically with a `SpinNoIrq` wait-queue guard,
@@ -622,7 +630,7 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         drop(guard);
 
         debug!("task block: {}", curr.id_name());
-        self.inner.dispatch();
+        self.inner.dispatch(curr);
         true
     }
 
@@ -740,7 +748,7 @@ impl AxRunQueue {
     }
 
     // A reserved wake is already the first normal RR task. RT wins below.
-    fn dispatch(&mut self) {
+    fn dispatch(&mut self, curr: &CurrentTask) {
         // Real-time tasks always win, the normal scheduler is consulted only
         // when no real-time task is ready.
         // Local IRQs are disabled here. On UP no concurrent CPU can enqueue
@@ -776,10 +784,10 @@ impl AxRunQueue {
             next.id_name(),
             next.state()
         );
-        self.switch_to(crate::current(), next);
+        self.switch_to(curr, next);
     }
 
-    fn switch_to(&mut self, prev_task: CurrentTask, next_task: AxTaskRef) {
+    fn switch_to(&mut self, prev_task: &CurrentTask, next_task: AxTaskRef) {
         // Make sure that IRQs are disabled by kernel guard or other means.
         #[cfg(all(target_os = "none", feature = "irq"))] // Note: irq is faked under unit tests.
         debug_assert!(
@@ -807,21 +815,11 @@ impl AxRunQueue {
         {
             use crate::TaskExt;
 
-            let prev = prev_task.task_ext();
-            let next = next_task.task_ext();
-            if let (Some(a), Some(b)) = (prev, next) {
-                if a.scope_key() != 0 && a.scope_key() == b.scope_key() {
-                    a.leave_shared();
-                    b.enter_shared();
-                } else {
-                    // Both tasks own a user scope; next.on_enter() replaces the
-                    // active scope directly without a transient global reset.
-                    a.leave_shared();
-                    b.on_enter();
-                }
-            } else {
-                if let Some(ext) = prev { ext.on_leave() }
-                if let Some(ext) = next { ext.on_enter() }
+            match (prev_task.task_ext(), next_task.task_ext()) {
+                (Some(prev), Some(next)) => prev.on_switch_to(next),
+                (Some(prev), None) => prev.on_leave(),
+                (None, Some(next)) => next.on_enter(),
+                (None, None) => {}
             }
         }
 
@@ -832,12 +830,12 @@ impl AxRunQueue {
             // Store the weak pointer of **prev_task** in percpu variable `PREV_TASK`.
             #[cfg(feature = "smp")]
             {
-                *PREV_TASK.current_ref_mut_raw() = Arc::downgrade(&prev_task);
+                *PREV_TASK.current_ref_mut_raw() = Arc::downgrade(prev_task);
             }
 
             // The strong reference count of `prev_task` will be decremented by 1,
             // but won't be dropped until `gc_entry()` is called.
-            debug_assert!(Arc::strong_count(&prev_task) > 1);
+            debug_assert!(Arc::strong_count(prev_task) > 1);
             debug_assert!(Arc::strong_count(&next_task) >= 1);
 
             CurrentTask::set_current(prev_task, next_task);

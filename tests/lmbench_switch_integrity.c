@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
+#include <sys/time.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -84,7 +86,69 @@ static void verify_switch_mappings(void) {
     assert(munmap(raw, 2 * region) == 0);
 }
 
+static volatile sig_atomic_t interrupted;
+
+static void on_alarm(int signo) {
+    interrupted = signo;
+}
+
+// Interrupt a local wait with no writer activity. Reuse the same pipe
+// afterward: the cancelled waiter must not consume the next token.
+static void verify_interrupted_wait(void) {
+    int fds[2];
+    struct sigaction sa = { .sa_handler = on_alarm }, old;
+    sigemptyset(&sa.sa_mask);
+    sigset_t mask, saved;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGALRM);
+    assert(pipe(fds) == 0);
+    assert(sigaction(SIGALRM, &sa, &old) == 0);
+    assert(sigprocmask(SIG_UNBLOCK, &mask, &saved) == 0);
+    struct itimerval timer = {
+        .it_value = { .tv_usec = 50000 }, .it_interval = { .tv_usec = 50000 }
+    };
+    uint32_t token = 0;
+    assert(setitimer(ITIMER_REAL, &timer, NULL) == 0);
+    ssize_t n = read(fds[0], &token, sizeof(token));
+    int err = errno;
+    timer = (struct itimerval){0};
+    assert(setitimer(ITIMER_REAL, &timer, NULL) == 0);
+    assert(n == -1 && err == EINTR && interrupted == SIGALRM);
+    assert(sigprocmask(SIG_SETMASK, &saved, NULL) == 0);
+    assert(sigaction(SIGALRM, &old, NULL) == 0);
+    uint32_t sent = 0x3456789a;
+    assert(write(fds[1], &sent, sizeof(sent)) == sizeof(sent));
+    assert(read(fds[0], &token, sizeof(token)) == sizeof(token) && token == sent);
+    assert(close(fds[1]) == 0 && read(fds[0], &token, sizeof(token)) == 0);
+    assert(close(fds[0]) == 0);
+}
+
+// Remove one base page at a time and fault first on the opposite half.
+// Neighboring pages must retain their data and the new page must be zero.
+static void verify_split_pairs(void) {
+    enum { page = 4096, region = page * 8 };
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    void *raw = mmap(NULL, 2 * region, PROT_READ | PROT_WRITE, flags, -1, 0);
+    assert(raw != MAP_FAILED);
+    volatile unsigned char *base = (void *)(((uintptr_t)raw + region - 1) &
+                                            ~(uintptr_t)(region - 1));
+    for (unsigned i = 0; i < 8; ++i) base[i * page] = 0x70 + i;
+    for (unsigned i = 0; i < 8; ++i) {
+        void *hole = (void *)(base + i * page);
+        assert(munmap(hole, page) == 0);
+        unsigned other = i ^ 4;
+        assert(base[other * page] == 0x70 + other);
+        assert(mmap(hole, page, PROT_READ | PROT_WRITE, flags | MAP_FIXED, -1, 0) == hole);
+        assert(base[i * page] == 0);
+        base[i * page] = 0x70 + i;
+        for (unsigned j = 0; j < 8; ++j) assert(base[j * page] == 0x70 + j);
+    }
+    assert(munmap(raw, 2 * region) == 0);
+}
+
 int main(void) {
+    verify_interrupted_wait();
+    verify_split_pairs();
     verify_switch_mappings();
     sigset_t mask;
     sigemptyset(&mask);

@@ -404,6 +404,13 @@ impl PageCache {
         self.paddr()
     }
 
+    // Transfer the page's sole resource without running the single-frame
+    // destructor. The receiver must return it as UsageKind::PageCache.
+    #[cfg(feature = "ext4")]
+    fn into_frame(self) -> usize {
+        core::mem::ManuallyDrop::new(self).addr.as_usize()
+    }
+
     fn bytes(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.addr.as_ptr(), PAGE_SIZE) }
     }
@@ -426,6 +433,59 @@ impl Drop for PageCache {
             warn!("dirty page dropped without flushing");
         }
         global_allocator().dealloc_pages(self.addr.as_usize(), 1, UsageKind::PageCache);
+    }
+}
+
+/// A closed file's frames, without the cache, mappings or inode references.
+/// The delayed inode owns the run exclusively. Keeping the addresses inline
+/// avoids a second allocation and a filesystem -> page-cache lock inversion.
+#[cfg(feature = "ext4")]
+pub struct DetachedPages {
+    frames: [usize; Self::CAPACITY],
+    count: usize,
+}
+
+#[cfg(feature = "ext4")]
+impl DetachedPages {
+    const CAPACITY: usize = 4;
+
+    fn take(map: &mut PageMap) -> Self {
+        let mut pages = Self { frames: [0; Self::CAPACITY], count: map.count };
+        for (slot, page) in pages.frames.iter_mut().zip(map.direct.drain(..)) {
+            *slot = page.unwrap().into_frame();
+        }
+        map.count = 0;
+        map.evict_cursor = 0;
+        pages
+    }
+
+    fn release_from(&mut self, first: usize) {
+        global_allocator().dealloc_pages_4k_batch(
+            &self.frames[first..self.count], UsageKind::PageCache,
+        );
+        self.count = first;
+    }
+}
+
+#[cfg(feature = "ext4")]
+impl lwext4_rust::StagedPages for DetachedPages {
+    fn chunk(&self, offset: usize) -> &[u8] {
+        let frame = self.frames[..self.count][offset / PAGE_SIZE];
+        // Only initialized, unmapped pages with no listeners are donated.
+        // The run owns this frame until truncate or drop under the FS lock.
+        let bytes = unsafe { core::slice::from_raw_parts(frame as *const u8, PAGE_SIZE) };
+        &bytes[offset % PAGE_SIZE..]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.release_from(len.div_ceil(PAGE_SIZE));
+    }
+}
+
+#[cfg(feature = "ext4")]
+impl Drop for DetachedPages {
+    fn drop(&mut self) {
+        self.release_from(0);
     }
 }
 
@@ -591,14 +651,20 @@ impl PageMap {
     /// directly to the allocator in bounded batches, bypassing dirty writeback.
     #[cfg(feature = "ext4")]
     fn discard_unlinked(&mut self) {
+        // The common single-page file needs neither a batch nor a tree walk.
+        if self.direct.len() == 1 && self.count == 1 && self.overflow.is_empty() {
+            let mut page = self.direct.pop().unwrap().unwrap();
+            page.dirty = false;
+            self.count = 0;
+            self.evict_cursor = 0;
+            return;
+        }
         let mut batch = [0usize; 16];
         let mut used = 0;
         let pages = self.direct.drain(..).flatten()
             .chain(core::mem::take(&mut self.overflow).into_values());
         for page in pages {
-            // The only resource owned by PageCache is its single 4K frame.
-            // Do not run its single-page destructor after transferring it.
-            batch[used] = core::mem::ManuallyDrop::new(page).addr.as_usize();
+            batch[used] = page.into_frame();
             used += 1;
             if used == batch.len() {
                 global_allocator().dealloc_pages_4k_batch(&batch, UsageKind::PageCache);
@@ -639,6 +705,10 @@ pub(crate) struct CachedFileShared {
     pub(crate) close_times: kspin::SpinNoPreempt<(Option<core::time::Duration>, core::time::Duration)>,
     #[cfg(feature = "ext4")]
     mapping_reuse: Mutex<MappingReuse>,
+    // Delayed ext4 inodes have a mount-wide cache identity, including after
+    // materialization. Their metadata readers can sample cached_len directly.
+    #[cfg(feature = "ext4")]
+    indexed: bool,
     page_cache: Mutex<PageMap>,
     evict_listeners: Mutex<LinkedList<EvictListenerAdapter>>,
     cached_len: AtomicU64,
@@ -650,6 +720,8 @@ impl CachedFileShared {
         Self {
             #[cfg(feature = "ext4")]
             mapping_reuse: Mutex::new(MappingReuse::Unused),
+            #[cfg(feature = "ext4")]
+            indexed: false,
             #[cfg(all(feature = "ext4", feature = "times"))]
             close_times: Default::default(),
             page_cache: Mutex::new(PageMap::new(256)),
@@ -659,10 +731,23 @@ impl CachedFileShared {
         }
     }
 
+    #[cfg(feature = "ext4")]
+    pub(crate) fn new_delayed(empty: bool) -> Self {
+        let mut shared = Self::new();
+        shared.indexed = true;
+        if empty {
+            *shared.cached_len.get_mut() = 0;
+            *shared.on_disk_len.get_mut() = 0;
+        }
+        shared
+    }
+
     pub fn new_unbounded() -> Self {
         Self {
             #[cfg(feature = "ext4")]
             mapping_reuse: Mutex::new(MappingReuse::Unused),
+            #[cfg(feature = "ext4")]
+            indexed: false,
             #[cfg(all(feature = "ext4", feature = "times"))]
             close_times: Default::default(),
             page_cache: Mutex::new(PageMap::new_unbounded()),
@@ -670,6 +755,13 @@ impl CachedFileShared {
             cached_len: AtomicU64::new(LEN_UNKNOWN),
             on_disk_len: AtomicU64::new(LEN_UNKNOWN),
         }
+    }
+
+    #[cfg(feature = "ext4")]
+    pub(crate) fn buffered_end(&self) -> Option<u64> {
+        // No page lock here. A page miss may already be waiting for ext4.
+        let end = self.cached_len.load(Ordering::Acquire);
+        (end != LEN_UNKNOWN && end > self.on_disk_len.load(Ordering::Acquire)).then_some(end)
     }
 
     #[cfg(feature = "ext4")]
@@ -685,11 +777,54 @@ impl CachedFileShared {
 
     /// Discard all cached pages without writing back (used when an inode is unlinked).
     #[cfg(feature = "ext4")]
-    pub(crate) fn discard_dirty(&self) {
-        let mut guard = self.page_cache.lock();
-        guard.discard_unlinked();
-        self.cached_len.store(0, Ordering::Release);
-        self.on_disk_len.store(0, Ordering::Release);
+    pub(crate) fn discard_dirty(mut self: Arc<Self>) {
+        // Final unlink already removed the index and its weak reference.
+        // A writeback snapshot can still share the cache. In that case,
+        // serialize with it and reset lengths as well as the page map.
+        if let Some(cache) = Arc::get_mut(&mut self) {
+            cache.page_cache.get_mut().discard_unlinked();
+        } else {
+            let mut guard = self.page_cache.lock();
+            guard.discard_unlinked();
+            self.cached_len.store(0, Ordering::Release);
+            self.on_disk_len.store(0, Ordering::Release);
+        }
+    }
+
+    /// Only LRU eviction may give up the page map. Sync, mappings and
+    /// partially cached files still need the normal writeback protocol.
+    #[cfg(feature = "ext4")]
+    pub(crate) fn donate_on_eviction(
+        self: &Arc<Self>, fs: &crate::fs::ext4::Ext4Filesystem, ino: u32,
+    ) -> bool {
+        if !self.indexed || Arc::strong_count(self) != 1 {
+            return false;
+        }
+        let mut map = self.page_cache.lock();
+        let len = self.cached_len.load(Ordering::Acquire);
+        if len == 0 || len > (DetachedPages::CAPACITY * PAGE_SIZE) as u64
+            || self.on_disk_len.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let len = len as usize;
+        let pages = len.div_ceil(PAGE_SIZE);
+        // Keep the existing logical byte limit. Never pin more physical
+        // memory than the corresponding power-of-two heap allocation.
+        if pages * PAGE_SIZE > len.next_power_of_two()
+            || map.count != pages || map.direct.len() != pages
+            || !map.direct.iter().all(|p| p.as_ref().is_some_and(|p| p.dirty && !p.mapped))
+            || !self.can_retain()
+        {
+            return false;
+        }
+        // A racing open through the weak index will see either the original
+        // map or an empty map with a readable backing of the same length.
+        if !fs.stage_pages(ino, len, || DetachedPages::take(&mut map)) {
+            return false;
+        }
+        self.on_disk_len.store(len as u64, Ordering::Release);
+        true
     }
 
     /// Flush dirty pages and any deferred length extension to ext4 while
@@ -1201,7 +1336,7 @@ impl CachedFile {
         let (mut cached_len, _) = self.ensure_lengths(file)?;
         let offset = position.unwrap_or(cached_len);
         let end = offset.checked_add(remaining).ok_or(VfsError::InvalidInput)?;
-        // Publish a single ext4 size extension before unlocking the page map,
+        // Publish a single physical ext4 size extension before unlocking the page map,
         // including when a later page fails. Eviction still needs the current
         // cached length after every successfully written page.
         #[cfg(feature = "ext4")]
@@ -1218,7 +1353,7 @@ impl CachedFile {
             }
         }
         #[cfg(feature = "ext4")]
-        let mut extension = if end > cached_len {
+        let mut extension = if !self.shared.indexed && end > cached_len {
             self.inner.entry().downcast().ok().map(|inode| PendingExtension { inode, end: 0 })
         } else {
             None
@@ -1288,8 +1423,10 @@ impl CachedFile {
             let new_end = offset + written as u64;
             if new_end > cached_len {
                 #[cfg(feature = "ext4")]
-                if let Some(pending) = &mut extension {
-                    pending.end = new_end;
+                if self.shared.indexed || extension.is_some() {
+                    if let Some(pending) = &mut extension {
+                        pending.end = new_end;
+                    }
                     self.shared.cached_len.store(new_end, Ordering::Release);
                     cached_len = new_end;
                     continue;
@@ -1497,8 +1634,16 @@ impl CachedFile {
 impl Drop for CachedFile {
     fn drop(&mut self) {
         if Arc::strong_count(&self.shared) > 1 {
-            // If there are other references to this cached file (or it is
-            // already retained in the mount's page cache), skip flushing.
+            // An indexed stat can temporarily own a reference under the
+            // non-preemptible registry lock. Only another CPU can overlap.
+            #[cfg(feature = "ext4")]
+            if !self.shared.indexed || axhal::cpu_num() == 1
+                || self.inner.entry().downcast::<crate::fs::ext4::Inode>()
+                    .is_ok_and(|inode| inode.has_other_cache_owner(&self.shared))
+            {
+                return;
+            }
+            #[cfg(not(feature = "ext4"))]
             return;
         }
         #[cfg(feature = "ext4")]

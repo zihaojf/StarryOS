@@ -17,6 +17,9 @@ use axdriver::{AxBlockDevice, AxDeviceContainer, prelude::*};
 
 mod fs;
 
+mod bytes;
+use bytes::equal_bytes;
+
 mod highlevel;
 pub use highlevel::*;
 

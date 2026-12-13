@@ -1,4 +1,7 @@
+#define _GNU_SOURCE
 #include <assert.h>
+#include <dirent.h>
+#include <sys/resource.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -223,6 +226,41 @@ static void verify_delayed_closes(void) {
     }
 }
 
+// The creator first touches its lazy cache after another fd changed EOF.
+// Exercise both an active writer and a closed, retained cache.
+static void verify_lazy_first_io(void) {
+    const char *path = "./growth-lazy";
+    for (int resize = 0; resize < 2; ++resize) {
+        struct stat st;
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_APPEND, 0600);
+        int other = open(path, O_RDWR);
+        assert(fd >= 0 && other >= 0);
+        off_t end = resize ? block + 3 : 3;
+        if (resize) {
+            assert(ftruncate(other, end) == 0);
+        } else {
+            assert(write(other, "abc", 3) == 3);
+            assert(close(other) == 0);
+        }
+        assert(stat(path, &st) == 0 && st.st_size == end);
+        assert(write(fd, "!", 1) == 1);
+        assert(fstat(fd, &st) == 0 && st.st_size == end + 1);
+        if (resize) {
+            assert(fstat(other, &st) == 0 && st.st_size == end + 1);
+            assert(close(other) == 0);
+        }
+        assert(fsync(fd) == 0 && close(fd) == 0);
+        fd = open(path, O_RDWR);
+        assert(fd >= 0 && pread(fd, data, 4, end - 3) == 4);
+        assert(memcmp(data, resize ? "\0\0\0!" : "abc!", 4) == 0);
+        assert(ftruncate(fd, 1) == 0);
+        assert(stat(path, &st) == 0 && st.st_size == 1);
+        assert(pwrite(fd, "Z", 1, block * 2) == 1);
+        assert(stat(path, &st) == 0 && st.st_size == block * 2 + 1);
+        assert(close(fd) == 0 && unlink(path) == 0);
+    }
+}
+
 static void verify_staged_identity(void) {
     const char *path = "./growth-staged";
     const char *alias = "./growth-staged-link";
@@ -385,9 +423,315 @@ static void verify_retained_reopen(void) {
     }
 }
 
+static void create_eviction_files(int first, int end, int length) {
+    char path[64];
+    for (int i = first; i < end; ++i) {
+        snprintf(path, sizeof(path), "./growth-evict-%d", i);
+        int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0);
+        for (int j = 0; j < 3; ++j)
+            memset(data + j * block, (i + j) % 251 + 1, block);
+        assert(write(fd, data, length) == length);
+        assert(close(fd) == 0);
+    }
+}
+
+// Exceed the retained page budget on both platforms. Check the oldest
+// inodes while most of the files are still live, then release the tail.
+static void verify_evicted_pages(void) {
+    enum { count = 11120, length = 2 * block + block / 2 };
+    unsigned char expected[length];
+    char path[64];
+    create_eviction_files(0, count, length);
+    for (int i = 0; i < 6; ++i) {
+        snprintf(path, sizeof(path), "./growth-evict-%d", i);
+        for (int j = 0; j < length; ++j)
+            expected[j] = i + j / block + 1;
+        int fd = open(path, O_RDWR);
+        struct stat st;
+        assert(fd >= 0 && fstat(fd, &st) == 0 && st.st_size == length);
+        if (i == 0) {
+            // Force publication directly from detached pages.
+            assert(fsync(fd) == 0);
+        } else if (i == 1) {
+            // A second writer changes bytes on both sides of a page boundary.
+            int other = open(path, O_RDWR);
+            assert(other >= 0 && pwrite(other, "abcd", 4, block - 2) == 4);
+            memcpy(expected + block - 2, "abcd", 4);
+            assert(close(other) == 0);
+            assert(fdatasync(fd) == 0);
+        } else if (i == 2 || i == 3) {
+            // Shrinking then growing must not reveal an old partial page.
+            int keep = i == 2 ? block + 11 : 0;
+            assert(ftruncate(fd, keep) == 0);
+            assert(ftruncate(fd, length) == 0);
+            memset(expected + keep, 0, length - keep);
+        } else if (i == 4) {
+            assert(unlink(path) == 0);
+        } else {
+            assert(link(path, "./growth-evict-alias") == 0);
+            assert(unlink(path) == 0);
+            strcpy(path, "./growth-evict-alias");
+        }
+        memset(data, 0xa5, sizeof(data));
+        assert(pread(fd, data, sizeof(data), 0) == length);
+        assert(memcmp(data, expected, length) == 0);
+        assert(close(fd) == 0);
+        if (i == 4) continue;
+        fd = open(path, O_RDONLY);
+        assert(fd >= 0 && pread(fd, data, 16, block - 8) == 16);
+        assert(memcmp(data, expected + block - 8, 16) == 0);
+        assert(close(fd) == 0 && unlink(path) == 0);
+    }
+    // Keep the remaining files live, cross the delayed byte limit on LA
+    // and leave a partial last block in every file. Some old records have
+    // now moved to disk, while others still own detached or cached pages.
+    enum { total = 13200 };
+    create_eviction_files(count, total, length);
+    for (int i = 6; i < total; i += 127) {
+        snprintf(path, sizeof(path), "./growth-evict-%d", i);
+        int fd = open(path, O_RDWR);
+        assert(fd >= 0);
+        if (i == 6) assert(fsync(fd) == 0);
+        memset(data, 0, sizeof(data));
+        assert(pread(fd, data, sizeof(data), 0) == length);
+        for (int j = 0; j < length; ++j)
+            assert(data[j] == (i + j / block) % 251 + 1);
+        assert(close(fd) == 0);
+    }
+    for (int i = total - 1; i >= 6; --i) {
+        snprintf(path, sizeof(path), "./growth-evict-%d", i);
+        assert(unlink(path) == 0);
+    }
+}
+
+static void verify_prefix_reuse(void) {
+    const char *dirs[] = {"growth-dir-a", "growth-dir-b"};
+    const char *names[] = {"long-prefix-0000", "long-prefix-0001", "long-prefix-0001a",
+                           "long-prefix-0001b"};
+    int base[2];
+    // Use the same relative path under distinct dirfds. Entries differ at
+    // the end of a word or in the short tail following it.
+    for (int i = 0; i < 2; ++i) {
+        assert(mkdir(dirs[i], 0700) == 0);
+        base[i] = open(dirs[i], O_DIRECTORY | O_RDONLY);
+        assert(base[i] >= 0 && mkdirat(base[i], "nested0", 0700) == 0);
+        for (int j = 0; j < 4; ++j) {
+            char path[64];
+            snprintf(path, sizeof(path), "nested0/%s", names[j]);
+            assert(mkdirat(base[i], path, 0700) == 0);
+        }
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int j = 0; j < 4; ++j) {
+            for (int i = 0; i < 2; ++i) {
+                char path[64], byte, expected = 'a' + 4 * i + j;
+                snprintf(path, sizeof(path), "nested0/%s/file", names[j]);
+                int fd = openat(base[i], path, pass ? O_RDONLY : O_CREAT | O_EXCL | O_RDWR, 0600);
+                assert(fd >= 0);
+                if (pass) {
+                    assert(read(fd, &byte, 1) == 1 && byte == expected);
+                    assert(unlinkat(base[i], path, 0) == 0);
+                } else {
+                    assert(write(fd, &expected, 1) == 1);
+                }
+                assert(close(fd) == 0);
+            }
+        }
+    }
+    // Rename a cached parent, then replace the old name with a symlink.
+    const char *old = "nested0/long-prefix-0000";
+    const char *moved = "nested0/moved";
+    const char *leaf = "nested0/long-prefix-0000/probe";
+    int fd = openat(base[0], leaf, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    assert(renameat(base[0], old, base[0], moved) == 0);
+    assert(openat(base[0], leaf, O_RDONLY) == -1 && errno == ENOENT);
+    assert(symlinkat("long-prefix-0001", base[0], old) == 0);
+    fd = openat(base[0], leaf, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    assert(unlinkat(base[0], "nested0/long-prefix-0001/probe", 0) == 0);
+    assert(unlinkat(base[0], old, 0) == 0);
+    assert(renameat(base[0], moved, base[0], old) == 0);
+    assert(unlinkat(base[0], leaf, 0) == 0);
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 4; ++j) {
+            char path[64];
+            snprintf(path, sizeof(path), "nested0/%s", names[j]);
+            assert(unlinkat(base[i], path, AT_REMOVEDIR) == 0);
+        }
+        assert(unlinkat(base[i], "nested0", AT_REMOVEDIR) == 0);
+        assert(close(base[i]) == 0 && rmdir(dirs[i]) == 0);
+    }
+}
+
+static void verify_descriptor_reuse(void) {
+    const char *path = "./growth-fd";
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0 && fd < 120);
+    int hole = dup(fd);
+    assert(hole > fd && hole < 124);
+    // Force the free-slot search across the bitmap word boundary.
+    for (int i = 124; i <= 128; ++i)
+        assert(dup3(fd, i, O_CLOEXEC) == i);
+    assert(close(hole) == 0);
+    assert(fcntl(fd, F_DUPFD_CLOEXEC, 124) == 129);
+    assert(fcntl(129, F_GETFD) == FD_CLOEXEC);
+    assert(open(path, O_RDONLY) == hole);
+    assert(fcntl(hole, F_GETFD) == 0);
+    assert(dup3(fd, hole, O_CLOEXEC) == hole);
+    assert(fcntl(hole, F_GETFD) == FD_CLOEXEC);
+    struct rlimit saved, small;
+    assert(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+    small = saved;
+    small.rlim_cur = hole + 1;
+    assert(setrlimit(RLIMIT_NOFILE, &small) == 0);
+    assert(open(path, O_RDONLY) == -1 && errno == EMFILE);
+    assert(close(hole) == 0 && open(path, O_RDONLY) == hole);
+    assert(setrlimit(RLIMIT_NOFILE, &saved) == 0);
+    // Fill from the lower bound, crossing the already occupied 124..129.
+    for (int i = hole + 1; i < 124; ++i) assert(dup(fd) == i);
+    assert(dup(fd) == 130 && dup(fd) == 131);
+    assert(close(127) == 0 && dup(fd) == 127 && dup(fd) == 132);
+    for (int i = hole + 1; i <= 132; ++i) assert(close(i) == 0);
+    assert(close(hole) == 0 && close(fd) == 0 && unlink(path) == 0);
+}
+
+static void verify_name_transactions(void) {
+    const char *dirs[] = {"txn-left", "txn-right"};
+    const char *names[] = {"0123456789abcde", "0123456789abcdef", "0123456789abcdef0",
+                           "0123456789abcdef1", "0123456789abcdef-目录",
+                           "0123456789abcdef-long-name-preserved-across-materialization"};
+    enum { count = sizeof(names) / sizeof(names[0]) };
+    int base[2];
+    for (int i = 0; i < 2; ++i) {
+        assert(mkdir(dirs[i], 0700) == 0);
+        base[i] = open(dirs[i], O_DIRECTORY | O_RDONLY);
+        assert(base[i] >= 0);
+    }
+    for (int j = 0; j < count; ++j) {
+        for (int i = 0; i < 2; ++i) {
+            int fd = openat(base[i], names[j], O_CREAT | O_EXCL | O_RDWR, 0600);
+            char marker = 'a' + i * count + j;
+            assert(fd >= 0 && write(fd, &marker, 1) == 1);
+            if (j & 1) assert(fsync(fd) == 0);
+            assert(close(fd) == 0);
+            assert(openat(base[i], names[j], O_CREAT | O_EXCL | O_RDWR, 0600) == -1);
+            assert(errno == EEXIST);
+        }
+    }
+    // Enumerate both pending names and persistent names exactly once.
+    for (int i = 0; i < 2; ++i) {
+        DIR *dir = opendir(dirs[i]);
+        assert(dir);
+        int seen[count] = {0};
+        struct dirent *e;
+        while ((e = readdir(dir))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            int j = 0;
+            while (j < count && strcmp(e->d_name, names[j])) ++j;
+            assert(j < count && !seen[j]++);
+        }
+        assert(closedir(dir) == 0);
+        for (int j = 0; j < count; ++j) {
+            char byte;
+            int fd = openat(base[i], names[j], O_RDONLY);
+            assert(seen[j] && fd >= 0 && read(fd, &byte, 1) == 1 && close(fd) == 0);
+            assert(byte == 'a' + i * count + j);
+        }
+    }
+    const char *moved = "renamed-0123456789abcdef-long";
+    assert(renameat(base[0], names[2], base[1], moved) == 0);
+    // The destination dentry is cold. A failed exclusive create must leave
+    // both the insertion slot and the original file intact.
+    assert(openat(base[1], moved, O_CREAT | O_EXCL | O_WRONLY, 0600) == -1 && errno == EEXIST);
+    char byte;
+    int fd = openat(base[1], moved, O_RDONLY);
+    assert(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'c' && close(fd) == 0);
+    assert(unlinkat(base[1], moved, 0) == 0);
+    fd = openat(base[0], names[2], O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    for (int i = 0; i < 2; ++i) {
+        for (int j = count - 1; j >= 0; --j) assert(unlinkat(base[i], names[j], 0) == 0);
+        assert(close(base[i]) == 0 && rmdir(dirs[i]) == 0);
+    }
+}
+
+static void verify_unlinkat_reuse(void) {
+    const char *dir = "unlink-reuse", *name = "same-name";
+    const off_t offset = block - 2;
+    char buf[4];
+    struct stat before, after;
+    assert(stat(".", &before) == 0);
+    assert(mkdir(dir, 0700) == 0);
+    assert(stat(".", &after) == 0 && after.st_nlink == before.st_nlink + 1);
+    assert(unlinkat(AT_FDCWD, dir, 0) == -1 && errno == EISDIR);
+    int base = open(dir, O_DIRECTORY | O_RDONLY);
+    assert(base >= 0);
+    // A staged child may be the only entry, with no physical dirent yet.
+    int pending = openat(base, name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    assert(pending >= 0 && close(pending) == 0);
+    assert(unlinkat(AT_FDCWD, dir, AT_REMOVEDIR) == -1 && errno == ENOTEMPTY);
+    pending = openat(base, name, O_RDWR);
+    assert(pending >= 0 && fsync(pending) == 0 && close(pending) == 0);
+    assert(unlinkat(AT_FDCWD, dir, AT_REMOVEDIR) == -1 && errno == ENOTEMPTY);
+    assert(stat(".", &after) == 0 && after.st_nlink == before.st_nlink + 1);
+    assert(unlinkat(base, name, 0) == 0);
+    // Rebind the name while two opens still pin the old file, with and without a hard link.
+    for (int linked = 0; linked < 2; ++linked) {
+        int old = openat(base, name, O_CREAT | O_EXCL | O_RDWR, 0600);
+        assert(old >= 0 && pwrite(old, "ABCD", 4, offset) == 4);
+        if (linked) assert(linkat(base, name, base, "alias", 0) == 0);
+        assert(unlinkat(base, name, AT_REMOVEDIR) == -1 && errno == ENOTDIR);
+        int peer = openat(base, linked ? "alias" : name, O_RDONLY);
+        assert(peer >= 0 && unlinkat(base, name, 0) == 0);
+        assert(unlinkat(base, name, 0) == -1 && errno == ENOENT);
+        int next = openat(base, name, O_CREAT | O_EXCL | O_RDWR, 0600);
+        assert(next >= 0 && pwrite(next, "WXYZ", 4, offset) == 4);
+        assert(pread(peer, buf, 4, offset) == 4 && memcmp(buf, "ABCD", 4) == 0);
+        if (linked) assert(unlinkat(base, "alias", 0) == 0);
+        assert(pwrite(old, "abcd", 4, offset) == 4 && close(old) == 0);
+        assert(pread(peer, buf, 4, offset) == 4 && memcmp(buf, "abcd", 4) == 0);
+        assert(close(peer) == 0 && close(next) == 0);
+        next = openat(base, name, O_RDONLY);
+        assert(next >= 0 && pread(next, buf, 4, offset) == 4 && memcmp(buf, "WXYZ", 4) == 0);
+        assert(close(next) == 0 && unlinkat(base, name, 0) == 0);
+    }
+    assert(close(base) == 0 && unlinkat(AT_FDCWD, dir, AT_REMOVEDIR) == 0);
+    assert(stat(".", &after) == 0 && after.st_nlink == before.st_nlink);
+}
+
+static void verify_exclusive_race(void) {
+    const char *path = "./txn-concurrent-exclusive-long-name";
+    pid_t child = fork();
+    assert(child >= 0);
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    int won = fd >= 0;
+    if (won) {
+        assert(write(fd, child ? "p" : "c", 1) == 1 && close(fd) == 0);
+    } else {
+        assert(errno == EEXIST);
+    }
+    if (!child) _exit(won);
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    assert(won + WEXITSTATUS(status) == 1);
+    char marker;
+    fd = open(path, O_RDONLY);
+    assert(fd >= 0 && read(fd, &marker, 1) == 1 && marker == (won ? 'p' : 'c'));
+    assert(close(fd) == 0 && unlink(path) == 0);
+}
+
 int main(void) {
+    verify_name_transactions();
+    verify_unlinkat_reuse();
+    verify_exclusive_race();
+    verify_prefix_reuse();
+    verify_descriptor_reuse();
+    verify_evicted_pages();
     verify_retained_reopen();
     verify_inode_reuse();
+    verify_lazy_first_io();
     verify_staged_identity();
     verify_concurrent_append();
     verify_discard_batches();

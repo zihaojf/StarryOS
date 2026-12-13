@@ -543,6 +543,7 @@ mod imp {
         let (reap_passes, reap_scanned, reap_requeued) = axtask::profile::reap_stats();
         let (asid_hits, asid_misses) = axhal::profile::asid_lookups();
         let (la_reuse, la_probe, la_small) = axhal::profile::la_refills();
+        let [la_align, la_gap, la_attr, la_sibling] = axhal::profile::la_refill_rejects();
         let ctx_switch_count = axtask::profile::ctx_switch_count();
         let ctx_root_changes = axhal::profile::ctx_root_changes();
         let (pipe_blocks, pipe_reserved, pipe_dispatched) = axtask::profile::pipe_handoffs();
@@ -646,6 +647,8 @@ mod imp {
                  \"reap_passes\": {reap_passes}, \"reap_scanned\": {reap_scanned}, \"reap_requeued\": {reap_requeued},\n\x20     \
                  \"asid_hits\": {asid_hits}, \"asid_misses\": {asid_misses},\n\x20     \
                  \"la_refill_reuse\": {la_reuse}, \"la_refill_probe\": {la_probe}, \"la_refill_small\": {la_small},\n\x20     \
+                 \"la_refill_misaligned\": {la_align}, \"la_refill_frame_gap\": {la_gap},\n\x20     \
+                 \"la_refill_attr_mismatch\": {la_attr}, \"la_refill_partial_sibling\": {la_sibling},\n\x20     \
                  \"task_yield_count\": {task_yield_count},\n\x20     \"spinlock_contended\": \
                  null,\n\x20     \"spinlock_note\": \"N/A (lock contention is not instrumented)\"\n\x20   }}\n\x20 }}\n",
                 ticks_to_ms(blk_read_ticks, freq),

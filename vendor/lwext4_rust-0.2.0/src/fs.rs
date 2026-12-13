@@ -18,7 +18,21 @@ pub enum MaterializeReason {
     Other,
 }
 
+/// Immutable backing transferred from a cache. Chunks must cover the
+/// complete initialized file prefix without holes. Called under the FS lock,
+/// so implementations must not acquire the cache lock or perform I/O.
+pub trait StagedPages: Send + Sync {
+    fn chunk(&self, offset: usize) -> &[u8];
+    fn truncate(&mut self, len: usize);
+}
+
+impl StagedPages for core::convert::Infallible {
+    fn chunk(&self, _: usize) -> &[u8] { match *self {} }
+    fn truncate(&mut self, _: usize) { match *self {} }
+}
+
 pub trait SystemHal {
+    type Pages: StagedPages = core::convert::Infallible;
     fn inode_materialized(_reason: MaterializeReason) {}
     fn now() -> Option<Duration>;
 }
@@ -192,19 +206,13 @@ impl<V> InoMap<V> {
     }
 
     fn remove(&mut self, key: u32) -> Option<V> {
-        if self.len == 0 {
-            return None;
-        }
+        self.remove_at(self.slot(key)?)
+    }
+
+    // Only valid until the next insertion or backward-shift deletion.
+    fn remove_at(&mut self, idx: usize) -> Option<V> {
         let mask = self.slots.len() - 1;
-        let mut idx = Self::hash(key, mask);
-        loop {
-            match &self.slots[idx] {
-                None => return None,
-                Some((k, _)) if *k == key => break,
-                _ => idx = (idx + 1) & mask,
-            }
-        }
-        let removed = self.slots[idx].take().map(|(_, v)| v);
+        let (_, removed) = self.slots[idx].take()?;
         self.len -= 1;
         let mut hole = idx;
         let mut cur = (idx + 1) & mask;
@@ -218,7 +226,7 @@ impl<V> InoMap<V> {
             }
             cur = (cur + 1) & mask;
         }
-        removed
+        Some(removed)
     }
 
     fn retain(&mut self, mut f: impl FnMut(u32, &mut V) -> bool) {
@@ -247,7 +255,7 @@ use delayed::Delayed;
 
 pub struct Ext4Filesystem<Hal: SystemHal, Dev: BlockDevice> {
     inner: Box<ext4_fs>,
-    delayed: Delayed,
+    delayed: Delayed<Hal::Pages>,
     pending: Vec<Option<PendingFile>>,
     closed: VecDeque<ClosedPage>,
     reserved: u64,
@@ -571,7 +579,9 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         if let Some(p)=self.delayed.nodes.get(ino) {
             let n=p.attr.size.saturating_sub(offset).min(buf.len() as u64) as usize;
             let copied=p.data.len().saturating_sub(offset as usize).min(n);
-            if copied!=0 {buf[..copied].copy_from_slice(&p.data[offset as usize..offset as usize+copied]);}
+            if copied != 0 {
+                p.data.read(offset as usize, &mut buf[..copied]);
+            }
             buf[copied..n].fill(0);return Ok(n);
         }
         let ino=self.disk_ino(ino);
@@ -735,10 +745,8 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
     pub fn set_len(&mut self, ino: u32, len: u64) -> Ext4Result<()> {
         if len > self.delayed.byte_limit as u64 { self.materialize_for(ino, MaterializeReason::ByteLimit)?; }
-        if let Some(p)=self.delayed.nodes.get_mut(ino) {
-            if len < p.data.len() as u64 { self.delayed.bytes-=p.data.len()-len as usize;
-                p.data.truncate(len as usize);p.data.shrink_to_fit();}
-            p.attr.size=len; return Ok(());
+        if self.delayed.resize(ino, len) {
+            return Ok(());
         }
         let ino=self.disk_ino(ino);
 
@@ -780,6 +788,9 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     fn create_inode(
         &mut self, parent: u32, name: &str, ty: InodeType, mode: u32, owner: Option<(u32, u32)>,
     ) -> Ext4Result<InodeRef<Hal>> {
+        if self.pending_name(parent, name).is_some() {
+            return Err((EEXIST as i32).into());
+        }
         self.reap_orphans()?;
         self.make_space(0)?;
         let mut child = self.alloc_inode(ty)?;
@@ -830,7 +841,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             dst_dir_ref.inc_nlink();
         }
         src_dir_ref.remove_entry(src_name, &mut src_ref)?;
-        self.forget_cookie(src_dir,self.visible_ino(src),src_name);
+        self.forget_cookie(src_dir, self.visible_ino(src), fs_name::NameKey::new(src_name));
         dst_dir_ref.add_entry(dst_name, &mut src_ref)?;
 
         Ok(())
@@ -865,9 +876,16 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn unlink_with_status(
         &mut self, dir: u32, name: &str, invalidate: impl FnOnce(u32),
     ) -> Ext4Result<(u32, bool)> {
+        self.unlink_key_with_status(dir, fs_name::NameKey::new(name), invalidate)
+    }
+
+    pub fn unlink_key_with_status(
+        &mut self, dir: u32, key: fs_name::NameKey<'_>, invalidate: impl FnOnce(u32),
+    ) -> Ext4Result<(u32, bool)> {
         use delayed::StagedUnlink;
+        let name = key.text();
         let mut invalidate = Some(invalidate);
-        match self.unlink_staged(dir, name, &mut invalidate) {
+        match self.unlink_staged(dir, key, &mut invalidate) {
             Some(StagedUnlink::Removed(id)) => return Ok((id, false)),
             Some(StagedUnlink::Pinned(id)) => self.materialize(id)?,
             Some(StagedUnlink::Allocated(id)) => {
@@ -885,7 +903,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
                 }
                 self.release_inode(&mut inode)?;
                 invalidate.take().unwrap()(id);
-                self.forget_cookie(dir, id, name);
+                self.forget_cookie(dir, id, key);
                 let _ = self.delayed.remove(id);
                 return Ok((id, false));
             }
@@ -903,22 +921,20 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         invalidate(visible);
         let mut child_ref = self.inode_ref(child)?;
         if child_ref.is_dir() {
-            drop(found);
             if self.has_pending_children(child) || self.clone_ref(&child_ref).has_children()? {
                 return Err(Ext4Error::new(ENOTEMPTY as _, None));
             }
             // According to `ext4_trunc_dir`
             let bs = get_block_size(&self.inner.as_mut().sb);
             child_ref.truncate(bs as _)?;
-            let mut dir_ref = self.inode_ref(dir)?;
-            dir_ref.remove_entry(name, &mut child_ref)?;
-            dir_ref.dec_nlink();
-            child_ref.dec_nlink();
+            // The mount lock protects the parent entry while checking and
+            // truncating the child. Consume the same pinned leaf exactly once.
+            found.remove_dir(&mut child_ref)?;
         } else {
             // No directory mutation occurred since lookup. Reuse its pinned block.
             found.remove(&mut child_ref)?;
         }
-        self.forget_cookie(dir,visible,name);
+        self.forget_cookie(dir, visible, key);
         let still_linked = child_ref.nlink() != 0;
         if !still_linked {
             if self.live.get(visible).is_some_and(InodePins::is_live) {
@@ -944,7 +960,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn flush(&mut self) -> Ext4Result<()> {
-        while let Some(id)=self.delayed.oldest { self.materialize(id)?; }
+        self.drain_delayed()?;
 
         self.reap_orphans()?;
         while !self.closed.is_empty() { self.flush_closed_at(0)?; }

@@ -150,25 +150,24 @@ handle_tlb_refill:
     csrwr   $zero, LA_CSR_TLBRELO1
     b       .Ltlb_refill
 
-// Validate one aligned half. Comparing full PTEs also checks attributes.
-.macro half16 fail
-    ld.d    $t2, $t1, 0
+// t0 points into one 4 KiB leaf table. Preserve t1 (BADV) throughout
+// validation. Only candidates passing the first PTE check need to spill t4.
+.macro half16_head fail
+    ld.d    $t2, $t0, 0
     li.d    $t3, 0x304d
     and     $t3, $t2, $t3
     xori    $t3, $t3, 0xd
     bnez    $t3, \fail
-    lu12i.w $t3, 1
+.endm
+
+// Compare complete PTEs: both the frame sequence and attributes must match.
+.macro half16_tail fail
+    .irp n,1,2,3
+    lu12i.w $t3, \n
     add.d   $t3, $t2, $t3
-    ld.d    $t4, $t1, 8
+    ld.d    $t4, $t0, (\n * 8)
     bne     $t4, $t3, \fail
-    lu12i.w $t3, 2
-    add.d   $t3, $t2, $t3
-    ld.d    $t4, $t1, 16
-    bne     $t4, $t3, \fail
-    lu12i.w $t3, 3
-    add.d   $t3, $t2, $t3
-    ld.d    $t4, $t1, 24
-    bne     $t4, $t3, \fail
+    .endr
 .endm
 
 // Only installed on UP, after the last switch from the base handler.
@@ -184,10 +183,8 @@ handle_tlb_refill:
     .zero 8192
 .popsection
 
-// t1 = aligned region, t2 = ASID. Clobber t0, return t3 = slot, t4 = key.
+// t1 = BADV, t2 = ASID. Revoke only needs the index, not the key.
 .macro pair_slot
-    srli.d  $t4, $t1, 5
-    or      $t4, $t4, $t2
     srli.d  $t0, $t1, 15
     xor     $t0, $t0, $t2
     slli.d  $t3, $t2, 4
@@ -197,12 +194,12 @@ handle_tlb_refill:
     alsl.d  $t3, $t0, $t3, 3
 .endm
 
-.macro count_refill offset
+.macro count_refill offset, ptr, val
     .if {profile_refill}
-    la.pcrel $t3, AXCPU_LA_REFILLS
-    ld.d    $t4, $t3, \offset
-    addi.d  $t4, $t4, 1
-    st.d    $t4, $t3, \offset
+    la.pcrel \ptr, AXCPU_LA_REFILLS
+    ld.d    \val, \ptr, \offset
+    addi.d  \val, \val, 1
+    st.d    \val, \ptr, \offset
     .endif
 .endm
 
@@ -222,50 +219,56 @@ handle_large_tlb_refill:
     bltz    $t1, .Llarge_kernel
     csrwr   $t2, 0x33
     csrwr   $t3, 0x34
-    csrwr   $t4, 0x35
-    andi    $t1, $t0, 0x40
-    bnez    $t1, .Llarge_small
+    // Only plain aligned page-table pointers can be indexed this way.
+    // Huge descriptors and any other decorated pointers go to ldpte intact.
+    andi    $t3, $t0, 0xfff
+    bnez    $t3, .Llarge_small
 mtlb16_attempt:
-    csrrd   $t1, LA_CSR_TLBRBADV
-    bstrpick.d $t1, $t1, 20, 14
-    slli.d  $t1, $t1, 5
-    add.d   $t1, $t1, $t0
-    half16  .Llarge_small
-    // t0 no longer needs to hold the leaf table on this path.
+    bstrpick.d $t2, $t1, 20, 14
+    slli.d  $t2, $t2, 5
+    or      $t0, $t0, $t2
+    half16_head .Lreject_head
+    csrwr   $t4, 0x35
+    half16_tail .Lreject_tail
+    // Put the first half directly in its final register. ldpte overwrites
+    // both halves if a partially populated sibling forces base pages.
+    andi    $t3, $t0, 32
+    bnez    $t3, .Lfirst_odd
     csrwr   $t2, LA_CSR_TLBRELO0
-    xori    $t1, $t1, 32
-    half16  .Linvalid_sibling
-    b       .Lplace_halves
+    b       .Lsibling
+.Lfirst_odd:
+    csrwr   $t2, LA_CSR_TLBRELO1
+.Lsibling:
+    xori    $t0, $t0, 32
+    half16_head .Linvalid_sibling
+    half16_tail .Linvalid_sibling
+    b       .Lplace_sibling
 .Linvalid_sibling:
-    // A partially present sibling has live base-page translations. An invalid
-    // large half would shadow those and force repeated invalid-page traps.
-    ld.d    $t2, $t1, 0
-    ld.d    $t3, $t1, 8
+    // t2 still holds this half's first PTE, even after a tail mismatch.
+    ld.d    $t3, $t0, 8
     or      $t2, $t2, $t3
-    ld.d    $t3, $t1, 16
+    ld.d    $t3, $t0, 16
     or      $t2, $t2, $t3
-    ld.d    $t3, $t1, 24
+    ld.d    $t3, $t0, 24
     or      $t2, $t2, $t3
     andi    $t2, $t2, 1
-    bnez    $t2, .Llarge_small
-.Lplace_halves:
-    csrrd   $t0, LA_CSR_TLBRELO0
-    andi    $t3, $t1, 32
-    beqz    $t3, .Lfault_odd
-    csrwr   $t0, LA_CSR_TLBRELO0
+    bnez    $t2, .Lreject_sibling
+.Lplace_sibling:
+    andi    $t3, $t0, 32
+    beqz    $t3, .Lsibling_even
     csrwr   $t2, LA_CSR_TLBRELO1
     b       .Lpromote16
-.Lfault_odd:
+.Lsibling_even:
     csrwr   $t2, LA_CSR_TLBRELO0
-    csrwr   $t0, LA_CSR_TLBRELO1
 .Lpromote16:
     // Search the other base-page pairs before invalidating. An invtlb on
     // a missing entry also flushes QEMU's SoftMMU translation cache.
-    csrrd   $t1, LA_CSR_TLBRBADV
     bstrins.d $t1, $zero, 14, 0
     csrrd   $t2, 0x18
     andi    $t2, $t2, 1023
     pair_slot
+    srli.d  $t4, $t1, 5
+    or      $t4, $t4, $t2
     ld.d    $t0, $t3, 0
     beqz    $t4, .Lprobe_pairs  // zero is the empty slot
     beq     $t0, $t4, .Lreuse_pairs
@@ -290,10 +293,10 @@ mtlb16_attempt:
     addi.d  $t2, $zero, 1
     slli.d  $t2, $t2, 15
     sub.d   $t1, $t1, $t2
-    count_refill 8
+    count_refill 8, $t3, $t4
     b       .Linstall16
 .Lreuse_pairs:
-    count_refill 0
+    count_refill 0, $t3, $t4
 .Linstall16:
     li.d    $t2, 14
     bstrins.d $t1, $t2, 5, 0
@@ -304,40 +307,72 @@ mtlb16_fill:
     li.d    $t2, 12
     bstrins.d $t1, $t2, 5, 0
     csrwr   $t1, LA_CSR_TLBREHI
+    csrrd   $t4, 0x35
     b       .Llarge_done
 .Llarge_invalid:
     csrwr   $t1, 0x32
     csrwr   $t2, 0x33
     csrwr   $t3, 0x34
-    csrwr   $t4, 0x35
-    csrrd   $t0, LA_CSR_TLBRBADV
+    csrrd   $t1, LA_CSR_TLBRBADV
+    move    $t0, $t1
     bstrins.d $t0, $zero, 12, 0
     ori     $t0, $t0, 12
     csrwr   $t0, LA_CSR_TLBREHI
     csrwr   $zero, LA_CSR_TLBRELO0
     csrwr   $zero, LA_CSR_TLBRELO1
     b       .Lrevoke_pair
+
+.Lreject_sibling:
+    count_refill 48, $t3, $t4
+    .if {profile_refill}
+    b       .Lrestore_t4
+    .endif
+.Lreject_tail:
+    .if {profile_refill}
+    // A missing or invalid PTE is not evidence of frame fragmentation.
+    andi    $t2, $t4, 1
+    beqz    $t2, .Lrestore_t4
+    xor     $t3, $t3, $t4
+    bstrpick.d $t3, $t3, 47, 12
+    beqz    $t3, .Lattr_mismatch
+    count_refill 32, $t3, $t4
+    b       .Lrestore_t4
+.Lattr_mismatch:
+    count_refill 40, $t3, $t4
+.Lrestore_t4:
+    .endif
+    csrrd   $t4, 0x35
+    .if {profile_refill}
+    b       .Lrestore_leaf
+    .endif
+.Lreject_head:
+    .if {profile_refill}
+    andi    $t3, $t2, 0x4d
+    xori    $t3, $t3, 0xd
+    bnez    $t3, .Lrestore_leaf
+    count_refill 24, $t3, $t2
+.Lrestore_leaf:
+    .endif
+    // Discard the offset for either half before the hardware PTE loads.
+    bstrins.d $t0, $zero, 11, 0
 .Llarge_small:
     ldpte   $t0, 0
     ldpte   $t0, 1
 .Lrevoke_pair:
-    csrrd   $t1, LA_CSR_TLBRBADV
-    bstrins.d $t1, $zero, 14, 0
     csrrd   $t2, 0x18
     andi    $t2, $t2, 1023
     pair_slot
     st.d    $zero, $t3, 0
-    count_refill 16
+    count_refill 16, $t3, $t2
     tlbfill
 .Llarge_done:
     csrrd   $t1, 0x32
     csrrd   $t2, 0x33
     csrrd   $t3, 0x34
-    csrrd   $t4, 0x35
     csrrd   $t0, LA_CSR_TLBRSAVE
     ertn
 .Llarge_kernel:
     csrrd   $t1, 0x32
     ldpte   $t0, 0
     ldpte   $t0, 1
-    b       .Ltlb_refill
+    b       .Ltlb_kernel_pair

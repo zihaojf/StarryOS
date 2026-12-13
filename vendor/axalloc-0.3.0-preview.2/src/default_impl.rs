@@ -69,13 +69,18 @@ impl PageCache4K {
     fn drain_overflow(&mut self, palloc: &mut BitmapPageAllocator<PAGE_SIZE>) {
         #[cfg(feature = "profile")]
         crate::profile::POOL_OVERFLOW_DRAINS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        self.drain_to(palloc, PAGE_CACHE_CAP / 2);
+        // A failed push always implies a full general stack. Keep the
+        // file reserve hot. Bound bitmap operations on fragmented returns,
+        // but still release a long contiguous run in a single operation.
+        const MAX_RUNS: usize = 32;
+        self.general.drain_runs(palloc, PAGE_CACHE_CAP / 2, MAX_RUNS);
     }
 
     fn drain_to(&mut self, palloc: &mut BitmapPageAllocator<PAGE_SIZE>, count: usize) {
         let general = count.min(self.general.len);
-        self.general.drain_to(palloc, general);
-        self.file.drain_to(palloc, count - general);
+        // Allocation retries must see every frame, even if fragmented.
+        self.general.drain_runs(palloc, general, usize::MAX);
+        self.file.drain_runs(palloc, count - general, usize::MAX);
     }
 }
 
@@ -127,11 +132,14 @@ impl<const N: usize> PageStack<N> {
         }
     }
 
-    fn drain_to(&mut self, palloc: &mut BitmapPageAllocator<PAGE_SIZE>, count: usize) {
+    fn drain_runs(
+        &mut self, palloc: &mut BitmapPageAllocator<PAGE_SIZE>, count: usize, mut runs: usize,
+    ) {
         // Coalesce runs in either stack order. A sequential unmap often
         // returns an entire group to the cache, and refills reverse it.
         let stop = self.len.saturating_sub(count);
-        while self.len > stop {
+        while self.len > stop && runs != 0 {
+            runs -= 1;
             self.len -= 1;
             let mut first = self.pages[self.len];
             let mut last = first;

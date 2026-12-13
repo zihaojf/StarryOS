@@ -142,6 +142,11 @@ pub mod profile {
         axcpu::profile::la_refills()
     }
 
+    /// Breakdown of failed LA promotion candidates in the refill handler.
+    pub fn la_refill_rejects() -> [u64; 4] {
+        axcpu::profile::la_refill_rejects()
+    }
+
     pub fn tlb_flush_asid() -> u64 {
         axcpu::profile::tlb_flush_asid()
     }

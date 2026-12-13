@@ -170,8 +170,8 @@ impl<V> InoMap<V> {
     }
 }
 
-// Cache identity and buffered growth share the same lifetime for a delayed
-// inode. Physical inodes may only need the size overlay, with empty weak links.
+// Delayed inodes use the indexed cache itself for buffered growth. Only
+// physical inodes (whose cache is dentry-local) need the size overlay.
 #[derive(Default)]
 struct BufferedFile {
     node: Weak<Inode>,
@@ -205,7 +205,9 @@ pub struct Ext4Filesystem {
     inner: Mutex<LwExt4Filesystem>,
     root_dir: OnceCell<DirEntry>,
     revision: AtomicUsize,
-    namespace_epoch: AtomicUsize,
+    // Alias-safe directory versions without a heap allocation per directory.
+    // A stripe collision only invalidates an unrelated negative proof.
+    namespace_epochs: [AtomicUsize; 256],
     // One recently mapped file per mount, at most 256 additional 4 KiB frames.
     closed_mapping: Mutex<Option<(u32, Arc<crate::highlevel::ClosedMapping>)>>,
     closed_mapping_ino: AtomicU32,
@@ -388,7 +390,7 @@ impl Ext4Filesystem {
                 }
                 return shared;
             }
-            let cache = Arc::new(CachedFileShared::new());
+            let cache = Arc::new(CachedFileShared::new_delayed(node.take_initial_empty()));
             file.node = Arc::downgrade(node);
             file.cache = Arc::downgrade(&cache);
             return cache;
@@ -401,7 +403,7 @@ impl Ext4Filesystem {
             });
             state.sweep_at = state.files.len() - state.retained_count + ACTIVE_SWEEP_INTERVAL;
         }
-        let cache = Arc::new(CachedFileShared::new());
+        let cache = Arc::new(CachedFileShared::new_delayed(node.take_initial_empty()));
         state.files.insert(id, BufferedFile {
             node: Arc::downgrade(node),
             cache: Arc::downgrade(&cache),
@@ -435,7 +437,7 @@ impl Ext4Filesystem {
             }),
             root_dir: OnceCell::new(),
             revision: AtomicUsize::new(0),
-            namespace_epoch: AtomicUsize::new(0),
+            namespace_epochs: [const { AtomicUsize::new(0) }; 256],
             closed_mapping: Mutex::new(None),
             closed_mapping_ino: AtomicU32::new(0),
             clean_pages: Mutex::new(lru::LruCache::new(NonZeroUsize::new(CACHED_FILES).unwrap())),
@@ -509,7 +511,15 @@ impl Ext4Filesystem {
         // attributes untouched until writeback or truncate invalidates them.
     }
 
+    pub(super) fn has_other_cache_owner(&self, shared: &Arc<CachedFileShared>) -> bool {
+        let _state = self.retained_files.lock();
+        Arc::strong_count(shared) > 1
+    }
+
     pub(crate) fn clear_pending_size(&self, ino: u32) {
+        if ino >= 1 << 31 {
+            return;
+        }
         if self.pending_sizes_len.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -534,6 +544,16 @@ impl Ext4Filesystem {
     }
 
     pub(crate) fn pending_size(&self, ino: u32) -> Option<u64> {
+        if ino >= 1 << 31 {
+            let state = self.retained_files.lock();
+            let file = state.files.get(ino)?;
+            if let Some(entry) = &file.retained {
+                return entry.shared.buffered_end();
+            }
+            // Drop the temporary reference before unlocking. Last close
+            // serializes its ownership check with this read on SMP.
+            return file.cache.upgrade().and_then(|cache| cache.buffered_end());
+        }
         if self.pending_sizes_len.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -576,6 +596,18 @@ impl Ext4Filesystem {
         debug_assert_eq!(ino, 0);
         out.extend(state.failed.iter().map(|(&ino, (shared, _))| (ino, shared.clone())));
         out
+    }
+
+    pub(crate) fn stage_pages(
+        &self, ino: u32, len: usize, take: impl FnOnce() -> crate::highlevel::DetachedPages,
+    ) -> bool {
+        let mut fs = self.lock_for_update();
+        if !fs.try_stage_pages(ino, len, take) {
+            return false;
+        }
+        self.invalidate_metadata_inode(ino);
+        self.invalidate_pages(ino);
+        true
     }
 
     pub(crate) fn write_bytes_on_close(&self, ino: u32, data: &[u8], offset: u64) -> VfsResult<usize> {
@@ -684,13 +716,22 @@ impl Ext4Filesystem {
         }
     }
 
-    pub(super) fn namespace_epoch(&self) -> usize {
-        self.namespace_epoch.load(Ordering::Acquire)
+    #[inline]
+    pub(super) fn namespace_epoch(&self, dir: u32) -> &AtomicUsize {
+        &self.namespace_epochs[dir as usize % self.namespace_epochs.len()]
     }
 
-    pub(super) fn lock_for_namespace_update(&self) -> MutexGuard<'_, LwExt4Filesystem> {
+    pub(super) fn lock_for_namespace_update(
+        &self, parent: u32, destination: Option<u32>,
+    ) -> MutexGuard<'_, LwExt4Filesystem> {
         let fs = self.lock_for_update();
-        self.namespace_epoch.fetch_add(1, Ordering::AcqRel);
+        let src = self.namespace_epoch(parent);
+        src.fetch_add(1, Ordering::AcqRel);
+        if let Some(dst) = destination.map(|dir| self.namespace_epoch(dir))
+            && !core::ptr::eq(src, dst)
+        {
+            dst.fetch_add(1, Ordering::AcqRel);
+        }
         fs
     }
 
@@ -702,7 +743,7 @@ impl Ext4Filesystem {
     ) -> (MutexGuard<'_, LwExt4Filesystem>, bool) {
         let fs = self.inner.lock();
         let previous = self.revision.fetch_add(1, Ordering::Release);
-        let epoch = self.namespace_epoch.fetch_add(1, Ordering::AcqRel);
+        let epoch = self.namespace_epoch(parent).fetch_add(1, Ordering::AcqRel);
         if absent_at == Some(epoch) {
             return (fs, true);
         }

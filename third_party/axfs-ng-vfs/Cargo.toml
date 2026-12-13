@@ -54,6 +54,9 @@ version = "2.10"
 [dependencies.cfg-if]
 version = "1"
 
+[dependencies.fs-name]
+path = "../fs-name"
+
 [dependencies.hashbrown]
 version = "0.16"
 

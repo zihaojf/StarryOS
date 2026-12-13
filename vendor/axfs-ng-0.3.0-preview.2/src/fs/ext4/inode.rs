@@ -1,14 +1,14 @@
 use alloc::sync::Arc;
 use core::{
     any::Any,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     task::Context,
 };
 
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, FilesystemOps,
     Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, VfsError,
-    VfsResult, WeakDirEntry,
+    FileName, NameKey, VfsResult, WeakDirEntry,
 };
 use axpoll::{IoEvents, Pollable};
 use lwext4_rust::{FileAttr, InodeType};
@@ -24,16 +24,31 @@ pub struct Inode {
     this: Option<WeakDirEntry>,
     // 0 = unknown, 1 = no SET_GID, >= 2 = SET_GID with gid = val - 2
     setgid: AtomicU64,
+    // Shared by all opens of a newly staged inode. Never inferred from O_CREAT.
+    initially_empty: AtomicBool,
 }
 
 impl Inode {
     pub(crate) fn new(fs: Arc<Ext4Filesystem>, ino: u32, this: Option<WeakDirEntry>) -> Arc<Self> {
+        Self::with_initial_state(fs, ino, this, false)
+    }
+
+    fn with_initial_state(
+        fs: Arc<Ext4Filesystem>, ino: u32, this: Option<WeakDirEntry>, empty: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             fs,
             ino,
             this,
             setgid: AtomicU64::new(0),
+            initially_empty: AtomicBool::new(empty),
         })
+    }
+
+    // Only the first cache publication can consume this fact. Direct I/O
+    // and resizing invalidate it even if the original fd is still lazy.
+    pub(super) fn take_initial_empty(&self) -> bool {
+        self.initially_empty.swap(false, Ordering::AcqRel)
     }
 
     // A delayed file keeps its virtual inode number after materialization.
@@ -50,7 +65,12 @@ impl Inode {
     }
 
     pub(crate) fn write_on_close(&self, data: &[u8], offset: u64) -> VfsResult<usize> {
+        self.initially_empty.store(false, Ordering::Release);
         self.fs.write_bytes_on_close(self.ino, data, offset)
+    }
+
+    pub(crate) fn has_other_cache_owner(&self, shared: &Arc<crate::highlevel::CachedFileShared>) -> bool {
+        self.fs.has_other_cache_owner(shared)
     }
 
     pub(crate) fn set_pending_size(&self, size: u64) {
@@ -80,6 +100,9 @@ impl Inode {
 
     fn flush_detached(&self, caches: impl IntoIterator<Item = (u32, Arc<crate::highlevel::CachedFileShared>)>) {
         for (ev_ino, ev_shared) in caches {
+            if ev_shared.donate_on_eviction(&self.fs, ev_ino) {
+                continue;
+            }
             if let Err(err) = self.fs.flush_retained_shared(ev_ino, &ev_shared) {
                 log::warn!("Failed to flush evicted cached file {ev_ino}: {err:?}");
             }
@@ -125,6 +148,7 @@ impl Inode {
     }
 
     pub(crate) fn flush_and_evict_retained(&self) -> VfsResult<()> {
+        self.initially_empty.store(false, Ordering::Release);
         let _io = self.fs.retained_io.lock();
         if let Some(shared) = self.fs.pop_retained(self.ino) {
             self.fs.flush_retained_shared(self.ino, &shared)?;
@@ -174,9 +198,10 @@ impl Inode {
         }
     }
 
-    fn lookup_locked(&self, fs: &mut LwExt4Filesystem, name: &str) -> VfsResult<DirEntry> {
-        if let Some(id) = fs.pending_name(self.ino, name) {
-            let reference = Reference::from_name(self.this.as_ref().and_then(WeakDirEntry::upgrade), name);
+    fn lookup_locked(&self, fs: &mut LwExt4Filesystem, key: NameKey<'_>) -> VfsResult<DirEntry> {
+        let name = key.text();
+        if let Some(id) = fs.pending_key(self.ino, key) {
+            let reference = Reference::from_file_name(self.this.as_ref().and_then(WeakDirEntry::upgrade), key.owned());
             return Ok(DirEntry::new_file(FileNode::new(self.pinned(fs,id)),NodeType::RegularFile,reference));
         }
         let mut result = fs.lookup(self.ino, name).map_err(into_vfs_err).inspect_err(|err| {
@@ -216,14 +241,14 @@ impl NodeOps for Inode {
         let mut attr = FileAttr::default();
         fs.get_attr(self.ino, &mut attr).map_err(into_vfs_err)?;
         let mut metadata = Self::metadata_from_attr(&attr);
+        #[cfg(feature = "times")]
+        self.fs.overlay_times(self.ino, &mut metadata);
+        self.fs.cache_metadata(self.ino, &metadata);
         if let Some(pending) = self.fs.pending_size(self.ino)
             && pending > metadata.size
         {
             metadata.size = pending;
         }
-        #[cfg(feature = "times")]
-        self.fs.overlay_times(self.ino, &mut metadata);
-        self.fs.cache_metadata(self.ino, &metadata);
         Ok(metadata)
     }
 
@@ -284,6 +309,7 @@ impl FileNodeOps for Inode {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.initially_empty.store(false, Ordering::Release);
         let mut fs = self.fs.lock_for_update();
         self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_pages(self.ino);
@@ -292,6 +318,7 @@ impl FileNodeOps for Inode {
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        self.initially_empty.store(false, Ordering::Release);
         let mut fs = self.fs.lock_for_update();
         self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_pages(self.ino);
@@ -303,10 +330,12 @@ impl FileNodeOps for Inode {
     }
 
     fn ensure_len(&self, end: u64) -> VfsResult<()> {
+        self.initially_empty.store(false, Ordering::Release);
         self.fs.ensure_len_raw(self.ino, end)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.initially_empty.store(false, Ordering::Release);
         let mut fs = self.fs.lock_for_update();
         self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_pages(self.ino);
@@ -366,8 +395,11 @@ impl DirNodeOps for Inode {
     }
 
     fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
-        let mut fs = self.fs.lock();
-        self.lookup_locked(&mut fs, name)
+        self.lookup_key(NameKey::new(name))
+    }
+
+    fn lookup_key(&self, key: NameKey<'_>) -> VfsResult<DirEntry> {
+        self.lookup_locked(&mut self.fs.lock(), key)
     }
 
     fn create(
@@ -383,13 +415,13 @@ impl DirNodeOps for Inode {
         &self, name: &str, node_type: NodeType, permission: NodePermission,
         owner: Option<(u32, u32)>,
     ) -> VfsResult<DirEntry> {
-        self.create_at_epoch(name, node_type, permission, owner, None)
+        self.create_at_epoch(&NameKey::new(name).owned(), node_type, permission, owner, None)
     }
 
     fn supports_exclusive_create(&self) -> bool { true }
 
     fn namespace_epoch(&self) -> Option<usize> {
-        Some(self.fs.namespace_epoch())
+        Some(self.fs.namespace_epoch(self.ino).load(Ordering::Acquire))
     }
 
     fn parent_setgid(&self) -> VfsResult<Option<u32>> {
@@ -408,7 +440,7 @@ impl DirNodeOps for Inode {
     }
 
     fn create_at_epoch(
-        &self, name: &str, node_type: NodeType, permission: NodePermission,
+        &self, component: &FileName, node_type: NodeType, permission: NodePermission,
         owner: Option<(u32, u32)>, absent_at: Option<usize>,
     ) -> VfsResult<DirEntry> {
         let inode_type = match node_type {
@@ -423,29 +455,31 @@ impl DirNodeOps for Inode {
                 return Err(VfsError::InvalidData);
             }
         };
+        let name = component.as_str();
         let (mut fs, absent) = self.fs.lock_for_create(self.ino, name, absent_at);
+        let reference = || Reference::from_file_name(
+            self.this.as_ref().and_then(WeakDirEntry::upgrade), component.clone(),
+        );
+        if node_type == NodeType::RegularFile
+            && let Some(node) = fs.defer_regular_node(
+                self.ino, component, permission.bits() as _, owner, absent,
+                |id| Self::with_initial_state(self.fs.clone(), id, None, true),
+            ).map_err(into_vfs_err)?
+        {
+            self.fs.invalidate_metadata_inode(self.ino);
+            drop(fs);
+            return Ok(DirEntry::new_file(FileNode::new(node), node_type, reference()));
+        }
+        // Non-regular files and the immediate allocation fallback still need
+        // a disk absence check. create_with_attrs checks the pending index.
         if !absent {
-            if fs.pending_name(self.ino, name).is_some() { return Err(VfsError::AlreadyExists); }
             match fs.lookup(self.ino, name).map_err(into_vfs_err) {
                 Ok(_) => return Err(VfsError::AlreadyExists),
                 Err(VfsError::NotFound) => {}
                 Err(err) => return Err(err),
             }
         }
-        let reference = Reference::from_name(
-            self.this.as_ref().and_then(WeakDirEntry::upgrade),
-            name,
-        );
-        if node_type == NodeType::RegularFile
-            && let Some(node) = fs.defer_regular_node(
-                self.ino, name, permission.bits() as _, owner,
-                |id| Self::new(self.fs.clone(), id, None),
-            ).map_err(into_vfs_err)?
-        {
-            self.fs.invalidate_metadata_inode(self.ino);
-            drop(fs);
-            return Ok(DirEntry::new_file(FileNode::new(node), node_type, reference));
-        }
+        let reference = reference();
         let attr = fs.create_with_attrs(self.ino, name, inode_type, permission.bits() as _, owner)
             .map_err(into_vfs_err)?;
         let ino = attr.ino;
@@ -453,8 +487,10 @@ impl DirNodeOps for Inode {
         self.fs.invalidate_pages(ino);
         self.fs.replace_metadata_inodes(self.ino, ino, Self::metadata_from_attr(&attr));
         Ok(if node_type == NodeType::Directory {
+            // Reuse of a directory inode must invalidate its old snapshot.
+            self.fs.namespace_epoch(ino).fetch_add(1, Ordering::AcqRel);
             DirEntry::new_dir(
-                |this| DirNode::new(Inode::new(self.fs.clone(), ino, Some(this))),
+                |this| DirNode::new_empty(Inode::new(self.fs.clone(), ino, Some(this))),
                 reference,
             )
         } else {
@@ -467,24 +503,28 @@ impl DirNodeOps for Inode {
     }
 
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
-        let mut fs = self.fs.lock_for_namespace_update();
+        let mut fs = self.fs.lock_for_namespace_update(self.ino, None);
         let target_ino = node.inode() as u32;
         fs.link(self.ino, name, target_ino)
             .map_err(into_vfs_err)?;
         self.update_ctime_locked(&mut fs, target_ino)?;
         self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_metadata_inode(target_ino);
-        self.lookup_locked(&mut fs, name)
+        self.lookup_locked(&mut fs, NameKey::new(name))
     }
 
     fn dentry_pins_inode(&self) -> bool { true }
 
     fn unlink(&self, name: &str) -> VfsResult<()> {
+        self.unlink_key(NameKey::new(name))
+    }
+
+    fn unlink_key(&self, key: NameKey<'_>) -> VfsResult<()> {
         let _io = self.fs.retained_io.lock();
         let detached = {
-            let mut fs = self.fs.lock_for_namespace_update();
+            let mut fs = self.fs.lock_for_namespace_update(self.ino, None);
             let (child, still_linked) = fs
-                .unlink_with_status(self.ino, name, |child| self.fs.invalidate_pages(child))
+                .unlink_key_with_status(self.ino, key, |child| self.fs.invalidate_pages(child))
                 .map_err(into_vfs_err)?;
             self.fs.invalidate_metadata_pair(self.ino, child);
             if still_linked {
@@ -524,7 +564,7 @@ impl DirNodeOps for Inode {
             self.fs.flush_retained_shared(ino, &shared)?;
             self.fs.pop_retained(ino);
         }
-        let mut fs = self.fs.lock_for_namespace_update();
+        let mut fs = self.fs.lock_for_namespace_update(self.ino, Some(dst_dir.ino));
         self.fs.invalidate_all_metadata();
         self.fs.invalidate_namespace_pages();
         fs.rename(self.ino, src_name, dst_dir.ino, dst_name)

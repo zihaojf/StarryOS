@@ -52,12 +52,12 @@ pub enum TaskState {
     pub AxTaskExt
 )]
 pub trait TaskExt {
-    /// Nonzero identity for tasks that share switch-time resources.
-    fn scope_key(&self) -> usize { 0 }
-    /// Enter while retaining the active shared resources.
-    fn enter_shared(&self) { self.on_enter() }
-    /// Leave while retaining the active shared resources.
-    fn leave_shared(&self) { self.on_leave() }
+    /// Replace one user task by another in one extension call. Kernel
+    /// transitions still use the individual entry and exit hooks.
+    fn on_switch_to(&self, next: &Self) {
+        self.on_leave();
+        next.on_enter();
+    }
 
     /// Called when the task is switched in.
     fn on_enter(&self) {}
@@ -351,6 +351,38 @@ impl TaskInner {
     #[inline]
     pub(crate) fn set_direct_parked(&self, parked: bool) {
         self.direct_parked.store(parked, Ordering::Release);
+    }
+
+    // With IRQs masked on the sole CPU no wake or signal can race the
+    // publication of a local wait. Leave an existing interrupt for the
+    // caller to consume. The SMP wait protocol has separate ordering.
+    #[cfg(not(feature = "smp"))]
+    #[inline]
+    pub(crate) fn begin_local_wait(&self) -> bool {
+        if self.interrupted.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.direct_parked.store(true, Ordering::Relaxed);
+        self.state.store(TaskState::Blocked as u8, Ordering::Relaxed);
+        true
+    }
+
+    #[cfg(not(feature = "smp"))]
+    #[inline]
+    pub(crate) fn end_local_wait(&self) {
+        self.direct_parked.store(false, Ordering::Relaxed);
+    }
+
+    // Paired with begin_local_wait under the single-CPU queue guard.
+    // Compare the state byte directly, including the already-woken case.
+    #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    #[inline]
+    pub(crate) fn try_ready_local(&self) -> bool {
+        if self.state.load(Ordering::Relaxed) != TaskState::Blocked as u8 {
+            return false;
+        }
+        self.state.store(TaskState::Ready as u8, Ordering::Relaxed);
+        true
     }
 
     /// Clears the interrupt state of the task.
@@ -777,9 +809,11 @@ impl CurrentTask {
         }
     }
 
-    pub(crate) unsafe fn set_current(prev: Self, next: AxTaskRef) {
-        let Self(arc) = prev;
-        ManuallyDrop::into_inner(arc); // `call Arc::drop()` to decrease prev task reference count.
+    // The run queue already captured the current CPU's non-owning handle.
+    // The caller must hold IRQ exclusion and keep prev pinned across the
+    // switch. Release exactly the reference installed by Arc::into_raw.
+    pub(crate) unsafe fn set_current(prev: &Self, next: AxTaskRef) {
+        unsafe { Arc::decrement_strong_count(Arc::as_ptr(prev)) };
         let ptr = Arc::into_raw(next);
         unsafe {
             axhal::percpu::set_current_task_ptr(ptr);

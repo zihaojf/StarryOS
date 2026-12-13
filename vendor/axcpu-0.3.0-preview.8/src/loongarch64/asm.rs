@@ -97,8 +97,19 @@ pub fn read_kernel_page_table() -> PhysAddr {
 /// # Safety
 ///
 /// This function is unsafe as it changes the virtual memory address space.
+#[inline]
 pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
-    if local_asid::enabled() {
+    unsafe { switch_user_root(root_paddr) };
+}
+
+// Return the mode used for this installation, so the switch need not
+// re-read ASID enablement when deciding whether to flush the entire TLB.
+#[inline]
+pub(crate) unsafe fn switch_user_root(root_paddr: PhysAddr) -> bool {
+    let root = root_paddr.as_usize();
+    assert_eq!(root & 0xfff, 0);
+    let tagged = local_asid::enabled();
+    if tagged {
         let (tag, replace) = unsafe { local_asid::claim(root_paddr) };
         if replace {
             #[cfg(feature = "profile")]
@@ -107,9 +118,19 @@ pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
                 asm!("dbar 0; invtlb 0x04, {tag}, $r0", tag = in(reg) tag);
             }
         }
-        loongArch64::register::asid::set_asid(tag);
+        // Only ASID[9:0] is ours. Preserve ASIDBITS and reserved bits.
+        // PGDL is a full-width aligned write. Neither needs a CSR read.
+        unsafe {
+            asm!(
+                "csrxchg {tag}, {mask}, 0x18",
+                tag = inout(reg) tag => _,
+                mask = in(reg) 0x3ffusize,
+                options(nostack),
+            );
+        }
     }
-    pgdl::set_base(root_paddr.as_usize() as _);
+    unsafe { asm!("csrwr {root}, 0x19", root = inout(reg) root => _, options(nostack)) };
+    tagged
 }
 
 /// Writes the register to update the current page table root for kernel space

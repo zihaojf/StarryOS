@@ -568,6 +568,7 @@ dependencies = [
  "axpoll",
  "bitflags 2.11.0",
  "cfg-if",
+ "fs-name",
  "hashbrown",
  "inherit-methods-macro",
  "log",
@@ -1664,6 +1665,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
+name = "fs-name"
+version = "0.1.0"
+dependencies = [
+ "hashbrown",
+ "spin 0.10.0",
+]
+
+[[package]]
 name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2065,6 +2074,7 @@ name = "lwext4_rust"
 version = "0.2.0"
 dependencies = [
  "bindgen",
+ "fs-name",
  "hashbrown",
  "log",
 ]

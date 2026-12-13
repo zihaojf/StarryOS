@@ -106,13 +106,22 @@ pub fn read_kernel_page_table() -> PhysAddr {
 /// This function is unsafe as it changes the virtual memory address space.
 #[inline]
 pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
-    unsafe { switch_user_root(root_paddr) };
+    unsafe { switch_user_root(root_paddr, local_asids_enabled()) };
 }
 
 #[inline]
-pub(crate) unsafe fn switch_user_root(root_paddr: PhysAddr) -> bool {
+pub(crate) fn local_asids_enabled() -> bool {
     #[cfg(target_arch = "riscv64")]
-    if page_table_multiarch::local_asid::enabled() {
+    { page_table_multiarch::local_asid::enabled() }
+    #[cfg(not(target_arch = "riscv64"))]
+    { false }
+}
+
+// The caller samples the boot-time ASID mode once for the entire switch.
+#[inline]
+pub(crate) unsafe fn switch_user_root(root_paddr: PhysAddr, tagged: bool) {
+    #[cfg(target_arch = "riscv64")]
+    if tagged {
         let (tag, replace) = unsafe { page_table_multiarch::local_asid::claim(root_paddr) };
         unsafe { satp::set(satp::Mode::Sv39, tag, root_paddr.as_usize() >> 12) };
         if replace {
@@ -122,10 +131,9 @@ pub(crate) unsafe fn switch_user_root(root_paddr: PhysAddr) -> bool {
                 core::arch::asm!("sfence.vma zero, {tag}", tag = in(reg) tag);
             }
         }
-        return true;
+        return;
     }
     unsafe { satp::set(satp::Mode::Sv39, 0, root_paddr.as_usize() >> 12) };
-    false
 }
 
 /// Writes the register to update the current page table root for kernel space

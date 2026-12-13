@@ -274,8 +274,8 @@ impl TaskContext {
             if self.pgdl != next_ctx.pgdl {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_ctx_root_change();
-                unsafe { crate::asm::write_user_page_table(pa!(next_ctx.pgdl)) };
-                if !page_table_multiarch::local_asid::enabled() {
+                let tagged = unsafe { crate::asm::switch_user_root(pa!(next_ctx.pgdl)) };
+                if !tagged {
                     crate::asm::flush_tlb(None);
                 }
             }

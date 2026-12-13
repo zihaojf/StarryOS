@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 use axerrno::{AxError, AxResult};
-use bitmaps::Bitmap;
+use bitmaps::{BitOps, Bitmap};
 
 use super::FileDescriptor;
 use crate::task::AX_FILE_LIMIT;
@@ -9,7 +9,9 @@ use crate::task::AX_FILE_LIMIT;
 #[derive(Clone, Default)]
 pub struct FileTable {
     slots: Vec<Option<FileDescriptor>>,
-    first_free: usize,
+    // All fds below this bound are occupied. Defer searching above it until
+    // another allocation: a close may make the same slot available again.
+    next_fd: usize,
     occupied: Bitmap<AX_FILE_LIMIT>,
     always_ready: Bitmap<AX_FILE_LIMIT>,
 }
@@ -50,47 +52,65 @@ impl FileTable {
         min: usize,
         limit: usize,
     ) -> AxResult<usize> {
-        let fd = self.available_fd(min, limit)?;
-        self.add_at(fd, entry)
+        self.add_with(min, limit, || entry)
     }
 
-    pub(super) fn available_fd(&self, min: usize, limit: usize) -> AxResult<usize> {
-        let start = min.max(self.first_free);
-        let fd = if start >= limit.min(AX_FILE_LIMIT) {
+    // Search and install under the same writer. Never consume the caller's
+    // descriptor on EMFILE so it can be dropped outside the table lock.
+    pub(super) fn add_with(
+        &mut self,
+        min: usize,
+        limit: usize,
+        entry: impl FnOnce() -> FileDescriptor,
+    ) -> AxResult<usize> {
+        let start = min.max(self.next_fd);
+        let limit = limit.min(AX_FILE_LIMIT);
+        if start >= limit {
             return Err(AxError::TooManyOpenFiles);
-        } else if !self.occupied.get(start) {
-            start
+        }
+        let fd = if self.slots.get(start).is_some_and(Option::is_some) {
+            // Bitmap::next_false_index takes the full bitmap by value.
+            BitOps::next_false_index(self.occupied.as_value(), start)
+                .filter(|&fd| fd < limit)
+                .ok_or(AxError::TooManyOpenFiles)?
         } else {
-            self.occupied.next_false_index(start)
-                .filter(|&fd| fd < limit).ok_or(AxError::TooManyOpenFiles)?
+            start
         };
+        self.install(start, fd, entry());
         Ok(fd)
     }
 
     pub fn add_at(&mut self, fd: usize, entry: FileDescriptor) -> AxResult<usize> {
-        if fd >= AX_FILE_LIMIT || self.occupied.get(fd) {
+        if fd >= AX_FILE_LIMIT || self.slots.get(fd).is_some_and(Option::is_some) {
             return Err(AxError::BadFileDescriptor);
         }
-        if fd >= self.slots.len() {
-            self.slots.resize_with(fd + 1, || None);
-        }
-        self.always_ready
-            .set(fd, entry.inner.as_file().always_read_write_ready());
-        self.slots[fd] = Some(entry);
-        self.occupied.set(fd, true);
-        if fd == self.first_free {
-            self.first_free = if fd + 1 >= self.slots.len() || !self.occupied.get(fd + 1) {
-                fd + 1
-            } else {
-                self.occupied.next_false_index(fd).unwrap_or(AX_FILE_LIMIT)
-            };
-        }
+        self.install(fd, fd, entry);
         Ok(fd)
+    }
+
+    // [start, fd) was occupied. Advance past it only if we searched from
+    // the lower bound. F_DUPFD and dup3 can leave lower slots free.
+    fn install(&mut self, start: usize, fd: usize, entry: FileDescriptor) {
+        debug_assert!(fd < AX_FILE_LIMIT && self.get(fd).is_none());
+        let ready = entry.inner.as_file().always_read_write_ready();
+        if fd < self.slots.len() {
+            self.slots[fd] = Some(entry);
+        } else {
+            if fd > self.slots.len() {
+                self.slots.resize_with(fd, || None);
+            }
+            self.slots.push(Some(entry));
+        }
+        self.always_ready.set(fd, ready);
+        self.occupied.set(fd, true);
+        if start == self.next_fd {
+            self.next_fd = fd + 1;
+        }
     }
 
     pub fn remove(&mut self, fd: usize) -> Option<FileDescriptor> {
         let old = self.slots.get_mut(fd)?.take()?;
-        self.first_free = self.first_free.min(fd);
+        self.next_fd = self.next_fd.min(fd);
         self.occupied.set(fd, false);
         self.always_ready.set(fd, false);
         if fd + 1 == self.slots.len() {
