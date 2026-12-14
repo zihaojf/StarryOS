@@ -2587,15 +2587,34 @@ impl<'a> Socket<'a> {
         // Per RFC 5681, we should send an immediate ACK when either:
         //  1) an out-of-order segment is received, or
         //  2) a segment arrives that fills in all or part of a gap in sequence space.
-        if !self.assembler.is_empty() || !assembler_was_empty {
-            // Note that we change the transmitter state here.
-            // This is fine because smoltcp assumes that it can always transmit zero or one
-            // packets for every packet it receives.
+        // For direct local loopback delivery, also emit an immediate ACK when
+        // the delayed-ACK threshold has just been crossed so the sender can
+        // consume it in-place regardless of socket-set slot order.
+        if !self.assembler.is_empty()
+            || !assembler_was_empty
+            || matches!(self.ack_delay_timer, AckDelayTimer::Immediate)
+            || (self.ack_delay.is_none() && self.ack_to_transmit())
+        {
+            self.ack_delay_timer = AckDelayTimer::Idle;
             tcp_trace!("ACKing incoming segment");
             Some(self.ack_reply(ip_repr, repr))
         } else {
             None
         }
+    }
+
+    /// Fast check for callers after queueing TX bytes: returns `false` only
+    /// when Nagle is guaranteed to defer transmission on an established stream.
+    pub fn should_poll_tx(&self) -> bool {
+        if self.state != State::Established || !self.nagle || !self.can_send() {
+            return true;
+        }
+        let data_in_flight = self.remote_last_seq != self.local_seq_no;
+        if !data_in_flight {
+            return true;
+        }
+        let unsent = (self.local_seq_no + self.tx_buffer.len()) - self.remote_last_seq;
+        unsent >= self.remote_mss
     }
 
     fn timed_out(&self, timestamp: Instant) -> bool {

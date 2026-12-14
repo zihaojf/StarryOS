@@ -20,8 +20,18 @@ pub use self::{
 };
 use crate::task::AsThread;
 
+// Keep ordinary I/O out of the large syscall dispatch frame. Both paths
+// share accounting and the caller's signal/preemption checks.
+#[inline]
 pub fn handle_syscall(uctx: &mut UserContext) {
-    let sysno = Sysno::new(uctx.sysno());
+    let nr = uctx.sysno();
+    let sysno = if nr == Sysno::read as usize {
+        Some(Sysno::read)
+    } else if nr == Sysno::write as usize {
+        Some(Sysno::write)
+    } else {
+        Sysno::new(nr)
+    };
     crate::profile::record_syscall_entry(sysno.is_some());
     let Some(sysno) = sysno else {
         warn!("Invalid syscall number: {}", uctx.sysno());
@@ -33,6 +43,17 @@ pub fn handle_syscall(uctx: &mut UserContext) {
 
     trace!("Syscall {sysno:?}");
 
+    let result = match sysno {
+        Sysno::read => sys_read(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::write => sys_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        _ => return handle_other_syscall(uctx, sysno),
+    };
+    debug!("Syscall {sysno} return {result:?}");
+    uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
+}
+
+#[inline(never)]
+fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
     let result = match sysno {
         // fs ctl
         Sysno::ioctl => sys_ioctl(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
@@ -140,9 +161,7 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         Sysno::flock => sys_flock(uctx.arg0() as _, uctx.arg1() as _),
 
         // io
-        Sysno::read => sys_read(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::readv => sys_readv(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        Sysno::write => sys_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::writev => sys_writev(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::lseek => sys_lseek(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::truncate => sys_truncate(uctx.arg0() as _, uctx.arg1() as _),

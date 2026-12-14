@@ -146,6 +146,15 @@ pub trait FileLike: Pollable + DowncastSync {
         self.poll()
     }
 
+    fn register_in_batch(
+        &self,
+        cx: &mut core::task::Context<'_>,
+        events: IoEvents,
+        _network_registered: &mut u64,
+    ) {
+        self.register(cx, events);
+    }
+
     fn read(&self, _dst: &mut IoDst) -> AxResult<usize> {
         Err(AxError::InvalidInput)
     }

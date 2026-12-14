@@ -29,9 +29,9 @@ use crate::{
 
 type TcpBuffers = (smol::SocketBuffer<'static>, smol::SocketBuffer<'static>);
 
-// Retain at most two send/receive pairs. Closed sockets give up
-// their storage only; protocol state and wakers always belong to one socket.
-static SPARE_BUFFERS: Mutex<[Option<TcpBuffers>; 2]> = Mutex::new([None, None]);
+// Retain up to 16 send/receive pairs so parallel/short-lived connections avoid
+// repeatedly allocating and zeroing 512 KiB socket buffers.
+static SPARE_BUFFERS: Mutex<[Option<TcpBuffers>; 16]> = Mutex::new([const { None }; 16]);
 
 pub(crate) fn new_tcp_socket() -> smol::Socket<'static> {
     let cached = SPARE_BUFFERS.lock().iter_mut().find_map(Option::take);
@@ -331,8 +331,12 @@ impl SocketOps for TcpSocket {
                 })
             })?;
 
-        // Hack: let the server listen
-        axtask::yield_now();
+        // Only yield when no listener is registered on the target port yet
+        // (preserves compatibility with racy fork+connect tests without taxing
+        // steady-state TCP_CRR where the server is already listening).
+        if LISTEN_TABLE.can_listen(remote_addr.port()) {
+            axtask::yield_now();
+        }
 
         // Here our state must be `CONNECTING`, and only one thread can run here.
         self.general.send_poller(self, || {
@@ -388,6 +392,7 @@ impl SocketOps for TcpSocket {
         let mut sent = 0;
         let result = self.general.send_poller(self, || {
             let mut polled_through = sent;
+            let mut should_poll = true;
             let result = crate::try_io(|| {
                 // try_io polls the stack before retrying. Only bytes queued
                 // by the last attempt still need an explicit dispatch.
@@ -412,10 +417,12 @@ impl SocketOps for TcpSocket {
                             None => socket.send(fill),
                         }.map_err(|_| AxError::NotConnected)??;
                         if n == 0 {
+                            should_poll = socket.should_poll_tx();
                             return Ok(());
                         }
                         sent += n;
                     }
+                    should_poll = socket.should_poll_tx();
                     if src.remaining() == 0 {
                         Ok(())
                     } else {
@@ -423,7 +430,7 @@ impl SocketOps for TcpSocket {
                     }
                 })
             });
-            if sent != polled_through {
+            if sent != polled_through && should_poll {
                 // Deliver the queued prefix even if this write will block or return short.
                 poll_interfaces();
             }
@@ -556,6 +563,29 @@ impl TcpSocket {
         events.set(IoEvents::RDHUP, self.rx_closed.load(Ordering::Acquire));
         events
     }
+    pub(crate) fn register_in_batch(
+        &self,
+        context: &mut Context<'_>,
+        events: IoEvents,
+        registered_mask: &mut u64,
+    ) {
+        if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
+            let waiting_for_syn = self.is_listening()
+                && self.bound_endpoint().is_ok_and(|endpoint| {
+                    LISTEN_TABLE.register_if_empty(endpoint.port, context.waker())
+                });
+            let mask = self.general.device_mask();
+            let include_loopback = !waiting_for_syn;
+            let key = (mask as u64) | if include_loopback { 1u64 << 32 } else { 0 };
+            if (*registered_mask & key) != key {
+                get_service().register_waker(mask, context.waker(), include_loopback);
+                *registered_mask |= key;
+            }
+        }
+        if events.contains(IoEvents::RDHUP) {
+            self.poll_rx_closed.register(context.waker());
+        }
+    }
 }
 
 impl Pollable for TcpSocket {
@@ -580,12 +610,15 @@ impl Pollable for TcpSocket {
 
 impl Drop for TcpSocket {
     fn drop(&mut self) {
+        let was_active = matches!(self.state(), State::Connected | State::Listening);
         if let Err(err) = self.shutdown(Shutdown::Both) {
             warn!("TCP socket {}: shutdown failed: {}", self.handle, err);
         }
         remove_tcp_socket(self.handle);
-        // This is crucial for the close messages to be sent.
-        poll_interfaces();
+        if !was_active {
+            // Shutdown already ran poll_interfaces() for Connected/Listening sockets.
+            poll_interfaces();
+        }
     }
 }
 

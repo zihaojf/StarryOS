@@ -120,22 +120,29 @@ impl UdpSocket {
         };
         let receiver = sockets.get_mut::<smol::Socket>(handle);
         let was_empty = !receiver.can_recv();
-        let before = receiver.recv_queue();
         let high_water = receiver.payload_recv_capacity() / 2;
         let metadata = UdpMetadata {
             endpoint: source, local_address: Some(dest.addr), meta: PacketMeta::default(),
         };
-        let copied = receiver.receive_local_with(size, metadata, |buf| {
+        let copied = match receiver.receive_local_with(size, metadata, |buf| {
             let n = src.read(buf)?;
             if n != size {
                 return Err(AxError::InvalidInput);
             }
             Ok(())
-        })?;
+        }) {
+            Some(res) => res,
+            None => {
+                drop(sockets);
+                crate::device::LOOPBACK_POLL.wake();
+                axtask::yield_now();
+                return None;
+            }
+        };
         if let Err(err) = copied {
             return Some(Err(err));
         }
-        let pressure = before < high_water && receiver.recv_queue() >= high_water;
+        let pressure = receiver.recv_queue() >= high_water;
         drop(sockets);
         if was_empty {
             crate::device::LOOPBACK_POLL.wake();
@@ -431,6 +438,21 @@ impl UdpSocket {
             events.set(IoEvents::OUT, socket.can_send());
         });
         events
+    }
+    pub(crate) fn register_in_batch(
+        &self,
+        context: &mut Context<'_>,
+        events: IoEvents,
+        registered_mask: &mut u64,
+    ) {
+        if events.intersects(IoEvents::IN | IoEvents::OUT) {
+            let mask = self.general.device_mask();
+            let key = (mask as u64) | (1u64 << 32);
+            if (*registered_mask & key) != key {
+                get_service().register_waker(mask, context.waker(), true);
+                *registered_mask |= key;
+            }
+        }
     }
 }
 

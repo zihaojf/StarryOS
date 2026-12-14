@@ -101,6 +101,9 @@ pub struct TaskInner {
     #[cfg(feature = "smp")]
     on_cpu: AtomicBool,
 
+    // The switch reads the saved registers immediately after dispatch.
+    // Keep them next to the scheduling flags and ahead of cold waiters.
+    ctx: UnsafeCell<TaskContext>,
     name: SpinNoIrq<Arc<str>>,
     entry: Cell<Option<Box<dyn FnOnce()>>>,
     /// CPU affinity mask.
@@ -112,7 +115,6 @@ pub struct TaskInner {
 
     #[cfg(feature = "task-ext")]
     task_ext: Option<AxTaskExt>,
-    ctx: UnsafeCell<TaskContext>,
     #[cfg(feature = "tls")]
     tls: TlsArea,
 }

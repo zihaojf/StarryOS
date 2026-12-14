@@ -35,10 +35,13 @@ impl Pollable for SelectFiles {
     }
 
     fn register(&self, cx: &mut Context<'_>, _: IoEvents) {
+        let mut network_registered = 0u64;
         for entry in &self.0 {
-            entry
-                .file
-                .register(cx, entry.interest | IoEvents::ALWAYS_POLL);
+            entry.file.register_in_batch(
+                cx,
+                entry.interest | IoEvents::ALWAYS_POLL,
+                &mut network_registered,
+            );
         }
     }
 }

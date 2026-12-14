@@ -31,6 +31,15 @@ impl FileLike for Socket {
         self.0.poll_in_batch(network_polled)
     }
 
+    fn register_in_batch(
+        &self,
+        cx: &mut Context<'_>,
+        events: IoEvents,
+        network_registered: &mut u64,
+    ) {
+        self.0.register_in_batch(cx, events, network_registered);
+    }
+
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         self.recv(dst, RecvOptions::default())
     }

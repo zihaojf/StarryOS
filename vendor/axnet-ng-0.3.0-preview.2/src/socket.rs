@@ -216,6 +216,21 @@ impl Socket {
         }
         self.readiness()
     }
+
+    /// Register a waker while deduplicating network service/device registration
+    /// across multiple TCP/UDP descriptors in one select/poll call.
+    pub fn register_in_batch(
+        &self,
+        context: &mut Context<'_>,
+        events: IoEvents,
+        registered_mask: &mut u64,
+    ) {
+        match self {
+            Self::Tcp(tcp) => tcp.register_in_batch(context, events, registered_mask),
+            Self::Udp(udp) => udp.register_in_batch(context, events, registered_mask),
+            _ => self.register(context, events),
+        }
+    }
 }
 
 impl Pollable for Socket {

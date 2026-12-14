@@ -184,14 +184,15 @@ handle_tlb_refill:
 .popsection
 
 // t1 = BADV, t2 = ASID. Revoke only needs the index, not the key.
-.macro pair_slot
-    srli.d  $t0, $t1, 15
-    xor     $t0, $t0, $t2
-    slli.d  $t3, $t2, 4
-    xor     $t0, $t0, $t3
-    andi    $t0, $t0, 1023
+.macro pair_slot index=$t0
+    srli.d  $t3, $t1, 15
+    slli.d  $t3, $t3, 10
+    or      \index, $t3, $t2
+    li.d    $t3, 0x9e3779b97f4a7c15
+    mul.d   \index, \index, $t3
+    srli.d  \index, \index, 54
     la.pcrel $t3, .Lpromoted_pairs
-    alsl.d  $t3, $t0, $t3, 3
+    alsl.d  $t3, \index, $t3, 3
 .endm
 
 .macro count_refill offset, ptr, val
@@ -224,6 +225,14 @@ handle_large_tlb_refill:
     andi    $t3, $t0, 0xfff
     bnez    $t3, .Llarge_small
 mtlb16_attempt:
+    // Negative slots are a bounded hint to defer a failed promotion.
+    // No translation is cached. Even a collision or recycled ASID only
+    // delays a promotion. Always read the current pair from the leaf.
+    csrrd   $t2, 0x18
+    andi    $t2, $t2, 1023
+    pair_slot $t2
+    ld.d    $t2, $t3, 0
+    bltz    $t2, .Lbase_hint
     bstrpick.d $t2, $t1, 20, 14
     slli.d  $t2, $t2, 5
     or      $t0, $t0, $t2
@@ -231,7 +240,7 @@ mtlb16_attempt:
     csrwr   $t4, 0x35
     half16_tail .Lreject_tail
     // Put the first half directly in its final register. ldpte overwrites
-    // both halves if a partially populated sibling forces base pages.
+    // both halves if the sibling is empty or incomplete.
     andi    $t3, $t0, 32
     bnez    $t3, .Lfirst_odd
     csrwr   $t2, LA_CSR_TLBRELO0
@@ -240,20 +249,10 @@ mtlb16_attempt:
     csrwr   $t2, LA_CSR_TLBRELO1
 .Lsibling:
     xori    $t0, $t0, 32
-    half16_head .Linvalid_sibling
-    half16_tail .Linvalid_sibling
-    b       .Lplace_sibling
-.Linvalid_sibling:
-    // t2 still holds this half's first PTE, even after a tail mismatch.
-    ld.d    $t3, $t0, 8
-    or      $t2, $t2, $t3
-    ld.d    $t3, $t0, 16
-    or      $t2, $t2, $t3
-    ld.d    $t3, $t0, 24
-    or      $t2, $t2, $t3
-    andi    $t2, $t2, 1
-    bnez    $t2, .Lreject_sibling
-.Lplace_sibling:
+    // Reserve a large TLB entry for a full pair. A lone 16 KiB
+    // half can use the base-page TLB without displacing dense pairs.
+    half16_head .Lreject_sibling
+    half16_tail .Lreject_sibling
     andi    $t3, $t0, 32
     beqz    $t3, .Lsibling_even
     csrwr   $t2, LA_CSR_TLBRELO1
@@ -362,7 +361,10 @@ mtlb16_fill:
     csrrd   $t2, 0x18
     andi    $t2, $t2, 1023
     pair_slot
-    st.d    $zero, $t3, 0
+    // A negative slot can never match a positive promotion proof.
+    addi.d  $t2, $zero, -7
+.Lrecord_small:
+    st.d    $t2, $t3, 0
     count_refill 16, $t3, $t2
     tlbfill
 .Llarge_done:
@@ -371,6 +373,11 @@ mtlb16_fill:
     csrrd   $t3, 0x34
     csrrd   $t0, LA_CSR_TLBRSAVE
     ertn
+.Lbase_hint:
+    ldpte   $t0, 0
+    ldpte   $t0, 1
+    addi.d  $t2, $t2, 1
+    b       .Lrecord_small
 .Llarge_kernel:
     csrrd   $t1, 0x32
     ldpte   $t0, 0

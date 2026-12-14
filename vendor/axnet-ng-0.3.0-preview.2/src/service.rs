@@ -70,33 +70,34 @@ impl Service {
         let now_inst = Instant::from_micros_const((now_ns / NANOS_PER_MICROS) as i64);
         let next = self.iface.poll_at(now_inst, &SOCKET_SET.inner.lock());
 
+        let mut wake_now = false;
         if let Some(t) = next {
             let next = TimeValue::from_micros(t.total_micros() as _);
             let now_val = TimeValue::from_nanos(now_ns);
-            let same_timer = self.timeout.is_some()
-                && next > now_val
-                && self.timeout_deadline == Some(next)
-                && self
-                    .timeout_waker
-                    .as_ref()
-                    .is_some_and(|w| w.will_wake(waker));
+            if next <= now_val {
+                wake_now = true;
+            } else {
+                let keep_existing = self.timeout.is_some()
+                    && self
+                        .timeout_deadline
+                        .is_some_and(|d| d > now_val && d <= next);
 
-            if !same_timer {
-                // drop old timeout future
-                self.timeout = None;
-                self.timeout_deadline = Some(next);
-                self.timeout_waker = Some(waker.clone());
+                if !keep_existing {
+                    // drop old timeout future
+                    self.timeout = None;
+                    self.timeout_deadline = Some(next);
+                    self.timeout_waker = Some(waker.clone());
 
-                let mut fut = Box::pin(sleep_until(next));
-                let mut cx = Context::from_waker(waker);
+                    let mut fut = Box::pin(sleep_until(next));
+                    let mut cx = Context::from_waker(waker);
 
-                if fut.as_mut().poll(&mut cx).is_ready() {
-                    self.timeout_deadline = None;
-                    self.timeout_waker = None;
-                    waker.wake_by_ref();
-                    return;
-                } else {
-                    self.timeout = Some(fut);
+                    if fut.as_mut().poll(&mut cx).is_ready() {
+                        self.timeout_deadline = None;
+                        self.timeout_waker = None;
+                        wake_now = true;
+                    } else {
+                        self.timeout = Some(fut);
+                    }
                 }
             }
         }
@@ -105,6 +106,9 @@ impl Service {
             if mask & (1 << i) != 0 && (include_loopback || device.name() != "lo") {
                 device.register_waker(waker);
             }
+        }
+        if wake_now {
+            waker.wake_by_ref();
         }
     }
 }

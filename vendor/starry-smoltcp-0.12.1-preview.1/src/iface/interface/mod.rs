@@ -684,6 +684,11 @@ impl Interface {
             let mut neighbor_addr = None;
             #[cfg(feature = "socket-tcp")]
             let local_bulk = core::cell::Cell::new(false);
+            #[cfg(feature = "socket-tcp")]
+            let local_reply: core::cell::Cell<Option<(IpRepr, TcpRepr<'static>)>> =
+                core::cell::Cell::new(None);
+            #[cfg(feature = "socket-tcp")]
+            let mut fallback_reply: Option<(IpRepr, TcpRepr<'static>)> = None;
             let mut emit = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet, _fresh_tcp_data: bool,
                 #[cfg(feature = "socket-tcp")] _backing: crate::socket::tcp::LocalTcpBacking<'_>| {
                 #[cfg(feature = "socket-tcp")]
@@ -696,14 +701,9 @@ impl Interface {
                         local_bulk.set(
                             _fresh_tcp_data
                                 && tcp.control == TcpControl::None
-                                && tcp.payload.len() >= 4096
-                                && reply.is_none(),
+                                && tcp.payload.len() >= 4096,
                         );
-                        if let Some(reply) = reply {
-                            if let Some(token) = device.transmit(inner.now) {
-                                inner.dispatch_ip(token, PacketMeta::default(), reply, &mut self.fragmenter).ok();
-                            }
-                        }
+                        local_reply.set(reply);
                         result = PollResult::SocketStateChanged;
                         return Ok(());
                     }
@@ -769,7 +769,9 @@ impl Interface {
                 #[cfg(feature = "socket-tcp")]
                 Socket::Tcp(socket) => {
                     let mut send_one = || {
-                        socket.dispatch(&mut self.inner, |inner, (ip, tcp), fresh_data, backing| {
+                        local_bulk.set(false);
+                        local_reply.set(None);
+                        let res = socket.dispatch(&mut self.inner, |inner, (ip, tcp), fresh_data, backing| {
                             emit(
                                 inner,
                                 PacketMeta::default(),
@@ -777,14 +779,22 @@ impl Interface {
                                 fresh_data,
                                 backing,
                             )
-                        })
+                        });
+                        let mut has_fallback = false;
+                        if let Some((ack_ip, ack_tcp)) = local_reply.take() {
+                            if let Some(reply) = socket.process(&mut self.inner, &ack_ip, &ack_tcp) {
+                                fallback_reply = Some(reply);
+                                has_fallback = true;
+                            }
+                        }
+                        (res, has_fallback)
                     };
-                    let first = send_one();
+                    let (first, has_fallback) = send_one();
                     // A pair of segments can trigger a delayed ACK in one pass.
                     // Re-enter dispatch for all window/Nagle checks, then yield
                     // to the other sockets even if this stream still has data.
-                    if first.is_ok() && local_bulk.get() {
-                        send_one()
+                    if first.is_ok() && local_bulk.get() && !has_fallback {
+                        send_one().0
                     } else {
                         first
                     }
@@ -814,6 +824,20 @@ impl Interface {
                     )
                 }),
             };
+
+            #[cfg(feature = "socket-tcp")]
+            if let Some((rip, rtcp)) = fallback_reply {
+                if let Some(token) = device.transmit(self.inner.now) {
+                    self.inner
+                        .dispatch_ip(
+                            token,
+                            PacketMeta::default(),
+                            Packet::new(rip, IpPayload::Tcp(rtcp)),
+                            &mut self.fragmenter,
+                        )
+                        .ok();
+                }
+            }
 
             match result {
                 Err(EgressError::Exhausted) => break, // Device buffer full.

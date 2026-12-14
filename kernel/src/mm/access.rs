@@ -283,11 +283,13 @@ pub fn vm_load_string(ptr: *const c_char) -> AxResult<String> {
 
 // A descriptor borrow may not span a blocking page fault. user_copy's
 // exception fixups let the caller retry after dropping the fd table guard.
+#[unsafe(link_section = ".text.switch.read.read_resident")]
 pub(crate) fn try_read_resident(src: *const u8, dst: &mut [u8]) -> bool {
     check_access(src.addr(), dst.len()).is_ok()
         && unsafe { copy_without_faults::<true>(dst.as_mut_ptr(), src, dst.len()) }
 }
 
+#[unsafe(link_section = ".text.switch.read.write_resident")]
 pub(crate) fn try_write_resident(dst: *mut u8, src: &[u8]) -> bool {
     check_access(dst.addr(), src.len()).is_ok()
         && unsafe { copy_without_faults::<false>(dst, src.as_ptr(), src.len()) }
