@@ -157,17 +157,21 @@ pub fn sys_mmap(
     } else {
         let align = page_size as usize;
         let hint = VirtAddr::from(start);
-        #[cfg(target_arch = "loongarch64")]
-        let preferred = if addr == 0 && page_size == PageSize::Size4K && length >= 16384
+        let preferred = if addr == 0 && page_size == PageSize::Size4K
             && map_type == MmapFlags::PRIVATE && map_flags.contains(MmapFlags::ANONYMOUS)
+            && (length >= PageSize::Size2M as usize
+                || (cfg!(target_arch = "loongarch64") && length >= 16384))
         {
-            // Reserve padding for the 32 KiB TLB pair only in the gap search.
-            const PAIR: usize = 32 * 1024;
-            length.checked_add(PAIR - align).and_then(|span| aspace.find_mmap_area(hint, span, align))
-                .map(|gap| gap.align_up(PAIR))
+            let alignment = if length >= PageSize::Size2M as usize {
+                PageSize::Size2M as usize
+            } else {
+                32 * 1024 // LA64 pair of 16 KiB translations
+            };
+            // Round the search span only. Neither padding nor a partial
+            // final superpage becomes accessible to the caller.
+            length.checked_add(alignment - 1)
+                .and_then(|n| aspace.find_mmap_area(hint, n & !(alignment - 1), alignment))
         } else { None };
-        #[cfg(not(target_arch = "loongarch64"))]
-        let preferred = None;
         preferred.or_else(|| aspace.find_mmap_area(hint, length, align)).ok_or(AxError::NoMemory)?
     };
 
@@ -329,6 +333,13 @@ pub fn sys_mremap(addr: usize, old_size: usize, new_size: usize, flags: u32) -> 
 
 pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> AxResult<isize> {
     debug!("sys_madvise <= addr: {addr:#x}, length: {length:x}, advice: {advice:#x}");
+    if advice == MADV_DONTNEED as i32 {
+        if !addr.is_multiple_of(4096) { return Err(AxError::InvalidInput); }
+        if length == 0 { return Ok(0); }
+        let rounded = length.checked_add(4095).ok_or(AxError::InvalidInput)? & !4095;
+        addr.checked_add(rounded).ok_or(AxError::InvalidInput)?;
+        current().as_thread().proc_data.aspace.lock().discard_pages(addr.into(), rounded)?;
+    }
     Ok(0)
 }
 

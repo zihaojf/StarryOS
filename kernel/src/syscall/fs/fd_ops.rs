@@ -2,7 +2,7 @@ use alloc::{format, string::ToString, sync::Arc};
 use core::ffi::{c_char, c_int};
 
 use axerrno::{AxError, AxResult};
-use axfs::{FS_CONTEXT, FileBackend, OpenOptions, OpenResult};
+use axfs::{FS_CONTEXT, FileBackend, FileFlags, OpenOptions, OpenResult};
 use axfs_ng_vfs::{DirEntry, FileNode, Location, NodePermission, NodeType, Reference};
 use axtask::current;
 use bitflags::bitflags;
@@ -11,7 +11,7 @@ use linux_raw_sys::general::*;
 use super::permission::AccessIdentity;
 use crate::{
     file::{
-        DescriptorFile, Directory, File, FileLike, Pipe, add_descriptor, add_file_like,
+        DescriptorFile, Directory, Ephemeral, File, FileLike, Pipe, add_descriptor, add_file_like,
         close_file_like, current_files, get_file_like, with_fs,
     },
     mm::UserPtr,
@@ -97,6 +97,32 @@ fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
     add_descriptor(DescriptorFile::Other(f), flags & O_CLOEXEC != 0)
 }
 
+enum OpenTarget {
+    Location(Location),
+    Ephemeral(Ephemeral),
+}
+
+fn create_regular(
+    parent: Location, name: &str, opts: &axfs_ng_vfs::OpenOptions, flags: u32,
+) -> AxResult<OpenTarget> {
+    const SIMPLE: u32 = O_ACCMODE | O_CREAT | O_TRUNC | O_EXCL | O_CLOEXEC | O_LARGEFILE | O_NOFOLLOW;
+    let access = match flags & O_ACCMODE {
+        O_RDONLY => FileFlags::READ,
+        O_WRONLY => FileFlags::WRITE,
+        O_RDWR => FileFlags::READ | FileFlags::WRITE,
+        _ => FileFlags::empty(),
+    };
+    let parent = if flags & !SIMPLE == 0 && !access.is_empty() {
+        match Ephemeral::create(parent, name, opts, access)? {
+            Ok(handle) => return Ok(OpenTarget::Ephemeral(handle)),
+            Err(parent) => parent,
+        }
+    } else {
+        parent
+    };
+    parent.open_file(name, opts).map(OpenTarget::Location)
+}
+
 /// Open or create a file.
 /// fd: file descriptor
 /// filename: file path to be opened or created
@@ -141,12 +167,24 @@ pub fn sys_openat(
         } else {
             dirfd
         };
-        let loc = with_fs(base, |fs| {
+        let target = with_fs(base, |fs| {
             let cwd = fs.current_dir();
             let short = super::permission::short_relative(path);
-            if create && let Some((prefix, name)) = short
-                && (prefix.is_none() || who.check_location(cwd, X_OK).is_ok())
-                && let parent = prefix.map(|p| cwd.lookup_no_follow(p)).transpose()?
+            // Only the last ordinary component takes the fast path. A
+            // cached prefix still checks every ancestor for search access.
+            let parent = if create {
+                match short {
+                    Some((None, name)) => Some((None, name)),
+                    Some((Some(p), name)) if who.check_location(cwd, X_OK).is_ok() => {
+                        Some((Some(cwd.lookup_no_follow(p)?), name))
+                    }
+                    None => who.checked_prefix(fs, path).map(|(dir, name)| (Some(dir), name)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((parent, name)) = parent
                 && let dir = parent.as_ref().unwrap_or(cwd)
                 && dir.is_dir()
                 && who.check_location(dir, W_OK | X_OK).is_ok()
@@ -161,10 +199,11 @@ pub fn sys_openat(
                     user: Some((uid, gid)),
                     supplementary_groups: groups,
                 };
-                match dir.open_file(name, &opts) {
-                    Ok(loc) => {
+                let dir = parent.unwrap_or_else(|| cwd.clone());
+                match create_regular(dir, name, &opts, flags) {
+                    Ok(target) => {
                         created = true;
-                        return Ok(loc);
+                        return Ok(target);
                     }
                     Err(e) if !exclusive && e.canonicalize() == AxError::AlreadyExists => {}
                     Err(e) => return Err(e),
@@ -175,7 +214,7 @@ pub fn sys_openat(
                 match cwd.lookup_no_follow(name) {
                     Ok(_) if exclusive => return Err(AxError::AlreadyExists),
                     Ok(loc) if loc.node_type() != NodeType::Symlink || flags & O_NOFOLLOW != 0 => {
-                        return Ok(loc);
+                        return Ok(OpenTarget::Location(loc));
                     }
                     Err(err) if !create || err.canonicalize() != AxError::NotFound => return Err(err),
                     _ => {}
@@ -244,8 +283,15 @@ pub fn sys_openat(
                         }
                     }
                 },
-            )
+            ).map(OpenTarget::Location)
         })?;
+        let loc = match target {
+            OpenTarget::Location(loc) => loc,
+            OpenTarget::Ephemeral(handle) => {
+                return add_descriptor(DescriptorFile::Ephemeral(handle), flags & O_CLOEXEC != 0)
+                    .map(|fd| fd as isize);
+            }
+        };
         if !created && exclusive {
             return Err(AxError::AlreadyExists);
         }

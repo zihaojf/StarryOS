@@ -181,9 +181,8 @@ impl SimpleDirOps for ThreadFdDir {
             .get(fd as _)
             .ok_or(VfsError::NotFound)?
             .inner
-            .as_file()
-            .path()
-            .into_owned();
+            .pin();
+        let path = path.into_file().path().into_owned();
         Ok(SimpleFile::new(fs, NodeType::Symlink, move || Ok(path.clone())).into())
     }
 

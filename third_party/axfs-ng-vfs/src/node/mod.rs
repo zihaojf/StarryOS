@@ -59,12 +59,15 @@ bitflags! {
 
         /// poll() always returns exactly IN | OUT for the lifetime of this node.
         const POLL_ALWAYS_READY = 0x0010;
+
+        /// The inode supplies shared memory storage for buffered and direct opens.
+        const DIRECT_MEMORY = 0x0020;
     }
 }
 
 /// Filesystem node operationss
 #[allow(clippy::len_without_is_empty)]
-pub trait NodeOps: Send + Sync + 'static {
+pub trait NodeOps: Any + Send + Sync {
     /// Gets the inode number of the node.
     fn inode(&self) -> u64;
 

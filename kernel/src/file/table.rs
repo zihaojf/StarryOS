@@ -92,7 +92,7 @@ impl FileTable {
     // the lower bound. F_DUPFD and dup3 can leave lower slots free.
     fn install(&mut self, start: usize, fd: usize, entry: FileDescriptor) {
         debug_assert!(fd < AX_FILE_LIMIT && self.get(fd).is_none());
-        let ready = entry.inner.as_file().always_read_write_ready();
+        let ready = entry.inner.always_ready();
         if fd < self.slots.len() {
             self.slots[fd] = Some(entry);
         } else {

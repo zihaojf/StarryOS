@@ -22,6 +22,13 @@ pub enum MaterializeReason {
 /// complete initialized file prefix without holes. Called under the FS lock,
 /// so implementations must not acquire the cache lock or perform I/O.
 pub trait StagedPages: Send + Sync {
+    const GRANULARITY: usize = 1;
+
+    /// Extend an exclusively owned run, or return false without modifying it.
+    fn append_run(&mut self, _offset: usize, _other: &mut Self, _len: usize) -> bool {
+        false
+    }
+
     fn chunk(&self, offset: usize) -> &[u8];
     fn truncate(&mut self, len: usize);
 }
@@ -96,6 +103,9 @@ struct PendingFile {
 struct InodePins {
     file: Option<Weak<dyn core::any::Any + Send + Sync>>,
     writeback: Weak<()>,
+    // The creating open description is pooled. Unlike a Weak, this token
+    // does not allocate a control block or keep a recycled slot pinned.
+    creator: Option<(&'static core::sync::atomic::AtomicU64, u64)>,
 }
 
 impl InodePins {
@@ -121,7 +131,9 @@ impl InodePins {
     }
 
     fn is_live(&self) -> bool {
-        self.writeback.strong_count() != 0
+        self.creator.is_some_and(|(generation, ticket)| {
+            generation.load(core::sync::atomic::Ordering::Acquire) == ticket
+        }) || self.writeback.strong_count() != 0
             || self.file.as_ref().is_some_and(|node| node.strong_count() != 0)
     }
 }
@@ -897,7 +909,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         use delayed::StagedUnlink;
         let name = key.text();
         let mut invalidate = Some(invalidate);
-        match self.unlink_staged(dir, key, &mut invalidate) {
+        match self.unlink_staged(dir, key, &mut invalidate, false) {
             Some(StagedUnlink::Removed(id)) => return Ok((id, false)),
             Some(StagedUnlink::Pinned(id)) => self.materialize(id)?,
             Some(StagedUnlink::Allocated(id)) => {

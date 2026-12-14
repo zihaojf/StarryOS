@@ -269,3 +269,9 @@ macro_rules! addr_of_sym {
     };
 }
 pub(crate) use addr_of_sym;
+
+/// Prepare a bounded number of free anonymous pages before entering idle.
+pub fn prepare_idle_pages() {
+    #[cfg(feature = "paging")]
+    axalloc::global_allocator().prezero_idle();
+}

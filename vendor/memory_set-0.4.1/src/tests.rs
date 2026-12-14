@@ -358,3 +358,33 @@ fn test_find_free_area() {
     let addr = set.find_free_area(0xf001.into(), 0x1000, va_range!(0..MAX_ADDR), 0x1000);
     assert_eq!(addr, None);
 }
+
+#[test]
+fn test_aligned_gap_crosses_next_mapping() {
+    let mut set = MockMemorySet::new();
+    let mut pt = [0; MAX_ADDR];
+    // The hint rounds to 0x2000 inside the first mapping. Its end
+    // rounds to 0x4000, inside the second mapping, not in free space.
+    for (start, size) in [(0x1000, 0x2000), (0x3800, 0x1000), (0x8000, 0x1000)] {
+        assert_ok!(set.map(
+            MemoryArea::new(start.into(), size, 1, MockBackend),
+            &mut pt,
+            false,
+        ));
+    }
+    let addr = set.find_free_area(0x1000.into(), 0x2000, va_range!(0..MAX_ADDR), 0x2000);
+    assert_eq!(addr, Some(0x6000.into()));
+    assert_eq!(
+        set.find_free_area(0x1000.into(), 0x2000, va_range!(0..0x6000), 0x2000),
+        None
+    );
+}
+
+#[test]
+fn test_free_area_alignment_bounds() {
+    let set = MockMemorySet::new();
+    let limit = va_range!(0..usize::MAX);
+    assert_eq!(set.find_free_area((usize::MAX - 1).into(), 0x1000, limit, 0x1000), None);
+    assert_eq!(set.find_free_area(0.into(), 0x1000, limit, 0), None);
+    assert_eq!(set.find_free_area(0.into(), 0x3000, limit, 0x1800), None);
+}

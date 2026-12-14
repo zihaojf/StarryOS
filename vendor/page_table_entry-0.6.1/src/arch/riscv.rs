@@ -28,6 +28,8 @@ bitflags::bitflags! {
         /// Indicates the virtual page has been written since the last time the
         /// D bit was cleared.
         const D =   1 << 7;
+        /// Software-owned resident PROT_NONE leaf. Hardware sees V=0.
+        const PROT_NONE = 1 << 8;
         // xuantie-c9xx specific flags
         // SO, C, B defined both in XuanTie-Openc910 and XuanTie-C906
         // SH only defined in XuanTie-Openc910
@@ -56,6 +58,12 @@ bitflags::bitflags! {
 impl From<PTEFlags> for MappingFlags {
     fn from(f: PTEFlags) -> Self {
         let mut ret = Self::empty();
+        if f.contains(PTEFlags::PROT_NONE) {
+            return Self::USER;
+        }
+        if f.contains(PTEFlags::G) {
+            ret |= Self::GLOBAL;
+        }
         if !f.contains(PTEFlags::V) {
             return ret;
         }
@@ -80,18 +88,26 @@ impl From<MappingFlags> for PTEFlags {
         if f.is_empty() {
             return Self::empty();
         }
+        // A valid descriptor with R=W=X=0 would be a pointer to a
+        // subordinate page table, including at the superpage level.
+        if f == MappingFlags::USER {
+            return Self::PROT_NONE;
+        }
         let mut ret = Self::V | Self::A | Self::D;
         if f.contains(MappingFlags::READ) {
             ret |= Self::R;
         }
         if f.contains(MappingFlags::WRITE) {
-            ret |= Self::W;
+            // W without R is a reserved encoding on Sv39.
+            ret |= Self::R | Self::W;
         }
         if f.contains(MappingFlags::EXECUTE) {
             ret |= Self::X;
         }
         if f.contains(MappingFlags::USER) {
             ret |= Self::U;
+        } else if f.contains(MappingFlags::GLOBAL) {
+            ret |= Self::G;
         }
 
         #[cfg(feature = "xuantie-c9xx")]
@@ -123,7 +139,7 @@ impl Rv64PTE {
 impl GenericPTE for Rv64PTE {
     fn new_page(paddr: PhysAddr, mflags: MappingFlags, _is_huge: bool) -> Self {
         let flags = PTEFlags::from(mflags);
-        debug_assert!(flags.intersects(PTEFlags::R | PTEFlags::X));
+        debug_assert!(flags.intersects(PTEFlags::R | PTEFlags::X | PTEFlags::PROT_NONE));
         Self(flags.bits() as u64 | ((paddr.as_usize() >> 2) as u64 & Self::PHYS_ADDR_MASK))
     }
 
@@ -146,7 +162,7 @@ impl GenericPTE for Rv64PTE {
 
     fn set_flags(&mut self, flags: MappingFlags, _is_huge: bool) {
         let flags = PTEFlags::from(flags);
-        debug_assert!(flags.intersects(PTEFlags::R | PTEFlags::X));
+        debug_assert!(flags.intersects(PTEFlags::R | PTEFlags::X | PTEFlags::PROT_NONE));
         self.0 = (self.0 & Self::PHYS_ADDR_MASK) | flags.bits() as u64;
     }
 
@@ -159,11 +175,11 @@ impl GenericPTE for Rv64PTE {
     }
 
     fn is_present(&self) -> bool {
-        PTEFlags::from_bits_truncate(self.0 as usize).contains(PTEFlags::V)
+        PTEFlags::from_bits_truncate(self.0 as usize).intersects(PTEFlags::V | PTEFlags::PROT_NONE)
     }
 
     fn is_huge(&self) -> bool {
-        PTEFlags::from_bits_truncate(self.0 as usize).intersects(PTEFlags::R | PTEFlags::X)
+        PTEFlags::from_bits_truncate(self.0 as usize).intersects(PTEFlags::R | PTEFlags::X | PTEFlags::PROT_NONE)
     }
 
     fn clear(&mut self) {

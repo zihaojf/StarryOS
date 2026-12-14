@@ -107,10 +107,8 @@ fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
 
 #[derive(Default)]
 struct FileContent {
-    /// The length of the file content.
-    ///
-    /// We only need to store the length here because we delegate the actual
-    /// content management to page cache.
+    // Lives with the inode, including across hard links and unlink-while-open.
+    storage: spin::Mutex<axfs_ng_vfs::TypeMap>,
     length: Mutex<u64>,
     symlink: Mutex<Option<String>>,
 }
@@ -297,11 +295,19 @@ impl NodeOps for MemoryNode {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::ALWAYS_CACHE | NodeFlags::POLL_ALWAYS_READY
+        if matches!(self.inode.content, NodeContent::File(_)) {
+            NodeFlags::DIRECT_MEMORY | NodeFlags::POLL_ALWAYS_READY
+        } else {
+            NodeFlags::POLL_ALWAYS_READY
+        }
     }
 }
 
 impl FileNodeOps for MemoryNode {
+    fn memory_storage(&self) -> Option<&spin::Mutex<axfs_ng_vfs::TypeMap>> {
+        Some(&self.inode.as_file().ok()?.storage)
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let file = self.inode.as_file()?;
         if let Some(symlink) = file.symlink.lock().as_ref() {

@@ -38,6 +38,14 @@ pub mod profile {
 
     pub(crate) static PIPE_RESERVED: AtomicU64 = AtomicU64::new(0);
     pub(crate) static PIPE_DISPATCHED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static TASK_REUSED: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static STACK_REUSED: AtomicU64 = AtomicU64::new(0);
+
+    /// Recycled scheduling objects and kernel stacks.
+    pub fn task_reuse() -> (u64, u64) {
+        (TASK_REUSED.load(Ordering::Relaxed), STACK_REUSED.load(Ordering::Relaxed))
+    }
+
     pub(crate) static REAP_PASSES: AtomicU64 = AtomicU64::new(0);
     pub(crate) static REAP_SCANNED: AtomicU64 = AtomicU64::new(0);
     pub(crate) static REAP_REQUEUED: AtomicU64 = AtomicU64::new(0);
@@ -88,6 +96,8 @@ pub mod profile {
         PIPE_RESERVED.store(0, Ordering::Relaxed);
         PIPE_DISPATCHED.store(0, Ordering::Relaxed);
         LOCAL_BLOCKS.store(0, Ordering::Relaxed);
+        TASK_REUSED.store(0, Ordering::Relaxed);
+        STACK_REUSED.store(0, Ordering::Relaxed);
         REAP_PASSES.store(0, Ordering::Relaxed);
         REAP_SCANNED.store(0, Ordering::Relaxed);
         REAP_REQUEUED.store(0, Ordering::Relaxed);

@@ -95,15 +95,44 @@ pub(crate) struct ThreadExitWatch {
     pub event: Arc<PollSet>,
 }
 
+type ThreadAllocation = Box<core::mem::MaybeUninit<Thread>>;
+static THREAD_SLOTS: SpinNoIrq<[Option<ThreadAllocation>; 32]> = SpinNoIrq::new([const { None }; 32]);
+
+/// A pointer-sized task extension. Only empty storage can outlive a task.
+pub(crate) struct ThreadSlot(Option<ThreadAllocation>);
+
+impl Deref for ThreadSlot {
+    type Target = Thread;
+    fn deref(&self) -> &Thread {
+        // SAFETY: allocate() writes the complete Thread before publishing the slot.
+        unsafe { self.0.as_ref().unwrap().assume_init_ref() }
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        let mut slot = self.0.take().unwrap();
+        // Drop files, process, signals, timer and pidfd state outside the pool.
+        unsafe { slot.assume_init_drop() };
+        let mut slots = THREAD_SLOTS.lock();
+        if let Some(free) = slots.iter_mut().find(|s| s.is_none()) {
+            *free = Some(slot);
+        }
+    }
+}
+
 impl Thread {
     /// Create a new [`Thread`].
-    pub(crate) fn new(
+    pub(crate) fn allocate(
         tid: u32,
         proc_data: Arc<ProcessData>,
         files: SharedFileTable,
         credentials: Credentials,
-    ) -> Box<Self> {
-        Box::new(Thread {
+    ) -> ThreadSlot {
+        let cached = THREAD_SLOTS.lock().iter_mut().find_map(Option::take);
+        if cached.is_some() { crate::profile::thread_reused(); }
+        let mut slot = cached.unwrap_or_else(Box::<Thread>::new_uninit);
+        slot.write(Thread {
             signal: ThreadSignalManager::new(tid, proc_data.signal.clone()),
             proc_data,
             file_table: RwLock::new(files),
@@ -118,7 +147,8 @@ impl Thread {
             pipe_len: AtomicU8::new(0),
             exit_watch: SpinNoIrq::new(None),
             profile: crate::profile::ThreadProfileState::new(),
-        })
+        });
+        ThreadSlot(Some(slot))
     }
 
     pub(crate) fn deliver_pipe_bytes(&self, bytes: [u8; 8], len: u8) {
@@ -221,7 +251,7 @@ impl Thread {
 }
 
 #[extern_trait]
-impl TaskExt for Box<Thread> {
+impl TaskExt for ThreadSlot {
     fn on_switch_to(&self, next: &Self) {
         crate::profile::on_task_leave(self);
         if !Arc::ptr_eq(&self.proc_data, &next.proc_data) {
@@ -258,7 +288,7 @@ pub trait AsThread {
 impl AsThread for TaskInner {
     fn try_as_thread(&self) -> Option<&Thread> {
         self.task_ext()
-            .map(|ext| ext.downcast_ref::<Box<Thread>>().as_ref())
+            .map(|ext| &**ext.downcast_ref::<ThreadSlot>())
     }
 }
 

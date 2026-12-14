@@ -464,6 +464,19 @@ impl TaskInner {
     pub(crate) fn into_arc(self) -> AxTaskRef {
         // Build the scheduler object without capturing the entire CPU context
         // in a new_cyclic closure. Install the back-reference before publication.
+        #[cfg(not(feature = "smp"))]
+        let empty = TASK_SLOTS.lock().iter_mut().find_map(Option::take);
+        #[cfg(not(feature = "smp"))]
+        let task = if let Some(mut slot) = empty {
+            Arc::get_mut(&mut slot).unwrap().write(AxTask::new(self));
+            #[cfg(feature = "profile")]
+            crate::profile::TASK_REUSED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: written above with a fresh context and a new TaskId.
+            unsafe { slot.assume_init() }
+        } else {
+            Arc::new(AxTask::new(self))
+        };
+        #[cfg(feature = "smp")]
         let task = Arc::new(AxTask::new(self));
         // SAFETY: this is the only handle to the new task. The cell is written
         // exactly once and only read after this function returns.
@@ -686,6 +699,35 @@ impl Drop for TaskInner {
 
 const KSTACK_POOL_CAP: usize = 32;
 
+// Keep only *uninitialized* allocations. Queue links, extensions, the CPU
+// context, waiters and identity must all have normal destruction semantics.
+#[cfg(not(feature = "smp"))]
+type EmptyTask = Arc<core::mem::MaybeUninit<AxTask>>;
+
+#[cfg(not(feature = "smp"))]
+static TASK_SLOTS: SpinNoIrq<[Option<EmptyTask>; KSTACK_POOL_CAP]> =
+    SpinNoIrq::new([const { None }; KSTACK_POOL_CAP]);
+
+#[cfg(not(feature = "smp"))]
+pub(crate) fn recycle_exited(mut task: AxTaskRef) {
+    // Reaper observed one strong and only the self weak reference while
+    // holding the UP queue guard. Nobody can resurrect or observe this task.
+    debug_assert_eq!(task.state(), TaskState::Exited);
+    if Arc::strong_count(&task) != 1 || Arc::weak_count(&task) != 1 { return; }
+    // SAFETY: the sole strong owner is the reaper. Remove the internal
+    // weak back-reference before asking Arc for exclusive access.
+    unsafe { (*task.self_weak.get()).take() };
+    if Arc::get_mut(&mut task).is_none() { return; }
+    // SAFETY: MaybeUninit<T> has the layout of T. Keep the same unique
+    // Arc allocation and destroy its initialized payload exactly once.
+    let mut slot: EmptyTask = unsafe { Arc::from_raw(Arc::into_raw(task).cast()) };
+    unsafe { Arc::get_mut(&mut slot).unwrap().assume_init_drop() };
+    let mut slots = TASK_SLOTS.lock();
+    if let Some(free) = slots.iter_mut().find(|s| s.is_none()) {
+        *free = Some(slot);
+    }
+}
+
 struct KstackPool {
     // Kernel workers and user threads can request different stack sizes.
     // Never let one cold stack pin the entire pool to its size.
@@ -734,6 +776,8 @@ impl TaskStack {
     pub fn alloc(size: usize) -> Self {
         let layout = Layout::from_size_align(size, 16).unwrap();
         if let Some(addr) = KSTACK_POOL.lock().take(size) {
+            #[cfg(feature = "profile")]
+            crate::profile::STACK_REUSED.fetch_add(1, Ordering::Relaxed);
             return Self {
                 ptr: unsafe { NonNull::new_unchecked(addr as *mut u8) },
                 layout,

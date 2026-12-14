@@ -273,7 +273,7 @@ impl CloneArgs {
             Arc::new(spin::RwLock::new(parent_files.read().clone()))
         };
         drop(parent_files);
-        let thr = Thread::new(
+        let thr = Thread::allocate(
             tid,
             new_proc_data,
             files,

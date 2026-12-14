@@ -62,6 +62,9 @@ bitflags::bitflags! {
 
 impl From<PTEFlags> for MappingFlags {
     fn from(f: PTEFlags) -> Self {
+        if !f.contains(PTEFlags::V) && f.contains(PTEFlags::P) {
+            return Self::USER;
+        }
         if !f.contains(PTEFlags::V) {
             return Self::empty();
         }
@@ -93,6 +96,11 @@ impl From<MappingFlags> for PTEFlags {
     fn from(f: MappingFlags) -> Self {
         if f.is_empty() {
             return Self::empty();
+        }
+        // Keep the software presence bit for fork, split and unmap. A
+        // hardware-invalid leaf enforces PROT_NONE even in huge refills.
+        if f == MappingFlags::USER {
+            return Self::P | Self::PLVH | Self::PLVL | Self::NR | Self::NX;
         }
         let mut ret = Self::V | Self::P;
         if !f.contains(MappingFlags::READ) {

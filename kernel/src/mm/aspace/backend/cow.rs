@@ -8,7 +8,7 @@ use axalloc::{UsageKind, global_allocator};
 use axerrno::{AxError, AxResult};
 use axfs::FileBackend;
 use axhal::{
-    mem::phys_to_virt,
+    mem::{phys_to_virt, virt_to_phys},
     paging::{MappingFlags, PageSize, PageTableCursor, PagingError},
 };
 use axsync::Mutex;
@@ -22,7 +22,8 @@ use super::{
 };
 
 // A private frame starts with one owner. Each counter counts only the extra
-// owners; the last release therefore sees zero. Huge pages use their head PFN.
+// owners; the last release therefore sees zero. Explicit hugetlb uses its head PFN.
+// THPs use one count per constituent frame so one sibling can split alone.
 struct FrameCounters {
     first_pfn: usize,
     counts: Vec<AtomicU32>,
@@ -74,6 +75,87 @@ fn release_last_owner(frame: PhysAddr) -> bool {
 fn release_frame(frame: PhysAddr, size: PageSize) {
     if release_last_owner(frame) {
         dealloc_frame(frame, size);
+    }
+}
+
+const THP: usize = PageSize::Size2M as usize;
+const THP_PAGES: usize = THP / 4096;
+
+fn thp_counts(base: PhysAddr) -> &'static [AtomicU32] {
+    debug_assert!(base.is_aligned(THP));
+    let pfn = base.as_usize() >> 12;
+    FRAME_COUNTERS.get().unwrap().iter().find_map(|bank| {
+        let start = pfn.checked_sub(bank.first_pfn)?;
+        bank.counts.get(start..start + THP_PAGES)
+    }).expect("THP outside allocator RAM")
+}
+
+// Holding the VMA lock pins all frames. A count that reaches zero cannot
+// acquire another owner until this mapping itself is forked again.
+fn private_thp(base: PhysAddr) -> bool {
+    thp_counts(base).iter().all(|c| c.load(Ordering::Acquire) == 0)
+}
+
+fn retain_leaf(base: PhysAddr, size: PageSize) -> Result<(), PagingError> {
+    if size == PageSize::Size4K {
+        return share_frame(base).map_err(|_| PagingError::NoMemory);
+    }
+    debug_assert_eq!(size, PageSize::Size2M);
+    let counts = thp_counts(base);
+    for (i, count) in counts.iter().enumerate() {
+        if count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)).is_err() {
+            for prev in &counts[..i] {
+                prev.fetch_sub(1, Ordering::AcqRel);
+            }
+            return Err(PagingError::NoMemory);
+        }
+    }
+    Ok(())
+}
+
+fn release_thp(base: PhysAddr) {
+    if private_thp(base) {
+        dealloc_frame(base, PageSize::Size2M);
+    } else {
+        // A sibling may already have COWed or unmapped individual pages.
+        for i in 0..THP_PAGES {
+            release_frame(base + i * 4096, PageSize::Size4K);
+        }
+    }
+}
+
+// Each batch is private until the map callback consumes it. Recycle the
+// unpublished tail when an occupied slot or the end of a leaf stops the run.
+#[derive(Default)]
+struct AnonBatch {
+    frames: [usize; 16],
+    next: usize,
+    end: usize,
+    clean: usize,
+}
+
+impl AnonBatch {
+    fn take(&mut self, remaining: usize) -> Option<PhysAddr> {
+        if self.next == self.end {
+            self.next = 0;
+            let n = remaining.min(self.frames.len());
+            (self.end, self.clean) = global_allocator().take_anon_pages(&mut self.frames[..n]);
+            if self.end == 0 { return None; }
+        }
+        let va = VirtAddr::from(self.frames[self.next]);
+        if self.next >= self.clean {
+            unsafe { super::zero_page_4k(va.as_mut_ptr()) };
+        }
+        self.next += 1;
+        Some(virt_to_phys(va))
+    }
+}
+
+impl Drop for AnonBatch {
+    fn drop(&mut self) {
+        if self.next != self.end {
+            global_allocator().dealloc_pages_4k_batch(&self.frames[self.next..self.end], UsageKind::VirtMem);
+        }
     }
 }
 
@@ -248,6 +330,39 @@ impl CowBackend {
         self.file.is_none()
     }
 
+    /// The caller has checked that this entire aligned extent lies in one
+    /// anonymous VMA. Keep its logical granularity at 4 KiB for later splits.
+    pub(crate) fn try_thp(
+        &self,
+        base: VirtAddr,
+        flags: MappingFlags,
+        pt: &mut PageTableCursor,
+    ) -> bool {
+        if self.size != PageSize::Size4K || self.file.is_some()
+            || !flags.contains(MappingFlags::USER | MappingFlags::WRITE)
+        {
+            return false;
+        }
+        let mapped = pt.try_map_2m(base, flags, || {
+            let alloc = global_allocator();
+            // Optional speculation must leave at least 16 MiB for demand
+            // faults, page tables and the rest of the kernel.
+            let va = VirtAddr::from(alloc.try_anon_run(THP_PAGES, 4096)?);
+            let pa = virt_to_phys(va);
+            if !pa.is_aligned(THP) {
+                dealloc_frame(pa, PageSize::Size2M);
+                return None;
+            }
+            // SAFETY: a private contiguous run, not yet published in any PTE.
+            unsafe { core::ptr::write_bytes(va.as_mut_ptr(), 0, THP) };
+            Some(pa)
+        }).is_ok();
+        if mapped {
+            crate::profile::inc_thp_map();
+        }
+        mapped
+    }
+
     pub(crate) fn populate_anon_batch(
         &self,
         vaddr: VirtAddr,
@@ -263,22 +378,23 @@ impl CowBackend {
         let pte_flags = if shared_zero { flags - MappingFlags::WRITE } else { flags };
         #[cfg(target_arch = "loongarch64")]
         let mut run = super::FrameRun::default();
-        #[cfg(target_arch = "loongarch64")]
         let mut index = 0;
+        let mut batch = AnonBatch::default();
         match pt.map_4k_run(vaddr, max_pages, pte_flags, || {
             if shared_zero {
                 acquire_zero_frame().ok()
             } else {
+                let remaining = max_pages - index;
+                index += 1;
                 #[cfg(target_arch = "loongarch64")]
                 {
-                    let next = run.take(vaddr + index * 4096, max_pages - index);
-                    index += 1;
+                    let next = run.take(vaddr + (index - 1) * 4096, remaining);
                     if let Some(frame) = next {
                         unsafe { super::zero_page_4k(phys_to_virt(frame).as_mut_ptr()) };
                         return Some(frame);
                     }
                 }
-                alloc_frame(true, PageSize::Size4K).ok()
+                batch.take(remaining)
             }
         }) {
             Ok(mapped) => {
@@ -287,13 +403,12 @@ impl CowBackend {
                 }
                 Ok(mapped)
             }
-            Err(PagingError::AlreadyMapped) => {
+            Err(PagingError::AlreadyMapped | PagingError::MappedToHugePage) => {
                 let (paddr, page_flags, page_size) = pt.query(vaddr)?;
-                assert_eq!(self.size, page_size);
                 if access_flags.contains(MappingFlags::WRITE)
                     && !page_flags.contains(MappingFlags::WRITE)
                 {
-                    self.handle_cow_fault(vaddr, paddr, flags, pt)?;
+                    self.handle_cow_fault(vaddr, paddr, page_size, flags, pt)?;
                     crate::profile::inc_pf_cow();
                     Ok(1)
                 } else if page_flags.contains(access_flags) {
@@ -307,6 +422,59 @@ impl CowBackend {
         }
     }
 
+    /// Gather frames for a live address space. Keep references until the
+    /// cursor has invalidated every old translation, including partial errors.
+    /// The teardown path has a separate outer no-preempt/root-flush guard.
+    pub(in crate::mm::aspace) fn discard(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
+        if self.size != PageSize::Size4K {
+            return self.visit_allocated(range, pt, |addr, pt| {
+                let (pa, _, size) = pt.unmap(addr)?;
+                pt.flush();
+                release_frame(pa, size);
+                Ok(())
+            });
+        }
+        // Bound metadata under pressure. One inline batch covers a whole
+        // leaf table. Larger batches are optional and never split a THP.
+        let mut frames = SmallVec::<[usize; THP_PAGES]>::new();
+        let mut huge = SmallVec::<[PhysAddr; 8]>::new();
+        if range.size() > THP {
+            let _ = frames.try_reserve_exact((range.size() / 4096).min(8 * THP_PAGES));
+        }
+        let mut start = range.start;
+        while start < range.end {
+            let mut end = range.end;
+            if end - start > frames.capacity() * 4096 {
+                // Do not iterate one batch per hole in a sparse reservation.
+                let Some((first, _)) = pt.next_occupied_run(start, end) else { break };
+                start = first;
+                if end - start > frames.capacity() * 4096 {
+                    end = (start + frames.capacity() * 4096).align_down(THP);
+                }
+            }
+            let result = pt.unmap_mixed_range(start, end,
+                |pa| frames.push(pa.as_usize()),
+                Some(&mut |pa| huge.push(pa)));
+            // The cursor selects targeted fences for up to 32 translations
+            // and a single address-space invalidation above that threshold.
+            pt.flush();
+            for pa in huge.drain(..) { release_thp(pa); }
+            let mut free = 0;
+            for i in 0..frames.len() {
+                let pa = PhysAddr::from(frames[i]);
+                if release_last_owner(pa) {
+                    frames[free] = phys_to_virt(pa).as_usize();
+                    free += 1;
+                }
+            }
+            global_allocator().dealloc_pages_4k_batch(&frames[..free], UsageKind::VirtMem);
+            frames.clear();
+            result?;
+            start = end;
+        }
+        Ok(())
+    }
+
     fn visit_allocated(
         &self,
         range: VirtAddrRange,
@@ -317,8 +485,11 @@ impl CowBackend {
         let mut next = range.start;
         let _ = pages_in(range, self.size)?;
         while let Some((first, end)) = pt.next_occupied_run(next, range.end) {
-            for addr in pages_in(VirtAddrRange::new(first, end), self.size)? {
+            let mut addr = first;
+            while addr < end {
+                let (_, _, size) = pt.query(addr)?;
                 visit(addr, pt)?;
+                addr += size as usize;
             }
             next = end;
         }
@@ -647,9 +818,22 @@ impl CowBackend {
         &self,
         vaddr: VirtAddr,
         paddr: PhysAddr,
+        page_size: PageSize,
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> AxResult {
+        if page_size != self.size {
+            debug_assert_eq!(page_size, PageSize::Size2M);
+            debug_assert!(self.is_anonymous() && self.size == PageSize::Size4K);
+            if private_thp(paddr.align_down(THP)) {
+                pt.protect(vaddr, flags)?;
+                return Ok(());
+            }
+            // query() included the offset into the huge page. It is exactly
+            // the 4 KiB source frame once the mapping is demoted.
+            pt.split_2m(vaddr)?;
+            crate::profile::inc_thp_split();
+        }
         if frame_counter(paddr).load(Ordering::Acquire) == 0 {
             pt.protect(vaddr, flags)?;
             return Ok(());
@@ -717,7 +901,7 @@ impl BackendOps for CowBackend {
             // one inline buffer of allocator addresses, with no zero-filled
             // scratch arrays for sparse runs or fully shared fork mappings.
             let mut free = SmallVec::<[usize; 64]>::new();
-            let result = pt.unmap_4k_range(range.start, range.end, |frame| {
+            let result = pt.unmap_mixed_range(range.start, range.end, |frame| {
                 if release_last_owner(frame) {
                     free.push(phys_to_virt(frame).as_usize());
                     if free.len() == 64 {
@@ -725,7 +909,7 @@ impl BackendOps for CowBackend {
                         free.clear();
                     }
                 }
-            });
+            }, Some(&mut release_thp));
             if !free.is_empty() {
                 global_allocator().dealloc_pages_4k_batch(&free, UsageKind::VirtMem);
             }
@@ -752,8 +936,11 @@ impl BackendOps for CowBackend {
         }
         self.visit_allocated(range, pt, |addr, pt| {
             let (frame, _, page_size) = pt.query(addr)?;
-            assert_eq!(page_size, self.size);
-            let writable = frame_counter(frame).load(Ordering::Acquire) == 0;
+            let writable = if page_size != self.size {
+                private_thp(frame)
+            } else {
+                frame_counter(frame).load(Ordering::Acquire) == 0
+            };
             let pte_flags = if writable {
                 flags
             } else {
@@ -772,22 +959,33 @@ impl BackendOps for CowBackend {
         pt: &mut PageTableCursor,
     ) -> AxResult<(usize, Option<PopulateCallback>)> {
         let mut pages = 0;
-        for addr in pages_in(range, self.size)? {
+        let _ = pages_in(range, self.size)?;
+        let mut addr = range.start;
+        while addr < range.end {
+            let mut step = self.size as usize;
             match pt.query(addr) {
                 Ok((paddr, page_flags, page_size)) => {
-                    assert_eq!(self.size, page_size);
                     if access_flags.contains(MappingFlags::WRITE)
                         && !page_flags.contains(MappingFlags::WRITE)
                     {
-                        self.handle_cow_fault(addr, paddr, flags, pt)?;
+                        self.handle_cow_fault(addr, paddr, page_size, flags, pt)?;
                         crate::profile::inc_pf_cow();
                         pages += 1;
                     } else if page_flags.contains(access_flags) {
-                        pages += 1;
+                        step = (range.end - addr).min(page_size as usize - page_size.align_offset(addr.as_usize()));
+                        pages += step / self.size as usize;
                     }
                 }
                 // If the page is not mapped, try map it.
                 Err(PagingError::NotMapped) => {
+                    if addr.is_aligned(THP) && range.end - addr >= THP
+                        && access_flags.contains(MappingFlags::WRITE)
+                        && self.try_thp(addr, flags, pt)
+                    {
+                        pages += THP_PAGES;
+                        addr += THP;
+                        continue;
+                    }
                     let zero_backed = self.file.as_ref().is_none_or(|file| {
                         file.file_end.is_some_and(|end| {
                             addr >= self.start
@@ -811,6 +1009,7 @@ impl BackendOps for CowBackend {
                 }
                 Err(_) => return Err(AxError::BadAddress),
             }
+            addr += step;
         }
         Ok((pages, None))
     }
@@ -824,9 +1023,8 @@ impl BackendOps for CowBackend {
         _new_aspace: &Arc<Mutex<AddrSpace>>,
     ) -> AxResult<Backend> {
         if self.size == PageSize::Size4K {
-            if let Err((failed, err)) = old_pt.share_cow_4k_range(
-                new_pt, range.start, range.end, flags,
-                |frame| share_frame(frame).map_err(|_| PagingError::NoMemory),
+            if let Err((failed, err)) = old_pt.share_cow_range(
+                new_pt, range.start, range.end, flags, retain_leaf,
             ) {
                 if failed > range.start {
                     self.unmap(VirtAddrRange::new(range.start, failed), new_pt)?;

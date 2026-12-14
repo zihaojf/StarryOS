@@ -1311,10 +1311,6 @@ run_ltp_groups() {
     done
 }
 
-if [ "$ARCH" != "loongarch64" ]; then
-    run_ltp_groups
-fi
-
 run_pass 240 iperf_testcode.sh netperf_testcode.sh
 run_pass 600 libctest_testcode.sh
 run_pass 240 cyclictest_testcode.sh
@@ -1323,12 +1319,11 @@ run_pass 240 cyclictest_testcode.sh
 run_pass 1200 lmbench_testcode.sh
 run_pass 600 iozone_testcode.sh
 
-# Record the other suite results before starting LoongArch LTP.
-if [ "$ARCH" = "loongarch64" ]; then
-    # A filtered run can leave the musl cyclictest preload in the environment.
-    unset LD_PRELOAD
-    run_ltp_groups
-fi
+# Record all other suite results before starting LTP on both architectures,
+# so online serial log truncation never drops lmbench/iozone/netperf output.
+# A filtered run can leave the musl cyclictest preload in the environment.
+unset LD_PRELOAD
+run_ltp_groups
 
 echo "#### StarryOS: all test points finished ####"
 

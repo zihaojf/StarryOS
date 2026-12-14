@@ -34,6 +34,10 @@ impl<F: FnMut(&str, u64, NodeType, u64) -> bool> DirEntrySink for F {
 struct DirChildren {
     entries: HashTable<(FileName, DirEntry)>,
     complete_at: Option<usize>,
+    // At complete_at, count names added since the scan which are in
+    // neither listed nor entries. Publication to disk alone does not make
+    // a name visible in either set. An epoch mismatch invalidates the proof.
+    backend_only: usize,
     // readdir supplies names, but does not materialize their dentries.
     listed: HashSet<String>,
     scan: Option<DirectoryScan>,
@@ -47,10 +51,12 @@ struct DirectoryScan {
 
 impl DirChildren {
     fn get(&self, key: NameKey<'_>) -> Option<&DirEntry> {
+        if self.entries.is_empty() { return None; }
         self.entries.find(key.hash(), |(n, _)| n.matches(key)).map(|(_, node)| node)
     }
 
     fn remove(&mut self, key: NameKey<'_>) -> Option<(FileName, DirEntry)> {
+        if self.entries.is_empty() { return None; }
         let slot = self.entries.find_entry(key.hash(), |(n, _)| n.matches(key)).ok()?;
         Some(slot.remove().0)
     }
@@ -67,8 +73,20 @@ impl DirChildren {
 
 
     fn absent_at(&self, name: &str, epoch: Option<usize>) -> bool {
+        self.backend_only == 0 && self.absent_from_snapshot(name, epoch)
+    }
+
+    fn absent_from_snapshot(&self, name: &str, epoch: Option<usize>) -> bool {
         epoch.is_some() && self.complete_at == epoch && name != DOT && name != DOTDOT
             && !self.listed.contains(name)
+    }
+
+    // Only after a successful backend lookup on a cache miss, or removal
+    // of an uncached name. A later unlink of the dentry must not count twice.
+    fn accounted(&mut self, name: &str, epoch: Option<usize>) {
+        if self.backend_only != 0 && self.absent_from_snapshot(name, epoch) {
+            self.backend_only -= 1;
+        }
     }
 
     fn advance(&mut self, previous: Option<usize>) {
@@ -138,6 +156,19 @@ pub trait DirNodeOps: NodeOps {
     /// The backend checks staged and persistent names under one namespace
     /// lock and rejects existing entries, including dangling symlinks.
     fn supports_exclusive_create(&self) -> bool { false }
+
+    /// Reserve a regular file only in the backend index. The generation
+    /// advances on final close. None leaves the name untouched.
+    fn create_ephemeral(
+        &self, _name: &FileName, _permission: NodePermission, _owner: Option<(u32, u32)>,
+        _absent_at: Option<usize>, _generation: &'static core::sync::atomic::AtomicU64,
+    ) -> VfsResult<Option<u32>> {
+        Ok(None)
+    }
+
+    /// Only consume an unobserved, closed regular file. On a miss leave
+    /// the namespace intact for normal mount, type and pin checks.
+    fn unlink_ephemeral(&self, _key: NameKey<'_>) -> bool { false }
 
     /// A namespace version shared by every alias of this directory. Opt-in
     /// filesystems increment it once under their lock before each namespace edit.
@@ -257,6 +288,11 @@ impl DirNode {
         &self.ops
     }
 
+    /// Borrow the backend while the caller already owns a parent location.
+    pub fn downcast_ref<T: DirNodeOps>(&self) -> Option<&T> {
+        (self.ops.as_ref() as &dyn core::any::Any).downcast_ref()
+    }
+
     pub fn downcast<T: DirNodeOps>(&self) -> VfsResult<Arc<T>> {
         self.ops
             .clone()
@@ -282,11 +318,13 @@ impl DirNode {
         }
         #[cfg(feature = "profile")]
         crate::profile::inc_dentry_miss();
-        if children.absent_at(name, self.ops.namespace_epoch()) {
+        let epoch = self.ops.namespace_epoch();
+        if children.absent_at(name, epoch) {
             return Err(VfsError::NotFound);
         }
         let node = self.ops.lookup_key(key)?;
         if self.ops.is_cacheable() {
+            children.accounted(name, epoch);
             children.entries.insert_unique(key.hash(), (key.owned(), node.clone()), |(n, _)| n.hash());
         }
         Ok(node)
@@ -325,6 +363,7 @@ impl DirNode {
                 Ok(node) => {
                     if self.ops.is_cacheable() {
                         slot.insert((key.owned(), node.clone()));
+                        children.accounted(name, epoch);
                     }
                     return if options.create_new { Err(VfsError::AlreadyExists) } else { Ok(node) };
                 }
@@ -384,7 +423,7 @@ impl DirNode {
         };
         let scan = {
             let mut cache = self.cache.lock();
-            if cache.complete_at == Some(epoch) {
+            if cache.complete_at == Some(epoch) && cache.backend_only == 0 {
                 None
             } else if offset == 0 {
                 Some(DirectoryScan { epoch, next: 0, names: HashSet::new() })
@@ -411,6 +450,7 @@ impl DirNode {
                 cache.scan = Some(scan);
             } else {
                 cache.listed = scan.names;
+                cache.backend_only = 0;
                 cache.complete_at = Some(epoch);
                 cache.scan = None;
             }
@@ -450,6 +490,14 @@ impl DirNode {
                 if children.absent_at(name, epoch) {
                     return Err(VfsError::NotFound);
                 }
+                if children.backend_only != 0 && self.ops.unlink_ephemeral(key) {
+                    children.accounted(name, epoch);
+                    if !children.listed.is_empty() {
+                        children.listed.remove(name);
+                    }
+                    children.advance(epoch);
+                    return Ok(());
+                }
                 (None, self.ops.lookup_key(key)?)
             };
             if entry.covered() {
@@ -475,6 +523,9 @@ impl DirNode {
                 children.complete_at = None;
                 children.scan = None;
                 return Err(err);
+            }
+            if removed_key.is_none() {
+                children.accounted(name, epoch);
             }
             if !children.listed.is_empty() {
                 children.listed.remove(name);
@@ -646,7 +697,42 @@ impl DirNode {
         self.open_locked(name, &mut self.cache.lock(), options)
     }
 
+    /// Try an exclusive regular-file create without allocating a dentry.
+    pub fn create_ephemeral(
+        &self, name: &str, options: &OpenOptions,
+        generation: &'static core::sync::atomic::AtomicU64,
+    ) -> VfsResult<Option<(u32, FileName)>> {
+        verify_entry_name(name)?;
+        if !options.create || !options.create_new || options.node_type != NodeType::RegularFile
+            || !self.ops.supports_exclusive_create()
+        {
+            return Ok(None);
+        }
+        let mut children = self.cache.lock();
+        let key = NameKey::new(name);
+        if children.get(key).is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        let epoch = self.ops.namespace_epoch();
+        let absent = children.absent_from_snapshot(name, epoch);
+        let (permission, owner) = self.creation_attrs(options)?;
+        let component = key.owned();
+        let id = self.ops.create_ephemeral(
+            &component, permission, owner, epoch.filter(|_| absent), generation,
+        )?;
+        Ok(id.map(|id| {
+            children.backend_only += 1;
+            children.advance(epoch);
+            (id, component)
+        }))
+    }
+
     fn create_for_open(&self, name: &FileName, options: &OpenOptions, absent_at: Option<usize>) -> VfsResult<DirEntry> {
+        let (permission, owner) = self.creation_attrs(options)?;
+        self.ops.create_at_epoch(name, options.node_type, permission, owner, absent_at)
+    }
+
+    fn creation_attrs(&self, options: &OpenOptions) -> VfsResult<(NodePermission, Option<(u32, u32)>)> {
         let mut permission = options.permission;
         let mut owner = options.user;
         if let Some((uid, gid)) = owner
@@ -663,7 +749,7 @@ impl DirNode {
                 permission.remove(NodePermission::SET_GID);
             }
         }
-        self.ops.create_at_epoch(name, options.node_type, permission, owner, absent_at)
+        Ok((permission, owner))
     }
 
     /// Clears the cache of directory entries & user data, allowing them to be

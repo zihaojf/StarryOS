@@ -235,6 +235,58 @@ impl AddrSpace {
         Ok(())
     }
 
+    // Prepare both boundaries before MemorySet edits any VMA. If allocating
+    // a leaf table fails, all original mappings and permissions remain valid.
+    fn prepare_edges(&mut self, start: VirtAddr, size: usize, new: Option<MappingFlags>) -> AxResult {
+        if size == 0 {
+            return Ok(());
+        }
+        for edge in [start, start + size] {
+            let Some(area) = self.areas.find(edge) else { continue };
+            if area.start() == edge || new == Some(area.flags()) {
+                continue;
+            }
+            if !edge.is_aligned(area.backend().page_size()) {
+                return Err(AxError::InvalidInput);
+            }
+            if !edge.is_aligned(PageSize::Size2M) && area.size() >= PageSize::Size2M as usize
+                && matches!(area.backend(), Backend::Cow(cow) if cow.is_anonymous())
+                && matches!(self.pt.query(edge), Ok((_, _, PageSize::Size2M)))
+            {
+                self.pt.cursor().split_2m(edge)?;
+                crate::profile::inc_thp_split();
+            }
+        }
+        Ok(())
+    }
+
+    /// MADV_DONTNEED drops private contents but leaves the VMA in place.
+    /// Shared file mappings refault from their cache. Shared anonymous frames
+    /// are pinned by SharedPages, so the hint cannot reclaim those frames.
+    pub fn discard_pages(&mut self, start: VirtAddr, size: usize) -> AxResult {
+        self.validate_region(start, size)?;
+        self.prepare_edges(start, size, None)?;
+        let end = start + size;
+        let mut pos = start;
+        let mut gap = false;
+        while pos < end {
+            let Some(area) = self.areas.find(pos).or_else(|| self.areas.iter_from(pos).next()) else {
+                return Err(AxError::NoMemory);
+            };
+            if area.start() >= end { return Err(AxError::NoMemory); }
+            gap |= area.start() > pos;
+            let part = VirtAddrRange::new(pos.max(area.start()), end.min(area.end()));
+            match area.backend() {
+                Backend::Cow(cow) => cow.discard(part, &mut self.pt.cursor())?,
+                Backend::File(file) => BackendOps::unmap(file, part, &mut self.pt.cursor())?,
+                Backend::Shared(_) => (),
+                Backend::Linear(_) => return Err(AxError::InvalidInput),
+            }
+            pos = part.end;
+        }
+        if gap { Err(AxError::NoMemory) } else { Ok(()) }
+    }
+
     /// Removes mappings within the specified virtual address range.
     ///
     /// Returns an error if the address range is out of the address space or not
@@ -242,6 +294,7 @@ impl AddrSpace {
     pub fn unmap(&mut self, start: VirtAddr, size: usize) -> AxResult {
         self.validate_region(start, size)?;
 
+        self.prepare_edges(start, size, None)?;
         self.areas.unmap(start, size, &mut self.pt)?;
         self.mmap_hint = self.mmap_hint.min(start);
         if self.last_anon_fault >= start && self.last_anon_fault < start + size {
@@ -324,6 +377,7 @@ impl AddrSpace {
     pub fn protect(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
         self.validate_region(start, size)?;
 
+        self.prepare_edges(start, size, Some(flags))?;
         self.areas
             .protect(start, size, |old| (old != flags).then_some(flags), &mut self.pt)?;
 
@@ -415,10 +469,42 @@ impl AddrSpace {
                     && cow.page_size() == PageSize::Size4K
                 {
                     let fault_page = vaddr.align_down_4k();
+                    #[cfg(feature = "profile")]
+                    if access_flags.contains(MappingFlags::WRITE)
+                        && area.end().as_usize() != crate::config::USER_STACK_TOP
+                    {
+                        crate::profile::anon_write_fault(area.size());
+                    }
                     // Adjacent but distinct reservations do not establish a stream.
                     let sequential = self.last_anon_fault >= area.start()
                         && self.last_anon_fault.as_usize() != 0
                         && fault_page == self.last_anon_fault + PAGE_SIZE_4K;
+                    // Keep isolated writes in sparse reservations lazy. Besides
+                    // compact VMAs, accept a naturally aligned first write or
+                    // a short stride crossing a leaf boundary in either direction.
+                    const THP: usize = PageSize::Size2M as usize;
+                    if area.size() >= THP && access_flags.contains(MappingFlags::WRITE)
+                        && area.end().as_usize() != crate::config::USER_STACK_TOP
+                    {
+                        let base = fault_page.align_down(THP);
+                        let last = self.last_anon_fault;
+                        let crossing = last >= area.start() && last < area.end()
+                            && last.align_down(THP) != base
+                            && last.as_usize().abs_diff(fault_page.as_usize()) <= 16 * PAGE_SIZE_4K;
+                        let aligned_start = fault_page == area.start() && area.size().is_multiple_of(THP);
+                        if base >= area.start() && base + THP <= area.end()
+                            && (area.size() <= 2 * THP || aligned_start || crossing)
+                            && cow.try_thp(base, flags, &mut self.pt.cursor())
+                        {
+                            self.last_anon_fault = if crossing && last > fault_page {
+                                base
+                            } else {
+                                base + THP - PAGE_SIZE_4K
+                            };
+                            self.anon_fault_streak = 2;
+                            return true;
+                        }
+                    }
                     let max_pages = if sequential {
                         let avail_pages = (area.end() - fault_page) / PAGE_SIZE_4K;
                         let target = match self.anon_fault_streak {

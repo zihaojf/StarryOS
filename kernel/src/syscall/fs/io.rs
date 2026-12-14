@@ -44,6 +44,34 @@ pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
     DummyFd.add_to_fd_table(false).map(|fd| fd as isize)
 }
 
+// Use the existing pinned descriptor across a failed resident copy. A
+// retry may resolve user faults only after dropping all direct-I/O guards.
+fn memory_io(file: &dyn FileLike, write: bool, vecs: &[IoVec]) -> Option<isize> {
+    let file = file.downcast_ref::<File>()?;
+    if !file.direct_memory() { return None; }
+    let len = vecs.iter().try_fold(0usize, |n, v| n.checked_add(v.iov_len.try_into().ok()?))?;
+    let result = file.inner().try_memory_io(write, len, |mut skip, mut bytes| {
+        for v in vecs {
+            let size = v.iov_len as usize;
+            if skip >= size { skip -= size; continue; }
+            let ptr = v.iov_base.wrapping_add(skip);
+            let n = bytes.len().min(size - skip);
+            let copied = if write {
+                crate::mm::try_read_resident(ptr, &mut bytes[..n])
+            } else {
+                crate::mm::try_write_resident(ptr, &bytes[..n])
+            };
+            if !copied { return false; }
+            bytes = &mut bytes[n..];
+            if bytes.is_empty() { break; }
+            skip = 0;
+        }
+        bytes.is_empty()
+    })?;
+    crate::profile::memory_io();
+    Some(result as isize)
+}
+
 /// Read data from the file indicated by `fd`.
 ///
 /// Return the read size if success.
@@ -53,7 +81,11 @@ pub fn sys_read(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     if (1..=8).contains(&len) {
         return Pipe::read_short_fd(fd, buf, len).map(|n| n as _);
     }
-    Ok(get_file_like(fd)?.read(&mut VmBytesMut::new(buf, len))? as _)
+    let file = get_file_like(fd)?;
+    if let Some(n) = memory_io(&*file, false, &[IoVec { iov_base: buf, iov_len: len as _ }]) {
+        return Ok(n);
+    }
+    Ok(file.read(&mut VmBytesMut::new(buf, len))? as _)
 }
 
 pub fn sys_readv(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
@@ -64,11 +96,18 @@ pub fn sys_readv(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
         if vec.iov_len < 0 {
             return Err(AxError::InvalidInput);
         }
+        if let Some(n) = memory_io(&*f, false, &[vec]) { return Ok(n); }
         return f
             .read(&mut VmBytesMut::new(vec.iov_base, vec.iov_len as usize))
             .map(|n| n as _);
     }
-    f.read(&mut IoVectorBuf::new(iov, iovcnt)?.into_io())
+    let buf = IoVectorBuf::new(iov, iovcnt)?;
+    if let Some(vecs) = buf.inline_vecs()
+        && let Some(n) = memory_io(&*f, false, vecs)
+    {
+        return Ok(n);
+    }
+    f.read(&mut buf.into_io())
         .map(|n| n as _)
 }
 
@@ -81,7 +120,13 @@ pub fn sys_write(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     if (1..=8).contains(&len) {
         return Pipe::write_short_fd(fd, buf, len).map(|n| n as _);
     }
-    Ok(get_file_like(fd)?.write(&mut VmBytes::new(buf, len))? as _)
+    let fd = crate::file::get_descriptor(fd)?;
+    if let crate::file::DescriptorFile::Other(file) = &fd
+        && let Some(n) = memory_io(&**file, true, &[IoVec { iov_base: buf, iov_len: len as _ }])
+    {
+        return Ok(n);
+    }
+    Ok(fd.write(VmBytes::new(buf, len))? as _)
 }
 
 pub fn sys_writev(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
@@ -92,11 +137,18 @@ pub fn sys_writev(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> 
         if vec.iov_len < 0 {
             return Err(AxError::InvalidInput);
         }
+        if let Some(n) = memory_io(&*f, true, &[vec]) { return Ok(n); }
         return f
             .write(&mut VmBytes::new(vec.iov_base, vec.iov_len as usize))
             .map(|n| n as _);
     }
-    f.write(&mut IoVectorBuf::new(iov, iovcnt)?.into_io())
+    let buf = IoVectorBuf::new(iov, iovcnt)?;
+    if let Some(vecs) = buf.inline_vecs()
+        && let Some(n) = memory_io(&*f, true, vecs)
+    {
+        return Ok(n);
+    }
+    f.write(&mut buf.into_io())
         .map(|n| n as _)
 }
 

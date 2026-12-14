@@ -7,6 +7,11 @@ use super::NodeOps;
 use crate::{VfsError, VfsResult};
 
 pub trait FileNodeOps: NodeOps + Pollable {
+    /// Storage shared by all names for an in-memory inode.
+    fn memory_storage(&self) -> Option<&spin::Mutex<super::TypeMap>> {
+        None
+    }
+
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 

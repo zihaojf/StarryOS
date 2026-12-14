@@ -31,11 +31,13 @@ const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 2048 };
 const CACHED_FILES: usize = 8;
 const PAGES_PER_FILE: usize = 256;
 const PAGE_BYTES: usize = 4096;
-// Keep recently closed files' page caches alive across close/reopen,
-// bounded by both file count (for lat_fs small files) and the mount-time page budget.
-const MAX_DELAYED_FILES: usize = 32768;
+// Bound inode metadata separately: empty and sub-page files can exhaust
+// the inode slots well before the payload budget. Slots grow on demand.
+const MAX_DELAYED_FILES: usize = 65536;
 const ACTIVE_SWEEP_INTERVAL: usize = 8192;
-const MAX_RETAINED_PAGES: usize = (128 << 20) / 4096;
+const MAX_RETAINED_PAGES: usize = (128 << 20) / PAGE_BYTES;
+const MAX_DELAYED_PAGES: usize = (448 << 20) / PAGE_BYTES;
+const PAGE_RESERVE: usize = (192 << 20) / PAGE_BYTES;
 
 struct InoMap<V> {
     slots: Vec<Option<(u32, V)>>,
@@ -418,13 +420,18 @@ impl Ext4Filesystem {
     }
 
     pub fn new(dev: AxBlockDevice) -> VfsResult<Filesystem> {
-        // Budget the retained page cache and delayed inode data separately.
-        // Each can consume at most one quarter of the mount-time free RAM.
+        // Small machines split half the free pages between retained caches
+        // and delayed inodes. On larger machines only the latter may grow
+        // beyond 128 MiB: detached frames are charged a full page apiece.
+        // Leave at least 192 MiB outside both budgets when growing them.
         let free_pages = axalloc::global_allocator().available_pages();
         let page_limit = (free_pages / 4).clamp(1, MAX_RETAINED_PAGES);
+        let delayed_pages = free_pages
+            .saturating_sub(page_limit + PAGE_RESERVE)
+            .clamp(page_limit, MAX_DELAYED_PAGES);
         let file_limit = (free_pages / 2).clamp(1, MAX_DELAYED_FILES);
         let ext4 = lwext4_rust::Ext4Filesystem::new_with_delayed_limits(
-            Ext4Disk::new(dev), EXT4_CONFIG, file_limit, page_limit * 4096,
+            Ext4Disk::new(dev), EXT4_CONFIG, file_limit, delayed_pages * PAGE_BYTES,
         ).map_err(into_vfs_err)?;
         #[cfg(feature = "profile")]
         {
@@ -755,6 +762,14 @@ impl Ext4Filesystem {
     #[inline]
     pub(super) fn namespace_epoch(&self, dir: u32) -> &AtomicUsize {
         &self.namespace_epochs[dir as usize % self.namespace_epochs.len()]
+    }
+
+    // Called under the namespace mutation lock after consuming an
+    // exclusively staged name. Failed probes must not advance the epoch.
+    pub(super) fn note_unlink(&self, parent: u32) {
+        self.revision.fetch_add(1, Ordering::Release);
+        self.namespace_epoch(parent).fetch_add(1, Ordering::AcqRel);
+        self.invalidate_metadata_inode(parent);
     }
 
     pub(super) fn lock_for_namespace_update(

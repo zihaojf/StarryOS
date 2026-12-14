@@ -296,7 +296,10 @@ fn init_allocator() {
 
     for r in memory_regions() {
         if r.name == ".bss" {
-            use_next_free = true;
+            // On LoongArch virt the boot tables also map high RAM. Keep
+            // scanning for the largest bank there: only the initial bank
+            // backs page allocations; global_add_memory feeds the byte heap.
+            use_next_free = axconfig::PLATFORM != "loongarch64-qemu-virt";
         } else if r.flags.contains(MemRegionFlags::FREE) {
             if use_next_free {
                 max_region_paddr = r.paddr;

@@ -37,6 +37,9 @@ macro_rules! percpu_static {
 percpu_static! {
     RUN_QUEUE: LazyInit<AxRunQueue> = LazyInit::new(),
     EXITED_TASKS: VecDeque<AxTaskRef> = VecDeque::new(),
+    /// Transfer the last stack owner to the next safe post-switch reaper.
+    #[cfg(not(feature = "smp"))]
+    EXITED_LOCAL: Option<AxTaskRef> = None,
     WAIT_FOR_EXIT: AtomicWaker = AtomicWaker::new(),
     IDLE_TASK: LazyInit<AxTaskRef> = LazyInit::new(),
     /// Stores the weak reference to the previous task that is running on this CPU.
@@ -401,22 +404,43 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
     }
 }
 
+#[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+impl AxRunQueue {
+    #[inline]
+    fn reserve_pipe_reader(&mut self, task: AxTaskRef) {
+        // A signal or close may already have made this task runnable.
+        if task.try_ready_local() {
+            let _reserved = self.scheduler.get_mut().reserve_next(task);
+            #[cfg(feature = "profile")]
+            if _reserved {
+                crate::profile::PIPE_RESERVED.fetch_add(1, Ordering::Relaxed);
+            }
+            peer_ready();
+        }
+    }
+}
+
+/// Reuse the guard protecting the borrowed fd lookup. No switch here:
+/// the writer may still have work before it blocks on the return pipe.
+#[inline]
+pub fn handoff_pipe_reader(task: AxTaskRef, _guard: &kernel_guard::NoPreemptIrqSave) {
+    #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    if !task.is_idle() && !task.is_realtime() {
+        // SAFETY: the caller holds the UP IRQ/preemption guard and has
+        // finished publishing the payload. No queue reference crosses a switch.
+        unsafe { RUN_QUEUE.current_ref_mut_raw() }.reserve_pipe_reader(task);
+        return;
+    }
+    crate::unblock_pipe_reader(task);
+}
+
 // Only these guards exclude interrupts and preemption for the entire
 // transition. The local operations must never run under a weaker guard.
 impl AxRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
     pub fn unblock_pipe_reader(&mut self, task: AxTaskRef) {
         #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
         if !task.is_idle() && !task.is_realtime() {
-            // The queue guard excludes interrupts on the only CPU. A
-            // signal may already have queued this task before we entered.
-            if task.try_ready_local() {
-                let _reserved = self.inner.scheduler.get_mut().reserve_next(task);
-                #[cfg(feature = "profile")]
-                if _reserved {
-                    crate::profile::PIPE_RESERVED.fetch_add(1, Ordering::Relaxed);
-                }
-                peer_ready();
-            }
+            self.inner.reserve_pipe_reader(task);
             return;
         }
         self.unblock_task(task, false);
@@ -438,6 +462,8 @@ impl CurrentRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
         if curr.begin_local_wait() {
             #[cfg(feature = "profile")]
             crate::profile::LOCAL_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            // dispatch gives RT precedence, then takes the reserved slot
+            // before consulting the RR list. Keep one switch and scope path.
             self.inner.dispatch(curr);
             curr.end_local_wait();
         }
@@ -572,6 +598,14 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
             // which disabled IRQs and preemption.
             unsafe {
                 let exited = EXITED_TASKS.current_ref_mut_raw();
+                #[cfg(not(feature = "smp"))]
+                {
+                    let local = EXITED_LOCAL.current_ref_mut_raw();
+                    if let Some(older) = local.replace(curr.clone()) {
+                        exited.push_back(older);
+                    }
+                }
+                #[cfg(feature = "smp")]
                 exited.push_back(curr.clone());
                 EXITED_PENDING.fetch_add(1, Ordering::Release);
                 // Fallback wake for the GC task if exited tasks accumulate.
@@ -886,7 +920,8 @@ fn reap_exited_tasks_slow() {
             let _guard = kernel_guard::NoPreemptIrqSave::new();
             // SAFETY: IRQs and preemption exclude all other local queue
             // users. No reference to the queue escapes this guard.
-            let Some(task) = (unsafe { EXITED_TASKS.current_ref_mut_raw() }).pop_front() else {
+            let local = unsafe { EXITED_LOCAL.current_ref_mut_raw() }.take();
+            let Some(task) = local.or_else(|| unsafe { EXITED_TASKS.current_ref_mut_raw() }.pop_front()) else {
                 break;
             };
             // Each task holds self_weak. With no other weak or strong handle
@@ -901,7 +936,7 @@ fn reap_exited_tasks_slow() {
         if sole_owner {
             #[cfg(feature = "profile")]
             crate::profile::REAP_SCANNED.fetch_add(1, Ordering::Relaxed);
-            drop(task);
+            crate::task::recycle_exited(task);
             continue;
         }
         #[cfg(feature = "profile")]

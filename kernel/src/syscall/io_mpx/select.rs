@@ -75,7 +75,8 @@ where
             interest.set(IoEvents::OUT, write.get(index));
             interest.set(IoEvents::ERR, except.get(index));
             files.0.push(SelectFile {
-                file: file.inner.clone_file(),
+                // Ephemeral regular files are always in the fixed bitmap.
+                file: file.inner.pin().into_file(),
                 index,
                 interest,
             });

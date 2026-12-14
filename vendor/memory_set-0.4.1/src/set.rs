@@ -75,29 +75,25 @@ impl<B: MappingBackend> MemorySet<B> {
         limit: AddrRange<B::Addr>,
         align: usize,
     ) -> Option<B::Addr> {
-        if size % align != 0 {
-            // size must be a multiple of align.
+        if !align.is_power_of_two() || size % align != 0 {
             return None;
         }
-        // brute force: try each area's end address as the start.
-        let mut last_end: <B as MappingBackend>::Addr = hint.max(limit.start).align_up(align);
-        if let Some((_, area)) = self.areas.range(..last_end).next_back() {
-            last_end = last_end.max(area.end()).align_up(align);
+        let round_up = |addr: B::Addr| addr.checked_add(align - 1).map(|a| a.align_down(align));
+        let scan_start = round_up(hint.max(limit.start))?;
+        let mut candidate = scan_start;
+        if let Some((_, area)) = self.areas.range(..scan_start).next_back() {
+            candidate = round_up(area.end())?.max(scan_start);
         }
-        for (&addr, area) in self.areas.range(last_end..) {
-            if last_end.checked_add(size).is_some_and(|end| end <= addr) {
-                return Some(last_end);
+        // Rounding the predecessor's end can cross the start of the next
+        // mapping and land inside it. Keep the iterator at the original
+        // search boundary while advancing the aligned candidate.
+        for (&addr, area) in self.areas.range(scan_start..) {
+            if candidate.checked_add(size).is_some_and(|end| end <= addr) {
+                break;
             }
-            last_end = area.end().align_up(align);
+            candidate = round_up(area.end())?;
         }
-        if last_end
-            .checked_add(size)
-            .is_some_and(|end| end <= limit.end)
-        {
-            Some(last_end)
-        } else {
-            None
-        }
+        candidate.checked_add(size).filter(|&end| end <= limit.end).map(|_| candidate)
     }
 
     /// Add a new memory mapping.

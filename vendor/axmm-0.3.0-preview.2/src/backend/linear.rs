@@ -27,7 +27,7 @@ impl Backend {
             flags
         );
         pt.cursor()
-            .map_region(start, va_to_pa, size, flags, false)
+            .map_region(start, va_to_pa, size, flags, flags.contains(MappingFlags::GLOBAL))
             .is_ok()
     }
 

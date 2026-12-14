@@ -293,8 +293,7 @@ static void verify_small_first_write(void) {
 
 // A staged write must publish mtime immediately. Activating the regular
 // cache with fsync must not replay that write over a later explicit timestamp.
-static void verify_first_write_mtime(void) {
-    const char *path = "./growth-first-mtime";
+static void verify_first_write_mtime(const char *path) {
     const struct timespec old[2] = {{1000000000, 0}, {1000000001, 0}};
     const struct timespec fixed[2] = {{1100000000, 0}, {1100000001, 0}};
     const int sizes[] = {block / 4, block, 2 * block + block / 2};
@@ -320,8 +319,7 @@ static void verify_first_write_mtime(void) {
 
 // A fault on the first copy must leave the inode empty. A later fault
 // must report exactly the committed prefix, including on the first write.
-static void verify_first_write_fault(void) {
-    const char *path = "./growth-first-fault";
+static void verify_first_write_fault(const char *path) {
     unsigned char *src = mmap(NULL, 3 * block, PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(src != MAP_FAILED && mprotect(src + 2 * block, block, PROT_NONE) == 0);
@@ -357,8 +355,8 @@ static void verify_first_write_fault(void) {
 
 // Upgrade a fresh, unsynced payload to a writable shared mapping. Publishing
 // a hard link while those pages are mapped must preserve a single live copy.
-static void verify_first_write_mapping(void) {
-    const char *path = "./growth-first-map", *alias = "./growth-first-alias";
+static void verify_first_write_mapping(const char *path) {
+    const char *alias = "./growth-first-alias";
     enum { length = 2 * block + block / 2 };
     int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
     memset(data, 'a', block);
@@ -861,6 +859,170 @@ static void verify_unlinkat_reuse(void) {
     assert(stat(".", &after) == 0 && after.st_nlink == before.st_nlink);
 }
 
+// A faultable mmap is the first writer's input. Both writers share the
+// cursor, including if a concurrent lookup promotes the description.
+static void verify_slot_copy(int dir, int flags) {
+    int src = openat(dir, "source", flags, 0600);
+    memset(data, 'M', block);
+    assert(src >= 0 && write(src, data, block) == block && fsync(src) == 0);
+    unsigned char *map = mmap(NULL, block, PROT_READ, MAP_PRIVATE, src, 0);
+    assert(map != MAP_FAILED && close(src) == 0);
+
+    for (int promote = 0; promote < 2; ++promote) {
+        int fd = openat(dir, "race", flags, 0600);
+        assert(fd >= 0);
+        int alias = dup(fd);
+        assert(alias >= 0);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            assert(write(alias, map, block) == block);
+            _exit(0);
+        }
+        memset(data, 'C', 1024);
+        assert(write(fd, data, 1024) == 1024);
+        if (promote) {
+            int peer = openat(dir, "race", O_RDONLY);
+            assert(peer >= 0 && close(peer) == 0);
+        }
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+        assert(lseek(alias, 0, SEEK_CUR) == block + 1024);
+        assert(pread(fd, data, sizeof(data), 0) == block + 1024);
+        int start = data[0] == 'C' ? 1024 : 0;
+        for (int i = 0; i < block + 1024; ++i)
+            assert(data[i] == (i >= start && i < start + block ? 'M' : 'C'));
+        assert(close(alias) == 0 && close(fd) == 0 && unlinkat(dir, "race", 0) == 0);
+    }
+    assert(munmap(map, block) == 0 && unlinkat(dir, "source", 0) == 0);
+
+    // A cached sibling's unlink must not hide the remaining backend-only
+    // name. Cross the compact limit with a one-byte append, then reopen.
+    int fd = openat(dir, "compact", flags, 0600);
+    memset(data, 'x', 1024);
+    assert(fd >= 0 && write(fd, data, 1024) == 1024);
+    memset(data, 'y', 1024);
+    assert(write(fd, data, 1024) == 1024 && write(fd, "z", 1) == 1 && close(fd) == 0);
+    int other = openat(dir, "other", flags, 0600);
+    assert(other >= 0 && close(other) == 0);
+    other = openat(dir, "other", O_RDONLY);
+    assert(other >= 0 && close(other) == 0 && unlinkat(dir, "other", 0) == 0);
+    fd = openat(dir, "compact", O_RDONLY);
+    assert(fd >= 0 && read(fd, data, sizeof(data)) == 2049 && close(fd) == 0);
+    for (int i = 0; i < 2048; ++i) assert(data[i] == (i < 1024 ? 'x' : 'y'));
+    assert(data[2048] == 'z' && unlinkat(dir, "compact", 0) == 0);
+    assert(openat(dir, "compact", O_RDONLY) == -1 && errno == ENOENT);
+}
+
+// Exercise the creating fd before any stat, seek or independent open can
+// install an ordinary inode. Keep the parent snapshot complete throughout.
+static void verify_ephemeral_fds(void) {
+    const int flags = O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC;
+    assert(mkdir("slots", 0700) == 0);
+    int dir = open("slots", O_DIRECTORY | O_RDONLY);
+    assert(dir >= 0);
+    verify_slot_copy(dir, flags);
+    int old = openat(dir, "same", flags, 0600);
+    assert(old >= 0 && fcntl(old, F_GETFD) == FD_CLOEXEC);
+    int shared = fcntl(old, F_DUPFD, 20);
+    assert(shared >= 20 && write(old, "abc", 3) == 3 && close(old) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(write(shared, "def", 3) == 3 && close(shared) == 0);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(unlinkat(dir, "same", 0) == 0);
+    int fresh = openat(dir, "same", flags, 0600);
+    assert(fresh >= 0 && write(fresh, "new", 3) == 3);
+    assert(write(shared, "!", 1) == 1);
+    assert(pread(shared, data, 8, 0) == 7 && !memcmp(data, "abcdef!", 7));
+    struct stat a, b;
+    assert(fstat(shared, &a) == 0 && a.st_nlink == 0 && close(shared) == 0);
+    assert(renameat(dir, "same", AT_FDCWD, "slot-moved") == 0);
+    assert(link("slot-moved", "slot-link") == 0);
+    assert(write(fresh, " data", 5) == 5 && fsync(fresh) == 0);
+    assert(stat("slot-link", &b) == 0 && a.st_ino != b.st_ino && b.st_nlink == 2);
+    assert(pread(fresh, data, 9, 0) == 8 && !memcmp(data, "new data", 8));
+    assert(close(fresh) == 0 && unlink("slot-moved") == 0 && unlink("slot-link") == 0);
+
+    // Copy a full run, exceed the inline bound, and verify the cursor
+    // survives promotion. Also force promotion through a second open.
+    for (int peer = 0; peer <= 1; ++peer) {
+        int fd = openat(dir, "pages", flags, 0600);
+        assert(fd >= 0);
+        int reader = -1;
+        for (int i = 0; i < 5; ++i) {
+            memset(data, 'A' + i, block);
+            assert(write(fd, data, block) == block);
+            if (peer && i == 0) {
+                reader = openat(dir, "pages", O_RDONLY);
+                assert(reader >= 0);
+            }
+        }
+        assert(lseek(fd, 0, SEEK_CUR) == 5 * block);
+        for (int i = 0; i < 5; ++i) {
+            assert(pread(peer ? reader : fd, data, block, i * block) == block);
+            for (int j = 0; j < block; ++j) assert(data[j] == 'A' + i);
+        }
+        if (peer) assert(close(reader) == 0);
+        assert(close(fd) == 0 && unlinkat(dir, "pages", 0) == 0);
+    }
+
+    int split = openat(dir, "split", flags, 0600);
+    assert(split >= 0 && write(split, "xyz", 3) == 3);
+    for (size_t i = 0; i < sizeof(data); ++i) data[i] = i % 251;
+    assert(write(split, data, sizeof(data)) == sizeof(data));
+    assert(close(split) == 0);
+    split = openat(dir, "split", O_RDONLY);
+    assert(split >= 0 && read(split, data, 3) == 3 && !memcmp(data, "xyz", 3));
+    assert(read(split, data, sizeof(data)) == sizeof(data));
+    for (size_t i = 0; i < sizeof(data); ++i) assert(data[i] == i % 251);
+    assert(close(split) == 0 && unlinkat(dir, "split", 0) == 0);
+
+    // More simultaneous creators than pooled descriptions. Close out of
+    // order, then recycle slots before deleting the previous generation.
+    int fds[300];
+    char name[32];
+    for (int i = 0; i < 300; ++i) {
+        snprintf(name, sizeof(name), "item%d", i);
+        fds[i] = openat(dir, name, flags, 0600);
+        assert(fds[i] >= 0 && write(fds[i], &i, sizeof(i)) == sizeof(i));
+    }
+    for (int i = 0; i < 300; i += 2) assert(close(fds[i]) == 0);
+    int live = openat(dir, "live", flags, 0600);
+    assert(live >= 0 && write(live, "live", 4) == 4);
+    for (int i = 299; i >= 0; --i) {
+        snprintf(name, sizeof(name), "item%d", i);
+        assert(unlinkat(dir, name, 0) == 0);
+        if (i & 1) {
+            int n;
+            assert(pread(fds[i], &n, sizeof(n), 0) == sizeof(n) && n == i);
+            assert(close(fds[i]) == 0);
+        }
+    }
+    assert(pread(live, data, 4, 0) == 4 && !memcmp(data, "live", 4));
+    assert(close(live) == 0 && unlinkat(dir, "live", 0) == 0);
+    // A long-lived delayed id must survive repeated reuse of the other
+    // slab slots. Removing it first must preserve the new file's data.
+    old = openat(dir, "kept", flags, 0600);
+    assert(old >= 0 && write(old, "old", 3) == 3 && close(old) == 0);
+    for (int i = 1; i < 32768; ++i) {
+        int fd = openat(dir, "cycle", flags, 0600);
+        assert(fd >= 0 && close(fd) == 0 && unlinkat(dir, "cycle", 0) == 0);
+    }
+    fresh = openat(dir, "wrap", flags, 0600);
+    assert(fresh >= 0 && write(fresh, "new", 3) == 3);
+    old = openat(dir, "kept", O_RDONLY);
+    assert(old >= 0 && read(old, data, 3) == 3 && !memcmp(data, "old", 3));
+    assert(close(old) == 0 && unlinkat(dir, "kept", 0) == 0);
+    assert(pread(fresh, data, 3, 0) == 3 && !memcmp(data, "new", 3));
+    assert(close(fresh) == 0 && unlinkat(dir, "wrap", 0) == 0);
+    assert(close(dir) == 0 && rmdir("slots") == 0);
+}
+
 static void verify_exclusive_race(void) {
     const char *path = "./txn-concurrent-exclusive-long-name";
     pid_t child = fork();
@@ -926,10 +1088,14 @@ int main(int argc, char **argv) {
         puts("PASS inode-limit");
         return 0;
     }
+    verify_ephemeral_fds();
     verify_small_first_write();
-    verify_first_write_mtime();
-    verify_first_write_fault();
-    verify_first_write_mapping();
+    verify_first_write_mtime("./growth-first-mtime");
+    verify_first_write_mtime("slots-mtime");
+    verify_first_write_fault("./growth-first-fault");
+    verify_first_write_fault("slots-fault");
+    verify_first_write_mapping("./growth-first-map");
+    verify_first_write_mapping("slots-map");
     verify_name_transactions();
     verify_unlinkat_reuse();
     verify_exclusive_race();

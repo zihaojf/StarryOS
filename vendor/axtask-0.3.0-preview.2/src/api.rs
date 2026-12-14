@@ -7,6 +7,7 @@ use alloc::{
 
 use kernel_guard::NoPreemptIrqSave;
 
+pub use crate::run_queue::handoff_pipe_reader;
 pub(crate) use crate::run_queue::{current_run_queue, select_run_queue};
 #[doc(cfg(all(feature = "multitask", feature = "task-ext")))]
 #[cfg(feature = "task-ext")]
@@ -380,6 +381,7 @@ pub fn run_idle() -> ! {
             if crate::future::poll_idle_realtime() {
                 continue;
             }
+            axhal::prepare_idle_pages();
             #[cfg(feature = "profile")]
             axhal::profile::on_idle_enter();
             axhal::asm::wait_for_irqs();

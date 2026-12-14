@@ -224,7 +224,7 @@ impl OpenOptions {
             || self.path
             || self.direct
             || loc.flags().contains(NodeFlags::NON_CACHEABLE);
-        let use_cache = !direct || loc.flags().contains(NodeFlags::ALWAYS_CACHE);
+        let use_cache = !direct || loc.flags().intersects(NodeFlags::ALWAYS_CACHE | NodeFlags::DIRECT_MEMORY);
 
         #[cfg(feature = "ext4")]
         if !use_cache && let Ok(inode) = loc.entry().downcast::<crate::fs::ext4::Inode>() {
@@ -459,6 +459,13 @@ impl DetachedPages {
         pages
     }
 
+    fn frame_mut(&mut self, index: usize) -> &mut [u8] {
+        let frame = self.frames[..self.count][index];
+        // SAFETY: only counted frames are live. DetachedPages exclusively
+        // owns these unmapped frames and the caller has an exclusive borrow.
+        unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE_SIZE) }
+    }
+
     fn release_from(&mut self, first: usize) {
         global_allocator().dealloc_pages_4k_batch(
             &self.frames[first..self.count], UsageKind::PageCache,
@@ -469,6 +476,49 @@ impl DetachedPages {
 
 #[cfg(feature = "ext4")]
 impl lwext4_rust::StagedPages for DetachedPages {
+    const GRANULARITY: usize = PAGE_SIZE;
+
+    fn append_run(&mut self, offset: usize, other: &mut Self, len: usize) -> bool {
+        if offset.div_ceil(PAGE_SIZE) != self.count || len.div_ceil(PAGE_SIZE) != other.count
+            || len > Self::CAPACITY * PAGE_SIZE - offset
+        {
+            return false;
+        }
+        let tail = offset % PAGE_SIZE;
+        if tail == 0 {
+            let end = self.count + other.count;
+            self.frames[self.count..end].copy_from_slice(&other.frames[..other.count]);
+            self.count = end;
+            other.count = 0;
+            return true;
+        }
+        // Fill the partial tail first. For a crossing write, move each
+        // incoming frame into the run after shifting its remaining bytes.
+        let skip = (PAGE_SIZE - tail).min(len);
+        self.frame_mut(offset / PAGE_SIZE)[tail..tail + skip]
+            .copy_from_slice(&other.chunk(0)[..skip]);
+        let mut left = len - skip;
+        let mut used = 0;
+        while left != 0 {
+            let n = left.min(PAGE_SIZE);
+            let local = n.min(tail);
+            let index = self.count;
+            self.frames[index] = other.frames[used];
+            self.count += 1;
+            used += 1;
+            let dst = self.frame_mut(index);
+            dst.copy_within(skip..skip + local, 0);
+            if n > local {
+                dst[local..n].copy_from_slice(&other.chunk(used * PAGE_SIZE)[..n - local]);
+            }
+            dst[n..].fill(0);
+            left -= n;
+        }
+        other.frames.copy_within(used..other.count, 0);
+        other.count -= used;
+        true
+    }
+
     fn chunk(&self, offset: usize) -> &[u8] {
         let frame = self.frames[..self.count][offset / PAGE_SIZE];
         // Only initialized, unmapped pages with no listeners are donated.
@@ -490,10 +540,94 @@ impl Drop for DetachedPages {
 }
 
 #[cfg(feature = "ext4")]
-pub(crate) type InitialData = lwext4_rust::StagedData<DetachedPages>;
+pub type InitialData = lwext4_rust::StagedData<DetachedPages>;
 
 #[cfg(feature = "ext4")]
 const INITIAL_LIMIT: usize = DetachedPages::CAPACITY * PAGE_SIZE;
+
+/// A pooled open description needs no file inode or dentry until observed.
+/// Parent references keep the original mount and path alive across chdir.
+#[cfg(feature = "ext4")]
+pub struct EphemeralFile {
+    parent: Location,
+    name: axfs_ng_vfs::FileName,
+    id: u32,
+    flags: FileFlags,
+    offset: usize,
+}
+
+#[cfg(feature = "ext4")]
+impl EphemeralFile {
+    /// Move the resolved parent into the description. On a miss give it
+    /// back to the ordinary open path without cloning either Arc.
+    pub fn create(
+        parent: Location, name: &str, options: &axfs_ng_vfs::OpenOptions,
+        flags: FileFlags, generation: &'static AtomicU64,
+    ) -> VfsResult<Result<Self, Location>> {
+        if parent.is_mountpoint() || parent.is_root_of_mount() {
+            return Ok(Err(parent));
+        }
+        let dir = parent.entry().as_dir()?;
+        if dir.downcast_ref::<crate::fs::ext4::Inode>().is_none() {
+            return Ok(Err(parent));
+        }
+        let Some((id, name)) = dir.create_ephemeral(name, options, generation)? else {
+            return Ok(Err(parent));
+        };
+        Ok(Ok(Self { parent, name, id, flags, offset: 0 }))
+    }
+
+    fn directory(parent: &Location) -> &crate::fs::ext4::Inode {
+        // The immutable directory operations were checked at creation.
+        parent.entry().as_dir().unwrap().downcast_ref().unwrap()
+    }
+
+    pub fn write_room(&self) -> usize {
+        if self.flags.contains(FileFlags::WRITE) { INITIAL_LIMIT - self.offset } else { 0 }
+    }
+
+    /// Capture at most one bounded write before acquiring any file locks.
+    pub fn prepare_write(
+        src: &mut (impl Read + IoBuf), room: usize,
+    ) -> VfsResult<Option<InitialData>> {
+        let size = src.remaining();
+        if size == 0 || size > room.min(INITIAL_LIMIT) {
+            return Ok(None);
+        }
+        copy_initial(src, size).map(Some)
+    }
+
+    pub fn commit_write(&mut self, data: InitialData) -> Result<usize, InitialData> {
+        let n = data.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        if n > self.write_room() {
+            return Err(data);
+        }
+        Self::directory(&self.parent).write_ephemeral(self.id, self.offset, data)?;
+        self.offset += n;
+        Ok(n)
+    }
+
+    pub fn promote(self) -> File {
+        let reference = axfs_ng_vfs::Reference::from_file_name(
+            Some(self.parent.entry().clone()), self.name,
+        );
+        let entry = Self::directory(&self.parent).promote_ephemeral(self.id, reference);
+        let loc = Location::new(self.parent.mountpoint().clone(), entry);
+        let mut file = File::from_backend(OpenBackend::Lazy(loc, spin::Once::new()), self.flags);
+        file.position = Some(Mutex::new(self.offset as u64));
+        file
+    }
+}
+
+#[cfg(feature = "ext4")]
+impl File {
+    pub fn replay_write(&self, data: InitialData) -> VfsResult<usize> {
+        self.write(Replay { data: &data, offset: 0 })
+    }
+}
 
 // A failed first-write claim must not read a second time from a possibly
 // advancing or faulting source. Replay the copied prefix in one cached write.
@@ -532,6 +666,11 @@ fn copy_initial(mut src: impl Read + IoBuf, size: usize) -> VfsResult<InitialDat
         return Ok(InitialData::Bytes(bytes));
     }
 
+    copy_pages(src, size)
+}
+
+#[cfg(feature = "ext4")]
+fn copy_pages(mut src: impl Read + IoBuf, size: usize) -> VfsResult<InitialData> {
     let mut owner = DetachedPages { frames: [0; DetachedPages::CAPACITY], count: 0 };
     let mut len = 0;
     while len < size {
@@ -771,6 +910,9 @@ enum MappingReuse {
 }
 
 pub(crate) struct CachedFileShared {
+    // Only MemoryFs inodes own this state. None inside the mutex means that
+    // mmap or non-streaming I/O has permanently taken over the frames.
+    memory: Option<Box<Mutex<Option<DirectMemFile>>>>,
     #[cfg(all(feature = "ext4", feature = "times"))]
     pub(crate) close_times: kspin::SpinNoPreempt<(Option<core::time::Duration>, core::time::Duration)>,
     #[cfg(feature = "ext4")]
@@ -785,6 +927,84 @@ pub(crate) struct CachedFileShared {
     on_disk_len: AtomicU64,
 }
 
+// The first chunk is one page so tiny files cost one frame. Further
+// sequential I/O uses naturally aligned 64 KiB extents. All allocations
+// are splittable into ordinary page-cache frames without copying bytes.
+const MEM_CHUNK: usize = 16 * PAGE_SIZE;
+
+struct MemRun {
+    base: usize,
+    pages: usize,
+}
+
+impl Drop for MemRun {
+    fn drop(&mut self) {
+        if self.pages != 0 {
+            global_allocator().dealloc_pages(self.base, self.pages, UsageKind::PageCache);
+        }
+    }
+}
+
+#[derive(Default)]
+struct DirectMemFile {
+    runs: Vec<MemRun>,
+    len: usize,
+}
+
+impl DirectMemFile {
+    // Mutating copies only target unpublished bytes after EOF. A fault leaves
+    // both the open description position and the inode length unchanged.
+    fn copy(&mut self, mut pos: usize, count: usize, write: bool,
+            mut transfer: impl FnMut(usize, &mut [u8]) -> bool) -> bool {
+        let mut done = 0;
+        while done < count {
+            let (index, within, size) = if pos < PAGE_SIZE {
+                (0, pos, PAGE_SIZE)
+            } else {
+                let off = pos - PAGE_SIZE;
+                (1 + off / MEM_CHUNK, off % MEM_CHUNK, MEM_CHUNK)
+            };
+            if index == self.runs.len() {
+                if !write || self.runs.try_reserve(1).is_err() { return false; }
+                let pages = size / PAGE_SIZE;
+                let Some(base) = global_allocator().alloc_splittable_pages(pages, UsageKind::PageCache)
+                    else { return false };
+                // SAFETY: exclusive, unpublished allocation. Even an incomplete
+                // user copy must never expose the previous frame contents.
+                unsafe { core::ptr::write_bytes(base as *mut u8, 0, size) };
+                self.runs.push(MemRun { base, pages });
+            }
+            let n = (size - within).min(count - done);
+            // SAFETY: pinned by the inode mutex, never mapped into user space
+            // before the one-way handoff to PageMap.
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut((self.runs[index].base + within) as *mut u8, n)
+            };
+            if !transfer(done, bytes) { return false; }
+            pos += n;
+            done += n;
+        }
+        true
+    }
+
+    fn into_pages(self, pages: &mut PageMap) {
+        let mut pn = 0usize;
+        for mut run in self.runs {
+            while run.pages != 0 && pn * PAGE_SIZE < self.len {
+                let mut page = PageCache {
+                    addr: run.base.into(), dirty: false, snapshot_id: None, mapped: false,
+                };
+                run.base += PAGE_SIZE;
+                run.pages -= 1;
+                let valid = (self.len - pn * PAGE_SIZE).min(PAGE_SIZE);
+                page.data()[valid..].fill(0);
+                pages.put(pn as u32, page);
+                pn += 1;
+            }
+        }
+    }
+}
+
 impl CachedFileShared {
     pub fn new() -> Self {
         Self {
@@ -794,6 +1014,7 @@ impl CachedFileShared {
             indexed: false,
             #[cfg(all(feature = "ext4", feature = "times"))]
             close_times: Default::default(),
+            memory: None,
             page_cache: Mutex::new(PageMap::new(256)),
             evict_listeners: Mutex::new(LinkedList::default()),
             cached_len: AtomicU64::new(LEN_UNKNOWN),
@@ -820,6 +1041,7 @@ impl CachedFileShared {
             indexed: false,
             #[cfg(all(feature = "ext4", feature = "times"))]
             close_times: Default::default(),
+            memory: None,
             page_cache: Mutex::new(PageMap::new_unbounded()),
             evict_listeners: Mutex::new(LinkedList::default()),
             cached_len: AtomicU64::new(LEN_UNKNOWN),
@@ -1082,6 +1304,22 @@ impl CachedFile {
                 transferred: false,
             };
         }
+        if location.node_type() == NodeType::RegularFile
+            && location.flags().contains(NodeFlags::DIRECT_MEMORY)
+            && let Ok(file) = location.entry().as_file()
+            && let Some(storage) = file.inner().memory_storage()
+        {
+            let shared = storage.lock().get_or_insert_with(|| {
+                let mut shared = CachedFileShared::new_unbounded();
+                shared.memory = Some(Box::new(Mutex::new(Some(DirectMemFile::default()))));
+                shared
+            });
+            return Self {
+                inner: location, shared, in_memory: true,
+                #[cfg(all(feature = "ext4", feature = "times"))]
+                transferred: false,
+            };
+        }
         let in_memory = location.filesystem().name() == "tmpfs";
 
         let local = location.user_data().get::<FileUserData>().and_then(|data| data.get());
@@ -1132,6 +1370,17 @@ impl CachedFile {
         }
     }
 
+    // Publish the paged representation under the same inode lock used by
+    // all direct opens. The ordinary cache lock is never taken on direct I/O.
+    fn materialize_memory(&self) {
+        if let Some(memory) = &self.shared.memory {
+            let mut state = memory.lock();
+            if let Some(data) = state.take() {
+                data.into_pages(&mut self.shared.page_cache.lock());
+            }
+        }
+    }
+
     /// Returns `true` if both handles refer to the same shared state.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.shared, &other.shared)
@@ -1144,6 +1393,7 @@ impl CachedFile {
 
     /// Reuse clean frames across consecutive read-only shared mappings.
     pub fn prepare_shared_mapping(&self, _file_flags: FileFlags) {
+        if self.in_memory { self.materialize_memory(); }
         #[cfg(feature = "ext4")]
         {
             let mut pages = self.shared.page_cache.lock();
@@ -1365,6 +1615,7 @@ impl CachedFile {
 
     /// Invokes `f` with the cached page at `pn`, or `None` if it is not cached.
     pub fn with_page<R>(&self, pn: u32, f: impl FnOnce(Option<&mut PageCache>) -> R) -> R {
+        if self.in_memory { self.materialize_memory(); }
         let mut guard = self.shared.page_cache.lock();
         let page = guard.get_mut(pn);
         #[cfg(feature = "profile")]
@@ -1385,12 +1636,14 @@ impl CachedFile {
         pn: u32,
         f: impl FnOnce(&mut PageCache, Option<(u32, PageCache)>) -> VfsResult<R>,
     ) -> VfsResult<R> {
+        if self.in_memory { self.materialize_memory(); }
         let mut guard = self.shared.page_cache.lock();
         self.visit_page(self.inner.entry().as_file()?, &mut guard, pn, f)
     }
 
     /// Reads data from the file at `offset` into `dst`.
     pub fn read_at(&self, mut dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
+        if self.in_memory { self.materialize_memory(); }
         let file = self.inner.entry().as_file()?;
         let (len, _) = self.ensure_lengths(file)?;
         let end = offset.saturating_add(dst.remaining_mut() as u64).min(len);
@@ -1438,6 +1691,7 @@ impl CachedFile {
     // The page map is shared by all cached opens of this inode. Select EOF
     // while holding its lock, in the same critical section as the writes.
     fn write_cached(&self, mut buf: impl Read + IoBuf, position: Option<u64>) -> VfsResult<(usize, u64)> {
+        if self.in_memory { self.materialize_memory(); }
         let remaining = buf.remaining() as u64;
         if remaining == 0 && let Some(offset) = position {
             return Ok((0, offset));
@@ -1564,6 +1818,16 @@ impl CachedFile {
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
         let file = self.inner.entry().as_file()?;
+        if len == 0 && let Some(memory) = &self.shared.memory
+            && let Some(data) = memory.lock().as_mut()
+        {
+            file.set_len(0)?;
+            self.shared.cached_len.store(0, Ordering::Release);
+            self.shared.on_disk_len.store(0, Ordering::Release);
+            *data = DirectMemFile::default();
+            return Ok(());
+        }
+        if self.in_memory { self.materialize_memory(); }
         let mut guard = self.shared.page_cache.lock();
         let (old_len, _) = self.ensure_lengths(file)?;
         file.set_len(len)?;
@@ -1581,10 +1845,9 @@ impl CachedFile {
             }
         } else if len == 0 {
             while let Some((pn, mut page)) = guard.pop_victim() {
-                if !self.in_memory {
-                    page.dirty = false;
-                    self.evict_cache(file, pn, &mut page)?;
-                }
+                // Memory-backed pages may also have shared user mappings.
+                page.dirty = false;
+                self.evict_cache(file, pn, &mut page)?;
             }
         } else {
             if let Some(page) = guard.get_mut(new_last_page) {
@@ -1597,9 +1860,7 @@ impl CachedFile {
             if old_last_page > new_last_page {
                 let keys = guard.keys_gt(new_last_page);
                 for pn in keys {
-                    if let Some(mut page) = guard.pop(pn)
-                        && !self.in_memory
-                    {
+                    if let Some(mut page) = guard.pop(pn) {
                         // Don't write back pages since they're discarded
                         page.dirty = false;
                         self.evict_cache(file, pn, &mut page)?;
@@ -2042,6 +2303,41 @@ impl File {
     pub fn sync(&self, data_only: bool) -> VfsResult<()> {
         self.access(FileFlags::empty())?.sync(data_only)?;
         self.inner.location().filesystem().flush()
+    }
+
+    /// Direct streaming I/O on a memory inode. Callbacks must not fault,
+    /// block, or re-enter the filesystem. None requests a normal retry.
+    pub fn try_memory_io(
+        &self, write: bool, len: usize, copy: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<usize> {
+        if len == 0 || len > MEM_CHUNK || self.sync_writes { return None; }
+        let need = if write { FileFlags::WRITE } else { FileFlags::READ };
+        let FileBackend::Cached(cache) = self.access(need).ok()? else { return None };
+        let memory = cache.shared.memory.as_ref()?;
+        let mut position = self.position.as_ref()?.lock();
+        let mut state = memory.lock();
+        let data = state.as_mut()?;
+        let offset = if write && self.flags.contains(FileFlags::APPEND) {
+            data.len
+        } else {
+            usize::try_from(*position).ok()?
+        };
+        if write && offset != data.len { return None; }
+        let count = if write { len } else { len.min(data.len.saturating_sub(offset)) };
+        if count == 0 { return Some(0); }
+        let end = offset.checked_add(count)?;
+        if end.div_ceil(PAGE_SIZE) > u32::MAX as usize { return None; }
+        if !data.copy(offset, count, write, copy) { return None; }
+        if write {
+            cache.inner.entry().as_file().ok()?.set_len(end as u64).ok()?;
+            data.len = end;
+            cache.shared.cached_len.store(end as u64, Ordering::Release);
+            cache.shared.on_disk_len.store(end as u64, Ordering::Release);
+        }
+        *position = end as u64;
+        #[cfg(feature = "times")]
+        self.mark_access(if write { 3 } else { 1 });
+        Some(count)
     }
 
     /// Reads data from the current position, advancing the cursor.

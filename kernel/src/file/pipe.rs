@@ -154,6 +154,17 @@ enum ShortWriteWake {
 }
 
 impl ShortWriteWake {
+    #[inline]
+    fn finish_local(self, guard: &kernel_guard::NoPreemptIrqSave) -> Self {
+        if let Self::Reader(task) = self {
+            axtask::handoff_pipe_reader(task, guard);
+            Self::None
+        } else {
+            // Poll and buffered callbacks need the ordinary unlocked path.
+            self
+        }
+    }
+
     fn wake(self) {
         match self {
             Self::None => {}
@@ -170,13 +181,15 @@ impl ShortWriteWake {
 // descriptor. Lend a pre-counted reference on UP and return it after the read.
 pub(crate) struct PipeDescriptor {
     pub(super) endpoint: Arc<Pipe>,
-    read_pin: kspin::SpinNoIrq<Option<Arc<Pipe>>>,
+    // Only lent by local_pipe_wait and returned under NoPreemptIrqSave.
+    // Both sites already exclude interrupts and preemption on the sole CPU.
+    read_pin: kspin::SpinRaw<Option<Arc<Pipe>>>,
 }
 
 impl PipeDescriptor {
     pub(super) fn new(endpoint: Arc<Pipe>) -> Self {
         let pin = (axtask::SINGLE_CPU && endpoint.is_read()).then(|| endpoint.clone());
-        Self { endpoint, read_pin: kspin::SpinNoIrq::new(pin) }
+        Self { endpoint, read_pin: kspin::SpinRaw::new(pin) }
     }
 }
 
@@ -209,7 +222,7 @@ enum LocalRead {
     Copied(usize),
     Wait(Arc<Pipe>),
     SlowPipe(Arc<Pipe>),
-    Other(Arc<dyn FileLike>),
+    Other(DescriptorFile),
     Retry,
 }
 
@@ -220,7 +233,11 @@ enum ShortFd<T> {
 
 // The borrowed operation must neither sleep nor resolve user faults. Pin the
 // original descriptor before releasing the guards when either is necessary.
-fn short_fd<T>(fd: i32, op: impl FnOnce(&Pipe) -> AxResult<Option<T>>) -> AxResult<ShortFd<T>> {
+fn short_fd<T>(
+    fd: i32,
+    op: impl FnOnce(&Pipe) -> AxResult<Option<T>>,
+    finish_local: impl FnOnce(T, &kernel_guard::NoPreemptIrqSave) -> T,
+) -> AxResult<ShortFd<T>> {
     let mut op = Some(op);
     let mut visit = |file: &DescriptorFile| {
         if let DescriptorFile::Pipe(pipe) = file
@@ -231,9 +248,13 @@ fn short_fd<T>(fd: i32, op: impl FnOnce(&Pipe) -> AxResult<Option<T>>) -> AxResu
         Ok(ShortFd::Slow(file.clone()))
     };
     if axtask::SINGLE_CPU {
-        let _irq = kernel_guard::NoPreemptIrqSave::new();
+        let irq = kernel_guard::NoPreemptIrqSave::new();
         if let Some(result) = unsafe { local_descriptor(fd, &mut visit) } {
-            return result;
+            // No borrowed fd or tiny-buffer guard escapes the visitor.
+            return match result {
+                Ok(ShortFd::Done(value)) => Ok(ShortFd::Done(finish_local(value, &irq))),
+                other => other,
+            };
         }
     }
     let curr = current();
@@ -253,7 +274,7 @@ impl Pipe {
             // local_pipe_wait keeps IRQs off through the transition to Blocked.
             let result = unsafe { local_descriptor(fd, |file| {
                 let DescriptorFile::Pipe(pipe) = file else {
-                    return Ok(LocalRead::Other(file.clone_file()));
+                    return Ok(LocalRead::Other(file.pin()));
                 };
                 if !pipe.is_read() { return Err(AxError::BadFileDescriptor); }
                 let mut tiny = pipe.shared.tiny.lock();
@@ -281,7 +302,7 @@ impl Pipe {
         }) {
             match result? {
                 LocalRead::Copied(n) => return Ok(n),
-                LocalRead::Other(file) => return file.read(&mut crate::mm::VmBytesMut::new(buf, len)),
+                LocalRead::Other(file) => return file.into_file().read(&mut crate::mm::VmBytesMut::new(buf, len)),
                 LocalRead::SlowPipe(pipe) => return pipe.read(&mut crate::mm::VmBytesMut::new(buf, len)),
                 LocalRead::Wait(pipe) => {
                     let curr = current();
@@ -329,7 +350,7 @@ impl Pipe {
             tiny.buf.copy_within(n..old_len, 0);
             tiny.len -= n as u8;
             Ok(Some(n))
-        })?;
+        }, |n, _| n)?;
         let (bytes, n) = match result {
             ShortFd::Done(n) => return Ok(n),
             ShortFd::Slow(file) => {
@@ -338,7 +359,7 @@ impl Pipe {
                 {
                     token
                 } else {
-                    return file.as_file().read(&mut crate::mm::VmBytesMut::new(buf, len));
+                    return file.into_file().read(&mut crate::mm::VmBytesMut::new(buf, len));
                 }
             }
         };
@@ -354,10 +375,10 @@ impl Pipe {
             if !crate::mm::try_read_resident(buf, &mut bytes[..len]) { return Ok(None); }
             if current().take_interrupt() { return Err(AxError::Interrupted); }
             Ok(pipe.publish_short(bytes, len))
-        })?;
+        }, ShortWriteWake::finish_local)?;
         match result {
             ShortFd::Done(wake) => wake.wake(),
-            ShortFd::Slow(file) => return file.as_file().write(&mut crate::mm::VmBytes::new(buf, len)),
+            ShortFd::Slow(file) => return file.write(crate::mm::VmBytes::new(buf, len)),
         }
         Ok(len)
     }

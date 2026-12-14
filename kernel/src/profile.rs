@@ -93,6 +93,12 @@ mod imp {
 
     static PF_COW: AtomicU64 = AtomicU64::new(0);
     static PF_ANON: AtomicU64 = AtomicU64::new(0);
+    static THP_SPLIT: AtomicU64 = AtomicU64::new(0);
+    static THREAD_REUSED: AtomicU64 = AtomicU64::new(0);
+    static MEMORY_IO: AtomicU64 = AtomicU64::new(0);
+    static THP_MAP: AtomicU64 = AtomicU64::new(0);
+    static ANON_MAX_WRITE_VMA: AtomicU64 = AtomicU64::new(0);
+    static ANON_LARGE_WRITES: AtomicU64 = AtomicU64::new(0);
     static PF_FILE: AtomicU64 = AtomicU64::new(0);
 
     pub struct ThreadProfileState(spin::Mutex<ExecutionContext>);
@@ -383,6 +389,30 @@ mod imp {
     }
 
     #[inline(always)]
+    pub fn anon_write_fault(size: usize) {
+        ANON_MAX_WRITE_VMA.fetch_max(size as u64, Ordering::Relaxed);
+        if size >= axhal::paging::PageSize::Size2M as usize {
+            ANON_LARGE_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub fn thread_reused() { THREAD_REUSED.fetch_add(1, Ordering::Relaxed); }
+
+    #[inline(always)]
+    pub fn memory_io() { MEMORY_IO.fetch_add(1, Ordering::Relaxed); }
+
+    #[inline(always)]
+    pub fn inc_thp_map() {
+        THP_MAP.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub fn inc_thp_split() {
+        THP_SPLIT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
     pub fn inc_pf_anon() {
         record_fault(&PF_ANON);
     }
@@ -417,6 +447,12 @@ mod imp {
         }
         PF_COW.store(0, Ordering::Relaxed);
         PF_ANON.store(0, Ordering::Relaxed);
+        THP_SPLIT.store(0, Ordering::Relaxed);
+        THREAD_REUSED.store(0, Ordering::Relaxed);
+        MEMORY_IO.store(0, Ordering::Relaxed);
+        THP_MAP.store(0, Ordering::Relaxed);
+        ANON_MAX_WRITE_VMA.store(0, Ordering::Relaxed);
+        ANON_LARGE_WRITES.store(0, Ordering::Relaxed);
         PF_FILE.store(0, Ordering::Relaxed);
 
         axhal::profile::reset_tlb_counters();
@@ -533,6 +569,12 @@ mod imp {
         let frame_dealloc = axalloc::profile::frame_dealloc();
         let pf_cow = PF_COW.load(Ordering::Relaxed);
         let pf_anon = PF_ANON.load(Ordering::Relaxed);
+        let thp_split = THP_SPLIT.load(Ordering::Relaxed);
+        let thread_reused = THREAD_REUSED.load(Ordering::Relaxed);
+        let memory_io = MEMORY_IO.load(Ordering::Relaxed);
+        let thp_map = THP_MAP.load(Ordering::Relaxed);
+        let anon_max_write_vma = ANON_MAX_WRITE_VMA.load(Ordering::Relaxed);
+        let anon_large_writes = ANON_LARGE_WRITES.load(Ordering::Relaxed);
         let pf_file = PF_FILE.load(Ordering::Relaxed);
 
         let vfs_lookup_ops = axfs::profile::vfs_lookup_ops();
@@ -540,6 +582,7 @@ mod imp {
         let dentry_hit = axfs_ng_vfs::profile::dentry_hit();
         let dentry_miss = axfs_ng_vfs::profile::dentry_miss();
 
+        let (task_reused, stack_reused) = axtask::profile::task_reuse();
         let (reap_passes, reap_scanned, reap_requeued) = axtask::profile::reap_stats();
         let (asid_hits, asid_misses) = axhal::profile::asid_lookups();
         let (la_reuse, la_probe, la_small) = axhal::profile::la_refills();
@@ -637,7 +680,9 @@ mod imp {
                  \"ext4_materialized_other\": {materialized_other}\n\x20   }},\n\x20   \"mm\": {{\n\x20     \"tlb_flush_all\": \
                  {tlb_flush_all}, \"tlb_flush_asid\": {tlb_flush_asid}, \"tlb_flush_page\": {tlb_flush_page},\n\x20     \
                  \"pool_overflow_drains\": {pool_overflow_drains}, \"frame_alloc\": {frame_alloc}, \"frame_dealloc\": {frame_dealloc},\n\x20     \
-                 \"pf_cow\": {pf_cow}, \"pf_anon\": {pf_anon}, \"pf_file\": {pf_file}\n\x20   \
+                 \"anon_max_write_vma\": {anon_max_write_vma}, \"anon_large_writes\": {anon_large_writes},\n\x20     \
+                 \"memory_io\": {memory_io}, \"task_reused\": {task_reused}, \"stack_reused\": {stack_reused}, \"thread_reused\": {thread_reused},\n\x20     \
+                 \"thp_map\": {thp_map}, \"thp_split\": {thp_split}, \"pf_cow\": {pf_cow}, \"pf_anon\": {pf_anon}, \"pf_file\": {pf_file}\n\x20   \
                  }},\n\x20   \"vfs\": {{\n\x20     \"vfs_lookup_ops\": {vfs_lookup_ops}, \
                  \"vfs_lookup_ticks\": {vfs_lookup_ticks}, \"vfs_lookup_ms\": {:.9},\n\x20     \
                  \"dentry_hit\": {dentry_hit}, \"dentry_miss\": {dentry_miss}\n\x20   }},\n\x20   \
@@ -713,6 +758,18 @@ mod imp {
 
     #[inline(always)]
     pub fn inc_pf_cow() {}
+
+    #[inline(always)]
+    pub fn thread_reused() {}
+
+    #[inline(always)]
+    pub fn memory_io() {}
+
+    #[inline(always)]
+    pub fn inc_thp_map() {}
+
+    #[inline(always)]
+    pub fn inc_thp_split() {}
 
     #[inline(always)]
     pub fn inc_pf_anon() {}

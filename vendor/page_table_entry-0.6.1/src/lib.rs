@@ -26,6 +26,8 @@ bitflags::bitflags! {
         const DEVICE        = 1 << 4;
         /// The memory is uncached.
         const UNCACHED      = 1 << 5;
+        /// Identical supervisor translation in every address space (RISC-V).
+        const GLOBAL        = 1 << 6;
     }
 }
 

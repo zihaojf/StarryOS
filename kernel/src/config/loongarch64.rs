@@ -1,5 +1,6 @@
 /// The size of the kernel stack.
-pub const KERNEL_STACK_SIZE: usize = 0x4_0000;
+// User-task kernel stack. Leave room for nested traps and filesystem paths.
+pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
 
 /// The base address of the user space.
 pub const USER_SPACE_BASE: usize = 0x1000;

@@ -123,6 +123,12 @@ impl IoVectorBuf {
         Ok(count)
     }
 
+    /// Already validated and copied into the kernel. Never walk user iovecs
+    /// while a memory inode is locked.
+    pub(crate) fn inline_vecs(&self) -> Option<&[IoVec]> {
+        self.inline.get(..self.iovcnt)
+    }
+
     pub fn into_io(self) -> IoVectorBufIo {
         IoVectorBufIo {
             inner: self,

@@ -1,5 +1,7 @@
 pub mod epoll;
 pub mod event;
+mod ephemeral;
+pub(crate) use ephemeral::Ephemeral;
 mod fs;
 mod table;
 pub use table::FileTable;
@@ -196,21 +198,41 @@ impl_downcast!(sync FileLike);
 #[derive(Clone)]
 pub(crate) enum DescriptorFile {
     Pipe(pipe::PipeDescriptor),
+    Ephemeral(Ephemeral),
     Other(Arc<dyn FileLike>),
 }
 
 impl DescriptorFile {
-    pub(crate) fn as_file(&self) -> &dyn FileLike {
+    fn always_ready(&self) -> bool {
         match self {
-            Self::Pipe(pipe) => &*pipe.endpoint,
-            Self::Other(file) => file.as_ref(),
+            Self::Ephemeral(_) => true,
+            Self::Pipe(_) => false,
+            Self::Other(file) => file.always_read_write_ready(),
         }
     }
 
-    pub(crate) fn clone_file(&self) -> Arc<dyn FileLike> {
+    // Pin before dropping the table guards. Promotion can sleep, so it
+    // must never happen under a spin guard or in the local pipe section.
+    pub(crate) fn pin(&self) -> Self {
         match self {
-            Self::Pipe(pipe) => pipe.endpoint.clone(),
-            Self::Other(file) => file.clone(),
+            Self::Pipe(pipe) => Self::Other(pipe.endpoint.clone()),
+            other => other.clone(),
+        }
+    }
+
+    pub(crate) fn into_file(self) -> Arc<dyn FileLike> {
+        match self {
+            Self::Pipe(pipe) => pipe.endpoint,
+            Self::Ephemeral(handle) => handle.file(),
+            Self::Other(file) => file,
+        }
+    }
+
+    pub(crate) fn write(self, mut src: crate::mm::VmBytes) -> AxResult<usize> {
+        match self {
+            Self::Ephemeral(handle) => handle.write(&mut src),
+            Self::Pipe(pipe) => pipe.write(&mut src),
+            Self::Other(file) => file.write(&mut src),
         }
     }
 }
@@ -229,13 +251,17 @@ pub fn current_files() -> SharedFileTable {
 
 /// Get a file-like object by `fd`.
 pub fn get_file_like(fd: c_int) -> AxResult<Arc<dyn FileLike>> {
+    Ok(get_descriptor(fd)?.into_file())
+}
+
+pub(crate) fn get_descriptor(fd: c_int) -> AxResult<DescriptorFile> {
     current()
         .as_thread()
         .file_table
         .read()
         .read()
         .get(fd as usize)
-        .map(|fd| fd.inner.clone_file())
+        .map(|fd| fd.inner.pin())
         .ok_or(AxError::BadFileDescriptor)
 }
 

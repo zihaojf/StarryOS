@@ -119,6 +119,10 @@ impl File {
         }
     }
 
+    pub(crate) fn direct_memory(&self) -> bool {
+        self.node_flags.contains(NodeFlags::DIRECT_MEMORY)
+    }
+
     pub fn inner(&self) -> &axfs::File {
         &self.inner
     }

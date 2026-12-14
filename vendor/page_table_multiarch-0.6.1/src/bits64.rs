@@ -354,17 +354,22 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
 
     /// Return the mapped table slice (possibly with empty slots) and its
     /// first VA. Skip absent subtrees without scanning existing leaves twice.
-    fn next_leaf_4k_mut(
+    fn next_leaf_mut(
         &mut self,
         mut addr: usize,
         end: usize,
-    ) -> PagingResult<Option<(usize, &mut [PTE])>> {
+    ) -> PagingResult<Option<(usize, &mut [PTE], PageSize)>> {
         'walk: while addr < end {
             let mut table = self.table_of_mut(self.root_paddr);
             for level in (1..M::LEVELS).rev() {
                 let shift = 12 + 9 * level;
-                let entry = &table[(addr >> shift) & (ENTRY_COUNT - 1)];
+                let entry = &mut table[(addr >> shift) & (ENTRY_COUNT - 1)];
                 if entry.is_huge() {
+                    if level == 1 && PageSize::Size2M.is_aligned(addr)
+                        && end - addr >= PageSize::Size2M as usize
+                    {
+                        return Ok(Some((addr, core::slice::from_mut(entry), PageSize::Size2M)));
+                    }
                     return Err(PagingError::MappedToHugePage);
                 }
                 let pa = entry.paddr();
@@ -376,7 +381,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             }
             let index = p1_index(addr);
             let count = ((end - addr) / PAGE_SIZE_4K).min(ENTRY_COUNT - index);
-            return Ok(Some((addr, &mut table[index..index + count])));
+            return Ok(Some((addr, &mut table[index..index + count], PageSize::Size4K)));
         }
         Ok(None)
     }
@@ -567,6 +572,69 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         Ok(())
     }
 
+    /// Install a user superpage only in a vacant range. An empty bottom
+    /// table can remain after a previous split and complete unmap.
+    pub fn try_map_2m(
+        &mut self,
+        va: M::VirtAddr,
+        flags: MappingFlags,
+        allocate: impl FnOnce() -> Option<PhysAddr>,
+    ) -> PagingResult {
+        let addr: usize = va.into();
+        if !PageSize::Size2M.is_aligned(addr) || !flags.contains(MappingFlags::USER) {
+            return Err(PagingError::NotAligned);
+        }
+        #[cfg(feature = "copy-from")]
+        if self.inner.borrowed_entries.get((addr >> (12 + 9 * (M::LEVELS - 1))) & (ENTRY_COUNT - 1)) {
+            return Err(PagingError::AlreadyMapped);
+        }
+        let old = *self.inner.get_entry_mut_or_create(va, PageSize::Size2M)?;
+        if !old.is_unused() {
+            if old.is_huge() || self.inner.next_table(&old)?.iter().any(|e| !e.is_unused()) {
+                return Err(PagingError::AlreadyMapped);
+            }
+            let table = old.paddr();
+            self.inner.get_entry_mut_or_create(va, PageSize::Size2M)?.clear();
+            self.request_root_flush();
+            self.flush();
+            if let Some(owned) = &mut self.inner.owned_tables {
+                let i = owned.iter().position(|&pa| pa == table).unwrap();
+                owned.remove(i);
+            }
+            H::dealloc_frame(table);
+        }
+        let entry = self.inner.get_entry_mut_or_create(va, PageSize::Size2M)?;
+        let pa = allocate().ok_or(PagingError::NoMemory)?;
+        assert!(pa.is_aligned(PageSize::Size2M));
+        *entry = PTE::new_page(pa, flags, true);
+        if M::FLUSH_ON_MAP {
+            self.push(va);
+        }
+        Ok(())
+    }
+
+    /// Demote a 2 MiB mapping without changing any data frame or permission.
+    /// Build the complete table off-tree so allocation failure is atomic.
+    pub fn split_2m(&mut self, va: M::VirtAddr) -> PagingResult {
+        let (entry, size) = self.inner.get_entry_mut(va)?;
+        if size != PageSize::Size2M || !entry.is_present() {
+            return Err(PagingError::NotMapped);
+        }
+        let base = entry.paddr();
+        let flags = entry.flags();
+        let mut descriptor = *entry;
+        descriptor.clear();
+        let table = self.inner.next_table_mut_or_create(&mut descriptor, va.into())?;
+        for (i, leaf) in table.iter_mut().enumerate() {
+            *leaf = PTE::new_page(base.add(i * PAGE_SIZE_4K), flags, false);
+        }
+        *self.inner.get_entry_mut(va)?.0 = descriptor;
+        // A cached huge translation must disappear before changing one PTE.
+        self.request_root_flush();
+        self.flush();
+        Ok(())
+    }
+
     /// Maps up to `max_pages` contiguous 4K pages starting at `vaddr` within
     /// a single leaf page table, stopping before any already-mapped entry.
     pub fn map_4k_run(
@@ -606,16 +674,16 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         Ok(mapped)
     }
 
-    /// Share resident 4K pages with a fresh child. Both address spaces must
+    /// Share resident base pages and intact 2 MiB leaves with a fresh child. Both address spaces must
     /// be exclusively held. The error VA excludes the failing slot, so the
     /// caller can release exactly the prefix already installed in the child.
-    pub fn share_cow_4k_range(
+    pub fn share_cow_range(
         &mut self,
         child: &mut PageTable64Cursor<'_, M, PTE, H>,
         start: M::VirtAddr,
         end: M::VirtAddr,
         flags: MappingFlags,
-        mut retain: impl FnMut(PhysAddr) -> PagingResult,
+        mut retain: impl FnMut(PhysAddr, PageSize) -> PagingResult,
     ) -> Result<(), (M::VirtAddr, PagingError)> {
         let mut addr = start.into();
         let limit = end.into();
@@ -623,10 +691,29 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             return Err((start, PagingError::NotAligned));
         }
         let flags = flags - MappingFlags::WRITE;
-        while let Some((base, src)) = self.inner.next_leaf_4k_mut(addr, limit)
+        while let Some((base, src, size)) = self.inner.next_leaf_mut(addr, limit)
             .map_err(|err| (addr.into(), err))?
         {
-            addr = base + src.len() * PAGE_SIZE_4K;
+            addr = base + src.len() * size as usize;
+            if size == PageSize::Size2M {
+                let va = base.into();
+                let dst = child.inner.get_entry_mut_or_create(va, size)
+                    .map_err(|err| (va, err))?;
+                if !dst.is_unused() {
+                    return Err((va, PagingError::AlreadyMapped));
+                }
+                let entry = &mut src[0];
+                retain(entry.paddr(), size).map_err(|err| (va, err))?;
+                if entry.flags().contains(MappingFlags::WRITE) {
+                    entry.set_flags(flags, true);
+                    Self::queue_flush(&mut self.flusher, va);
+                }
+                *dst = PTE::new_page(entry.paddr(), flags, true);
+                if M::FLUSH_ON_MAP {
+                    Self::queue_flush(&mut child.flusher, va);
+                }
+                continue;
+            }
             // An untouched VMA can share a leaf table with another mapping.
             // Allocate the child's table only after seeing a resident page.
             let Some(first) = src.iter().position(|pte| pte.is_present()) else {
@@ -645,7 +732,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                     return Err((va, PagingError::AlreadyMapped));
                 }
                 let frame = entry.paddr();
-                retain(frame).map_err(|err| (va, err))?;
+                retain(frame, size).map_err(|err| (va, err))?;
                 if entry.flags().contains(MappingFlags::WRITE) {
                     entry.set_flags(flags, false);
                     Self::queue_flush(&mut self.flusher, va);
@@ -702,16 +789,36 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         &mut self,
         start: M::VirtAddr,
         end: M::VirtAddr,
+        on_unmap: impl FnMut(PhysAddr),
+    ) -> PagingResult {
+        self.unmap_mixed_range(start, end, on_unmap, None)
+    }
+
+    /// As for unmap_4k_range, with an optional callback for each complete
+    /// 2 MiB leaf. Reject partial huge leaves before clearing their PTE.
+    pub fn unmap_mixed_range(
+        &mut self,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
         mut on_unmap: impl FnMut(PhysAddr),
+        mut on_huge: Option<&mut dyn FnMut(PhysAddr)>,
     ) -> PagingResult {
         let mut addr: usize = start.into();
         let limit: usize = end.into();
         if !PageSize::Size4K.is_aligned(addr) || !PageSize::Size4K.is_aligned(limit) {
             return Err(PagingError::NotAligned);
         }
-        while let Some((base, entries)) = self.inner.next_leaf_4k_mut(addr, limit)? {
-            Self::clear_leaf(&mut self.flusher, base, entries, &mut on_unmap);
-            addr = base + entries.len() * PAGE_SIZE_4K;
+        while let Some((base, entries, size)) = self.inner.next_leaf_mut(addr, limit)? {
+            if size == PageSize::Size2M {
+                let release = on_huge.as_mut().ok_or(PagingError::MappedToHugePage)?;
+                let frame = entries[0].paddr();
+                entries[0].clear();
+                Self::queue_flush(&mut self.flusher, base.into());
+                release(frame);
+            } else {
+                Self::clear_leaf(&mut self.flusher, base, entries, &mut on_unmap);
+            }
+            addr = base + entries.len() * size as usize;
         }
         Ok(())
     }

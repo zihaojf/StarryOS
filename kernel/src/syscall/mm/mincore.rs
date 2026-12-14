@@ -101,7 +101,8 @@ pub fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> AxResult<isize> 
                 (false, PAGE_SIZE_4K)
             }
         };
-        let n = size / PAGE_SIZE_4K;
+        // A query can start in the middle of a huge leaf.
+        let n = (size - (addr.as_usize() & (size - 1))) / PAGE_SIZE_4K;
 
         if is_resident {
             let end = (i + n).min(page_count);

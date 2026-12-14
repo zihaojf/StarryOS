@@ -99,11 +99,14 @@ bitmap-allocator = { path = "vendor/bitmap-allocator-0.2.1" }
 lwext4_rust = { path = "vendor/lwext4_rust-0.2.0" }
 axcpu = { path = "vendor/axcpu-0.3.0-preview.8" }
 axhal = { path = "vendor/axhal-0.3.0-preview.2" }
+axruntime = { path = "vendor/axruntime-0.3.0-preview.2" }
 axalloc = { path = "vendor/axalloc-0.3.0-preview.2" }
 axfs-ng = { path = "vendor/axfs-ng-0.3.0-preview.2" }
 axtask = { path = "vendor/axtask-0.3.0-preview.2" }
 axnet-ng = { path = "vendor/axnet-ng-0.3.0-preview.2" }
 starry-smoltcp = { path = "vendor/starry-smoltcp-0.12.1-preview.1" }
+axmm = { path = "vendor/axmm-0.3.0-preview.2" }
+page_table_entry = { path = "vendor/page_table_entry-0.6.1" }
 page_table_multiarch = { path = "vendor/page_table_multiarch-0.6.1" }
 memory_set = { path = "vendor/memory_set-0.4.1" }
 starry-signal = { path = "vendor/starry-signal-0.3.0" }

@@ -102,6 +102,15 @@ impl<'a> AccessIdentity<'a> {
         })
     }
 
+    pub(super) fn checked_prefix<'path>(
+        &self, fs: &axfs::FsContext, path: &'path str,
+    ) -> Option<(Location, &'path str)> {
+        let searchable = |dir: &Location| self.check_location(dir, X_OK).is_ok();
+        let check: Option<&dyn Fn(&Location) -> bool> =
+            if self.uid == 0 { None } else { Some(&searchable) };
+        fs.checked_prefix(path, check)
+    }
+
     // Check search permission before traversing each directory, including those
     // reached through a symlink or followed by "." or "..".
     pub(super) fn lookup(
@@ -114,9 +123,7 @@ impl<'a> AccessIdentity<'a> {
         if path.is_empty() {
             return Err(AxError::NotFound);
         }
-        let searchable=|dir:&Location|self.check_location(dir,X_OK).is_ok();
-        let check:Option<&dyn Fn(&Location)->bool>=if self.uid==0 {None} else {Some(&searchable)};
-        if let Some((parent, name)) = fs.checked_prefix(path,check) {
+        if let Some((parent, name)) = self.checked_prefix(fs, path) {
             self.check_location(&parent,X_OK)?;
             let leaf = lookup_leaf(&parent, name)?;
             if !follow || leaf.node_type() != NodeType::Symlink { return Ok(leaf); }

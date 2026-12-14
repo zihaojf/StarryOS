@@ -102,6 +102,20 @@ impl GlobalAllocator {
         None
     }
 
+    /// The hypervisor allocator does not support separately freed runs.
+    pub fn try_anon_run(&self, _: usize, _: usize) -> Option<usize> { None }
+    /// No idle frame cache on this allocator.
+    pub fn prezero_idle(&self) {}
+    /// Fall back to single-page allocations with caller-side clearing.
+    pub fn take_anon_pages(&self, out: &mut [usize]) -> (usize, usize) {
+        if !out.is_empty() && let Ok(addr) = self.alloc_pages(1, 4096, UsageKind::VirtMem) {
+            out[0] = addr;
+            (1, 0)
+        } else {
+            (0, 0)
+        }
+    }
+
     /// Allocates contiguous pages.
     pub fn alloc_pages(
         &self,

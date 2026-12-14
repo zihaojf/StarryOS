@@ -50,8 +50,8 @@ pub fn sys_pidfd_getfd(pidfd: i32, target_fd: i32, flags: u32) -> AxResult<isize
         .get(target_fd as usize)
         .ok_or(AxError::BadFileDescriptor)?
         .inner
-        .clone_file();
-    add_file_like(file, true).map(|fd| fd as isize)
+        .pin();
+    add_file_like(file.into_file(), true).map(|fd| fd as isize)
 }
 
 pub fn sys_pidfd_send_signal(

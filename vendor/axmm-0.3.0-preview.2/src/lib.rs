@@ -63,12 +63,12 @@ pub fn new_kernel_aspace() -> AxResult<AddrSpace> {
         // mapped range should contain the whole region if it is not aligned.
         let start = r.paddr.align_down_4k();
         let end = (r.paddr + r.size).align_up_4k();
-        aspace.map_linear(
-            phys_to_virt(start),
-            start,
-            end - start,
-            reg_flag_to_map_flag(r.flags),
-        )?;
+        // Only static direct mappings are identical in every RV64 root.
+        // Preserve each region's permissions, including unaligned edges.
+        let flags = reg_flag_to_map_flag(r.flags);
+        #[cfg(target_arch = "riscv64")]
+        let flags = flags | MappingFlags::GLOBAL;
+        aspace.map_linear(phys_to_virt(start), start, end - start, flags)?;
     }
     Ok(aspace)
 }

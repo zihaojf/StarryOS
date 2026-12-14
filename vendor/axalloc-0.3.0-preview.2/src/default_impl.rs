@@ -26,6 +26,10 @@ const PAGE_SIZE: usize = 0x1000;
 const MIN_HEAP_SIZE: usize = 0x8000; // 32 K
 #[cfg(not(feature = "level-1"))]
 const PAGE_CACHE_CAP: usize = 2048;
+// Absorb bursts of detached file pages before spilling into the general
+// stack. These frames remain available to other users and allocation retries.
+#[cfg(not(feature = "level-1"))]
+const FILE_PAGE_CACHE_CAP: usize = 4096;
 #[cfg(not(feature = "level-1"))]
 const PAGE_CACHE_REFILL: usize = 16;
 
@@ -38,16 +42,18 @@ struct PageStack<const N: usize> {
 #[cfg(not(feature = "level-1"))]
 struct PageCache4K {
     general: PageStack<PAGE_CACHE_CAP>,
-    file: PageStack<512>,
+    file: PageStack<FILE_PAGE_CACHE_CAP>,
+    // Only the idle scrubber publishes here, after clearing the whole page.
+    zero: PageStack<128>,
 }
 
 #[cfg(not(feature = "level-1"))]
 impl PageCache4K {
     const fn new() -> Self {
-        Self { general: PageStack::new(), file: PageStack::new() }
+        Self { general: PageStack::new(), file: PageStack::new(), zero: PageStack::new() }
     }
 
-    fn len(&self) -> usize { self.general.len + self.file.len }
+    fn len(&self) -> usize { self.general.len + self.file.len + self.zero.len }
 
     // SpinNoIrq compiles to a local IRQ/preemption guard on UP. File-page
     // churn reuses its own LIFO; other users can borrow every free frame.
@@ -57,7 +63,7 @@ impl PageCache4K {
             self.file.pop().or_else(|| self.general.pop())
         } else {
             self.general.pop().or_else(|| self.file.pop())
-        }
+        }.or_else(|| self.zero.pop())
     }
 
     #[inline]
@@ -80,7 +86,9 @@ impl PageCache4K {
         let general = count.min(self.general.len);
         // Allocation retries must see every frame, even if fragmented.
         self.general.drain_runs(palloc, general, usize::MAX);
-        self.file.drain_runs(palloc, count - general, usize::MAX);
+        let file = (count - general).min(self.file.len);
+        self.file.drain_runs(palloc, file, usize::MAX);
+        self.zero.drain_runs(palloc, count - general - file, usize::MAX);
     }
 }
 
@@ -436,6 +444,90 @@ impl GlobalAllocator {
             #[cfg(feature = "profile")]
             crate::profile::record_alloc(kind, num_pages);
             Ok(addr)
+        }
+    }
+
+    /// Pull a batch for anonymous faults under one local guard. The first
+    /// returned count is the number of frames, the second the zeroed prefix.
+    /// On a cold miss the regular bitmap refill supplies the first frame.
+    pub fn take_anon_pages(&self, out: &mut [usize]) -> (usize, usize) {
+        if out.is_empty() { return (0, 0); }
+        #[cfg(not(feature = "level-1"))]
+        {
+            let mut cache = self.page_cache_4k.lock();
+            let mut count = 0;
+            while count < out.len() {
+                let Some(addr) = cache.zero.pop() else { break };
+                out[count] = addr;
+                count += 1;
+            }
+            let clean = count;
+            while count < out.len() {
+                let Some(addr) = cache.general.pop().or_else(|| cache.file.pop()) else { break };
+                out[count] = addr;
+                count += 1;
+            }
+            drop(cache);
+            if count != 0 {
+                self.record_usage_alloc(UsageKind::VirtMem, count * PAGE_SIZE);
+                #[cfg(feature = "profile")]
+                crate::profile::record_alloc(UsageKind::VirtMem, count);
+                return (count, clean);
+            }
+        }
+        if let Ok(addr) = self.alloc_pages(1, PAGE_SIZE, UsageKind::VirtMem) {
+            out[0] = addr;
+            (1, 0)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Convert up to eight cached frames per idle pass. Never scrub with
+    /// interrupts disabled or publish a partially initialized user page.
+    pub fn prezero_idle(&self) {
+        #[cfg(not(feature = "level-1"))]
+        {
+            let mut batch = [0usize; 8];
+            let n = {
+                let mut cache = self.page_cache_4k.lock();
+                let n = batch.len().min(128 - cache.zero.len).min(cache.general.len);
+                for slot in &mut batch[..n] {
+                    *slot = cache.general.pop().unwrap();
+                }
+                n
+            };
+            if n == 0 { return; }
+            for &addr in &batch[..n] {
+                // SAFETY: the frames are detached from all allocation lists.
+                unsafe { core::ptr::write_bytes(addr as *mut u8, 0, PAGE_SIZE) };
+            }
+            let mut cache = self.page_cache_4k.lock();
+            for &addr in &batch[..n] {
+                if !cache.zero.try_push(addr) && !cache.general.try_push(addr) {
+                    self.palloc.lock().dealloc_pages(addr, 1);
+                }
+            }
+        }
+    }
+
+    /// Reserve a physically splittable aligned run without dipping into
+    /// the free-page watermark. Speculation must never trigger a cache drain.
+    pub fn try_anon_run(&self, pages: usize, reserve: usize) -> Option<usize> {
+        #[cfg(feature = "level-1")]
+        { let _ = (pages, reserve); None }
+        #[cfg(not(feature = "level-1"))]
+        {
+            if !pages.is_power_of_two() { return None; }
+            let bytes = pages.checked_mul(PAGE_SIZE)?;
+            let mut alloc = self.palloc.lock();
+            if alloc.available_pages() < pages.checked_add(reserve)? { return None; }
+            let addr = alloc.alloc_pages(pages, bytes).ok()?;
+            drop(alloc);
+            self.record_usage_alloc(UsageKind::VirtMem, bytes);
+            #[cfg(feature = "profile")]
+            crate::profile::record_alloc(UsageKind::VirtMem, pages);
+            Some(addr)
         }
     }
 

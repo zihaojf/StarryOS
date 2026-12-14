@@ -65,6 +65,19 @@ impl Inode {
         self.fs.lock().try_stage_initial(self.ino, data, || self.take_initial_empty())
     }
 
+    pub(crate) fn write_ephemeral(
+        &self, id: u32, offset: usize, data: crate::highlevel::InitialData,
+    ) -> Result<(), crate::highlevel::InitialData> {
+        self.fs.lock().write_ephemeral(id, offset, data)
+    }
+
+    /// Resolve by the original id, even after rename, unlink or publication.
+    /// file_node serializes the transition with every name-based lookup.
+    pub(crate) fn promote_ephemeral(&self, id: u32, reference: Reference) -> DirEntry {
+        let node = self.pinned(&mut self.fs.lock(), id);
+        DirEntry::new_file(FileNode::new(node), NodeType::RegularFile, reference)
+    }
+
     // A delayed file keeps its virtual inode number after materialization.
     fn has_delayed_id(&self) -> bool {
         self.ino >= 1 << 31
@@ -194,7 +207,8 @@ impl Inode {
     }
 
     fn pinned(&self, fs: &mut LwExt4Filesystem, ino: u32) -> Arc<Self> {
-        fs.file_node(ino, || Self::new(self.fs.clone(), ino, None))
+        let empty = fs.pristine_ephemeral(ino);
+        fs.file_node(ino, || Self::with_initial_state(self.fs.clone(), ino, None, empty))
     }
 
     fn create_entry(&self, fs: &mut LwExt4Filesystem, entry: &lwext4_rust::DirEntry, name: &str) -> DirEntry {
@@ -455,6 +469,31 @@ impl DirNodeOps for Inode {
         self.setgid
             .store(res.map_or(1, |g| g as u64 + 2), Ordering::Release);
         Ok(res)
+    }
+
+    fn create_ephemeral(
+        &self, name: &FileName, permission: NodePermission, owner: Option<(u32, u32)>,
+        absent_at: Option<usize>, generation: &'static AtomicU64,
+    ) -> VfsResult<Option<u32>> {
+        let (mut fs, absent) = self.fs.lock_for_create(self.ino, name.as_str(), absent_at);
+        let id = fs.defer_ephemeral(
+            self.ino, name, permission.bits() as _, owner, absent, generation,
+        ).map_err(into_vfs_err)?;
+        if id.is_some() {
+            self.fs.invalidate_metadata_inode(self.ino);
+        }
+        Ok(id)
+    }
+
+    fn unlink_ephemeral(&self, key: NameKey<'_>) -> bool {
+        // An unobserved virtual id cannot have cached pages, retained
+        // writeback, a covering mount or metadata in the disk LRU.
+        let mut fs = self.fs.lock();
+        if !fs.unlink_ephemeral(self.ino, key) {
+            return false;
+        }
+        self.fs.note_unlink(self.ino);
+        true
     }
 
     fn create_at_epoch(
