@@ -248,29 +248,37 @@ pub fn sys_link(old_path: *const c_char, new_path: *const c_char) -> AxResult<is
 /// flags: can be 0 or AT_REMOVEDIR
 /// return 0 when success, else return -1
 pub fn sys_unlinkat(dirfd: i32, path: *const c_char, flags: usize) -> AxResult<isize> {
-    crate::mm::with_vm_string(path, |path| {
-        if path.is_empty() {
-            return Err(AxError::NotFound);
-        }
+    crate::mm::with_vm_path(path, |path| {
         debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
+        if dirfd == AT_FDCWD && flags == 0
+            && let Some(result) = FS_CONTEXT.unlink_sibling(path)
+        {
+            return result.map(|_| 0);
+        }
+        unlink_resolved(dirfd, path, flags)
+    })
+}
 
-        with_fs(dirfd, |fs| {
-            let is_dir = flags == AT_REMOVEDIR as _;
-            if let Some((prefix, name)) = super::permission::short_relative(path)
-                && let parent = prefix.map(|p| fs.current_dir().lookup_no_follow(p)).transpose()?
-                && let dir = parent.as_ref().unwrap_or(fs.current_dir())
-                && dir.is_dir()
-            {
-                dir.unlink(name, is_dir)?;
-                return Ok(0);
-            }
-            if is_dir {
-                fs.remove_dir(path)?;
-            } else {
-                fs.remove_file(path)?;
-            }
-            Ok(0)
-        })
+// Reuse the same kernel copy if the parent was not cached.
+#[inline(never)]
+fn unlink_resolved(dirfd: i32, path: &str, flags: usize) -> AxResult<isize> {
+    if path.is_empty() {
+        return Err(AxError::NotFound);
+    }
+    with_fs(dirfd, |fs| {
+        let is_dir = flags == AT_REMOVEDIR as _;
+        if let Some((prefix, name)) = super::permission::short_relative(path)
+            && let parent = prefix.map(|p| fs.current_dir().lookup_no_follow(p)).transpose()?
+            && let dir = parent.as_ref().unwrap_or(fs.current_dir())
+            && dir.is_dir()
+        {
+            dir.unlink(name, is_dir)?;
+        } else if is_dir {
+            fs.remove_dir(path)?;
+        } else {
+            fs.remove_file(path)?;
+        }
+        Ok(0)
     })
 }
 

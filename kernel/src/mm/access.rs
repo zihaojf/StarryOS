@@ -295,10 +295,27 @@ pub(crate) fn try_write_resident(dst: *mut u8, src: &[u8]) -> bool {
         && unsafe { copy_without_faults::<false>(dst, src.as_ptr(), src.len()) }
 }
 
+/// Copy inside an existing, non-sleeping local descriptor transaction.
+#[unsafe(link_section = ".text.switch.read.guarded")]
+pub(crate) fn read_resident_guarded(
+    src: *const u8, dst: &mut [u8], _guard: &kernel_guard::NoPreemptIrqSave,
+) -> bool {
+    check_access(src.addr(), dst.len()).is_ok()
+        && !current().as_thread().is_accessing_user_memory()
+        && unsafe { copy_irq_off::<true>(dst.as_mut_ptr(), src, dst.len()) }
+}
+
 // The kernel slice is valid for len bytes and the user range has been checked.
 unsafe fn copy_without_faults<const FROM_USER: bool>(dst: *mut u8, src: *const u8, len: usize) -> bool {
     if current().as_thread().is_accessing_user_memory() { return false; }
     let _guard = IrqSave::new();
+    unsafe { copy_irq_off::<FROM_USER>(dst, src, len) }
+}
+
+// Same range requirements as copy_without_faults; callers also exclude IRQs
+// and nested fault-enabled copies until the exception fixup has returned.
+#[inline(always)]
+unsafe fn copy_irq_off<const FROM_USER: bool>(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // A naturally aligned user word cannot cross a page boundary. The kernel
     // operand is a byte slice and need not have the same alignment.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -341,6 +358,98 @@ unsafe fn copy_without_faults<const FROM_USER: bool>(dst: *mut u8, src: *const u
         }
     }
     unsafe { user_copy(dst, src, len) == 0 }
+}
+
+/// Load a short, naturally aligned pathname a word at a time. A valid
+/// user range can still contain holes. Each load has its own exception
+/// fixup and cannot cross a page boundary. Stop before loading the next
+/// word if this one contains the terminator.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+fn copy_path_words(
+    start: usize,
+    storage: &mut [MaybeUninit<u64>; 16],
+) -> AxResult<Option<&str>> {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+
+    access_user_memory(|| {
+        let mut high = 0;
+        for (i, slot) in storage.iter_mut().enumerate() {
+            let offset = i * 8;
+            let word: u64;
+            let ok: usize;
+            macro_rules! load {
+                ($op:literal, $success:literal, $jump:literal, $fault:literal) => {
+                    // SAFETY: with_vm_path checked alignment and the entire
+                    // user address range. A fault not handled by the VM
+                    // resumes at 3 and never consumes the failed load.
+                    unsafe {
+                        core::arch::asm!(
+                            $op, $success, $jump, $fault, "4:",
+                            ".pushsection __ex_table, \"a\"", ".balign 8",
+                            ".quad 2b, 3b", ".popsection",
+                            addr = in(reg) start + offset, word = out(reg) word,
+                            ok = lateout(reg) ok, options(nostack),
+                        );
+                    }
+                };
+            }
+            #[cfg(target_arch = "riscv64")]
+            load!("2: ld {word}, 0({addr})", "li {ok}, 1", "j 4f", "3: li {ok}, 0");
+            #[cfg(target_arch = "loongarch64")]
+            load!("2: ld.d {word}, {addr}, 0", "addi.d {ok}, $zero, 1", "b 4f", "3: addi.d {ok}, $zero, 0");
+            if unlikely(ok == 0) {
+                return Err(AxError::BadAddress);
+            }
+            slot.write(word);
+
+            let nul = word.wrapping_sub(ONES) & !word & HIGH;
+            if nul == 0 {
+                high |= word;
+                continue;
+            }
+            // Only the lowest marker is significant. Borrow propagation
+            // can set additional bits after the actual terminator.
+            let before = nul.wrapping_sub(1) & !nul;
+            high |= word & before;
+            // RV64GC lacks ctz. Sum the byte flags strictly before NUL
+            // into the top byte (at most seven ones, so no carries).
+            #[cfg(target_arch = "riscv64")]
+            let tail = (((before & HIGH) >> 7).wrapping_mul(ONES) >> 56) as usize;
+            #[cfg(target_arch = "loongarch64")]
+            let tail = nul.trailing_zeros() as usize / 8;
+            let len = offset + tail;
+            // SAFETY: all words through the one containing NUL were
+            // written to the kernel buffer. No user data is read again.
+            let bytes = unsafe { slice::from_raw_parts(storage.as_ptr().cast::<u8>(), len) };
+            let path = if high & HIGH == 0 {
+                // SAFETY: every byte preceding NUL had its top bit clear.
+                unsafe { str::from_utf8_unchecked(bytes) }
+            } else {
+                str::from_utf8(bytes).map_err(|_| AxError::IllegalBytes)?
+            };
+            return Ok(Some(path));
+        }
+        Ok(None)
+    })
+}
+
+/// Leave the user-access scope before looking up a directory. The VFS
+/// can split a hit at the cached prefix length, so the copy need not
+/// search for separators. Long paths always use one complete snapshot.
+pub(crate) fn with_vm_path<R>(
+    ptr: *const c_char,
+    f: impl FnOnce(&str) -> AxResult<R>,
+) -> AxResult<R> {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if ptr.addr() & 7 == 0 && check_access(ptr.addr(), 128).is_ok() {
+        let mut words = [MaybeUninit::uninit(); 16];
+        if let Some(path) = copy_path_words(ptr.addr(), &mut words)? {
+            return f(path);
+        }
+        return f(&vm_load_string(ptr)?);
+    }
+    with_vm_string(ptr, f)
 }
 
 /// Load short paths on the stack, including paths straddling a page boundary.

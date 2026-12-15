@@ -485,15 +485,24 @@ impl DirNodeOps for Inode {
         Ok(id)
     }
 
-    fn unlink_ephemeral(&self, key: NameKey<'_>) -> bool {
+    fn unlink_ephemeral(&self, edit: &mut axfs_ng_vfs::StagedUnlink<'_, '_>) {
         // An unobserved virtual id cannot have cached pages, retained
         // writeback, a covering mount or metadata in the disk LRU.
-        let mut fs = self.fs.lock();
-        if !fs.unlink_ephemeral(self.ino, key) {
-            return false;
-        }
-        self.fs.note_unlink(self.ino);
-        true
+        // The mount serializes the handoff. Full and final batches drop
+        // after both locks, in the same syscall that detached them.
+        let mut release = crate::highlevel::Release::default();
+        let previous = {
+            let mut fs = self.fs.lock();
+            if !fs.retire_ephemeral(self.ino, edit.key(), |batch, data, last| {
+                release.retire(batch, data, last);
+            }) {
+                return;
+            }
+            self.fs.note_unlink(self.ino)
+        };
+        edit.commit(previous);
+        // Drop release in place here. Moving this owner into drop()
+        // also copies its inactive variants on strict-alignment CPUs.
     }
 
     fn create_at_epoch(
@@ -545,7 +554,7 @@ impl DirNodeOps for Inode {
         self.fs.replace_metadata_inodes(self.ino, ino, Self::metadata_from_attr(&attr));
         Ok(if node_type == NodeType::Directory {
             // Reuse of a directory inode must invalidate its old snapshot.
-            self.fs.namespace_epoch(ino).fetch_add(1, Ordering::AcqRel);
+            self.fs.bump_namespace_epoch(ino);
             DirEntry::new_dir(
                 |this| DirNode::new_empty(Inode::new(self.fs.clone(), ino, Some(this))),
                 reference,

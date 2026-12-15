@@ -151,25 +151,90 @@ pub fn park_with<T>(
 /// True when IRQ and preemption exclusion serialize access across the whole system.
 pub const SINGLE_CPU: bool = !cfg!(feature = "smp");
 
-/// On a single CPU, inspect the pipe and publish a waiter with IRQs masked.
-/// The closure must release all borrows and guards before requesting a switch.
-pub fn local_pipe_wait<T>(prepare: impl FnOnce(&AxTaskRef) -> (bool, T)) -> Option<T> {
-    #[cfg(feature = "smp")]
-    {
-        let _ = prepare;
-        None
+/// User waits require a local run queue and an architecture return anchor.
+pub const USER_WAIT_SUPPORTED: bool = SINGLE_CPU
+    && cfg!(any(target_arch = "riscv64", target_arch = "loongarch64"));
+
+/// An owned operation between waiter publication and user-return completion.
+/// The sole owner is the task's user loop. No run-queue borrow, fd borrow or
+/// pipe lock survives the return from the syscall handler.
+#[must_use]
+pub struct UserWait<T> {
+    value: T,
+    pin: AxTaskRef,
+    guard: NoPreemptIrqSave,
+    local: core::marker::PhantomData<*mut ()>,
+}
+
+impl<T> UserWait<T> {
+    /// Transfer the *same* guard used to register this task as a waiter.
+    #[inline]
+    pub fn new(value: T, guard: NoPreemptIrqSave) -> Self {
+        assert!(USER_WAIT_SUPPORTED);
+        Self { value, pin: current().clone(), guard, local: core::marker::PhantomData }
     }
-    #[cfg(not(feature = "smp"))]
+
+    /// Attach syscall accounting without releasing the enrollment guard.
+    #[inline]
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> UserWait<U> {
+        UserWait { value: f(self.value), pin: self.pin, guard: self.guard, local: self.local }
+    }
+
+    #[cfg(all(not(feature = "smp"), any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    #[inline]
+    fn finish(self) -> T {
+        debug_assert!(current().ptr_eq(&self.pin));
+        self.pin.end_local_wait();
+        drop(self.pin);
+        drop(self.guard);
+        crate::run_queue::reap_exited_tasks();
+        self.value
+    }
+}
+
+/// Runs a user task until exit. Each invocation begins on initial entry or
+/// at the unique completion point of a previously suspended syscall.
+#[inline]
+pub fn run_user_loop<T>(mut enter: impl FnMut(Option<T>) -> Option<UserWait<T>>) {
+    #[cfg(any(feature = "smp", not(any(target_arch = "riscv64", target_arch = "loongarch64"))))]
+    assert!(enter(None).is_none());
+
+    #[cfg(all(not(feature = "smp"), any(target_arch = "riscv64", target_arch = "loongarch64")))]
     {
-        let mut rq = current_run_queue::<NoPreemptIrqSave>();
-        let (block, value) = prepare(rq.local_task());
-        if block {
-            let _pin = rq.local_task().clone();
-            rq.block_local();
+        use axhal::context::TaskContext;
+        type Next = *const TaskContext;
+        #[unsafe(link_section = ".text.switch.user.turn")]
+        unsafe extern "C" fn turn<F: FnMut(usize, usize) -> Next>(
+            data: *mut (), sp: usize, resume: usize,
+        ) -> Next {
+            // SAFETY: the driver invokes this callback synchronously, once
+            // per turn. No reference into the frame crosses the ABI return.
+            unsafe { (&mut *data.cast::<F>())(sp, resume) }
         }
-        drop(rq);
-        if block { crate::run_queue::reap_exited_tasks(); }
-        Some(value)
+        #[inline]
+        fn drive<F: FnMut(usize, usize) -> Next>(mut f: F) {
+            // SAFETY: f lives in the caller above the fixed stack anchor.
+            // The driver cannot return until the last turn signals exit.
+            unsafe { TaskContext::drive_user((&raw mut f).cast(), turn::<F>) }
+        }
+
+        let mut pending: Option<UserWait<T>> = None;
+        drive(move |sp, resume| loop {
+            let completed = pending.take().map(UserWait::finish);
+            let Some(wait) = enter(completed) else {
+                return core::ptr::null();
+            };
+            // The handler has returned. Publish all owned state in the
+            // persistent frame *before* committing the transition to Blocked.
+            pending = Some(wait);
+            // SAFETY: the live ticket pins current and holds IRQ exclusion.
+            // sp/resume were supplied by drive_user on this very stack.
+            if let Some(next) = unsafe { crate::run_queue::park_user(sp, resume) } {
+                return next;
+            }
+            // Interrupt won enrollment. Complete/cancel under the same rules
+            // as an ordinary wake, without performing a context switch.
+        });
     }
 }
 

@@ -1,32 +1,228 @@
 use fs_name::{FileName, NameKey};
-use hashbrown::{HashTable, hash_table::Entry};
+use hashbrown::HashTable;
 
 use super::*;
 
 const FIRST: u32 = 1 << 31;
 
-// Keep enumeration cookies after publication. The spelling is shared with
-// the pending inode and VFS, but this index outlives either cache entry.
+// A published cookie may outlive many reuses of the same slab position.
+// Only a full virtual inode id match permits access through this slot.
 struct NamedInode {
-    parent: u32,
     id: u32,
+    slot: Slot,
     name: FileName,
 }
 
-impl NamedInode {
-    #[inline]
+// Empty terminates a probe. Deleted keeps a collision chain reachable
+// without moving other names (including long, reference-counted names).
+enum Bucket {
+    Empty,
+    Deleted,
+    Live(NamedInode),
+}
+
+// Live load <= 1/2, nonempty load <= 3/4. An unsuccessful search always
+// stops. A rebuild also purges deleted buckets.
+struct DirectoryNames {
+    parent: u32,
+    len: usize,
+    used: usize,
+    buckets: Vec<Bucket>,
+}
+
+impl DirectoryNames {
+    fn new(parent: u32) -> Self {
+        Self { parent, len: 0, used: 0, buckets: Vec::new() }
+    }
+
     fn hash(&self) -> u64 {
-        self.name.key().in_dir(self.parent)
+        Self::parent_hash(self.parent)
     }
 
     #[inline]
-    fn matches(&self, parent: u32, key: NameKey<'_>) -> bool {
-        self.parent == parent && self.name.matches(key)
+    fn parent_hash(parent: u32) -> u64 {
+        u64::from(parent).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[inline(always)]
+    fn find(&self, key: NameKey<'_>) -> Option<(usize, &NamedInode)> {
+        if self.len == 0 { return None; }
+        let mask = self.buckets.len() - 1;
+        let mut i = key.hash() as usize & mask;
+        loop {
+            match &self.buckets[i] {
+                Bucket::Live(e) if e.name.matches(key) => return Some((i, e)),
+                Bucket::Empty => return None,
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    // The name table owns the only spelling. Publication is cold and
+    // resolves it by the original digest plus the full, never reused id.
+    fn spelling(&self, hash: u64, id: u32) -> Option<&FileName> {
+        let mask = self.buckets.len().checked_sub(1)?;
+        let mut i = hash as usize & mask;
+        loop {
+            match &self.buckets[i] {
+                Bucket::Live(e) if e.id == id => return Some(&e.name),
+                Bucket::Empty => return None,
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    // Reserve the whole replacement before moving any names. No fallible
+    // operations after this point, even when an entry owns a shared string.
+    #[cold]
+    fn resize(&mut self, capacity: usize) -> Ext4Result<()> {
+        let mut buckets = Vec::new();
+        buckets.try_reserve_exact(capacity).map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
+        buckets.resize_with(capacity, || Bucket::Empty);
+        let mask = capacity - 1;
+        for old in self.buckets.drain(..) {
+            let Bucket::Live(e) = old else { continue };
+            let mut i = e.name.hash() as usize & mask;
+            while !matches!(buckets[i], Bucket::Empty) {
+                i = (i + 1) & mask;
+            }
+            buckets[i] = Bucket::Live(e);
+        }
+        self.buckets = buckets;
+        self.used = self.len;
+        Ok(())
+    }
+
+    fn vacant(&mut self, key: NameKey<'_>) -> Ext4Result<usize> {
+        loop {
+            let cap = self.buckets.len();
+            if cap == 0 {
+                self.resize(4)?;
+                continue;
+            }
+            let mut first = None;
+            let mut i = key.hash() as usize & (cap - 1);
+            loop {
+                match &self.buckets[i] {
+                    Bucket::Live(e) if e.name.matches(key) => return Err((EEXIST as i32).into()),
+                    Bucket::Deleted if first.is_none() => first = Some(i),
+                    Bucket::Empty => break,
+                    _ => {}
+                }
+                i = (i + 1) & (cap - 1);
+            }
+            // Check duplicates before using a deleted slot. A failed disk
+            // lookup must not change either counter or consume the slot.
+            if self.len == cap / 2 {
+                self.resize(cap * 2)?;
+            } else if let Some(hole) = first {
+                return Ok(hole);
+            } else if self.used < cap - cap / 4 {
+                return Ok(i);
+            } else {
+                self.resize(cap)?;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn erase(&mut self, index: usize, warm: bool) {
+        let cap = self.buckets.len();
+        self.len -= 1;
+        // The last bucket of a chain can immediately terminate probes.
+        self.buckets[index] = if matches!(self.buckets[(index + 1) & (cap - 1)], Bucket::Empty) {
+            self.used -= 1;
+            Bucket::Empty
+        } else {
+            Bucket::Deleted
+        };
+        if cap > (if warm { 512 } else { 32 }) && self.len == cap / 8 {
+            let _ = self.resize(cap / 4);
+        }
     }
 }
 
-pub(super) enum StagedUnlink {
-    Removed(u32),
+// Keep one working directory inline. Only nonempty other directories are
+// indexed. An empty working directory lends its storage to the next batch.
+struct Names {
+    current: DirectoryNames,
+    others: HashTable<DirectoryNames>,
+}
+
+impl Names {
+    fn new() -> Self {
+        Self { current: DirectoryNames::new(0), others: HashTable::new() }
+    }
+
+    #[inline]
+    fn get(&self, parent: u32) -> Option<&DirectoryNames> {
+        if parent == self.current.parent {
+            return (self.current.len != 0).then_some(&self.current);
+        }
+        self.others.find(DirectoryNames::parent_hash(parent), |d| d.parent == parent)
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, parent: u32) -> Option<&mut DirectoryNames> {
+        if parent == self.current.parent {
+            return (self.current.len != 0).then_some(&mut self.current);
+        }
+        self.select(parent)
+    }
+
+    // Keep repeated edits to the same directory local. Only exchange tables
+    // with spare insertion capacity, so an unlink never has to grow others.
+    #[inline(never)]
+    fn select(&mut self, parent: u32) -> Option<&mut DirectoryNames> {
+        let hash = DirectoryNames::parent_hash(parent);
+        if self.current.len != 0 && self.others.len() == self.others.capacity() {
+            return self.others.find_mut(hash, |d| d.parent == parent);
+        }
+        let next = self.others.find_entry(hash, |d| d.parent == parent).ok()?.remove().0;
+        let prior = mem::replace(&mut self.current, next);
+        if prior.len != 0 {
+            self.others.insert_unique(prior.hash(), prior, DirectoryNames::hash);
+        }
+        Some(&mut self.current)
+    }
+
+    // The old working directory remains intact on allocation failure.
+    // A failed subsequent create can leave only the inline table empty.
+    fn for_create(&mut self, parent: u32) -> Ext4Result<&mut DirectoryNames> {
+        if parent != self.current.parent {
+            if self.current.len != 0 {
+                self.others.try_reserve(1, DirectoryNames::hash)
+                    .map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
+                let mut prev = mem::replace(&mut self.current, DirectoryNames::new(parent));
+                if prev.buckets.len() > 32 && prev.len <= prev.buckets.len() / 8 {
+                    let _ = prev.resize((prev.len * 2).next_power_of_two().max(4));
+                }
+                self.others.insert_unique(prev.hash(), prev, DirectoryNames::hash);
+            }
+            let hash = DirectoryNames::parent_hash(parent);
+            if let Ok(entry) = self.others.find_entry(hash, |d| d.parent == parent) {
+                self.current = entry.remove().0;
+            } else {
+                self.current.parent = parent;
+            }
+        }
+        Ok(&mut self.current)
+    }
+
+    #[cold]
+    fn remove_empty(&mut self, parent: u32) {
+        if self.current.parent != parent {
+            let hash = DirectoryNames::parent_hash(parent);
+            if let Ok(entry) = self.others.find_entry(hash, |d| d.parent == parent) {
+                debug_assert_eq!(entry.get().len, 0);
+                let _ = entry.remove();
+            }
+        }
+    }
+}
+
+pub(super) enum StagedUnlink<T> {
+    Removed(T),
     Pinned(u32),
     Allocated(u32),
 }
@@ -117,176 +313,217 @@ impl<P: StagedPages> Payload<P> {
 
 pub(super) struct Pending<P> {
     parent: u32,
-    name: FileName,
+    name_hash: u64,
     // A staged inode owns its live VFS/writeback pins until publication.
     pub(super) pins: InodePins,
     pub(super) attr: FileAttr,
     pub(super) data: Payload<P>,
     allocated: bool,
-    prev: Option<u32>,
-    next: Option<u32>,
 }
 
-// Keep the large, owning records out of the probing table. Rehashing and
-// closing a probe chain move only (inode, slot) pairs. A block is roughly
-// one page on 64-bit targets. Keep a bounded warm freelist across batches.
-const SLOTS: usize = u16::BITS as usize;
+// A virtual inode keeps its monotone id even after publication. The low
+// bits select a stable primary cell. Only simultaneous live generations
+// require a map. Published directory cookies may still point at empty or
+// reused cells, so every external lookup checks the complete inode id.
+const SLOTS: usize = 16;
+const MAX_PRIMARY: usize = 8192;
 
-struct NodeBlock<P> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Slot(u32);
+
+impl Slot {
+    #[inline(always)]
+    fn link(self) -> usize { self.0 as usize + 2 }
+}
+
+// The first two entries are ring heads. The same splice handles both
+// queues, including the last record in a queue, without visiting adjacent
+// Pending objects. Links contain indices, never pointers into growable Vecs.
+#[derive(Clone, Copy, Default)]
+struct Links {
+    prev: u32,
+    next: u32,
+}
+
+struct RecordBlock<P> {
     records: Vec<Option<Pending<P>>>,
-    free: u16,
-    next: Option<usize>,
+    // Only overflow blocks need a population count for trimming.
+    live: usize,
+}
+
+impl<P> RecordBlock<P> {
+    fn new() -> Self {
+        Self { records: (0..SLOTS).map(|_| None).collect(), live: 0 }
+    }
 }
 
 pub(super) struct PendingNodes<P> {
-    // Monotone virtual ids address a bounded array of slab positions.
-    // Keep the full id as a tag: a published readdir cookie may outlive
-    // many reuses of its slot. Only displaced, still-live ids need a map.
-    recent: Vec<(u32, u32)>,
-    displaced: InoMap<u32>,
+    mask: u32,
+    blocks: Vec<RecordBlock<P>>,
+    links: Vec<Links>,
+    overflow: InoMap<Slot>,
+    spare: Option<Slot>,
     len: usize,
-    blocks: Vec<NodeBlock<P>>,
-    available: Option<usize>,
 }
 
 impl<P> PendingNodes<P> {
-    fn new(initial: usize) -> Self {
-        let count = initial.div_ceil(SLOTS);
-        let blocks = (0..count).map(|i| NodeBlock {
-            records: (0..SLOTS).map(|_| None).collect(),
-            free: u16::MAX,
-            next: (i + 1 < count).then_some(i + 1),
-        }).collect();
+    fn new(limit: usize) -> Self {
+        let primary = limit.clamp(SLOTS, MAX_PRIMARY).next_power_of_two();
         Self {
-            recent: alloc::vec![(0, 0); initial.next_power_of_two()],
-            displaced: InoMap::new(),
+            mask: primary as u32 - 1,
+            blocks: Vec::new(),
+            links: alloc::vec![Links::default(), Links { prev: 1, next: 1 }],
+            overflow: InoMap::new(),
+            spare: None,
             len: 0,
-            blocks,
-            available: Some(0),
         }
+    }
+
+    #[inline(always)]
+    fn record(&self, slot: Slot) -> Option<&Pending<P>> {
+        let i = slot.0 as usize;
+        self.blocks.get(i / SLOTS)?.records.get(i % SLOTS)?.as_ref()
     }
 
     #[inline]
-    fn position(&self, id: u32) -> Option<usize> {
+    fn position(&self, id: u32) -> Option<Slot> {
         if id < FIRST { return None; }
-        let (tag, pos) = self.recent[id as usize & (self.recent.len() - 1)];
-        if tag == id {
-            Some(pos as usize)
-        } else {
-            self.displaced.get(id).map(|&pos| pos as usize)
+        let slot = Slot(id & self.mask);
+        if self.record(slot).is_some_and(|p| p.attr.ino == id) {
+            return Some(slot);
         }
+        // A newer generation may outlive the primary occupant.
+        if self.overflow.len() == 0 { return None; }
+        self.overflow.get(id).copied()
     }
 
-    fn forget(&mut self, id: u32) -> Option<usize> {
-        if id < FIRST { return None; }
-        let offset = id as usize & (self.recent.len() - 1);
-        let entry = &mut self.recent[offset];
-        let pos = if entry.0 == id {
-            mem::take(entry).1
-        } else {
-            self.displaced.remove(id)?
-        };
-        self.len -= 1;
-        Some(pos as usize)
+    #[inline]
+    fn at(&self, slot: Slot) -> &Pending<P> {
+        self.record(slot).unwrap()
+    }
+
+    #[inline(always)]
+    fn cell(&mut self, slot: Slot) -> &mut Option<Pending<P>> {
+        let i = slot.0 as usize;
+        &mut self.blocks[i / SLOTS].records[i % SLOTS]
+    }
+
+    #[inline]
+    fn at_mut(&mut self, slot: Slot) -> &mut Pending<P> {
+        self.cell(slot).as_mut().unwrap()
     }
 
     #[inline]
     pub(super) fn get(&self, id: u32) -> Option<&Pending<P>> {
-        let pos = self.position(id)?;
-        self.blocks[pos / SLOTS].records[pos % SLOTS].as_ref()
+        if id < FIRST { return None; }
+        if let Some(p) = self.record(Slot(id & self.mask))
+            && p.attr.ino == id
+        {
+            return Some(p);
+        }
+        if self.overflow.len() == 0 { return None; }
+        self.record(*self.overflow.get(id)?)
     }
 
     #[inline]
     pub(super) fn get_mut(&mut self, id: u32) -> Option<&mut Pending<P>> {
-        let pos = self.position(id)?;
-        self.blocks[pos / SLOTS].records[pos % SLOTS].as_mut()
+        let slot = self.position(id)?;
+        Some(self.at_mut(slot))
     }
 
-    // Start with the warm slab's capacity (at most 2 KiB of tags). Split
-    // each bucket on the new high bit. Older displaced records are still
-    // reachable by full id and never have to move.
     #[cold]
-    fn grow_recent(&mut self) {
-        let old = self.recent.len();
-        self.recent.resize(2 * old, (0, 0));
-        let (low, high) = self.recent.split_at_mut(old);
-        for (entry, dst) in low.iter_mut().zip(high) {
-            if entry.0 as usize & old != 0 {
-                *dst = mem::take(entry);
-            }
-        }
+    fn add_block(&mut self) {
+        self.blocks.push(RecordBlock::new());
+        self.links.resize(self.links.len() + SLOTS, Links::default());
     }
 
-    // Delayed ids increase monotonically and never reach u32::MAX.
-    fn reserve(&mut self, id: u32) -> &mut Option<Pending<P>> {
-        if self.len == self.recent.len() && self.len < 8192 {
-            self.grow_recent();
-        }
-        let block = match self.available {
-            Some(i) => i,
-            None => {
-                let i = self.blocks.len();
-                self.blocks.push(NodeBlock { records: Vec::new(), free: u16::MAX, next: None });
-                self.available = Some(i);
-                i
+    #[inline(never)]
+    fn reserve_overflow(&mut self, id: u32) -> Slot {
+        if self.spare.is_none() {
+            let first = self.blocks.len() * SLOTS;
+            self.add_block();
+            for i in (first..first + SLOTS).rev() {
+                let slot = Slot(i as u32);
+                self.links[slot.link()].next = self.spare.map_or(0, |s| s.link() as u32);
+                self.spare = Some(slot);
             }
-        };
-        let b = &mut self.blocks[block];
-        if b.records.is_empty() {
-            b.records.resize_with(SLOTS, || None);
         }
-        let offset = b.free.trailing_zeros() as usize;
-        b.free &= b.free - 1;
-        if b.free == 0 {
-            self.available = b.next.take();
+        let slot = self.spare.unwrap();
+        let next = self.links[slot.link()].next;
+        self.spare = next.checked_sub(2).map(Slot);
+        let block = &mut self.blocks[slot.0 as usize / SLOTS];
+        if block.records.is_empty() {
+            block.records.resize_with(SLOTS, || None);
         }
-        debug_assert!(b.records[offset].is_none());
-        let slot = id as usize & (self.recent.len() - 1);
-        let (old, pos) = self.recent[slot];
-        if old != 0 {
-            self.displaced.insert(old, pos);
+        block.live += 1;
+        self.overflow.insert(id, slot);
+        slot
+    }
+
+    #[inline]
+    fn reserve(&mut self, id: u32) -> (Slot, &mut Option<Pending<P>>) {
+        let mut slot = Slot(id & self.mask);
+        // Ids start at FIRST and increase by exactly one. A collision
+        // therefore implies the entire primary prefix has been allocated.
+        if slot.0 as usize / SLOTS >= self.blocks.len() {
+            self.add_block();
+        } else if self.cell(slot).is_some() {
+            slot = self.reserve_overflow(id);
         }
-        self.recent[slot] = (id, (block * SLOTS + offset) as u32);
         self.len += 1;
-        &mut b.records[offset]
+        (slot, self.cell(slot))
     }
 
-    fn release(&mut self, pos: usize) {
-        let block = pos / SLOTS;
-        let b = &mut self.blocks[block];
-        b.records[pos % SLOTS] = None;
-        if b.free == 0 {
-            b.next = self.available;
-            self.available = Some(block);
-        }
-        b.free |= 1 << (pos % SLOTS);
-        // Keep the first 8192 slots warm. Higher blocks are transient.
-        if b.free == u16::MAX && block >= 8192 / SLOTS {
-            b.records = Vec::new();
+    #[inline(never)]
+    fn release_overflow(&mut self, slot: Slot, id: u32) {
+        let old = self.overflow.remove(id);
+        debug_assert!(old == Some(slot));
+        self.links[slot.link()].next = self.spare.map_or(0, |s| s.link() as u32);
+        self.spare = Some(slot);
+        let block = &mut self.blocks[slot.0 as usize / SLOTS];
+        block.live -= 1;
+        if block.live == 0 {
+            block.records = Vec::new();
         }
     }
-}
 
-#[derive(Default)]
-struct Queue {
-    oldest: Option<u32>,
-    newest: Option<u32>,
+    #[inline]
+    fn oldest(&self, data: bool) -> Option<Slot> {
+        self.links[data as usize].next.checked_sub(2).map(Slot)
+    }
+
+    #[inline(always)]
+    fn detach(&mut self, slot: Slot) {
+        let Links { prev, next } = self.links[slot.link()];
+        self.links[prev as usize].next = next;
+        self.links[next as usize].prev = prev;
+    }
+
+    #[inline]
+    fn append(&mut self, slot: Slot, data: bool) {
+        let head = data as usize;
+        let prev = self.links[head].prev;
+        let i = slot.link();
+        self.links[i] = Links { prev, next: head as u32 };
+        self.links[prev as usize].next = i as u32;
+        self.links[head].prev = i as u32;
+    }
+
+    #[inline]
+    fn relink(&mut self, slot: Slot, data: bool) {
+        if self.links[data as usize].prev == slot.link() as u32 { return; }
+        self.detach(slot);
+        self.append(slot, data);
+    }
 }
 
 pub(super) struct Delayed<P> {
     pub(super) next: u32,
-    // Each inode belongs to exactly one queue, with the same pair of
-    // intrusive links. Only a non-empty payload can relieve byte pressure.
-    metadata: Queue,
-    payloads: Queue,
     tail: Vec<u8>,
     file_limit: usize,
     pub(super) byte_limit: usize,
     pub(super) nodes: PendingNodes<P>,
-    names: HashTable<NamedInode>,
-    // Count names, including materialized readdir cookies. Their lifetime
-    // ends on unlink/rename, not when a Pending is written back.
-    names_per_dir: InoMap<u32>,
+    names: Names,
     // Keep a stable VFS identity for all aliases until the physical inode is freed.
     pub(super) disk: InoMap<u32>,
     pub(super) visible: InoMap<u32>,
@@ -296,93 +533,30 @@ pub(super) struct Delayed<P> {
 
 impl<P: StagedPages> Delayed<P> {
     pub(super) fn new(file_limit: usize, byte_limit: usize) -> Self {
-        let initial = file_limit.clamp(1, 256);
         Self {
-            next: 0, metadata: Queue::default(), payloads: Queue::default(),
+            next: 0,
             tail: Vec::new(),
             file_limit: file_limit.max(1), byte_limit: byte_limit.max(1),
-            nodes: PendingNodes::new(initial), names: HashTable::with_capacity(initial),
-            names_per_dir: InoMap::new(),
+            nodes: PendingNodes::new(file_limit), names: Names::new(),
             disk: InoMap::new(), visible: InoMap::new(),
             bytes: 0, unallocated: 0,
         }
     }
 
-    fn add_name(&mut self, parent: u32) {
-        if let Some(n) = self.names_per_dir.get_mut(parent) {
-            *n += 1;
-        } else {
-            self.names_per_dir.insert(parent, 1);
-        }
-    }
-
-    fn drop_name(&mut self, parent: u32) {
-        let counts = &mut self.names_per_dir;
-        let slot = counts.slot(parent).expect("untracked directory name");
-        let (_, n) = counts.slots[slot].as_mut().unwrap();
-        *n -= 1;
-        if *n == 0 {
-            counts.remove_at(slot);
-        }
-    }
-
     pub(super) fn oldest(&self) -> Option<u32> {
-        self.payloads.oldest.or(self.metadata.oldest)
-    }
-
-    fn detach(&mut self, has_data: bool, prev: Option<u32>, next: Option<u32>) {
-        let queue = if has_data { &mut self.payloads } else { &mut self.metadata };
-        if let Some(prev) = prev {
-            self.nodes.get_mut(prev).unwrap().next = next;
-        } else {
-            queue.oldest = next;
-        }
-        if let Some(next) = next {
-            self.nodes.get_mut(next).unwrap().prev = prev;
-        } else {
-            queue.newest = prev;
-        }
-    }
-
-    // The record already points back to the former tail. Finish linking
-    // without probing the index again for the record we just initialized.
-    fn append_tail(&mut self, id: u32, has_data: bool) {
-        let queue = if has_data { &mut self.payloads } else { &mut self.metadata };
-        if let Some(last) = queue.newest {
-            self.nodes.get_mut(last).unwrap().next = Some(id);
-        } else {
-            queue.oldest = Some(id);
-        }
-        queue.newest = Some(id);
-    }
-
-    // Transition only after a successful resize. On failure the old list
-    // and its byte charge remain intact.
-    fn relink(&mut self, id: u32, had_data: bool, has_data: bool) {
-        let p = self.nodes.get_mut(id).unwrap();
-        let (prev, next) = (p.prev, p.next);
-        let tail = if has_data { self.payloads.newest } else { self.metadata.newest };
-        if tail == Some(id) {
-            return;
-        }
-        p.prev = tail;
-        p.next = None;
-        self.detach(had_data, prev, next);
-        self.append_tail(id, has_data);
+        self.nodes.oldest(true).or_else(|| self.nodes.oldest(false))
+            .map(|slot| self.nodes.at(slot).attr.ino)
     }
 
     pub(super) fn touch(&mut self, id: u32) {
-        if id < FIRST || self.metadata.newest == Some(id) || self.payloads.newest == Some(id) {
-            return;
-        }
-        if let Some(p) = self.nodes.get(id) {
-            let has_data = p.data.len() != 0;
-            self.relink(id, has_data, has_data);
-        }
+        let Some(slot) = self.nodes.position(id) else { return };
+        let has_data = !self.nodes.at(slot).data.is_empty();
+        self.nodes.relink(slot, has_data);
     }
 
     pub(super) fn resize(&mut self, id: u32, len: u64) -> bool {
-        let Some(p) = self.nodes.get_mut(id) else { return false };
+        let Some(slot) = self.nodes.position(id) else { return false };
+        let p = self.nodes.at_mut(slot);
         let old = p.data.len();
         p.attr.size = len;
         if len < old as u64 {
@@ -390,32 +564,79 @@ impl<P: StagedPages> Delayed<P> {
             p.data.truncate(len as usize);
             self.bytes -= charge - p.data.charge();
             if len == 0 {
-                self.relink(id, true, false);
+                self.nodes.relink(slot, false);
             }
         }
         true
     }
 
-    pub(super) fn remove(&mut self, id: u32) -> Option<InodePins> {
-        // Only pins can survive publication. Drop the name and backing in
-        // their slot instead of returning a whole Pending through two calls.
-        let pos = self.nodes.forget(id)?;
-        let p = self.nodes.blocks[pos / SLOTS].records[pos % SLOTS].as_mut().unwrap();
-        debug_assert_eq!(p.attr.ino, id);
-        let (prev, next) = (p.prev, p.next);
-        let bytes = p.data.charge();
+    // Release a cell in place. Clearing the Option is also the primary
+    // inverse-index invalidation. The only second lookup is for overflow.
+    // Publication keeps the name cookie; unlink erases it before recycle.
+    #[inline(always)]
+    fn retire(&mut self, slot: Slot, id: u32, bytes: usize, allocated: bool) {
+        self.nodes.detach(slot);
+        if slot.0 > self.nodes.mask {
+            self.nodes.release_overflow(slot, id);
+        }
+        self.nodes.len -= 1;
         self.bytes -= bytes;
-        if !p.allocated { self.unallocated -= 1; }
+        if !allocated { self.unallocated -= 1; }
+    }
+
+    pub(super) fn remove(&mut self, id: u32) -> Option<InodePins> {
+        let slot = self.nodes.position(id)?;
+        let cell = self.nodes.cell(slot);
+        let p = cell.as_mut()?;
+        debug_assert_eq!(p.attr.ino, id);
         let pins = mem::take(&mut p.pins);
-        self.nodes.release(pos);
-        self.detach(bytes != 0, prev, next);
+        let (bytes, allocated) = (p.data.charge(), p.allocated);
+        *cell = None;
+        self.retire(slot, id, bytes, allocated);
         Some(pins)
+    }
+
+    // The name table, inode identity, queues and owner transfer all change
+    // under the mount lock. No callback or mutation until the record is
+    // proved live, unallocated and free of external references.
+    #[inline(always)]
+    fn unlink_name<T>(
+        &mut self, parent: u32, key: NameKey<'_>, private_only: bool,
+        extract: impl FnOnce(&mut Pending<P>, bool) -> T,
+    ) -> Option<StagedUnlink<T>> {
+        let warm = parent == self.names.current.parent;
+        let dir = self.names.get_mut(parent)?;
+        let (index, entry) = dir.find(key)?;
+        let (id, slot) = (entry.id, entry.slot);
+        let pos = slot.0 as usize;
+        // A published cookie can refer to a trimmed overflow block.
+        let cell = self.nodes.blocks[pos / SLOTS].records.get_mut(pos % SLOTS)?;
+        let node = cell.as_mut()?;
+        if node.attr.ino != id { return None; }
+        if private_only && (node.pins.creator.is_none() || node.pins.file.is_some()) {
+            return None;
+        }
+        if node.pins.is_live() {
+            return Some(StagedUnlink::Pinned(id));
+        }
+        if node.allocated {
+            return Some(StagedUnlink::Allocated(id));
+        }
+        let bytes = node.data.charge();
+        let result = extract(node, dir.len == 1);
+        *cell = None;
+        dir.erase(index, warm);
+        if dir.len == 0 && !warm {
+            self.names.remove_empty(parent);
+        }
+        self.retire(slot, id, bytes, false);
+        Some(StagedUnlink::Removed(result))
     }
 }
 
 impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     pub(super) fn has_pending_children(&self, parent: u32) -> bool {
-        self.delayed.names_per_dir.get(parent).is_some()
+        self.delayed.names.get(parent).is_some()
     }
 
     pub fn visible_ino(&self, disk: u32) -> u32 {
@@ -431,70 +652,86 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     }
 
     pub fn pending_key(&self, parent: u32, key: NameKey<'_>) -> Option<u32> {
-        let id = self.delayed.names.find(key.in_dir(parent), |e| e.matches(parent, key))?.id;
-        self.delayed.nodes.get(id).map(|_| id)
+        let (_, name) = self.delayed.names.get(parent)?.find(key)?;
+        let p = self.delayed.nodes.record(name.slot)?;
+        (p.attr.ino == name.id).then_some(name.id)
     }
 
-    /// Fast unlink is safe only before any inode, cache or mapping could
-    /// have been created. A miss must not invalidate or remove anything.
+    /// Transfer a closed private file directly to the mount's retirement
+    /// batch. The caller publishes the directory change before disposing
+    /// of a completed batch. A failed claim leaves both owners untouched.
+    #[inline(always)]
+    pub fn retire_ephemeral(
+        &mut self, parent: u32, key: NameKey<'_>,
+        retire: impl FnOnce(&mut H::Retired, &mut Payload<H::Pages>, bool),
+    ) -> bool {
+        let batch = &mut self.retired;
+        matches!(
+            self.delayed.unlink_name(parent, key, true, |p, last| {
+                retire(batch, &mut p.data, last);
+            }),
+            Some(StagedUnlink::Removed(()))
+        )
+    }
+
+    /// Exchange an exclusively staged payload to the caller's empty buffer.
+    /// On failure neither object changes. The caller owns the extracted data
+    /// and can destroy it in place after releasing both namespace locks.
+    pub fn take_ephemeral(
+        &mut self, parent: u32, key: NameKey<'_>, out: &mut Payload<H::Pages>,
+    ) -> bool {
+        matches!(
+            self.delayed.unlink_name(parent, key, true, |p, _| {
+                // Move only the active owner. Swapping whole enums can copy
+                // every byte of both inactive variants on strict-alignment CPUs.
+                *out = mem::replace(&mut p.data, Payload::Bytes(Vec::new()));
+            }),
+            Some(StagedUnlink::Removed(()))
+        )
+    }
+
     pub fn unlink_ephemeral(&mut self, parent: u32, key: NameKey<'_>) -> bool {
-        matches!(self.unlink_staged(parent, key, &mut Some(|_| {}), true),
-            Some(StagedUnlink::Removed(_)))
+        self.take_ephemeral(parent, key, &mut Payload::Bytes(Vec::new()))
     }
 
-    /// Consume the name entry in place for a closed, never-published file.
-    /// If a VFS/writeback pin survives or an allocation must be unwound,
-    /// leave the entry and callback intact for the disk-aware unlink path.
+    /// Ordinary unlink invalidates cached aliases only after checking pins.
     pub(super) fn unlink_staged(
         &mut self, parent: u32, key: NameKey<'_>, invalidate: &mut Option<impl FnOnce(u32)>,
-        private_only: bool,
-    ) -> Option<StagedUnlink> {
-        let entry = self.delayed.names.find_entry(key.in_dir(parent), |e| e.matches(parent, key)).ok()?;
-        let id = entry.get().id;
-        let node = self.delayed.nodes.get(id)?;
-        if private_only && (node.pins.creator.is_none() || node.pins.file.is_some()) {
-            return None;
-        }
-        if node.pins.is_live() {
-            return Some(StagedUnlink::Pinned(id));
-        }
-        if node.allocated {
-            return Some(StagedUnlink::Allocated(id));
-        }
-        invalidate.take().unwrap()(id);
-        let _ = entry.remove();
-        self.delayed.drop_name(parent);
-        // No mutation of the node table since the pin check above.
-        let _ = self.delayed.remove(id);
-        Some(StagedUnlink::Removed(id))
+    ) -> Option<StagedUnlink<u32>> {
+        self.delayed.unlink_name(parent, key, false, |p, _| {
+            let id = p.attr.ino;
+            invalidate.take().unwrap()(id);
+            id
+        })
     }
 
     /// A materialized entry keeps its enumeration cookie until it is renamed
     /// or removed. Writeback between two getdents calls cannot skip it.
     pub fn has_cookie(&self, parent: u32, id: u32, name: &str) -> bool {
-        if self.delayed.names.is_empty() {
-            return false;
-        }
-        let key = NameKey::new(name);
-        self.delayed.names.find(key.in_dir(parent), |e| e.id == id && e.matches(parent, key)).is_some()
+        let Some(dir) = self.delayed.names.get(parent) else { return false };
+        dir.find(NameKey::new(name)).is_some_and(|(_, e)| e.id == id)
     }
 
     pub(super) fn forget_cookie(&mut self, parent: u32, id: u32, key: NameKey<'_>) {
-        if let Ok(slot) = self.delayed.names.find_entry(
-            key.in_dir(parent), |e| e.id == id && e.matches(parent, key),
-        ) {
-            let _ = slot.remove();
-            self.delayed.drop_name(parent);
+        let names = &mut self.delayed.names;
+        let warm = parent == names.current.parent;
+        let Some(dir) = names.get_mut(parent) else { return };
+        if let Some((index, e)) = dir.find(key)
+            && e.id == id
+        {
+            dir.erase(index, warm);
+            if dir.len == 0 {
+                names.remove_empty(parent);
+            }
         }
     }
 
     pub fn pending_entries(&self, parent: u32, after: u32) -> Ext4Result<Vec<(u32, &str)>> {
         let mut entries = Vec::new();
-        if !self.has_pending_children(parent) {
-            return Ok(entries);
-        }
-        for e in &self.delayed.names {
-            if e.parent == parent && e.id > after {
+        let Some(dir) = self.delayed.names.get(parent) else { return Ok(entries) };
+        for bucket in &dir.buckets {
+            let Bucket::Live(e) = bucket else { continue };
+            if e.id > after {
                 entries.try_reserve(1).map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
                 entries.push((e.id, e.name.as_str()));
             }
@@ -569,17 +806,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         // Acquire the parent handle before borrowing the insertion slot.
         // Look up its disk entry only after rejecting any in-memory collision.
         let directory = if absent { None } else { Some(self.inode_ref(parent)?) };
-        let names = &mut self.delayed.names;
-        if names.len() == names.capacity() {
-            names.try_reserve(1, NamedInode::hash)
-                .map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
-        }
+        let names = self.delayed.names.for_create(parent)?;
         let key = name.key();
-        let Entry::Vacant(slot) = names.entry(
-            key.in_dir(parent), |e| e.matches(parent, key), NamedInode::hash,
-        ) else {
-            return Err((EEXIST as i32).into());
-        };
+        let index = names.vacant(key)?;
         if let Some(dir) = directory {
             match dir.lookup(key.text()) {
                 Ok(_) => return Err((EEXIST as i32).into()),
@@ -609,20 +838,22 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         };
         let mut pins = InodePins::default();
         let result = publish(&mut pins, &attr);
-        slot.insert(NamedInode { parent, id, name: name.clone() });
-        self.delayed.add_name(parent);
-        self.delayed.unallocated += 1;
-        *self.delayed.nodes.reserve(id) = Some(Pending {
+        let (position, record) = self.delayed.nodes.reserve(id);
+        *record = Some(Pending {
             parent,
-            name: name.clone(),
+            name_hash: name.hash(),
             attr,
             pins,
             data: Payload::Bytes(Vec::new()),
             allocated: false,
-            prev: self.delayed.metadata.newest,
-            next: None,
         });
-        self.delayed.append_tail(id, false);
+        if matches!(names.buckets[index], Bucket::Empty) {
+            names.used += 1;
+        }
+        names.buckets[index] = Bucket::Live(NamedInode { id, slot: position, name: name.clone() });
+        names.len += 1;
+        self.delayed.unallocated += 1;
+        self.delayed.nodes.append(position, false);
         Ok(Some(result))
     }
 
@@ -705,7 +936,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             *directory = None;
         }
         let linked = if retry {
-            let name = p.name.clone();
+            let name = self.delayed.names.get(parent)
+                .and_then(|dir| dir.spelling(p.name_hash, id))
+                .ok_or_else(|| Ext4Error::new(EIO as _, None))?.clone();
             match self.lookup(parent, name.as_str()) {
                 Ok(mut found) => {
                     if found.entry().ino() != disk {
@@ -727,7 +960,10 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
                 *directory = Some(self.inode_ref(parent)?);
             }
             let p = self.delayed.nodes.get(id).unwrap();
-            directory.as_mut().unwrap().add_entry(p.name.as_str(), &mut node)?;
+            let name = self.delayed.names.get(parent)
+                .and_then(|dir| dir.spelling(p.name_hash, id))
+                .ok_or_else(|| Ext4Error::new(EIO as _, None))?;
+            directory.as_mut().unwrap().add_entry(name.as_str(), &mut node)?;
         }
         // No fallible work after the move. A failed materialization keeps
         // both the staged entry and its pins intact for retry.
@@ -756,7 +992,8 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             if extra <= self.delayed.byte_limit - self.delayed.bytes {
                 return Ok(true);
             }
-            let Some(old) = self.delayed.payloads.oldest else { break };
+            let Some(slot) = self.delayed.nodes.oldest(true) else { break };
+            let old = self.delayed.nodes.at(slot).attr.ino;
             if old == writer { break; }
             self.publish(old, MaterializeReason::ByteLimit, &mut directory)?;
         }
@@ -767,25 +1004,21 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     /// capacity and identity before consuming the caller's only copy.
     fn stage_empty(
         &mut self, id: u32, len: usize, charge: usize,
-        take: impl FnOnce(&mut FileAttr) -> Option<Payload<H::Pages>>,
+        take: impl FnOnce(&mut Pending<H::Pages>) -> Option<Payload<H::Pages>>,
     ) -> bool {
         if len == 0 || charge > self.delayed.byte_limit - self.delayed.bytes {
             return false;
         }
-        let Some(p) = self.delayed.nodes.get_mut(id) else { return false };
+        let Some(slot) = self.delayed.nodes.position(id) else { return false };
+        let p = self.delayed.nodes.at_mut(slot);
         if p.allocated || p.attr.size != 0 || !p.data.is_empty() {
             return false;
         }
-        let Some(data) = take(&mut p.attr) else { return false };
+        let Some(data) = take(p) else { return false };
         p.data = data;
         p.attr.size = len as u64;
         self.delayed.bytes += charge;
-        // The old and new queues are distinct. Prepare both links while
-        // we still have the validated record borrowed.
-        let prev = mem::replace(&mut p.prev, self.delayed.payloads.newest);
-        let next = p.next.take();
-        self.delayed.detach(false, prev, next);
-        self.delayed.append_tail(id, true);
+        self.delayed.nodes.relink(slot, true);
         true
     }
 
@@ -795,14 +1028,14 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     pub fn write_ephemeral(
         &mut self, id: u32, offset: usize, mut data: Payload<H::Pages>,
     ) -> Result<(), Payload<H::Pages>> {
+        if offset == 0 {
+            return self.stage_initial(id, data, |pins| pins.creator.is_some() && pins.file.is_none());
+        }
         let Some(p) = self.delayed.nodes.get_mut(id) else { return Err(data) };
         if p.allocated || p.pins.creator.is_none() || p.pins.file.is_some()
             || p.attr.size != offset as u64 || data.is_empty()
         {
             return Err(data);
-        }
-        if offset == 0 {
-            return self.try_stage_initial(id, data, || true);
         }
         let end = offset + data.len();
         let budget = self.delayed.byte_limit - self.delayed.bytes;
@@ -842,13 +1075,20 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     pub fn try_stage_initial(
         &mut self, id: u32, data: Payload<H::Pages>, claim: impl FnOnce() -> bool,
     ) -> Result<(), Payload<H::Pages>> {
+        self.stage_initial(id, data, |_| claim())
+    }
+
+    fn stage_initial(
+        &mut self, id: u32, data: Payload<H::Pages>, claim: impl FnOnce(&InodePins) -> bool,
+    ) -> Result<(), Payload<H::Pages>> {
         let len = data.len();
         let charge = data.charge();
         let mut data = Some(data);
-        if self.stage_empty(id, len, charge, |attr| {
-            if !claim() {
+        if self.stage_empty(id, len, charge, |p| {
+            if !claim(&p.pins) {
                 return None;
             }
+            let attr = &mut p.attr;
             // Publish size, contents and the write timestamp together. A
             // later close must not overwrite a subsequent utimensat.
             if let Some(now) = H::now() {
@@ -868,8 +1108,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         &mut self, id: u32, len: usize, atime: Option<Duration>, mtime: Duration,
         take: impl FnOnce() -> Option<H::Pages>,
     ) -> bool {
-        self.stage_empty(id, len, len.next_multiple_of(H::Pages::GRANULARITY), |attr| {
+        self.stage_empty(id, len, len.next_multiple_of(H::Pages::GRANULARITY), |p| {
             let owner = take()?;
+            let attr = &mut p.attr;
             if let Some(time) = atime {
                 attr.atime = time;
             }
@@ -886,7 +1127,8 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if len == 0 || charge > self.delayed.byte_limit {
             return false;
         }
-        let Some(p) = self.delayed.nodes.get_mut(id) else { return false };
+        let Some(slot) = self.delayed.nodes.position(id) else { return false };
+        let p = self.delayed.nodes.at_mut(slot);
         if p.allocated || p.attr.size != 0 || p.data.len() != 0 {
             return false;
         }
@@ -901,7 +1143,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         p.data = Payload::Pages { owner: take(), len };
         p.attr.size = len as u64;
         self.delayed.bytes += charge;
-        self.delayed.relink(id, false, true);
+        self.delayed.nodes.relink(slot, true);
         true
     }
 
@@ -923,7 +1165,8 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
                 return Ok(false);
             }
         }
-        let p = self.delayed.nodes.get_mut(id).unwrap();
+        let slot = self.delayed.nodes.position(id).unwrap();
+        let p = self.delayed.nodes.at_mut(slot);
         let first_data = p.data.len() == 0 && extra != 0;
         let slack = p.data.charge() - p.data.len();
         let data = p.data.writable(extra)?;
@@ -944,7 +1187,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         }
         p.attr.size = p.attr.size.max(end);
         if first_data {
-            self.delayed.relink(id, false, true);
+            self.delayed.nodes.relink(slot, true);
         }
         Ok(true)
     }

@@ -27,6 +27,7 @@ license = "GPL-3.0-or-later OR Apache-2.0 OR MulanPSL-2.0"
 repository = "https://github.com/arceos-org/arceos/tree/main/modules/axhal"
 
 [features]
+la-walk-cache = ["axcpu/la-walk-cache"]
 default = []
 defplat = [
     "dep:axplat-x86-pc",

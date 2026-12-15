@@ -49,6 +49,7 @@ rustc-args = [
 all-features = true
 
 [features]
+la-walk-cache = []
 axerrno = ["dep:axerrno"]
 copy-from = ["dep:bitmaps"]
 default = []

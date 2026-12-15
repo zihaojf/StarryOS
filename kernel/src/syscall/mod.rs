@@ -20,15 +20,33 @@ pub use self::{
 };
 use crate::task::AsThread;
 
+/// The trap frame already owns the read arguments. It cannot be modified
+/// by signal delivery until this operation has completed on the original mm.
+pub(crate) struct PendingRead {
+    endpoint: alloc::sync::Arc<crate::file::Pipe>,
+    _accounting: crate::profile::SyscallGuard,
+}
+
+impl PendingRead {
+    #[inline]
+    pub(crate) fn complete(self, thread: &crate::task::Thread, uctx: &mut UserContext) {
+        let result = self.endpoint.complete_short_read(thread, uctx.arg1() as _, uctx.arg2() as _)
+            .map(|n| n as isize);
+        finish_io(uctx, Sysno::read, result);
+    }
+}
+
 // Keep ordinary I/O out of the large syscall dispatch frame. Both paths
 // share accounting and the caller's signal/preemption checks.
 #[inline]
-pub fn handle_syscall(uctx: &mut UserContext) {
+pub(crate) fn handle_syscall(uctx: &mut UserContext) -> Option<axtask::UserWait<PendingRead>> {
     let nr = uctx.sysno();
     let sysno = if nr == Sysno::read as usize {
         Some(Sysno::read)
     } else if nr == Sysno::write as usize {
         Some(Sysno::write)
+    } else if nr == Sysno::unlinkat as usize {
+        Some(Sysno::unlinkat)
     } else {
         Sysno::new(nr)
     };
@@ -36,7 +54,7 @@ pub fn handle_syscall(uctx: &mut UserContext) {
     let Some(sysno) = sysno else {
         warn!("Invalid syscall number: {}", uctx.sysno());
         uctx.set_retval(-LinuxError::ENOSYS.code() as _);
-        return;
+        return None;
     };
 
     let _syscall_prof = crate::profile::SyscallGuard::enter(sysno as usize);
@@ -44,10 +62,25 @@ pub fn handle_syscall(uctx: &mut UserContext) {
     trace!("Syscall {sysno:?}");
 
     let result = match sysno {
-        Sysno::read => sys_read(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::read => match sys_read(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _) {
+            core::ops::ControlFlow::Continue(result) => result,
+            core::ops::ControlFlow::Break(wait) => {
+                return Some(wait.map(|endpoint| PendingRead { endpoint, _accounting: _syscall_prof }));
+            }
+        },
         Sysno::write => sys_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        _ => return handle_other_syscall(uctx, sysno),
+        Sysno::unlinkat => sys_unlinkat(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        _ => {
+            handle_other_syscall(uctx, sysno);
+            return None;
+        }
     };
+    finish_io(uctx, sysno, result);
+    None
+}
+
+#[inline]
+fn finish_io(uctx: &mut UserContext, sysno: Sysno, result: axerrno::AxResult<isize>) {
     debug!("Syscall {sysno} return {result:?}");
     uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
 }
@@ -77,7 +110,6 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
         Sysno::rmdir => sys_rmdir(uctx.arg0() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::unlink => sys_unlink(uctx.arg0() as _),
-        Sysno::unlinkat => sys_unlinkat(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::getcwd => sys_getcwd(uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::symlink => sys_symlink(uctx.arg0() as _, uctx.arg1() as _),

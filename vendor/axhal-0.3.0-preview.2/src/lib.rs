@@ -142,6 +142,9 @@ pub mod profile {
         axcpu::profile::la_refills()
     }
 
+    /// PMD hits, fills and validation failures from the LA refill handler.
+    pub use axcpu::profile::la_walk_cache;
+
     /// Breakdown of failed LA promotion candidates in the refill handler.
     pub fn la_refill_rejects() -> [u64; 4] {
         axcpu::profile::la_refill_rejects()

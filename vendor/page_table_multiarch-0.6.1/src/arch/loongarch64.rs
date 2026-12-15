@@ -63,6 +63,15 @@ impl PagingMetaData for LA64MetaData {
         if root.as_usize() == 0 {
             return Self::flush_tlb(None);
         }
+        // Ordinary leaf edits (including 2 MiB split/merge) leave the PMD
+        // itself in place. Refill rereads its entry and both PTEs every time.
+        #[cfg(feature = "la-walk-cache")]
+        let tag = if vaddr.is_none() {
+            local_asid::revoke_walks(root)
+        } else {
+            local_asid::tag(root)
+        };
+        #[cfg(not(feature = "la-walk-cache"))]
         let tag = local_asid::tag(root);
         // Rootless/kernel changes and shared kernel mappings need a full flush.
         // A low user VA must instead invalidate the tag of its *own* table;
@@ -181,6 +190,94 @@ impl PagingMetaData for LA64MetaData {
 }
 
 impl LA64MetaData {
+    // Only the fault entry paths call this, before attempting to map the
+    // faulting address. No live translation may change here. Drop a single
+    // empty 4 KiB pair; valid neighbours and larger mappings take INVTLB.
+    // No index, PTE, or ASID survives across fault handling or a reschedule.
+    #[inline(never)]
+    fn discard_empty_pair(asid: usize, va: VirtAddr) -> bool {
+        let dropped: usize;
+        // SAFETY: local_asid requires UP. Require interrupts masked, the
+        // ordinary TLB CSR bank, and the same tagged user address space.
+        // Keep the probe/read/write in one instruction page with no memory
+        // accesses, so a refill cannot replace the probed slot mid-update.
+        // TLBSRCH returns an index, not a page size. TLBRD supplies the
+        // actual PS and entry contents. Restore all affected scratch CSRs.
+        unsafe {
+            asm!(
+                "b 2f",
+                ".balign 256",
+                "2:",
+                "move {done}, $zero",
+                "csrrd {tmp}, 0x0",  // CRMD.IE
+                "andi {tmp}, {tmp}, 4",
+                "bnez {tmp}, 7f",
+                "csrrd {tmp}, 0x8a", // TLBRERA.IsTLBR
+                "andi {tmp}, {tmp}, 1",
+                "bnez {tmp}, 7f",
+                "csrrd {tmp}, 0x18",
+                "andi {tmp}, {tmp}, 0x3ff",
+                "bne {tmp}, {tag}, 7f",
+                "dbar 0",
+                "csrrd {old_idx}, 0x10",
+                "move {old_hi}, {key}",
+                "csrwr {old_hi}, 0x11",
+                "tlbsrch",
+                "csrrd {idx}, 0x10",
+                "srli.w {tmp}, {idx}, 31",
+                "bnez {tmp}, 6f",
+                "csrrd {old_lo0}, 0x12",
+                "csrrd {old_lo1}, 0x13",
+                "tlbrd",
+                // On unexpected ASID changes restore just the writable tag.
+                "csrrd {tmp}, 0x18",
+                "andi {tmp}, {tmp}, 0x3ff",
+                "beq {tmp}, {tag}, 3f",
+                "ori {tmp}, $zero, 0x3ff",
+                "move {idx}, {tag}",
+                "csrxchg {idx}, {tmp}, 0x18",
+                "b 5f",
+                "3:",
+                "csrrd {idx}, 0x10",
+                "srli.w {tmp}, {idx}, 24",
+                "xori {tmp}, {tmp}, 12", // NE=0 and PS=12
+                "bnez {tmp}, 5f",
+                "csrrd {tmp}, 0x11",
+                "bne {tmp}, {key}, 5f",
+                "csrrd {tmp}, 0x12",
+                "andi {tmp}, {tmp}, 0x41", // Neither V nor G
+                "bnez {tmp}, 5f",
+                "csrrd {tmp}, 0x13",
+                "andi {tmp}, {tmp}, 0x41",
+                "bnez {tmp}, 5f",
+                // Keep the exact index, PS and VPPN from TLBRD. NE=1
+                // clears E on TLBWR outside a refill (LoongArch 4.2.4.3).
+                "ori {done}, $zero, 1",
+                "bstrins.d {idx}, {done}, 31, 31",
+                "csrwr {idx}, 0x10",
+                "tlbwr",
+                "5:",
+                "csrwr {old_lo1}, 0x13",
+                "csrwr {old_lo0}, 0x12",
+                "6:",
+                "csrwr {old_hi}, 0x11",
+                "csrwr {old_idx}, 0x10",
+                "7:",
+                key = in(reg) va.as_usize() & !0x1fff,
+                tag = in(reg) asid,
+                done = out(reg) dropped,
+                idx = out(reg) _,
+                tmp = out(reg) _,
+                old_idx = out(reg) _,
+                old_hi = out(reg) _,
+                old_lo0 = out(reg) _,
+                old_lo1 = out(reg) _,
+                options(nostack),
+            );
+        }
+        dropped != 0
+    }
+
     /// Invalidates a stale invalid (`V=0`) user-space TLB entry filled by the
     /// software TLB refill handler before a page fault.
     #[inline]
@@ -190,6 +287,9 @@ impl LA64MetaData {
             crate::profile::inc_flush_page();
             unsafe {
                 if local_asid::enabled() {
+                    if asid != 0 && Self::discard_empty_pair(asid, vaddr) {
+                        return;
+                    }
                     asm!(
                         "dbar 0; invtlb 0x05, {asid}, {va}",
                         asid = in(reg) asid,

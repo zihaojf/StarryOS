@@ -175,6 +175,27 @@ impl<G: BaseGuard, T: ?Sized> BaseSpinLock<G, T> {
     }
 }
 
+impl<T: ?Sized> BaseSpinLock<kernel_guard::NoPreemptIrqSave, T> {
+    /// Reuse the local interrupt and preemption guard for a nested operation.
+    ///
+    /// # Safety
+    /// The caller must exclude recursive access to this lock, including through
+    /// the callback. Neither the caller nor the callback may suspend, enable
+    /// interrupts or otherwise release the exclusion provided by the guard.
+    #[inline(always)]
+    pub unsafe fn with_irq_guard<R>(
+        &self,
+        _guard: &kernel_guard::NoPreemptIrqSave,
+        op: impl FnOnce(&mut T) -> R,
+    ) -> R {
+        #[cfg(feature = "smp")]
+        return op(&mut *self.lock());
+        #[cfg(not(feature = "smp"))]
+        // SAFETY: same UP exclusion as lock(), no reference escapes op.
+        op(unsafe { &mut *self.data.get() })
+    }
+}
+
 impl<G: BaseGuard, T: Default> Default for BaseSpinLock<G, T> {
     #[inline(always)]
     fn default() -> Self {

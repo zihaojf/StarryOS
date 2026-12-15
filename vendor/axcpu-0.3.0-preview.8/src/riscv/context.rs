@@ -135,6 +135,7 @@ impl FpState {
         self.switch_with_mode(next_fp_state, crate::asm::local_asids_enabled());
     }
 
+    #[inline(always)]
     fn switch_with_mode(&mut self, next_fp_state: &FpState, lazy: bool) {
 
         // get the real FP state of the current task
@@ -389,6 +390,30 @@ pub struct TaskContext {
     pub fp_state: FpState,
 }
 
+// Both entry points may select an ordinary task with a saved kernel stack.
+macro_rules! restore_context {
+    () => {
+        "
+        // restore new context
+        LDR     s11, a1, 13
+        LDR     s10, a1, 12
+        LDR     s9, a1, 11
+        LDR     s8, a1, 10
+        LDR     s7, a1, 9
+        LDR     s6, a1, 8
+        LDR     s5, a1, 7
+        LDR     s4, a1, 6
+        LDR     s3, a1, 5
+        LDR     s2, a1, 4
+        LDR     s1, a1, 3
+        LDR     s0, a1, 2
+        LDR     sp, a1, 1
+        LDR     ra, a1, 0
+
+        ret"
+    };
+}
+
 impl TaskContext {
     /// Creates a dummy context for a new task.
     ///
@@ -428,6 +453,12 @@ impl TaskContext {
     /// restores the next task's context from `next_ctx` to CPU.
     #[unsafe(link_section = ".text.switch.core.switch")]
     pub fn switch_to(&mut self, next_ctx: &Self) {
+        self.activate(next_ctx);
+        unsafe { context_switch(self, next_ctx) }
+    }
+
+    #[inline]
+    fn activate(&mut self, next_ctx: &Self) {
         #[cfg(feature = "tls")]
         {
             self.tp = crate::asm::read_thread_pointer();
@@ -448,7 +479,90 @@ impl TaskContext {
             self.fp_state.switch_with_mode(&next_ctx.fp_state, tagged);
         }
 
-        unsafe { context_switch(self, next_ctx) }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    /// Install a user-return continuation instead of saving a kernel call chain.
+    ///
+    /// # Safety
+    /// The caller must be the active driver callback with interrupts masked.
+    /// Both contexts must stay pinned and the next context must be returned
+    /// to the driver immediately. The anchor belongs to this task only.
+    #[inline]
+    pub unsafe fn suspend_user(&mut self, next_ctx: &Self, sp: usize, resume: usize) {
+        self.sp = sp;
+        self.ra = resume;
+        self.activate(next_ctx);
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    /// Run a user loop with a stable return point on its own kernel stack.
+    ///
+    /// # Safety
+    /// The callback owns data for this call. Return null on exit or a pinned,
+    /// activated context after suspend_user. No Rust frame may be abandoned.
+    #[unsafe(naked)]
+    #[unsafe(link_section = ".text.switch.core.driver")]
+    pub unsafe extern "C" fn drive_user(
+        _data: *mut (),
+        _turn: unsafe extern "C" fn(*mut (), usize, usize) -> *const Self,
+    ) {
+        naked_asm!(
+            include_asm_macros!(),
+            // Save the enclosing task_entry/FnOnce ABI frame once, not on
+            // each park. Only the anchor and resume PC survive a user park.
+            "
+            addi sp, sp, -128
+            sd a0, 0(sp)
+            sd a1, 8(sp)
+            sd ra, 120(sp)
+            sd s0, 16(sp)
+            sd s1, 24(sp)
+            sd s2, 32(sp)
+            sd s3, 40(sp)
+            sd s4, 48(sp)
+            sd s5, 56(sp)
+            sd s6, 64(sp)
+            sd s7, 72(sp)
+            sd s8, 80(sp)
+            sd s9, 88(sp)
+            sd s10, 96(sp)
+            sd s11, 104(sp)
+
+        2:
+            ld s0, 16(sp)
+            ld a0, 0(sp)
+            mv a1, sp
+            lla a2, 2b
+            ld t0, 8(sp)
+            jalr t0
+            beqz a0, 3f
+            mv a1, a0
+            ld ra, 0(a1)
+            lla t0, 2b
+            bne ra, t0, 4f
+            ld sp, 8(a1)
+            j 2b
+        3:
+            ld s0, 16(sp)
+            ld s1, 24(sp)
+            ld s2, 32(sp)
+            ld s3, 40(sp)
+            ld s4, 48(sp)
+            ld s5, 56(sp)
+            ld s6, 64(sp)
+            ld s7, 72(sp)
+            ld s8, 80(sp)
+            ld s9, 88(sp)
+            ld s10, 96(sp)
+            ld s11, 104(sp)
+            ld ra, 120(sp)
+            addi sp, sp, 128
+            ret
+        4:
+            ",
+            restore_context!(),
+        );
     }
 }
 
@@ -512,22 +626,7 @@ unsafe extern "C" fn context_switch(_current_task: &mut TaskContext, _next_task:
         STR     s10, a0, 12
         STR     s11, a0, 13
 
-        // restore new context
-        LDR     s11, a1, 13
-        LDR     s10, a1, 12
-        LDR     s9, a1, 11
-        LDR     s8, a1, 10
-        LDR     s7, a1, 9
-        LDR     s6, a1, 8
-        LDR     s5, a1, 7
-        LDR     s4, a1, 6
-        LDR     s3, a1, 5
-        LDR     s2, a1, 4
-        LDR     s1, a1, 3
-        LDR     s0, a1, 2
-        LDR     sp, a1, 1
-        LDR     ra, a1, 0
-
-        ret",
+        ",
+        restore_context!(),
     )
 }

@@ -688,6 +688,32 @@ pub fn global_allocator() -> &'static GlobalAllocator {
     &GLOBAL_ALLOCATOR
 }
 
+#[cfg(all(target_os = "none", not(test), not(feature = "tracking")))]
+pub(super) fn release_byte_batch(bufs: &mut [alloc::vec::Vec<u8>]) {
+    use core::mem::{ManuallyDrop, take};
+
+    // Bound the time spent with local interrupts disabled. Do not call
+    // Vec's destructor or run arbitrary iterator code with balloc held.
+    for batch in bufs.chunks_mut(16) {
+        let mut bytes = 0;
+        let mut heap = GLOBAL_ALLOCATOR.balloc.lock();
+        for slot in batch {
+            let mut buf = ManuallyDrop::new(take(slot));
+            let cap = buf.capacity();
+            if cap == 0 {
+                continue;
+            }
+            // Vec<u8> uses Global, registered above, and has no element
+            // destructors. Its allocation layout uses capacity, not length.
+            let layout = Layout::array::<u8>(cap).unwrap();
+            let ptr = NonNull::new(buf.as_mut_ptr()).unwrap();
+            heap.dealloc(ptr, layout);
+            bytes += cap;
+        }
+        GLOBAL_ALLOCATOR.record_usage_dealloc(UsageKind::RustHeap, bytes);
+    }
+}
+
 /// Initializes the global allocator with the given memory region.
 ///
 /// Note that the memory region bounds are just numbers, and the allocator

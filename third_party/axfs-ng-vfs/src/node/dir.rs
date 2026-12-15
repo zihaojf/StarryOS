@@ -49,6 +49,40 @@ struct DirectoryScan {
     names: HashSet<String>,
 }
 
+/// A staged name can be removed only while the directory still owns the
+/// cache miss. The backend consumes the guard on success. A rejected probe
+/// leaves it held for the ordinary lookup, including mount and pin checks.
+pub struct StagedUnlink<'dir, 'name> {
+    children: Option<MutexGuard<'dir, DirChildren>>,
+    key: NameKey<'name>,
+}
+
+impl<'name> StagedUnlink<'_, 'name> {
+    #[inline]
+    pub fn key(&self) -> NameKey<'name> {
+        self.key
+    }
+
+    /// Publish the completed namespace edit and release the directory
+    /// before the backend disposes of the detached contents.
+    #[inline]
+    pub fn commit(&mut self, previous: usize) {
+        let mut children = self.children.take().expect("duplicate unlink commit");
+        // Use the version the backend actually replaced under its mutation
+        // lock. An alias edit or stripe collision invalidates our snapshot.
+        let listed = !children.listed.is_empty() && children.listed.remove(self.key.text());
+        if children.complete_at == Some(previous) {
+            // The caller already excluded dots and resident dentries.
+            if !listed {
+                children.backend_only -= 1;
+            }
+            children.complete_at = Some(previous.wrapping_add(1));
+        } else {
+            children.complete_at = None;
+        }
+    }
+}
+
 impl DirChildren {
     fn get(&self, key: NameKey<'_>) -> Option<&DirEntry> {
         if self.entries.is_empty() { return None; }
@@ -168,7 +202,7 @@ pub trait DirNodeOps: NodeOps {
 
     /// Only consume an unobserved, closed regular file. On a miss leave
     /// the namespace intact for normal mount, type and pin checks.
-    fn unlink_ephemeral(&self, _key: NameKey<'_>) -> bool { false }
+    fn unlink_ephemeral(&self, _edit: &mut StagedUnlink<'_, '_>) {}
 
     /// A namespace version shared by every alias of this directory. Opt-in
     /// filesystems increment it once under their lock before each namespace edit.
@@ -474,65 +508,85 @@ impl DirNode {
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
         verify_entry_name(name)?;
 
-        let mut children = self.cache.lock();
-        // Borrow the cached dentry during validation. Keep the directory lock
-        // until the filesystem mutation and cache removal have both completed.
-        let epoch = self.ops.namespace_epoch();
         let key = NameKey::new(name);
+        let mut children = self.cache.lock();
         if !is_dir && self.ops.dentry_pins_inode() {
-            let (removed_key, entry) = if let Some((k, entry)) = children.remove(key) {
+            let removed = if children.entries.is_empty() { None } else { children.remove(key) };
+            if removed.is_some() {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_dentry_hit();
-                (Some(k), entry)
             } else {
                 #[cfg(feature = "profile")]
                 crate::profile::inc_dentry_miss();
-                if children.absent_at(name, epoch) {
-                    return Err(VfsError::NotFound);
+                // A nonzero backend-only count rules out a negative proof.
+                // The backend returns the pre-edit epoch on success, so no
+                // separate namespace version read is needed before probing.
+                if children.backend_only != 0 {
+                    let mut edit = StagedUnlink { children: Some(children), key };
+                    self.ops.unlink_ephemeral(&mut edit);
+                    let Some(held) = edit.children else { return Ok(()) };
+                    children = held;
                 }
-                if children.backend_only != 0 && self.ops.unlink_ephemeral(key) {
-                    children.accounted(name, epoch);
-                    if !children.listed.is_empty() {
-                        children.listed.remove(name);
-                    }
-                    children.advance(epoch);
-                    return Ok(());
-                }
-                (None, self.ops.lookup_key(key)?)
-            };
-            if entry.covered() {
-                if let Some(k) = removed_key {
-                    children.insert(k, entry);
-                }
-                return Err(VfsError::ResourceBusy);
             }
-            if entry.is_dir() {
-                if let Some(k) = removed_key {
-                    children.insert(k, entry);
-                }
-                return Err(VfsError::IsADirectory);
+            let epoch = self.ops.namespace_epoch();
+            if removed.is_none() && children.absent_at(name, epoch) {
+                return Err(VfsError::NotFound);
             }
-            // Release the lookup/cache pin before the backend counts live users.
-            // Open files and mappings own independent references.
-            let weak = entry.downgrade();
-            drop(entry);
-            if let Err(err) = self.ops.unlink_key(key) {
-                if let Some(entry) = weak.upgrade() {
-                    children.insert(removed_key.unwrap_or_else(|| key.owned()), entry);
-                }
-                children.complete_at = None;
-                children.scan = None;
-                return Err(err);
-            }
-            if removed_key.is_none() {
-                children.accounted(name, epoch);
-            }
-            if !children.listed.is_empty() {
-                children.listed.remove(name);
-            }
-            children.advance(epoch);
-            return Ok(());
+            return self.unlink_pinned(key, children, epoch, removed);
         }
+        self.unlink_other(key, children, self.ops.namespace_epoch(), is_dir)
+    }
+
+    #[inline(never)]
+    fn unlink_pinned(
+        &self, key: NameKey<'_>, mut children: MutexGuard<'_, DirChildren>,
+        epoch: Option<usize>, removed: Option<(FileName, DirEntry)>,
+    ) -> VfsResult<()> {
+        let name = key.text();
+        let (removed_key, entry) = match removed {
+            Some((k, entry)) => (Some(k), entry),
+            None => (None, self.ops.lookup_key(key)?),
+        };
+        if entry.covered() {
+            if let Some(k) = removed_key {
+                children.insert(k, entry);
+            }
+            return Err(VfsError::ResourceBusy);
+        }
+        if entry.is_dir() {
+            if let Some(k) = removed_key {
+                children.insert(k, entry);
+            }
+            return Err(VfsError::IsADirectory);
+        }
+        // Release the lookup/cache pin before the backend counts live users.
+        // Open files and mappings own independent references.
+        let weak = entry.downgrade();
+        drop(entry);
+        if let Err(err) = self.ops.unlink_key(key) {
+            if let Some(entry) = weak.upgrade() {
+                children.insert(removed_key.unwrap_or_else(|| key.owned()), entry);
+            }
+            children.complete_at = None;
+            children.scan = None;
+            return Err(err);
+        }
+        if removed_key.is_none() {
+            children.accounted(name, epoch);
+        }
+        if !children.listed.is_empty() {
+            children.listed.remove(name);
+        }
+        children.advance(epoch);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn unlink_other(
+        &self, key: NameKey<'_>, mut children: MutexGuard<'_, DirChildren>,
+        epoch: Option<usize>, is_dir: bool,
+    ) -> VfsResult<()> {
+        let name = key.text();
         let mut uncached = None;
         let entry = if let Some(entry) = children.get(key) {
             #[cfg(feature = "profile")]

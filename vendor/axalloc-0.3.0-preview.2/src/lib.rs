@@ -144,3 +144,20 @@ pub use imp::{GlobalAllocator, global_add_memory, global_init};
 pub fn global_allocator() -> &'static GlobalAllocator {
     imp::global_allocator()
 }
+
+/// Release the backing storage of each byte vector, leaving empty vectors.
+///
+/// Only the kernel's own global heap can combine these frees. Host builds
+/// and tests can use a different allocator, and tracking must observe each
+/// deallocation through the normal global allocator entry point.
+pub fn release_byte_batch(bufs: &mut [alloc::vec::Vec<u8>]) {
+    cfg_if::cfg_if! {
+        if #[cfg(all(target_os = "none", not(test), not(feature = "hv"), not(feature = "tracking")))] {
+            imp::release_byte_batch(bufs);
+        } else {
+            for buf in bufs {
+                drop(core::mem::take(buf));
+            }
+        }
+    }
+}

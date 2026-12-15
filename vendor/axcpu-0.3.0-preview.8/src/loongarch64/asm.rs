@@ -25,7 +25,10 @@ pub unsafe fn enable_local_asids() {
 pub unsafe fn enable_large_refill(to_phys: impl Fn(VirtAddr) -> PhysAddr) {
     use loongArch64::register::{prcfg1, prcfg2, tlbrentry};
     const LARGE_SIZES: usize = 1 << 14;
-    if prcfg1::read().save_num() < 6 || prcfg2::read().psval() & LARGE_SIZES != LARGE_SIZES {
+    if (cfg!(feature = "la-walk-cache") && !local_asid::enabled())
+        || prcfg1::read().save_num() < 6
+        || prcfg2::read().psval() & LARGE_SIZES != LARGE_SIZES
+    {
         return;
     }
     unsafe extern "C" {
@@ -122,14 +125,19 @@ pub(crate) unsafe fn switch_user_root(root_paddr: PhysAddr) -> bool {
         // PGDL is a full-width aligned write. Neither needs a CSR read.
         unsafe {
             asm!(
+                // No compiler-generated memory access between the tag and
+                // its root. The scheduler excludes IRQs throughout activation.
                 "csrxchg {tag}, {mask}, 0x18",
+                "csrwr {root}, 0x19",
+                root = inout(reg) root => _,
                 tag = inout(reg) tag => _,
                 mask = in(reg) 0x3ffusize,
                 options(nostack),
             );
         }
+    } else {
+        unsafe { asm!("csrwr {root}, 0x19", root = inout(reg) root => _, options(nostack)) };
     }
-    unsafe { asm!("csrwr {root}, 0x19", root = inout(reg) root => _, options(nostack)) };
     tagged
 }
 

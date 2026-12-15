@@ -585,6 +585,7 @@ mod imp {
         let (task_reused, stack_reused) = axtask::profile::task_reuse();
         let (reap_passes, reap_scanned, reap_requeued) = axtask::profile::reap_stats();
         let (asid_hits, asid_misses) = axhal::profile::asid_lookups();
+        let [walk_hits, walk_fills, walk_mismatches] = axhal::profile::la_walk_cache();
         let (la_reuse, la_probe, la_small) = axhal::profile::la_refills();
         let [la_align, la_gap, la_attr, la_sibling] = axhal::profile::la_refill_rejects();
         let ctx_switch_count = axtask::profile::ctx_switch_count();
@@ -691,6 +692,7 @@ mod imp {
                  \"pipe_reader_reserved\": {pipe_reserved}, \"pipe_reader_dispatched\": {pipe_dispatched},\n\x20     \
                  \"reap_passes\": {reap_passes}, \"reap_scanned\": {reap_scanned}, \"reap_requeued\": {reap_requeued},\n\x20     \
                  \"asid_hits\": {asid_hits}, \"asid_misses\": {asid_misses},\n\x20     \
+                 \"la_walk_hits\": {walk_hits}, \"la_walk_fills\": {walk_fills}, \"la_walk_mismatches\": {walk_mismatches},\n\x20     \
                  \"la_refill_reuse\": {la_reuse}, \"la_refill_probe\": {la_probe}, \"la_refill_small\": {la_small},\n\x20     \
                  \"la_refill_misaligned\": {la_align}, \"la_refill_frame_gap\": {la_gap},\n\x20     \
                  \"la_refill_attr_mismatch\": {la_attr}, \"la_refill_partial_sibling\": {la_sibling},\n\x20     \

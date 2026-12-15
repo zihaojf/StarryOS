@@ -33,66 +33,91 @@ pub fn new_user_task_shared(
 
             info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-            let thr = curr.as_thread();
-            while !thr.pending_exit() {
-                let reason = {
-                    let _user_prof = crate::profile::UserGuard::enter();
-                    uctx.run()
-                };
+            axtask::run_user_loop(|pending: Option<crate::syscall::PendingRead>| {
+                let curr = axtask::current();
+                let thr = curr.as_thread();
+                if let Some(read) = pending {
+                    read.complete(thr, &mut uctx);
+                    return_to_user(&curr, thr, &mut uctx);
+                }
+                while !thr.pending_exit() {
+                    let reason = {
+                        let _user_prof = crate::profile::UserGuard::enter();
+                        uctx.run()
+                    };
 
-                set_timer_state(&curr, thr, TimerState::Kernel);
+                    set_timer_state(&curr, thr, TimerState::Kernel);
 
-                match reason {
-                    ReturnReason::Syscall => handle_syscall(&mut uctx),
-                    ReturnReason::PageFault(addr, flags) => {
-                        let _pf_prof = crate::profile::PageFaultGuard::enter();
-                        if !thr.proc_data.aspace.lock().handle_page_fault(addr, flags) {
-                            info!(
-                                "{:?}: segmentation fault at {:#x} {:?}",
-                                thr.proc_data.proc, addr, flags
-                            );
-                            raise_signal_fatal(thr, SignalInfo::new_kernel(Signo::SIGSEGV));
-                        }
-                    }
-                    ReturnReason::Interrupt => {}
-                    #[allow(unused_labels)]
-                    ReturnReason::Exception(exc_info) => 'exc: {
-                        // TODO: detailed handling
-                        let signo = match exc_info.kind() {
-                            ExceptionKind::Misaligned => {
-                                #[cfg(target_arch = "loongarch64")]
-                                if unsafe { uctx.emulate_unaligned() }.is_ok() {
-                                    break 'exc;
-                                }
-                                Signo::SIGBUS
+                    match reason {
+                        ReturnReason::Syscall => {
+                            if let Some(wait) = handle_syscall(&mut uctx) {
+                                return Some(wait);
                             }
-                            ExceptionKind::Breakpoint => Signo::SIGTRAP,
-                            ExceptionKind::IllegalInstruction => Signo::SIGILL,
-                            _ => Signo::SIGTRAP,
-                        };
-                        raise_signal_fatal(thr, SignalInfo::new_kernel(signo));
+                        }
+                        ReturnReason::Interrupt => {}
+                        other => handle_user_exception(thr, &mut uctx, other),
                     }
-                    r => {
-                        warn!("Unexpected return reason: {r:?}");
-                        raise_signal_fatal(thr, SignalInfo::new_kernel(Signo::SIGSEGV));
-                    }
+
+                    return_to_user(&curr, thr, &mut uctx);
                 }
-
-                if !unblock_next_signal() {
-                    while check_signals(thr, &mut uctx, None) {}
-                }
-
-                // Any trap (syscall, page fault, IRQ, etc.) may have triggered a wakeup
-                // or tick that set `need_resched` while returning through kernel mode.
-                // Check `need_resched` before re-entering user space without extra
-                // preempt-counter RMWs when no reschedule is pending.
-                axtask::check_preempt_pending();
-
-                set_timer_state(&curr, thr, TimerState::User);
-                curr.clear_interrupt();
-            }
+                None
+            });
         },
         name,
         crate::config::KERNEL_STACK_SIZE,
     )
+}
+
+#[inline]
+fn return_to_user(curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext) {
+    if !unblock_next_signal() {
+        while check_signals(thr, uctx, None) {}
+    }
+
+    // Any trap (syscall, page fault, IRQ, etc.) may have triggered a wakeup
+    // or tick that set `need_resched` while returning through kernel mode.
+    // Check `need_resched` before re-entering user space without extra
+    // preempt-counter RMWs when no reschedule is pending.
+    axtask::check_preempt_pending();
+
+    set_timer_state(curr, thr, TimerState::User);
+    curr.clear_interrupt();
+}
+
+#[inline(never)]
+fn handle_user_exception(thr: &super::Thread, _uctx: &mut UserContext, reason: ReturnReason) {
+    match reason {
+        ReturnReason::PageFault(addr, flags) => {
+            let _pf_prof = crate::profile::PageFaultGuard::enter();
+            if !thr.proc_data.aspace.lock().handle_page_fault(addr, flags) {
+                info!(
+                    "{:?}: segmentation fault at {:#x} {:?}",
+                    thr.proc_data.proc, addr, flags
+                );
+                raise_signal_fatal(thr, SignalInfo::new_kernel(Signo::SIGSEGV));
+            }
+        }
+        ReturnReason::Interrupt | ReturnReason::Syscall => unreachable!(),
+        #[allow(unused_labels)]
+        ReturnReason::Exception(exc_info) => 'exc: {
+            // TODO: detailed handling
+            let signo = match exc_info.kind() {
+                ExceptionKind::Misaligned => {
+                    #[cfg(target_arch = "loongarch64")]
+                    if unsafe { _uctx.emulate_unaligned() }.is_ok() {
+                        break 'exc;
+                    }
+                    Signo::SIGBUS
+                }
+                ExceptionKind::Breakpoint => Signo::SIGTRAP,
+                ExceptionKind::IllegalInstruction => Signo::SIGILL,
+                _ => Signo::SIGTRAP,
+            };
+            raise_signal_fatal(thr, SignalInfo::new_kernel(signo));
+        }
+        r => {
+            warn!("Unexpected return reason: {r:?}");
+            raise_signal_fatal(thr, SignalInfo::new_kernel(Signo::SIGSEGV));
+        }
+    }
 }

@@ -198,9 +198,9 @@ struct Retention {
 type FilePages = lru::LruCache<u64, Vec<u8>>;
 
 // Only ENOENT observations made under the filesystem lock are remembered.
-// Every mutation advances the same revision before touching lwext4.
+// A miss and a VFS directory snapshot use the same parent generation.
 struct MissingName {
-    revision: usize,
+    epoch: usize,
     parent: u32,
     len: usize,
     name: [u8; 255],
@@ -210,7 +210,6 @@ pub struct Ext4Filesystem {
     missing_name: Mutex<MissingName>,
     inner: Mutex<LwExt4Filesystem>,
     root_dir: OnceCell<DirEntry>,
-    revision: AtomicUsize,
     // Alias-safe directory versions without a heap allocation per directory.
     // A stripe collision only invalidates an unrelated negative proof.
     namespace_epochs: [AtomicUsize; 256],
@@ -220,6 +219,10 @@ pub struct Ext4Filesystem {
     clean_pages: Mutex<lru::LruCache<u32, FilePages>>,
     clean_pages_len: AtomicUsize,
     metadata_cache: Mutex<lru::LruCache<u32, Metadata>>,
+    // One inode known to be absent from the metadata LRU (zero means none).
+    // Both publishers and invalidators hold inner. Cache readers can change
+    // recency and overlay timestamps, but cannot add entries.
+    metadata_absent: AtomicU32,
     pending_sizes_len: AtomicUsize,
     // One index for active, extending and retained files. Never take the page
     // lock or perform writeback while holding this spinlock.
@@ -441,19 +444,19 @@ impl Ext4Filesystem {
         let fs = Arc::new(Self {
             inner: Mutex::new(ext4),
             missing_name: Mutex::new(MissingName {
-                revision: 0,
+                epoch: 0,
                 parent: 0,
                 len: 0,
                 name: [0; 255],
             }),
             root_dir: OnceCell::new(),
-            revision: AtomicUsize::new(0),
             namespace_epochs: [const { AtomicUsize::new(0) }; 256],
             closed_mapping: Mutex::new(None),
             closed_mapping_ino: AtomicU32::new(0),
             clean_pages: Mutex::new(lru::LruCache::new(NonZeroUsize::new(CACHED_FILES).unwrap())),
             clean_pages_len: AtomicUsize::new(0),
             metadata_cache: Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
+            metadata_absent: AtomicU32::new(0),
             pending_sizes_len: AtomicUsize::new(0),
             retained_files: Mutex::new(RetainedCache::new(file_limit, page_limit)),
             retained_io: Default::default(),
@@ -473,28 +476,43 @@ impl Ext4Filesystem {
         self.inner.lock()
     }
 
-    /// Acquire the filesystem mutation lock and advance the namespace revision.
+    /// Data and attribute mutations do not change the directory namespace.
+    #[inline]
     pub(crate) fn lock_for_update(&self) -> MutexGuard<'_, LwExt4Filesystem> {
-        let guard = self.inner.lock();
-        self.revision.fetch_add(1, Ordering::Release);
-        guard
+        self.inner.lock()
     }
 
-    // Caller holds the filesystem mutation lock.
+    // The caller holds inner, so consecutive edits of the same directory
+    // can reuse a previous eviction until the next metadata publication.
+    #[inline]
     pub(super) fn invalidate_metadata_inode(&self, ino: u32) {
+        if ino != 0 && self.metadata_absent.load(Ordering::Relaxed) == ino {
+            return;
+        }
         self.metadata_cache.lock().pop(&ino);
+        self.metadata_absent.store(ino, Ordering::Relaxed);
     }
 
     pub(super) fn invalidate_metadata_pair(&self, a: u32, b: u32) {
         let mut cache = self.metadata_cache.lock();
         cache.pop(&a);
         cache.pop(&b);
+        self.metadata_absent.store(a, Ordering::Relaxed);
+    }
+
+    // All LRU insertions, including inode reuse, revoke a matching absence.
+    fn publish_metadata(&self, cache: &mut lru::LruCache<u32, Metadata>, ino: u32, metadata: Metadata) {
+        if self.metadata_absent.load(Ordering::Relaxed) == ino {
+            self.metadata_absent.store(0, Ordering::Relaxed);
+        }
+        cache.put(ino, metadata);
     }
 
     pub(super) fn replace_metadata_inodes(&self, invalidate: u32, ino: u32, metadata: Metadata) {
         let mut cache = self.metadata_cache.lock();
         cache.pop(&invalidate);
-        cache.put(ino, metadata);
+        self.metadata_absent.store(invalidate, Ordering::Relaxed);
+        self.publish_metadata(&mut cache, ino, metadata);
     }
 
     pub(super) fn invalidate_all_metadata(&self) {
@@ -634,7 +652,6 @@ impl Ext4Filesystem {
             Some(take())
         });
         if staged {
-            self.revision.fetch_add(1, Ordering::Release);
             self.invalidate_metadata_inode(ino);
             self.invalidate_pages(ino);
         }
@@ -663,7 +680,6 @@ impl Ext4Filesystem {
     pub(crate) fn ensure_len_raw(&self, ino: u32, end: u64) -> VfsResult<()> {
         let mut fs = self.lock();
         fs.ensure_len(ino, end, || {
-            self.revision.fetch_add(1, Ordering::Release);
             self.invalidate_metadata_inode(ino);
             self.invalidate_pages(ino);
         })
@@ -755,7 +771,7 @@ impl Ext4Filesystem {
             miss.name[..name.len()].copy_from_slice(name.as_bytes());
             miss.len = name.len();
             miss.parent = parent;
-            miss.revision = self.revision();
+            miss.epoch = self.namespace_epoch(parent).load(Ordering::Relaxed);
         }
     }
 
@@ -764,24 +780,34 @@ impl Ext4Filesystem {
         &self.namespace_epochs[dir as usize % self.namespace_epochs.len()]
     }
 
-    // Called under the namespace mutation lock after consuming an
-    // exclusively staged name. Failed probes must not advance the epoch.
-    pub(super) fn note_unlink(&self, parent: u32) {
-        self.revision.fetch_add(1, Ordering::Release);
-        self.namespace_epoch(parent).fetch_add(1, Ordering::AcqRel);
+    // Every writer holds inner, including rename and directory inode reuse.
+    // Readers outside the lock use Acquire to validate their VFS snapshot.
+    #[inline]
+    pub(super) fn bump_namespace_epoch(&self, parent: u32) -> usize {
+        let stripe = self.namespace_epoch(parent);
+        let previous = stripe.load(Ordering::Relaxed);
+        stripe.store(previous.wrapping_add(1), Ordering::Release);
+        previous
+    }
+
+    // Only commit a successful staged unlink. Pass the actual previous
+    // generation back to the VFS rather than sampling it before locking.
+    #[inline]
+    pub(super) fn note_unlink(&self, parent: u32) -> usize {
+        let previous = self.bump_namespace_epoch(parent);
         self.invalidate_metadata_inode(parent);
+        previous
     }
 
     pub(super) fn lock_for_namespace_update(
         &self, parent: u32, destination: Option<u32>,
     ) -> MutexGuard<'_, LwExt4Filesystem> {
-        let fs = self.lock_for_update();
-        let src = self.namespace_epoch(parent);
-        src.fetch_add(1, Ordering::AcqRel);
-        if let Some(dst) = destination.map(|dir| self.namespace_epoch(dir))
-            && !core::ptr::eq(src, dst)
+        let fs = self.inner.lock();
+        self.bump_namespace_epoch(parent);
+        if let Some(dst) = destination
+            && !core::ptr::eq(self.namespace_epoch(parent), self.namespace_epoch(dst))
         {
-            dst.fetch_add(1, Ordering::AcqRel);
+            self.bump_namespace_epoch(dst);
         }
         fs
     }
@@ -793,13 +819,12 @@ impl Ext4Filesystem {
         absent_at: Option<usize>,
     ) -> (MutexGuard<'_, LwExt4Filesystem>, bool) {
         let fs = self.inner.lock();
-        let previous = self.revision.fetch_add(1, Ordering::Release);
-        let epoch = self.namespace_epoch(parent).fetch_add(1, Ordering::AcqRel);
+        let epoch = self.bump_namespace_epoch(parent);
         if absent_at == Some(epoch) {
             return (fs, true);
         }
         let miss = self.missing_name.lock();
-        let absent = miss.revision == previous
+        let absent = miss.epoch == epoch
             && miss.parent == parent
             && &miss.name[..miss.len] == name.as_bytes();
         (fs, absent)
@@ -874,10 +899,6 @@ impl Ext4Filesystem {
         self.clean_pages_len.store(0, Ordering::Release);
     }
 
-    fn revision(&self) -> usize {
-        self.revision.load(Ordering::Acquire)
-    }
-
     /// Cached by inode number so metadata survives transient pathname lookups.
     /// Cache hits can bypass the filesystem lock. A contended cache is a miss.
     pub(crate) fn cached_metadata(&self, ino: u32) -> Option<Metadata> {
@@ -894,7 +915,7 @@ impl Ext4Filesystem {
         // The caller still holds the filesystem lock. Never wait on a cache
         // reader that may have been preempted on this CPU.
         if let Some(mut cache) = self.metadata_cache.try_lock() {
-            cache.put(ino, metadata.clone());
+            self.publish_metadata(&mut cache, ino, metadata.clone());
         }
     }
 }

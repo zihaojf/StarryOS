@@ -135,7 +135,7 @@ pub fn sys_openat(
     flags: i32,
     mode: __kernel_mode_t,
 ) -> AxResult<isize> {
-    crate::mm::with_vm_string(path, |path| {
+    crate::mm::with_vm_path(path, |path| {
         debug!("sys_openat <= {dirfd} {path:?} {flags:#o} {mode:#o}");
 
         let curr = current();
@@ -178,7 +178,12 @@ pub fn sys_openat(
                     Some((Some(p), name)) if who.check_location(cwd, X_OK).is_ok() => {
                         Some((Some(cwd.lookup_no_follow(p)?), name))
                     }
-                    None => who.checked_prefix(fs, path).map(|(dir, name)| (Some(dir), name)),
+                    None => {
+                        let searchable = |dir: &Location| who.check_location(dir, X_OK).is_ok();
+                        let check: Option<&dyn Fn(&Location) -> bool> =
+                            if uid == 0 { None } else { Some(&searchable) };
+                        fs.checked_prefix(path, check)
+                    }.map(|(dir, name)| (Some(dir), name)),
                     _ => None,
                 }
             } else {

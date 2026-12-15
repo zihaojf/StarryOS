@@ -236,6 +236,28 @@ pub struct TaskContext {
     pub fpu: FpuState,
 }
 
+// Both entry points may select an ordinary task with a saved kernel stack.
+macro_rules! restore_context {
+    () => {
+        "
+        // restore new context
+        LDD     $fp, $a1, 11
+        LDD     $s8, $a1, 10
+        LDD     $s7, $a1, 9
+        LDD     $s6, $a1, 8
+        LDD     $s5, $a1, 7
+        LDD     $s4, $a1, 6
+        LDD     $s3, $a1, 5
+        LDD     $s2, $a1, 4
+        LDD     $s1, $a1, 3
+        LDD     $s0, $a1, 2
+        LDD     $sp, $a1, 1
+        LDD     $ra, $a1, 0
+
+        ret"
+    };
+}
+
 impl TaskContext {
     /// Creates a new default context for a new task.
     pub fn new() -> Self {
@@ -265,6 +287,12 @@ impl TaskContext {
     /// restores the next task's context from `next_ctx` to CPU.
     #[unsafe(link_section = ".text.switch.core.switch")]
     pub fn switch_to(&mut self, next_ctx: &Self) {
+        self.activate(next_ctx);
+        unsafe { context_switch(self, next_ctx) }
+    }
+
+    #[inline]
+    fn activate(&mut self, next_ctx: &Self) {
         #[cfg(feature = "tls")]
         {
             self.tp = crate::asm::read_thread_pointer();
@@ -312,7 +340,84 @@ impl TaskContext {
                 }
             }
         }
-        unsafe { context_switch(self, next_ctx) }
+    }
+
+    /// Install a user-return continuation instead of saving a kernel call chain.
+    ///
+    /// # Safety
+    /// The caller must be the active driver callback with interrupts masked.
+    /// Both contexts must stay pinned and the next context must be returned
+    /// to the driver immediately. The anchor belongs to this task only.
+    #[inline]
+    pub unsafe fn suspend_user(&mut self, next_ctx: &Self, sp: usize, resume: usize) {
+        self.sp = sp;
+        self.ra = resume;
+        self.activate(next_ctx);
+    }
+
+    /// Run a user loop with a stable return point on its own kernel stack.
+    ///
+    /// # Safety
+    /// The callback owns data for this call. Return null on exit or a pinned,
+    /// activated context after suspend_user. No Rust frame may be abandoned.
+    #[unsafe(naked)]
+    #[unsafe(link_section = ".text.switch.core.driver")]
+    pub unsafe extern "C" fn drive_user(
+        _data: *mut (),
+        _turn: unsafe extern "C" fn(*mut (), usize, usize) -> *const Self,
+    ) {
+        naked_asm!(
+            include_asm_macros!(),
+            // Save the enclosing task_entry/FnOnce ABI frame once, not on
+            // each park. Only the anchor and resume PC survive a user park.
+            "
+            addi.d $sp, $sp, -112
+            st.d $a0, $sp, 0
+            st.d $a1, $sp, 8
+            st.d $ra, $sp, 104
+            st.d $s0, $sp, 16
+            st.d $s1, $sp, 24
+            st.d $s2, $sp, 32
+            st.d $s3, $sp, 40
+            st.d $s4, $sp, 48
+            st.d $s5, $sp, 56
+            st.d $s6, $sp, 64
+            st.d $s7, $sp, 72
+            st.d $s8, $sp, 80
+            st.d $fp, $sp, 88
+
+        2:
+            ld.d $fp, $sp, 88
+            ld.d $a0, $sp, 0
+            move $a1, $sp
+            la.pcrel $a2, 2b
+            ld.d $t0, $sp, 8
+            jirl $ra, $t0, 0
+            beqz $a0, 3f
+            move $a1, $a0
+            ld.d $ra, $a1, 0
+            la.pcrel $t0, 2b
+            bne $ra, $t0, 4f
+            ld.d $sp, $a1, 8
+            b 2b
+        3:
+            ld.d $s0, $sp, 16
+            ld.d $s1, $sp, 24
+            ld.d $s2, $sp, 32
+            ld.d $s3, $sp, 40
+            ld.d $s4, $sp, 48
+            ld.d $s5, $sp, 56
+            ld.d $s6, $sp, 64
+            ld.d $s7, $sp, 72
+            ld.d $s8, $sp, 80
+            ld.d $fp, $sp, 88
+            ld.d $ra, $sp, 104
+            addi.d $sp, $sp, 112
+            ret
+        4:
+            ",
+            restore_context!(),
+        );
     }
 }
 
@@ -393,20 +498,7 @@ unsafe extern "C" fn context_switch(_current_task: &mut TaskContext, _next_task:
         STD     $s8, $a0, 10
         STD     $fp, $a0, 11
 
-        // restore new context
-        LDD     $fp, $a1, 11
-        LDD     $s8, $a1, 10
-        LDD     $s7, $a1, 9
-        LDD     $s6, $a1, 8
-        LDD     $s5, $a1, 7
-        LDD     $s4, $a1, 6
-        LDD     $s3, $a1, 5
-        LDD     $s2, $a1, 4
-        LDD     $s1, $a1, 3
-        LDD     $s0, $a1, 2
-        LDD     $sp, $a1, 1
-        LDD     $ra, $a1, 0
-
-        ret",
+        ",
+        restore_context!(),
     )
 }

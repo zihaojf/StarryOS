@@ -26,6 +26,13 @@ export PATH := /opt/riscv64-linux-musl-cross/bin:/opt/loongarch64-linux-musl-cro
 CARGO ?= cargo
 TARGET_DIR ?= target
 
+# Experimental UP LoongArch walk cache. Use make LA_WALK_CACHE=1 la-profile
+# to cross-check every hit, or make LA_WALK_CACHE=1 la for release timings.
+LA_WALK_CACHE ?= 0
+ifeq ($(LA_WALK_CACHE),1)
+LA_WALK_FEATURE := ,la-walk-cache
+endif
+
 RV_TARGET := riscv64gc-unknown-none-elf
 LA_TARGET := loongarch64-unknown-none-softfloat
 
@@ -91,7 +98,7 @@ la: prepare $(MKPHYSELF)
 	 $(COMMON_ENV) \
 	 RUSTFLAGS="-C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(LA_TARGET)/release/linker_$(LA_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
 	 $(CARGO) build --release --offline --target $(LA_TARGET) --target-dir $(TARGET_DIR) \
-		--features "release-log-error,qemu"
+		--features "release-log-error,qemu$(LA_WALK_FEATURE)"
 	@$(MKPHYSELF) $(LA_ELF) kernel-la 0xffff_8000_0000_0000 0x0020_0040
 	@echo "==> kernel-la is ready"
 
@@ -117,7 +124,7 @@ la-profile: prepare $(MKPHYSELF)
 	 $(COMMON_ENV) \
 	 RUSTFLAGS="-C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(LA_TARGET)/release/linker_$(LA_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
 	 $(CARGO) build --release --offline --target $(LA_TARGET) --target-dir $(TARGET_DIR) \
-		--features "release-log-error,qemu,profile"
+		--features "release-log-error,qemu,profile$(LA_WALK_FEATURE)"
 	@$(MKPHYSELF) $(LA_ELF) kernel-la-profile 0xffff_8000_0000_0000 0x0020_0040
 	@echo "==> kernel-la-profile is ready"
 
@@ -148,7 +155,7 @@ check-la: prepare
 	 AX_TARGET=$(LA_TARGET) \
 	 $(COMMON_ENV) \
 	 $(CARGO) clippy --offline --target $(LA_TARGET) --target-dir $(TARGET_DIR) \
-		--features "release-log-error,qemu" $(CLIPPY_ARGS)
+		--features "release-log-error,qemu$(LA_WALK_FEATURE)" $(CLIPPY_ARGS)
 
 check: check-rv check-la
 

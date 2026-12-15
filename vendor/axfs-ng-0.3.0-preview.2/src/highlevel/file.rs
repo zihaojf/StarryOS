@@ -467,6 +467,7 @@ impl DetachedPages {
     }
 
     fn release_from(&mut self, first: usize) {
+        if first == self.count { return; }
         global_allocator().dealloc_pages_4k_batch(
             &self.frames[first..self.count], UsageKind::PageCache,
         );
@@ -544,6 +545,102 @@ pub type InitialData = lwext4_rust::StagedData<DetachedPages>;
 
 #[cfg(feature = "ext4")]
 const INITIAL_LIMIT: usize = DetachedPages::CAPACITY * PAGE_SIZE;
+
+/// Bounded, per-mount owners. A full batch, the last name in a directory,
+/// sync or unmount returns storage to the existing allocators. No pathname,
+/// inode, live reference or dirty writeback state survives in the batch.
+#[cfg(feature = "ext4")]
+#[derive(Default)]
+pub struct RetiredData {
+    bytes: Vec<Vec<u8>>,
+    frames: Vec<usize>,
+}
+
+#[cfg(feature = "ext4")]
+impl RetiredData {
+    const BUFFERS: usize = 16;
+    const FRAMES: usize = 32;
+
+    #[cold]
+    fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), ()> {
+        v.try_reserve_exact(n).map_err(|_| ())
+    }
+
+    // Only unmapped, exclusively owned storage reaches this point. Failed
+    // reservation leaves the payload intact for the normal destructor.
+    #[inline(always)]
+    fn collect(&mut self, data: &mut InitialData) -> Result<bool, ()> {
+        match data {
+            InitialData::Bytes(buf) => {
+                if buf.capacity() == 0 { return Ok(false); }
+                if buf.capacity() > PAGE_SIZE / 2 { return Err(()); }
+                if self.bytes.capacity() == 0 {
+                    Self::reserve(&mut self.bytes, Self::BUFFERS)?;
+                }
+                self.bytes.push(core::mem::take(buf));
+                Ok(self.bytes.len() == Self::BUFFERS)
+            }
+            InitialData::Pages { owner, .. } => {
+                if self.frames.capacity() == 0 {
+                    Self::reserve(&mut self.frames, Self::FRAMES)?;
+                }
+                let count = owner.count;
+                // Always leave room for the largest donation. Transfer the
+                // raw frames only after all fallible work has finished.
+                for &frame in &owner.frames[..count] {
+                    self.frames.push(frame);
+                }
+                owner.count = 0;
+                Ok(self.frames.len() > Self::FRAMES - DetachedPages::CAPACITY)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ext4")]
+impl Drop for RetiredData {
+    fn drop(&mut self) {
+        if !self.bytes.is_empty() {
+            axalloc::release_byte_batch(&mut self.bytes);
+        }
+        if !self.frames.is_empty() {
+            global_allocator().dealloc_pages_4k_batch(&self.frames, UsageKind::PageCache);
+        }
+    }
+}
+
+/// Normally empty. Disposes of both a partial batch and an oversized or
+/// unbatchable owner outside the filesystem and directory locks.
+#[cfg(feature = "ext4")]
+#[derive(Default)]
+pub(crate) struct Release {
+    batch: Option<RetiredData>,
+    single: Option<InitialData>,
+}
+
+#[cfg(feature = "ext4")]
+impl Release {
+    #[inline(always)]
+    pub(crate) fn retire(&mut self, batch: &mut RetiredData, data: &mut InitialData, last: bool) {
+        match batch.collect(data) {
+            Ok(false) if !last => {}
+            Ok(_) => self.finish(batch),
+            Err(()) => self.unbatchable(batch, data),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish(&mut self, batch: &mut RetiredData) {
+        self.batch = Some(core::mem::take(batch));
+    }
+
+    #[cold]
+    fn unbatchable(&mut self, batch: &mut RetiredData, data: &mut InitialData) {
+        self.single = Some(core::mem::replace(data, InitialData::Bytes(Vec::new())));
+        self.finish(batch);
+    }
+}
 
 /// A pooled open description needs no file inode or dentry until observed.
 /// Parent references keep the original mount and path alive across chdir.

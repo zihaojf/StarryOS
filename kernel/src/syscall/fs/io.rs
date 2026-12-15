@@ -75,12 +75,20 @@ fn memory_io(file: &dyn FileLike, write: bool, vecs: &[IoVec]) -> Option<isize> 
 /// Read data from the file indicated by `fd`.
 ///
 /// Return the read size if success.
-#[unsafe(link_section = ".text.switch.read.begin")]
-pub fn sys_read(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
+#[inline]
+pub(crate) fn sys_read(
+    fd: i32, buf: *mut u8, len: usize,
+) -> core::ops::ControlFlow<axtask::UserWait<alloc::sync::Arc<Pipe>>, AxResult<isize>> {
     debug!("sys_read <= fd: {fd}, buf: {buf:p}, len: {len}");
     if (1..=8).contains(&len) {
-        return Pipe::read_short_fd(fd, buf, len).map(|n| n as _);
+        let result = Pipe::begin_short_read(fd, buf, len)?;
+        return core::ops::ControlFlow::Continue(result.map(|n| n as isize));
     }
+    core::ops::ControlFlow::Continue(read_file(fd, buf, len))
+}
+
+#[inline(never)]
+fn read_file(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     let file = get_file_like(fd)?;
     if let Some(n) = memory_io(&*file, false, &[IoVec { iov_base: buf, iov_len: len as _ }]) {
         return Ok(n);
@@ -114,12 +122,17 @@ pub fn sys_readv(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
 /// Write data to the file indicated by `fd`.
 ///
 /// Return the written size if success.
-#[unsafe(link_section = ".text.switch.core.write")]
+#[inline]
 pub fn sys_write(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     debug!("sys_write <= fd: {fd}, buf: {buf:p}, len: {len}");
     if (1..=8).contains(&len) {
         return Pipe::write_short_fd(fd, buf, len).map(|n| n as _);
     }
+    write_file(fd, buf, len)
+}
+
+#[inline(never)]
+fn write_file(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     let fd = crate::file::get_descriptor(fd)?;
     if let crate::file::DescriptorFile::Other(file) = &fd
         && let Some(n) = memory_io(&**file, true, &[IoVec { iov_base: buf, iov_len: len as _ }])

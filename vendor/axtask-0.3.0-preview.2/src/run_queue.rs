@@ -449,10 +449,6 @@ impl AxRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
 
 #[cfg(not(feature = "smp"))]
 impl CurrentRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
-    pub(crate) fn local_task(&self) -> &AxTaskRef {
-        &self.current_task
-    }
-
     #[unsafe(link_section = ".text.switch.read.wait")]
     pub fn block_local(&mut self) {
         let curr = &self.current_task;
@@ -788,6 +784,12 @@ impl AxRunQueue {
     // A reserved wake is already the first normal RR task. RT wins below.
     #[unsafe(link_section = ".text.switch.core.dispatch")]
     fn dispatch(&mut self, curr: &CurrentTask) {
+        let next = self.pick_next();
+        self.switch_to(curr, next);
+    }
+
+    #[inline(always)]
+    fn pick_next(&mut self) -> AxTaskRef {
         // Real-time tasks always win, the normal scheduler is consulted only
         // when no real-time task is ready.
         // Local IRQs are disabled here. On UP no concurrent CPU can enqueue
@@ -823,10 +825,24 @@ impl AxRunQueue {
             next.id_name(),
             next.state()
         );
-        self.switch_to(curr, next);
+        next
     }
 
     fn switch_to(&mut self, prev_task: &CurrentTask, next_task: AxTaskRef) {
+        if let Some((prev, next)) = self.activate(prev_task, next_task) {
+            // SAFETY: the scheduler pins both tasks throughout the transfer.
+            unsafe { (*prev).switch_to(&*next) };
+            #[cfg(feature = "smp")]
+            unsafe { clear_prev_task_on_cpu() };
+        }
+    }
+
+    // Selection, RT priority, scope, CPU ownership and accounting are common
+    // to kernel-stack switches and user-return switches.
+    #[inline]
+    fn activate(&mut self, prev_task: &CurrentTask, next_task: AxTaskRef)
+        -> Option<(*mut axhal::context::TaskContext, *mut axhal::context::TaskContext)>
+    {
         // Make sure that IRQs are disabled by kernel guard or other means.
         #[cfg(all(target_os = "none", feature = "irq"))] // Note: irq is faked under unit tests.
         debug_assert!(
@@ -842,7 +858,7 @@ impl AxRunQueue {
         next_task.set_preempt_pending(false);
         next_task.set_state(TaskState::Running);
         if prev_task.ptr_eq(&next_task) {
-            return;
+            return None;
         }
 
         // Claim the task as running, we do this before switching to it
@@ -881,14 +897,32 @@ impl AxRunQueue {
 
             #[cfg(feature = "profile")]
             crate::profile::inc_ctx_switch();
-            (*prev_ctx_ptr).switch_to(&*next_ctx_ptr);
-
-            // Current it's **next_task** running on this CPU, clear the `prev_task`'s `on_cpu` field
-            // to indicate that it has finished its scheduling process and no longer running on this CPU.
-            #[cfg(feature = "smp")]
-            clear_prev_task_on_cpu();
+            Some((prev_ctx_ptr, next_ctx_ptr))
         }
     }
+}
+
+// SAFETY: called only by the fixed user-loop driver with one live local
+// ticket. The caller must return the next context directly to that driver.
+#[cfg(all(not(feature = "smp"), any(target_arch = "riscv64", target_arch = "loongarch64")))]
+#[unsafe(link_section = ".text.switch.core.park")]
+pub(crate) unsafe fn park_user(sp: usize, resume: usize) -> Option<*const axhal::context::TaskContext> {
+    let curr = crate::current();
+    debug_assert!(!axhal::asm::irqs_enabled() && curr.is_running() && !curr.is_idle());
+    #[cfg(feature = "preempt")]
+    assert!(curr.can_preempt(1));
+    if !curr.begin_local_wait() {
+        return None;
+    }
+    #[cfg(feature = "profile")]
+    crate::profile::LOCAL_BLOCKS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: UP and the enrollment guard still excludes IRQs/preemption.
+    let rq = unsafe { RUN_QUEUE.current_ref_mut_raw() };
+    let next = rq.pick_next();
+    let (prev, next) = rq.activate(&curr, next).expect("blocked task selected itself");
+    // No ownership changes, scheduling, or current-task lookups after this.
+    unsafe { (*prev).suspend_user(&*next, sp, resume) };
+    Some(next)
 }
 
 /// Reaps exited tasks on the current CPU when IRQs and preemption are enabled.

@@ -181,6 +181,11 @@ handle_tlb_refill:
 .balign 64
 .Lpromoted_pairs:
     .zero 8192
+// Direct-mode UP placement hints, indexed by base-page pair. Each holds
+// the last exact virtual pair, a five-bit victim cursor and the set learned
+// from a completed hardware fill. There is no PFN, permission or ASID here.
+.Lsmall_placement:
+    .zero 2048
 .popsection
 
 // t1 = BADV, t2 = ASID. Revoke only needs the index, not the key.
@@ -208,6 +213,52 @@ handle_tlb_refill:
 .global handle_large_tlb_refill
 handle_large_tlb_refill:
     csrwr   $t0, LA_CSR_TLBRSAVE
+    .if {walk_cache}
+    csrwr   $t1, 0x32
+    csrwr   $t2, 0x33
+    csrwr   $t3, 0x34
+    csrrd   $t1, LA_CSR_TLBRBADV
+
+    // UP, ASID-tagged user roots only. One slot covers a 1 GiB interval.
+    // Key = (BADV[46:30] << 10) | ASID[9:0], value = PMD PA[47:12].
+    // Index = ((ASID & 63) << 3) | BADV[32:30]. An empty slot cannot
+    // match a nonzero ASID. The pool revokes all eight slots on reuse.
+    srli.d  $t3, $t1, 47
+    bnez    $t3, .Lwalk_plain
+    csrrd   $t0, 0x18
+    andi    $t0, $t0, 1023
+    beqz    $t0, .Lwalk_plain
+    srli.d  $t3, $t1, 30
+    slli.d  $t2, $t0, 3
+    bstrins.d $t2, $t3, 2, 0
+    andi    $t2, $t2, 511
+    slli.d  $t3, $t3, 10
+    or      $t0, $t3, $t0
+    la.pcrel $t3, LA_WALK_CACHE
+    alsl.d  $t2, $t2, $t3, 3
+    ld.d    $t3, $t2, 0
+    srli.d  $t3, $t3, 36
+    bne     $t3, $t0, .Lwalk_miss
+
+    ld.d    $t0, $t2, 0
+    bstrpick.d $t0, $t0, 35, 0
+    slli.d  $t0, $t0, 12
+    .if {profile_refill}
+    // Check every hit against a fresh walk before dereferencing the PMD.
+    // Never consume the suspect address if a lifecycle check fails.
+    csrrd   $t2, LA_CSR_PGD
+    lddir   $t2, $t2, 3
+    beqz    $t2, .Lwalk_mismatch
+    lddir   $t2, $t2, 2
+    bne     $t0, $t2, .Lwalk_mismatch
+    count_refill 56, $t2, $t3
+    .endif
+.Lwalk_leaf:
+    // A cached PMD never implies a valid mapping or a particular page size.
+    lddir   $t0, $t0, 1
+    beqz    $t0, .Llarge_invalid
+    bltz    $t1, .Llarge_kernel
+    .else
     csrrd   $t0, LA_CSR_PGD
     lddir   $t0, $t0, 3
     beqz    $t0, .Llarge_invalid
@@ -220,6 +271,7 @@ handle_large_tlb_refill:
     bltz    $t1, .Llarge_kernel
     csrwr   $t2, 0x33
     csrwr   $t3, 0x34
+    .endif
     // Only plain aligned page-table pointers can be indexed this way.
     // Huge descriptors and any other decorated pointers go to ldpte intact.
     andi    $t3, $t0, 0xfff
@@ -308,11 +360,47 @@ mtlb16_fill:
     csrwr   $t1, LA_CSR_TLBREHI
     csrrd   $t4, 0x35
     b       .Llarge_done
+    .if {walk_cache}
+.Lwalk_miss:
+    // Keep the slot address in t2 and the full key in t3. Never cache
+    // absent entries, huge descriptors or unrepresentable physical pointers.
+    move    $t3, $t0
+    csrrd   $t0, LA_CSR_PGD
+    lddir   $t0, $t0, 3
+    beqz    $t0, .Llarge_invalid
+    lddir   $t0, $t0, 2
+    beqz    $t0, .Llarge_invalid
+    rotri.d $t1, $t0, 12
+    srli.d  $t1, $t1, 36
+    bnez    $t1, .Lwalk_descriptor
+    slli.d  $t3, $t3, 36
+    srli.d  $t0, $t0, 12
+    or      $t3, $t3, $t0
+    st.d    $t3, $t2, 0
+    slli.d  $t0, $t0, 12
+    count_refill 64, $t2, $t3
+.Lwalk_descriptor:
+    csrrd   $t1, LA_CSR_TLBRBADV
+    b       .Lwalk_leaf
+    .if {profile_refill}
+.Lwalk_mismatch:
+    count_refill 72, $t2, $t3
+    .endif
+.Lwalk_plain:
+    csrrd   $t0, LA_CSR_PGD
+    lddir   $t0, $t0, 3
+    beqz    $t0, .Llarge_invalid
+    lddir   $t0, $t0, 2
+    beqz    $t0, .Llarge_invalid
+    b       .Lwalk_leaf
+.Llarge_invalid:
+    .else
 .Llarge_invalid:
     csrwr   $t1, 0x32
     csrwr   $t2, 0x33
     csrwr   $t3, 0x34
     csrrd   $t1, LA_CSR_TLBRBADV
+    .endif
     move    $t0, $t1
     bstrins.d $t0, $zero, 12, 0
     ori     $t0, $t0, 12
@@ -377,8 +465,72 @@ mtlb16_fill:
     ldpte   $t0, 0
     ldpte   $t0, 1
     addi.d  $t2, $t2, 1
-    b       .Lrecord_small
+    st.d    $t2, $t3, 0
+    count_refill 16, $t3, $t2
+
+    // Only a repeated base fill may reuse placement. LDPTE above has
+    // already loaded BOTH fresh PTEs. Large pages, unrecognised layouts
+    // and mismatches never use a software-selected index.
+    csrrd   $t1, LA_CSR_TLBREHI
+    andi    $t2, $t1, 63
+    xori    $t2, $t2, 12
+    bnez    $t2, .Lrandom_small
+    bstrpick.d $t0, $t1, 20, 13
+    la.pcrel $t3, .Lsmall_placement
+    alsl.d  $t3, $t0, $t3, 3
+    ld.d    $t0, $t3, 0
+    beqz    $t0, .Llearn_set
+    bstrins.d $t1, $t0, 12, 0
+    bne     $t1, $t0, .Llearn_set
+
+    // Rotate through ways in short bursts. Reusing one victim for a
+    // burst leaves other ways resident during a stream of colliding ASIDs.
+    // A stale cursor can only change the victim, never the translation.
+    addi.d  $t2, $t0, 256
+    srli.d  $t2, $t2, 8
+    bstrins.d $t1, $t2, 12, 8
+    st.d    $t1, $t3, 0
+    bstrpick.d $t2, $t0, 12, 10
+    andi    $t0, $t0, 255
+    bstrins.d $t0, $t2, 10, 8
+    lu12i.w $t2, 0xc000
+    or      $t0, $t0, $t2
+    csrwr   $t0, 0x10
+small_indexed_write:
+    tlbwr
+    csrwr   $t0, 0x10
+    b       .Llarge_done
+
+.Llearn_set:
+    // PRCFG3: split TLB, 8 ways of 256 sets, 64 MTLB entries. The STLB
+    // size is fixed at 4 KiB after boot. Verify the true set via TLBSRCH
+    // on TLBREHI after an ordinary TLBFILL. Restore the caller's TLBIDX.
+    tlbfill
+    csrrd   $t0, 0x23
+    li.w    $t2, 0x8073f2
+    bne     $t0, $t2, .Llarge_done
+    csrrd   $t0, 0x1e
+    xori    $t0, $t0, 12
+    bnez    $t0, .Llarge_done
+    csrrd   $t0, 0x10
+    tlbsrch
+    csrwr   $t0, 0x10
+    bstrpick.d $t2, $t0, 31, 31
+    bnez    $t2, .Llarge_done
+    bstrpick.d $t2, $t0, 15, 11
+    bnez    $t2, .Llarge_done
+    bstrins.d $t1, $zero, 12, 0
+    bstrins.d $t1, $t0, 7, 0
+    st.d    $t1, $t3, 0
+    b       .Llarge_done
+.Lrandom_small:
+    tlbfill
+    b       .Llarge_done
 .Llarge_kernel:
+    .if {walk_cache}
+    csrrd   $t3, 0x34
+    csrrd   $t2, 0x33
+    .endif
     csrrd   $t1, 0x32
     ldpte   $t0, 0
     ldpte   $t0, 1

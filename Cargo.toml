@@ -49,6 +49,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
+la-walk-cache = ["starry-kernel/la-walk-cache"]
 default = []
 profile = ["starry-kernel/profile"]
 release-log-error = ["dep:log", "log/release_max_level_error"]
@@ -90,6 +91,7 @@ platforms = ["riscv64gc-unknown-none-elf", "loongarch64-unknown-none-softfloat"]
 all-features = true
 
 [patch.crates-io]
+kspin = { path = "vendor/kspin-0.1.1" }
 # Track vendored kernel changes in Cargo incremental builds.
 kernel_guard = { path = "vendor/kernel_guard-0.1.3" }
 kernel-elf-parser = { path = "vendor/kernel-elf-parser-0.3.4" }

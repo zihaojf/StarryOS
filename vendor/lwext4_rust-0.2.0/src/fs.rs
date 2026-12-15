@@ -40,6 +40,7 @@ impl StagedPages for core::convert::Infallible {
 
 pub trait SystemHal {
     type Pages: StagedPages = core::convert::Infallible;
+    type Retired: Default = ();
     fn inode_materialized(_reason: MaterializeReason) {}
     fn now() -> Option<Duration>;
 }
@@ -272,6 +273,7 @@ pub use delayed::Payload as StagedData;
 pub struct Ext4Filesystem<Hal: SystemHal, Dev: BlockDevice> {
     inner: Box<ext4_fs>,
     delayed: Delayed<Hal::Pages>,
+    retired: Hal::Retired,
     pending: Vec<Option<PendingFile>>,
     closed: VecDeque<ClosedPage>,
     reserved: u64,
@@ -310,6 +312,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             let mut result = Self {
                 inner: fs,
                 delayed: Delayed::new(file_limit, byte_limit),
+                retired: Hal::Retired::default(),
                 pending: (0..SMALL_SLOTS).map(|_| None).collect(),
                 closed: VecDeque::new(),
                 reserved: 0,
@@ -909,7 +912,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         use delayed::StagedUnlink;
         let name = key.text();
         let mut invalidate = Some(invalidate);
-        match self.unlink_staged(dir, key, &mut invalidate, false) {
+        match self.unlink_staged(dir, key, &mut invalidate) {
             Some(StagedUnlink::Removed(id)) => return Ok((id, false)),
             Some(StagedUnlink::Pinned(id)) => self.materialize(id)?,
             Some(StagedUnlink::Allocated(id)) => {
@@ -984,6 +987,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn flush(&mut self) -> Ext4Result<()> {
+        self.retired = Hal::Retired::default();
         self.drain_delayed()?;
 
         self.reap_orphans()?;

@@ -470,6 +470,10 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
 
 impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Drop for PageTable64<M, PTE, H> {
     fn drop(&mut self) {
+        // The LoongArch refill cache references intermediate frames directly.
+        // Retire the owner before either reclamation strategy frees a frame.
+        #[cfg(all(target_arch = "loongarch64", feature = "la-walk-cache"))]
+        M::root_released(self.root_paddr());
         #[cfg(feature = "copy-from")]
         if *self.lent_subtrees.get_mut() {
             // Borrowers may have extended a subtree via a different root.
@@ -494,6 +498,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Drop for PageTable64<
                 }
             }
         }
+        #[cfg(not(all(target_arch = "loongarch64", feature = "la-walk-cache")))]
         M::root_released(self.root_paddr());
         H::dealloc_frame(self.root_paddr());
     }
@@ -1064,13 +1069,18 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                 // under that slot belongs to this destination and must be freed.
                 let borrowed = self.next_table(from).is_ok();
                 let was_borrowed = self.inner.borrowed_entries.set(first + offset, borrowed);
+                #[cfg(all(target_arch = "loongarch64", feature = "la-walk-cache"))]
+                let to = &crate::local_asid::replace_root_entry(root_paddr, to, *from);
                 if !was_borrowed && self.next_table(to).is_ok() {
                     // This subtree is being freed before drop. Its recorded
                     // frames must never be reclaimed again via the short list.
                     self.inner.owned_tables = None;
                     self.dealloc_tree(to.paddr(), 1);
                 }
-                *to = *from;
+                #[cfg(not(all(target_arch = "loongarch64", feature = "la-walk-cache")))]
+                {
+                    *to = *from;
+                }
             }
         }
         self.flusher = TlbFlusher::Full;

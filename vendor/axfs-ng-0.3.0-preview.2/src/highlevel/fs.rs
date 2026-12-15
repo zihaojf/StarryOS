@@ -2,7 +2,7 @@ use alloc::{
     borrow::{Cow, ToOwned},
     collections::vec_deque::VecDeque,
     string::String,
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 
@@ -25,17 +25,66 @@ pub static ROOT_FS_CONTEXT: Once<FsContext> = Once::new();
 /// Readers can pin a coherent root/cwd pair without holding the updater's
 /// mutex while they traverse the VFS. CLONE_FS shares this publication point.
 pub struct SharedFsContext {
-    published: kspin::SpinNoPreempt<Arc<FsContext>>,
+    published: kspin::SpinNoPreempt<Published>,
     writers: Mutex<()>,
+}
+
+// The most recent proof belongs to exactly this published root/cwd.
+// Eviction from the shared four-slot cache must still release the directory.
+struct Published {
+    fs: Arc<FsContext>,
+    recent: Weak<Prefix>,
 }
 
 impl SharedFsContext {
     fn new(ctx: FsContext) -> Self {
-        Self { published: kspin::SpinNoPreempt::new(Arc::new(ctx)), writers: Mutex::new(()) }
+        Self {
+            published: kspin::SpinNoPreempt::new(Published {
+                fs: Arc::new(ctx),
+                recent: Weak::new(),
+            }),
+            writers: Mutex::new(()),
+        }
     }
 
     pub fn snapshot(&self) -> Arc<FsContext> {
-        self.published.lock().clone()
+        self.published.lock().fs.clone()
+    }
+
+    /// Pin a directory proof in the same critical section as root/cwd.
+    /// A hit needs no second cache lock, separator search or ancestor walk.
+    #[inline]
+    pub fn unlink_sibling(&self, path: &str) -> Option<VfsResult<()>> {
+        let cached = self.published.lock().recent.upgrade();
+        if let Some(parent) = cached
+            && let Some(leaf) = parent.leaf(path)
+            && parent.epoch == axfs_ng_vfs::path_epoch()
+        {
+            return Some(parent.dir.unlink(leaf, false));
+        }
+        self.refill_sibling(path)
+    }
+
+    #[inline(never)]
+    fn refill_sibling(&self, path: &str) -> Option<VfsResult<()>> {
+        let (prefix, leaf) = path.rsplit_once('/')?;
+        if prefix.is_empty() || leaf.is_empty() || matches!(leaf, "." | "..") {
+            return None;
+        }
+        let (parent, old) = {
+            let mut published = self.published.lock();
+            let fs = &published.fs;
+            let base = fs.prefix_base(prefix);
+            let epoch = axfs_ng_vfs::path_epoch();
+            let parent = fs.prefixes.lock().find(base, prefix, epoch)?;
+            let old = core::mem::replace(&mut published.recent, Arc::downgrade(&parent));
+            (parent, old)
+        };
+        drop(old);
+        if parent.epoch != axfs_ng_vfs::path_epoch() {
+            return None;
+        }
+        Some(parent.dir.unlink(leaf, false))
     }
 
     pub fn lock(&self) -> FsContextGuard<'_> {
@@ -75,7 +124,12 @@ impl Drop for FsContextGuard<'_> {
     fn drop(&mut self) {
         if self.changed {
             // The old snapshot may own the last reference to a mount.
-            core::mem::swap(&mut *self.owner.published.lock(), &mut self.snapshot);
+            let old = {
+                let mut published = self.owner.published.lock();
+                core::mem::swap(&mut published.fs, &mut self.snapshot);
+                core::mem::take(&mut published.recent)
+            };
+            drop(old);
         }
     }
 }
@@ -108,8 +162,89 @@ struct Prefix {
     base: Location,
     path: String,
     epoch: usize,
-    ancestors: Arc<[Location]>,
+    ancestors: Vec<Location>,
     dir: Location,
+}
+
+impl Prefix {
+    /// Compare exactly the initialized prefix bytes. Both the short path
+    /// buffer and most heap strings are word aligned. Use narrower aligned
+    /// loads for the tail, never reading bytes beyond either string.
+    #[inline(always)]
+    fn same_bytes(&self, path: &[u8]) -> bool {
+        let len = self.path.len();
+        if path.len() != len {
+            return false;
+        }
+        let left = self.path.as_ptr();
+        let right = path.as_ptr();
+        if (left.addr() | right.addr()) & 7 != 0 {
+            return self.path.as_bytes() == path;
+        }
+        let mut i = 0;
+        // SAFETY: the inputs have the same length and 8-byte alignment.
+        // Each step consumes a complete integer, largest first, leaving
+        // the current offset aligned for the next smaller integer.
+        unsafe {
+            while len - i >= 8 {
+                if left.add(i).cast::<u64>().read() != right.add(i).cast::<u64>().read() {
+                    return false;
+                }
+                i += 8;
+            }
+            if len & 4 != 0 {
+                if left.add(i).cast::<u32>().read() != right.add(i).cast::<u32>().read() {
+                    return false;
+                }
+                i += 4;
+            }
+            if len & 2 != 0 {
+                if left.add(i).cast::<u16>().read() != right.add(i).cast::<u16>().read() {
+                    return false;
+                }
+                i += 2;
+            }
+            len & 1 == 0 || left.add(i).read() == right.add(i).read()
+        }
+    }
+
+    #[inline(always)]
+    fn leaf<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let n = self.path.len();
+        let bytes = path.as_bytes();
+        if bytes.len() <= n + 1 || bytes[n] != b'/' || !self.same_bytes(&bytes[..n]) {
+            return None;
+        }
+        let leaf = &path[n + 1..];
+        if matches!(leaf, "." | "..") || leaf.as_bytes().contains(&b'/') {
+            return None;
+        }
+        Some(leaf)
+    }
+
+    #[inline(always)]
+    fn matches(&self, base: &Location, path: &str, epoch: usize) -> bool {
+        self.epoch == epoch && self.base.ptr_eq(base) && self.same_bytes(path.as_bytes())
+    }
+}
+
+/// Front entry plus three alternatives. Only pointers move, never a
+/// directory or an ancestor list. Drop evicted references outside the lock.
+#[derive(Debug, Default)]
+struct PrefixCache {
+    slots: [Option<Arc<Prefix>>; 4],
+}
+
+impl PrefixCache {
+    fn find(&mut self, base: &Location, path: &str, epoch: usize) -> Option<Arc<Prefix>> {
+        let i = self.slots.iter().position(|slot| {
+            slot.as_ref().is_some_and(|p| p.matches(base, path, epoch))
+        })?;
+        if i != 0 {
+            self.slots.swap(0, i);
+        }
+        self.slots[0].clone()
+    }
 }
 
 /// Provides `std::fs`-like interface.
@@ -117,7 +252,7 @@ struct Prefix {
 pub struct FsContext {
     root_dir: Location,
     current_dir: Location,
-    prefixes: Arc<Mutex<VecDeque<Prefix>>>,
+    prefixes: Arc<kspin::SpinNoPreempt<PrefixCache>>,
 }
 
 impl FsContext {
@@ -126,7 +261,7 @@ impl FsContext {
         Self {
             root_dir: root_dir.clone(),
             current_dir: root_dir,
-            prefixes: Arc::new(Mutex::new(VecDeque::new())),
+            prefixes: Arc::new(kspin::SpinNoPreempt::new(PrefixCache::default())),
         }
     }
 
@@ -167,23 +302,39 @@ impl FsContext {
     /// Recheck search permissions on the original ancestor chain on cache hits.
     pub fn checked_prefix<'a>(&self,path:&'a str,check:Option<&dyn Fn(&Location)->bool>)
         -> Option<(Location,&'a str)> {
-        // Scan only the final component. ASCII '/' always ends on a UTF-8 boundary.
         let sep = path.as_bytes().iter().rposition(|&c| c == b'/')?;
-        let (prefix, leaf) = (&path[..sep], &path[sep + 1..]);
+        self.checked_parent(&path[..sep], &path[sep + 1..], check)
+    }
+
+    #[inline]
+    fn prefix_base(&self, prefix: &str) -> &Location {
+        if prefix.starts_with('/') { &self.root_dir } else { &self.current_dir }
+    }
+
+    /// Creation checks search access to every ancestor before using a hit.
+    pub fn checked_parent<'a>(
+        &self, prefix: &str, leaf: &'a str, check: Option<&dyn Fn(&Location) -> bool>,
+    ) -> Option<(Location, &'a str)> {
         if prefix.is_empty() || leaf.is_empty() || matches!(leaf, "." | "..") { return None; }
-        let base = if path.starts_with('/') { &self.root_dir } else { &self.current_dir };
+        let base = self.prefix_base(prefix);
         let epoch = axfs_ng_vfs::path_epoch();
-        // Sibling creates and unlinks usually reuse the last inserted parent.
-        let hit = self.prefixes.lock().iter().rev().find(|p| {
-            p.epoch == epoch && p.base.ptr_eq(base)
-                && crate::equal_bytes(p.path.as_bytes(), prefix.as_bytes())
-        }).map(|p| (p.dir.clone(), check.map(|_| p.ancestors.clone())));
-        if let Some((dir, ancestors))=hit {
-            if let (Some(check),Some(chain))=(check,ancestors) && !chain.iter().all(check) {
+        let hit = self.prefixes.lock().find(base, prefix, epoch);
+        if let Some(parent) = hit {
+            if check.is_some_and(|f| !parent.ancestors.iter().all(f))
+                || axfs_ng_vfs::path_epoch() != epoch
+            {
                 return None;
             }
-            return Some((dir,leaf));
+            return Some((parent.dir.clone(), leaf));
         }
+        self.walk_prefix(base, prefix, epoch, check).map(|dir| (dir, leaf))
+    }
+
+    #[inline(never)]
+    fn walk_prefix(
+        &self, base: &Location, prefix: &str, epoch: usize,
+        check: Option<&dyn Fn(&Location) -> bool>,
+    ) -> Option<Location> {
         let mut ancestors=Vec::new();
         let mut dir = base.clone();
         for component in prefix.strip_prefix('/').unwrap_or(prefix).split('/') {
@@ -195,10 +346,16 @@ impl FsContext {
             if !dir.is_dir() { return None; }
         }
         if axfs_ng_vfs::path_epoch() != epoch { return None; }
-        let mut cache = self.prefixes.lock();
-        if cache.len() == 4 { cache.pop_front(); }
-        cache.push_back(Prefix { ancestors:ancestors.into(), base: base.clone(), path: prefix.into(), epoch, dir: dir.clone() });
-        Some((dir, leaf))
+        let new = Arc::new(Prefix {
+            ancestors, base: base.clone(), path: prefix.into(), epoch, dir: dir.clone(),
+        });
+        let old = {
+            let mut cache = self.prefixes.lock();
+            cache.slots.rotate_right(1);
+            cache.slots[0].replace(new)
+        };
+        drop(old);
+        Some(dir)
     }
 
     /// Attempts to resolve a possible symlink, at the current location (this

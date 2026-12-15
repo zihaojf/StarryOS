@@ -16,6 +16,7 @@ SECTIONS
         . = ALIGN(4K);
         *(SORT_BY_NAME(.text.switch.core.*))
         . = ALIGN(4K);
+        *(SORT_BY_NAME(.text.switch.user.*))
         *(SORT_BY_NAME(.text.switch.read.*))
         *(.text .text.*)
         . = ALIGN(4K);

@@ -23,7 +23,7 @@ pub mod profile {
     // Updated by the single-CPU, non-interruptible LA refill handler.
     #[cfg(target_arch = "loongarch64")]
     #[unsafe(no_mangle)]
-    static AXCPU_LA_REFILLS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    static AXCPU_LA_REFILLS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
     /// LA large fills with and without a conflict scan, then small fallbacks.
     pub fn la_refills() -> (u64, u64, u64) {
@@ -43,6 +43,14 @@ pub mod profile {
         { [3, 4, 5, 6].map(|i| AXCPU_LA_REFILLS[i].load(Ordering::Relaxed)) }
         #[cfg(not(target_arch = "loongarch64"))]
         { [0; 4] }
+    }
+
+    /// Verified PMD hits, cache fills and discrepancies with a full walk.
+    pub fn la_walk_cache() -> [u64; 3] {
+        #[cfg(target_arch = "loongarch64")]
+        { [7, 8, 9].map(|i| AXCPU_LA_REFILLS[i].load(Ordering::Relaxed)) }
+        #[cfg(not(target_arch = "loongarch64"))]
+        { [0; 3] }
     }
 
     static CTX_ROOT_CHANGES: AtomicU64 = AtomicU64::new(0);
