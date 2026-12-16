@@ -670,6 +670,15 @@ impl Interface {
 
         let mut result = PollResult::None;
         let slots = sockets.slots_mut();
+        #[cfg(feature = "socket-tcp")]
+        let local_reply: core::cell::RefCell<Option<(IpRepr, TcpRepr<'static>)>> =
+            core::cell::RefCell::new(None);
+        #[cfg(feature = "socket-tcp")]
+        let has_local_reply = core::cell::Cell::new(false);
+        #[cfg(feature = "socket-tcp")]
+        let mut fallback_reply: Option<(IpRepr, TcpRepr<'static>)> = None;
+        #[cfg(feature = "socket-tcp")]
+        let mut has_fallback_reply = false;
         for idx in 0..slots.len() {
             let (before, rest) = slots.split_at_mut(idx);
             let (slot, after) = rest.split_first_mut().unwrap();
@@ -684,11 +693,6 @@ impl Interface {
             let mut neighbor_addr = None;
             #[cfg(feature = "socket-tcp")]
             let local_bulk = core::cell::Cell::new(false);
-            #[cfg(feature = "socket-tcp")]
-            let local_reply: core::cell::Cell<Option<(IpRepr, TcpRepr<'static>)>> =
-                core::cell::Cell::new(None);
-            #[cfg(feature = "socket-tcp")]
-            let mut fallback_reply: Option<(IpRepr, TcpRepr<'static>)> = None;
             let mut emit = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet, _fresh_tcp_data: bool,
                 #[cfg(feature = "socket-tcp")] _backing: crate::socket::tcp::LocalTcpBacking<'_>| {
                 #[cfg(feature = "socket-tcp")]
@@ -703,7 +707,10 @@ impl Interface {
                                 && tcp.control == TcpControl::None
                                 && tcp.payload.len() >= 4096,
                         );
-                        local_reply.set(reply);
+                        if let Some(reply) = reply {
+                            *local_reply.borrow_mut() = Some(reply);
+                            has_local_reply.set(true);
+                        }
                         result = PollResult::SocketStateChanged;
                         return Ok(());
                     }
@@ -770,7 +777,6 @@ impl Interface {
                 Socket::Tcp(socket) => {
                     let mut send_one = || {
                         local_bulk.set(false);
-                        local_reply.set(None);
                         let res = socket.dispatch(&mut self.inner, |inner, (ip, tcp), fresh_data, backing| {
                             emit(
                                 inner,
@@ -781,10 +787,13 @@ impl Interface {
                             )
                         });
                         let mut has_fallback = false;
-                        if let Some((ack_ip, ack_tcp)) = local_reply.take() {
-                            if let Some(reply) = socket.process(&mut self.inner, &ack_ip, &ack_tcp) {
-                                fallback_reply = Some(reply);
-                                has_fallback = true;
+                        if has_local_reply.replace(false) {
+                            if let Some((ack_ip, ack_tcp)) = local_reply.borrow_mut().take() {
+                                if let Some(reply) = socket.process(&mut self.inner, &ack_ip, &ack_tcp) {
+                                    fallback_reply = Some(reply);
+                                    has_fallback_reply = true;
+                                    has_fallback = true;
+                                }
                             }
                         }
                         (res, has_fallback)
@@ -826,16 +835,19 @@ impl Interface {
             };
 
             #[cfg(feature = "socket-tcp")]
-            if let Some((rip, rtcp)) = fallback_reply {
-                if let Some(token) = device.transmit(self.inner.now) {
-                    self.inner
-                        .dispatch_ip(
-                            token,
-                            PacketMeta::default(),
-                            Packet::new(rip, IpPayload::Tcp(rtcp)),
-                            &mut self.fragmenter,
-                        )
-                        .ok();
+            if has_fallback_reply {
+                has_fallback_reply = false;
+                if let Some((rip, rtcp)) = fallback_reply.take() {
+                    if let Some(token) = device.transmit(self.inner.now) {
+                        self.inner
+                            .dispatch_ip(
+                                token,
+                                PacketMeta::default(),
+                                Packet::new(rip, IpPayload::Tcp(rtcp)),
+                                &mut self.fragmenter,
+                            )
+                            .ok();
+                    }
                 }
             }
 

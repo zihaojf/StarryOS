@@ -21,7 +21,7 @@ use axpoll::{IoEvents, Pollable};
 use axtask::current;
 use downcast_rs::{DowncastSync, impl_downcast};
 use linux_raw_sys::general::{RLIMIT_NOFILE, stat, statx, statx_timestamp};
-use spin::RwLock;
+use crate::task::NoPreemptRwLock as RwLock;
 
 pub use self::{
     fs::{Directory, File, metadata_to_kstat, resolve_at, with_fs},
@@ -217,6 +217,15 @@ impl DescriptorFile {
             Self::Ephemeral(_) => true,
             Self::Pipe(_) => false,
             Self::Other(file) => file.always_read_write_ready(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn readiness(&self) -> IoEvents {
+        match self {
+            Self::Ephemeral(_) => IoEvents::IN | IoEvents::OUT,
+            Self::Pipe(pipe) => pipe.readiness(),
+            Self::Other(file) => file.readiness(),
         }
     }
 

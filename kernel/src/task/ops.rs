@@ -8,8 +8,9 @@ use axerrno::{AxError, AxResult};
 use axtask::{AxTaskRef, TaskInner, WeakAxTaskRef, current};
 use bytemuck::AnyBitPattern;
 use hashbrown::HashMap;
+use kspin::SpinNoPreempt;
 use linux_raw_sys::general::ROBUST_LIST_LIMIT;
-use spin::{Lazy, RwLock};
+use spin::Lazy;
 use starry_process::{Pid, ProcessGroup, Session};
 use starry_signal::{SignalInfo, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
@@ -21,31 +22,34 @@ use super::{
     send_signal_to_process, send_signal_to_thread,
 };
 
-static TASK_TABLE: Lazy<RwLock<HashMap<Pid, WeakAxTaskRef>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+static TASK_TABLE: Lazy<SpinNoPreempt<HashMap<Pid, WeakAxTaskRef>>> =
+    Lazy::new(|| SpinNoPreempt::new(HashMap::new()));
 
-static PROCESS_TABLE: RwLock<WeakMap<Pid, Weak<ProcessData>>> = RwLock::new(WeakMap::new());
+static PROCESS_TABLE: SpinNoPreempt<WeakMap<Pid, Weak<ProcessData>>> =
+    SpinNoPreempt::new(WeakMap::new());
 
-static PROCESS_GROUP_TABLE: RwLock<WeakMap<Pid, Weak<ProcessGroup>>> = RwLock::new(WeakMap::new());
+static PROCESS_GROUP_TABLE: SpinNoPreempt<WeakMap<Pid, Weak<ProcessGroup>>> =
+    SpinNoPreempt::new(WeakMap::new());
 
-static SESSION_TABLE: RwLock<WeakMap<Pid, Weak<Session>>> = RwLock::new(WeakMap::new());
+static SESSION_TABLE: SpinNoPreempt<WeakMap<Pid, Weak<Session>>> =
+    SpinNoPreempt::new(WeakMap::new());
 
 /// Cleanup expired entries in the task tables.
 ///
 /// This function is intended to be used during memory leak analysis to remove
 /// possible noise caused by expired entries in the [`WeakMap`].
 pub fn cleanup_task_tables() {
-    TASK_TABLE.write().retain(|_, v| v.strong_count() > 0);
-    PROCESS_TABLE.write().cleanup();
-    PROCESS_GROUP_TABLE.write().cleanup();
-    SESSION_TABLE.write().cleanup();
+    TASK_TABLE.lock().retain(|_, v| v.strong_count() > 0);
+    PROCESS_TABLE.lock().cleanup();
+    PROCESS_GROUP_TABLE.lock().cleanup();
+    SESSION_TABLE.lock().cleanup();
 }
 
 /// Register a newly spawned thread in `TASK_TABLE` when its process, group,
 /// and session are already registered and live.
 pub fn add_thread_to_table(task: &AxTaskRef) {
     let tid = task.id().as_u64() as Pid;
-    TASK_TABLE.write().insert(tid, task.weak_ref());
+    TASK_TABLE.lock().insert(tid, task.weak_ref());
 }
 
 /// Add the task, the thread and possibly its process, process group and session
@@ -53,27 +57,27 @@ pub fn add_thread_to_table(task: &AxTaskRef) {
 pub fn add_task_to_table(task: &AxTaskRef) {
     let tid = task.id().as_u64() as Pid;
 
-    let mut task_table = TASK_TABLE.write();
+    let mut task_table = TASK_TABLE.lock();
     task_table.insert(tid, task.weak_ref());
 
     let proc_data = &task.as_thread().proc_data;
     let proc = &proc_data.proc;
     let pid = proc.pid();
-    let mut proc_table = PROCESS_TABLE.write();
+    let mut proc_table = PROCESS_TABLE.lock();
     if proc_table.contains_key(&pid) {
         return;
     }
     proc_table.insert(pid, proc_data);
 
     let pg = proc.group();
-    let mut pg_table = PROCESS_GROUP_TABLE.write();
+    let mut pg_table = PROCESS_GROUP_TABLE.lock();
     if pg_table.contains_key(&pg.pgid()) {
         return;
     }
     pg_table.insert(pg.pgid(), &pg);
 
     let session = pg.session();
-    let mut session_table = SESSION_TABLE.write();
+    let mut session_table = SESSION_TABLE.lock();
     if session_table.contains_key(&session.sid()) {
         return;
     }
@@ -83,7 +87,7 @@ pub fn add_task_to_table(task: &AxTaskRef) {
 /// Lists all tasks.
 pub fn tasks() -> Vec<AxTaskRef> {
     TASK_TABLE
-        .read()
+        .lock()
         .values()
         .filter_map(Weak::upgrade)
         .collect()
@@ -95,7 +99,7 @@ pub fn get_task(tid: Pid) -> AxResult<AxTaskRef> {
         return Ok(current().clone());
     }
     TASK_TABLE
-        .read()
+        .lock()
         .get(&tid)
         .and_then(Weak::upgrade)
         .ok_or(AxError::NoSuchProcess)
@@ -103,7 +107,7 @@ pub fn get_task(tid: Pid) -> AxResult<AxTaskRef> {
 
 /// Lists all processes.
 pub fn processes() -> Vec<Arc<ProcessData>> {
-    PROCESS_TABLE.read().values().collect()
+    PROCESS_TABLE.lock().values().collect()
 }
 
 /// Finds the process with the given PID.
@@ -111,20 +115,20 @@ pub fn get_process_data(pid: Pid) -> AxResult<Arc<ProcessData>> {
     if pid == 0 {
         return Ok(current().as_thread().proc_data.clone());
     }
-    PROCESS_TABLE.read().get(&pid).ok_or(AxError::NoSuchProcess)
+    PROCESS_TABLE.lock().get(&pid).ok_or(AxError::NoSuchProcess)
 }
 
 /// Finds the process group with the given PGID.
 pub fn get_process_group(pgid: Pid) -> AxResult<Arc<ProcessGroup>> {
     PROCESS_GROUP_TABLE
-        .read()
+        .lock()
         .get(&pgid)
         .ok_or(AxError::NoSuchProcess)
 }
 
 /// Finds the session with the given SID.
 pub fn get_session(sid: Pid) -> AxResult<Arc<Session>> {
-    SESSION_TABLE.read().get(&sid).ok_or(AxError::NoSuchProcess)
+    SESSION_TABLE.lock().get(&sid).ok_or(AxError::NoSuchProcess)
 }
 
 /// Poll the timer
@@ -302,5 +306,5 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         }
     }
     thr.set_exit();
-    TASK_TABLE.write().remove(&(curr.id().as_u64() as Pid));
+    TASK_TABLE.lock().remove(&(curr.id().as_u64() as Pid));
 }

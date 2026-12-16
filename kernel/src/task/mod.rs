@@ -12,7 +12,7 @@ mod user;
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{
     cell::RefCell,
-    ops::Deref,
+    ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -22,7 +22,7 @@ use axtask::{TaskExt, TaskInner};
 pub(crate) use credentials::{Credentials, Ids};
 use extern_trait::extern_trait;
 use scope_local::{ActiveScope, Scope};
-use spin::RwLock;
+use NoPreemptRwLock as RwLock;
 use starry_process::Process;
 use starry_signal::{
     Signo,
@@ -43,6 +43,139 @@ impl<T> Deref for AssumeSync<T> {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+/// An RwLock that disables preemption while held so a holder on UP cannot be
+/// preempted by a real-time or peer thread and cause a spinlock livelock.
+/// On single-CPU (`!smp`), disabling preemption already provides mutual
+/// exclusion across tasks (never accessed from IRQ handlers), avoiding all
+/// atomic RMW instructions on hot FD table lookups.
+pub struct NoPreemptRwLock<T>(spin::RwLock<T>);
+
+pub struct NoPreemptRwLockReadGuard<'a, T> {
+    lock: &'a spin::RwLock<T>,
+    guard: Option<spin::RwLockReadGuard<'a, T>>,
+    _no_preempt: kernel_guard::NoPreempt,
+}
+
+pub struct NoPreemptRwLockWriteGuard<'a, T> {
+    lock: &'a spin::RwLock<T>,
+    guard: Option<spin::RwLockWriteGuard<'a, T>>,
+    _no_preempt: kernel_guard::NoPreempt,
+}
+
+impl<T> Deref for NoPreemptRwLockReadGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        if axtask::SINGLE_CPU {
+            // SAFETY: Single-CPU with preemption disabled; no IRQ accesses this lock.
+            unsafe { &*self.lock.as_mut_ptr() }
+        } else {
+            self.guard.as_deref().unwrap()
+        }
+    }
+}
+
+impl<T> Deref for NoPreemptRwLockWriteGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        if axtask::SINGLE_CPU {
+            unsafe { &*self.lock.as_mut_ptr() }
+        } else {
+            self.guard.as_deref().unwrap()
+        }
+    }
+}
+
+impl<T> DerefMut for NoPreemptRwLockWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        if axtask::SINGLE_CPU {
+            // SAFETY: Single-CPU with preemption disabled; exclusive writer.
+            unsafe { &mut *self.lock.as_mut_ptr() }
+        } else {
+            self.guard.as_deref_mut().unwrap()
+        }
+    }
+}
+
+impl<T> NoPreemptRwLock<T> {
+    #[inline]
+    pub const fn new(val: T) -> Self {
+        Self(spin::RwLock::new(val))
+    }
+
+    #[inline]
+    pub fn read(&self) -> NoPreemptRwLockReadGuard<'_, T> {
+        let _no_preempt = kernel_guard::NoPreempt::new();
+        let guard = if axtask::SINGLE_CPU {
+            None
+        } else {
+            Some(self.0.read())
+        };
+        NoPreemptRwLockReadGuard {
+            lock: &self.0,
+            guard,
+            _no_preempt,
+        }
+    }
+
+    #[inline]
+    pub fn write(&self) -> NoPreemptRwLockWriteGuard<'_, T> {
+        let _no_preempt = kernel_guard::NoPreempt::new();
+        let guard = if axtask::SINGLE_CPU {
+            None
+        } else {
+            Some(self.0.write())
+        };
+        NoPreemptRwLockWriteGuard {
+            lock: &self.0,
+            guard,
+            _no_preempt,
+        }
+    }
+
+    #[inline]
+    pub fn try_write(&self) -> Option<NoPreemptRwLockWriteGuard<'_, T>> {
+        let _no_preempt = kernel_guard::NoPreempt::new();
+        let guard = if axtask::SINGLE_CPU {
+            None
+        } else {
+            Some(self.0.try_write()?)
+        };
+        Some(NoPreemptRwLockWriteGuard {
+            lock: &self.0,
+            guard,
+            _no_preempt,
+        })
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+
+    #[inline]
+    pub fn writer_count(&self) -> usize {
+        if axtask::SINGLE_CPU {
+            0
+        } else {
+            self.0.writer_count()
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut T {
+        self.0.as_mut_ptr()
+    }
+}
+
+impl<T: Default> Default for NoPreemptRwLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
     }
 }
 

@@ -89,8 +89,9 @@ impl UdpSocket {
             return None;
         }
         let source = IpEndpoint::new(source_addr, sender.endpoint().port);
+        let _ = connected;
         let generation = SOCKET_SET.udp_generation();
-        let cached = if connected && generation != u64::MAX {
+        let cached = if generation != u64::MAX {
             self.local_peer
                 .lock()
                 .filter(|&(g, s, d, _)| (g, s, d) == (generation, source, dest))
@@ -113,7 +114,7 @@ impl UdpSocket {
                 }
             }
             let handle = receiver?;
-            if connected && generation != u64::MAX {
+            if generation != u64::MAX {
                 *self.local_peer.lock() = Some((generation, source, dest, handle));
             }
             handle

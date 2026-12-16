@@ -64,34 +64,55 @@ where
     }
     let [read, write, except] = &input;
     let mut files = SelectFiles::default();
-    let fixed = {
+    let mut ready = [Bitmap::<N>::new(); 3];
+    let (fixed_count, immediate_count) = {
         let handle = current_files();
         let table = handle.read();
         let mut fixed = Bitmap::<N>::new();
         let dest = fixed.as_mut();
         dest.copy_from_slice(&table.always_ready().as_bytes()[..dest.len()]);
+        ready[0] = *read & fixed;
+        ready[1] = *write & fixed;
+        let fixed_count = ready[0].len() + ready[1].len();
         let dynamic = (*read | *write | *except) & !fixed;
+        // Fast path: probe dynamic fds directly under the table read guard
+        // without cloning Arc<dyn FileLike> or calling wall_time().
+        let mut count = fixed_count;
         for index in &dynamic {
             let file = table.get(index).ok_or(AxError::BadFileDescriptor)?;
-            let mut interest = IoEvents::empty();
-            interest.set(IoEvents::IN, read.get(index));
-            interest.set(IoEvents::OUT, write.get(index));
-            interest.set(IoEvents::ERR, except.get(index));
-            files.0.push(SelectFile {
-                // Ephemeral regular files are always in the fixed bitmap.
-                file: file.inner.pin().into_file(),
-                index,
-                interest,
-            });
+            let raw = file.inner.readiness();
+            if read.get(index) && raw.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR) {
+                ready[0].set(index, true);
+                count += 1;
+            }
+            if write.get(index) && raw.intersects(IoEvents::OUT | IoEvents::ERR) {
+                ready[1].set(index, true);
+                count += 1;
+            }
+            if except.get(index) && raw.intersects(IoEvents::PRI | IoEvents::ERR) {
+                ready[2].set(index, true);
+                count += 1;
+            }
         }
-        fixed
+        if count == 0 && !dynamic.is_empty() {
+            for index in &dynamic {
+                let file = table.get(index).ok_or(AxError::BadFileDescriptor)?;
+                let mut interest = IoEvents::empty();
+                interest.set(IoEvents::IN, read.get(index));
+                interest.set(IoEvents::OUT, write.get(index));
+                interest.set(IoEvents::ERR, except.get(index));
+                files.0.push(SelectFile {
+                    file: file.inner.pin().into_file(),
+                    index,
+                    interest,
+                });
+            }
+        }
+        (fixed_count, count)
     };
-    let mut ready = [*read & fixed, *write & fixed, Bitmap::new()];
-    let fixed_count = ready[0].len() + ready[1].len();
-    let count = {
-        let deadline = timeout
-            .filter(|d| !d.is_zero())
-            .and_then(|d| d.checked_add(axhal::time::wall_time()));
+    let count = if immediate_count != 0 {
+        immediate_count
+    } else {
         let mut scan_ready = |allow_poll: bool| {
             let mut count = fixed_count;
             for entry in &files.0 {
@@ -151,6 +172,10 @@ where
         match blocking_io(&files, IoEvents::empty(), true, || scan_ready(true)) {
             Err(AxError::WouldBlock) if timeout == Some(Duration::ZERO) => Ok(0),
             Err(AxError::WouldBlock) => {
+                // Only read the hardware clock when we actually need to sleep.
+                let deadline = timeout
+                    .filter(|d| !d.is_zero())
+                    .and_then(|d| d.checked_add(axhal::time::wall_time()));
                 // The synchronous scan just found nothing. Register the waker
                 // before the next scan; that recheck catches racing arrivals.
                 let mut phase = 0u8;
@@ -171,8 +196,8 @@ where
                 .unwrap_or(Ok(0))
             }
             result => result,
-        }
-    }?;
+        }?
+    };
     for (ptr, bits) in pointers.iter().zip(&ready) {
         if bytes != 0 && !ptr.is_null() {
             vm_write_slice(ptr.address().as_mut_ptr(), &bits.as_bytes()[..bytes])?;

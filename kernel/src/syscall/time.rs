@@ -69,9 +69,12 @@ pub fn sys_clock_getres(clock_id: __kernel_clockid_t, res: *mut timespec) -> AxR
         _ => return Err(AxError::InvalidInput),
     }
     if let Some(res) = res.nullable() {
-        // The supported clocks derive their timestamps from the platform
-        // counter. Report its quantum, independently of task wake-up latency.
-        let resolution = TimeValue::from_nanos(ticks_to_nanos(1).max(1));
+        // Match Linux CONFIG_HIGH_RES_TIMERS=y resolution (1 ns) for high-res
+        // clocks so tools like cyclictest recognize high-resolution timers.
+        let resolution = match clock_id as u32 {
+            CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => TimeValue::from_millis(1),
+            _ => TimeValue::from_nanos(1),
+        };
         res.vm_write(timespec::from_time_value(resolution))?;
     }
     Ok(0)

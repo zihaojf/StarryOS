@@ -63,6 +63,7 @@ impl RouteTable {
 
 pub struct Router {
     local_tcp_progress: bool,
+    local_burst: u8,
     rx_buffer: PacketBuffer,
     tx_buffer: PacketBuffer,
     // Set only when every queued frame has the same IPv4 loopback endpoints.
@@ -82,6 +83,7 @@ impl Router {
         );
         Self {
             local_tcp_progress: false,
+            local_burst: 0,
             rx_buffer,
             tx_buffer,
             local_batch: None,
@@ -100,13 +102,19 @@ impl Router {
     }
 
     pub fn poll(&mut self, timestamp: Instant) {
+        let skip_ext = (self.local_burst & 63) != 0;
         for dev in &mut self.devices {
+            if skip_ext && dev.name() != "lo" {
+                continue;
+            }
             while !self.rx_buffer.is_full() && dev.recv(&mut self.rx_buffer, timestamp) {}
         }
     }
 
     pub fn dispatch(&mut self, timestamp: Instant) -> bool {
-        if core::mem::take(&mut self.local_tcp_progress) {
+        let progressed = core::mem::take(&mut self.local_tcp_progress);
+        if progressed {
+            self.local_burst = self.local_burst.wrapping_add(1);
             crate::device::LOOPBACK_POLL.wake();
         }
         let mut poll_next = false;
@@ -116,9 +124,13 @@ impl Router {
                     && rule.src == IpAddress::Ipv4(src)
                     && self.devices[rule.dev].take_tx_batch(&mut self.tx_buffer)
                 {
+                    self.local_burst = self.local_burst.wrapping_add(1);
                     return true;
                 }
             }
+        }
+        if !progressed && self.tx_buffer.is_empty() {
+            self.local_burst = 0;
         }
         while let Ok(((), packet)) = self.tx_buffer.dequeue() {
             match IpVersion::of_packet(packet).expect("got invalid IP packet") {

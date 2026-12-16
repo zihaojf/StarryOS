@@ -582,7 +582,7 @@ pub struct Socket<'a> {
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
     shared_tx: SharedRanges,
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-    tx_spares: [Option<SharedBytes>; 4],
+    tx_spares: [Option<SharedBytes>; 8],
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
     shared_rx: SharedRanges,
     // Reader address phase relative to the receive stream's logical head.
@@ -708,7 +708,7 @@ impl<'a> Socket<'a> {
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
             shared_tx: SharedRanges::default(),
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
-            tx_spares: [const { None }; 4],
+            tx_spares: [const { None }; 8],
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
             shared_rx: SharedRanges::default(),
             #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -1053,7 +1053,7 @@ impl<'a> Socket<'a> {
             self.shared_rx = SharedRanges::default();
             self.bulk_read_phase = None;
             self.shared_tx = SharedRanges::default();
-            self.tx_spares = [const { None }; 4];
+            self.tx_spares = [const { None }; 8];
         }
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
@@ -1506,7 +1506,12 @@ impl<'a> Socket<'a> {
                 self.push_tx_spare(bytes);
                 return self.send(fill);
             }
-            storage.resize(needed, 0);
+            // SAFETY: `fill` overwrites `storage[start..start + len]` and only
+            // `start..start + len` is ever exposed through `SharedSpan`.
+            #[allow(unsafe_code)]
+            unsafe {
+                storage.set_len(needed);
+            }
         }
         let start = writer_offset.wrapping_sub(storage.as_ptr().addr()) & mask;
         let (len, result) = fill(&mut storage[start..start + size]);

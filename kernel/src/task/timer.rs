@@ -10,7 +10,7 @@ use axtask::{
 };
 use event_listener::{Event, listener};
 use lazy_static::lazy_static;
-use spin::Mutex;
+use kspin::SpinNoPreempt as Mutex;
 use starry_signal::Signo;
 use strum::FromRepr;
 

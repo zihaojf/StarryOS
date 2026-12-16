@@ -13,7 +13,8 @@ pub const IP_PREFIX: u8 = 24;
 
 pub const STANDARD_MTU: usize = 1500;
 // Loopback frames stay inside the in-memory router and need no Ethernet framing.
-pub const LOOPBACK_MTU: usize = 32 * 1024;
+// 65528 <= u16::MAX, 8-byte aligned, TCP MSS = 65488 (16-byte aligned), fits 128 KiB in 2 segments.
+pub const LOOPBACK_MTU: usize = 65528;
 
 pub const TCP_RX_BUF_LEN: usize = 256 * 1024;
 pub const TCP_TX_BUF_LEN: usize = 256 * 1024;

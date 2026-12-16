@@ -270,7 +270,7 @@ impl CloneArgs {
         let files = if flags.contains(CloneFlags::FILES) {
             parent_files.clone()
         } else {
-            Arc::new(spin::RwLock::new(parent_files.read().clone()))
+            Arc::new(crate::task::NoPreemptRwLock::new(parent_files.read().clone()))
         };
         drop(parent_files);
         let thr = Thread::allocate(

@@ -948,7 +948,16 @@ fn reap_exited_tasks_slow() {
     // On UP this counter already bounds the local queue. A concurrent
     // preemption can drain it, so still handle an empty pop below.
     #[cfg(not(feature = "smp"))]
-    let n = EXITED_PENDING.load(Ordering::Acquire);
+    let mut n = EXITED_PENDING.load(Ordering::Acquire);
+    // Defer bulk zombie reaping while a real-time timer is armed so releasing
+    // hundreds of exited tasks (e.g. after hackbench) cannot stall cyclictest.
+    #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    if crate::future::has_realtime_timer() {
+        if n < 512 {
+            return;
+        }
+        n = 1;
+    }
     for _ in 0..n {
         #[cfg(feature = "smp")]
         let Some(task) = EXITED_TASKS.with_current(|tasks| tasks.pop_front()) else {
