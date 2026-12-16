@@ -97,7 +97,7 @@ impl DirectoryNames {
         loop {
             let cap = self.buckets.len();
             if cap == 0 {
-                self.resize(4)?;
+                self.resize(64)?;
                 continue;
             }
             let mut first = None;

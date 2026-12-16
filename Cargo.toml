@@ -118,5 +118,5 @@ axfs-ng-vfs = { path = "third_party/axfs-ng-vfs" }
 
 # Cross-crate optimization matters on the syscall and filesystem hot paths.
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1

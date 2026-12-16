@@ -297,7 +297,19 @@ impl TaskInner {
 
     #[inline]
     pub fn take_interrupt(&self) -> bool {
-        self.interrupted.load(Ordering::Acquire) && self.interrupted.swap(false, Ordering::AcqRel)
+        #[cfg(feature = "smp")]
+        {
+            self.interrupted.load(Ordering::Acquire) && self.interrupted.swap(false, Ordering::AcqRel)
+        }
+        #[cfg(not(feature = "smp"))]
+        {
+            if self.interrupted.load(Ordering::Relaxed) {
+                self.interrupted.store(false, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }
     }
 
     #[inline]
@@ -385,7 +397,9 @@ impl TaskInner {
     /// Clears the interrupt state of the task.
     #[inline]
     pub fn clear_interrupt(&self) {
-        self.interrupted.store(false, Ordering::Release);
+        if self.interrupted.load(Ordering::Relaxed) {
+            self.interrupted.store(false, Ordering::Release);
+        }
     }
 
     /// Interrupts the task.
@@ -592,34 +606,66 @@ impl TaskInner {
     #[inline]
     #[cfg(feature = "preempt")]
     pub(crate) fn is_need_resched(&self) -> bool {
-        self.need_resched.load(Ordering::Acquire)
+        #[cfg(feature = "smp")]
+        {
+            self.need_resched.load(Ordering::Acquire)
+        }
+        #[cfg(not(feature = "smp"))]
+        {
+            self.need_resched.load(Ordering::Relaxed)
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     #[cfg(feature = "preempt")]
     pub(crate) fn set_preempt_pending(&self, pending: bool) {
-        self.need_resched.store(pending, Ordering::Release)
+        #[cfg(feature = "smp")]
+        self.need_resched.store(pending, Ordering::Release);
+        #[cfg(not(feature = "smp"))]
+        self.need_resched.store(pending, Ordering::Relaxed);
     }
 
-    #[inline]
+    #[inline(always)]
     #[cfg(feature = "preempt")]
     pub(crate) fn can_preempt(&self, current_disable_count: usize) -> bool {
-        self.preempt_disable_count.load(Ordering::Acquire) == current_disable_count
+        #[cfg(feature = "smp")]
+        {
+            self.preempt_disable_count.load(Ordering::Acquire) == current_disable_count
+        }
+        #[cfg(not(feature = "smp"))]
+        {
+            self.preempt_disable_count.load(Ordering::Relaxed) == current_disable_count
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     #[cfg(feature = "preempt")]
     pub(crate) fn disable_preempt(&self) {
-        self.preempt_disable_count.fetch_add(1, Ordering::Release);
+        #[cfg(feature = "smp")]
+        {
+            self.preempt_disable_count.fetch_add(1, Ordering::Release);
+        }
+        #[cfg(not(feature = "smp"))]
+        {
+            let prev = self.preempt_disable_count.load(Ordering::Relaxed);
+            self.preempt_disable_count.store(prev + 1, Ordering::Relaxed);
+            core::sync::atomic::compiler_fence(Ordering::Acquire);
+        }
     }
 
     #[inline(always)]
     #[cfg(feature = "preempt")]
     pub(crate) fn enable_preempt(&self, resched: bool) {
-        if self.preempt_disable_count.fetch_sub(1, Ordering::Release) == 1
-            && resched
-            && self.need_resched.load(Ordering::Acquire)
-        {
+        #[cfg(feature = "smp")]
+        let reached_zero = self.preempt_disable_count.fetch_sub(1, Ordering::Release) == 1;
+        #[cfg(not(feature = "smp"))]
+        let reached_zero = {
+            core::sync::atomic::compiler_fence(Ordering::Release);
+            let prev = self.preempt_disable_count.load(Ordering::Relaxed);
+            self.preempt_disable_count.store(prev - 1, Ordering::Relaxed);
+            prev == 1
+        };
+        if reached_zero && resched && self.is_need_resched() {
             // If current task is pending to be preempted, do rescheduling.
             Self::current_check_preempt_pending();
         }

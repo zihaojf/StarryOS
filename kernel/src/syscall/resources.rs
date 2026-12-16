@@ -59,7 +59,7 @@ struct Rusage {
 
 impl Rusage {
     fn from_thread(thread: &Thread) -> Self {
-        let (utime, stime) = thread.time.borrow().output();
+        let (utime, stime) = crate::task::thread_cpu_time(thread);
         Self { utime, stime }
     }
 

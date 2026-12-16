@@ -250,9 +250,10 @@ impl ThreadSignalManager {
         uctx: &mut UserContext,
         restore_blocked: Option<SignalSet>,
     ) -> Option<(SignalInfo, SignalOSAction)> {
-        // Fast path
-        if !self.possibly_has_signal.load(Ordering::Acquire)
-            && !self.proc.possibly_has_signal.load(Ordering::Acquire)
+        // Fast path: relaxed loads avoid redundant hardware fences on every
+        // syscall return; `check_signals_slow` acquires the signal lock.
+        if !self.possibly_has_signal.load(Ordering::Relaxed)
+            && !self.proc.possibly_has_signal.load(Ordering::Relaxed)
         {
             return None;
         }

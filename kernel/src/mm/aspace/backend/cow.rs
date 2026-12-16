@@ -58,8 +58,16 @@ fn frame_counter(frame: PhysAddr) -> &'static AtomicU32 {
         .expect("COW frame outside allocator RAM")
 }
 
+#[inline]
 fn share_frame(frame: PhysAddr) -> AxResult {
-    frame_counter(frame)
+    let counter = frame_counter(frame);
+    if axtask::SINGLE_CPU {
+        let n = counter.load(Ordering::Relaxed);
+        let next = n.checked_add(1).ok_or(AxError::NoMemory)?;
+        counter.store(next, Ordering::Relaxed);
+        return Ok(());
+    }
+    counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
         .map(|_| ())
         .map_err(|_| AxError::NoMemory)
@@ -67,7 +75,16 @@ fn share_frame(frame: PhysAddr) -> AxResult {
 
 #[inline]
 fn release_last_owner(frame: PhysAddr) -> bool {
-    frame_counter(frame)
+    let counter = frame_counter(frame);
+    if axtask::SINGLE_CPU {
+        let n = counter.load(Ordering::Relaxed);
+        if n == 0 {
+            return true;
+        }
+        counter.store(n - 1, Ordering::Relaxed);
+        return false;
+    }
+    counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         .is_err()
 }

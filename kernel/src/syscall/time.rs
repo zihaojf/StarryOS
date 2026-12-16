@@ -27,7 +27,7 @@ pub fn sys_clock_gettime(clock_id: __kernel_clockid_t, ts: *mut timespec) -> AxR
         | CLOCK_BOOTTIME
         | linux_raw_sys::general::CLOCK_BOOTTIME_ALARM => monotonic_time(),
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
-            let (utime, stime) = current().as_thread().time.borrow().output();
+            let (utime, stime) = crate::task::thread_cpu_time(current().as_thread());
             utime + stime
         }
         _ => return Err(AxError::InvalidInput),
@@ -90,7 +90,7 @@ pub struct Tms {
 }
 
 pub fn sys_times(tms: *mut Tms) -> AxResult<isize> {
-    let (utime, stime) = current().as_thread().time.borrow().output();
+    let (utime, stime) = crate::task::thread_cpu_time(current().as_thread());
     let utime = utime.as_micros() as usize;
     let stime = stime.as_micros() as usize;
     tms.vm_write(Tms {
@@ -135,11 +135,16 @@ pub fn sys_setitimer(
 
     debug!("sys_setitimer <= type: {ty:?}, interval: {interval:?}, remained: {remained:?}");
 
-    let old = curr
-        .as_thread()
+    let thr = curr.as_thread();
+    let state = crate::task::TimerState::from_u8(
+        thr.timer_state.load(core::sync::atomic::Ordering::Relaxed),
+    );
+    let (old, armed) = thr
         .time
         .borrow_mut()
-        .set_itimer(ty, interval, remained);
+        .set_itimer(ty, interval, remained, state);
+    thr.timers_armed
+        .store(armed, core::sync::atomic::Ordering::Relaxed);
 
     if let Some(old_value) = old_value.nullable() {
         old_value.vm_write(itimerval {

@@ -136,21 +136,54 @@ pub fn poll_timer(task: &TaskInner) {
         // reentrant borrow, likely IRQ
         return;
     };
-    time.poll(|signo| {
+    let state = TimerState::from_u8(thr.timer_state.load(Ordering::Relaxed));
+    let armed = thr.timers_armed.load(Ordering::Relaxed);
+    let still_armed = time.poll_with_state(state, armed, |signo| {
         send_signal_thread_inner(task, thr, SignalInfo::new_kernel(signo));
     });
+    if armed != still_armed {
+        thr.timers_armed.store(still_armed, Ordering::Relaxed);
+    }
+}
+
+/// Returns up-to-date `(utime, stime)` for a thread, syncing the current
+/// thread's elapsed time on demand.
+pub fn thread_cpu_time(thr: &Thread) -> (axhal::time::TimeValue, axhal::time::TimeValue) {
+    let curr = axtask::current();
+    if curr
+        .try_as_thread()
+        .is_some_and(|cur_thr| core::ptr::eq(cur_thr, thr))
+    {
+        poll_timer(&curr);
+    }
+    thr.time.borrow().output()
+}
+
+#[cold]
+#[inline(never)]
+fn set_timer_state_slow(task: &TaskInner, thr: &Thread, state: TimerState) {
+    let Ok(mut time) = thr.time.try_borrow_mut() else {
+        thr.timer_state.store(state as u8, Ordering::Relaxed);
+        return;
+    };
+    let prev = TimerState::from_u8(thr.timer_state.load(Ordering::Relaxed));
+    let still_armed = time.poll_with_state(prev, true, |signo| {
+        send_signal_thread_inner(task, thr, SignalInfo::new_kernel(signo));
+    });
+    if !still_armed {
+        thr.timers_armed.store(false, Ordering::Relaxed);
+    }
+    thr.timer_state.store(state as u8, Ordering::Relaxed);
 }
 
 /// Sets the timer state.
+#[inline(always)]
 pub fn set_timer_state(task: &TaskInner, thr: &Thread, state: TimerState) {
-    let Ok(mut time) = thr.time.try_borrow_mut() else {
-        // reentrant borrow, likely IRQ
+    if thr.timers_armed.load(Ordering::Relaxed) {
+        set_timer_state_slow(task, thr, state);
         return;
-    };
-    time.poll(|signo| {
-        send_signal_thread_inner(task, thr, SignalInfo::new_kernel(signo));
-    });
-    time.set_state(state);
+    }
+    thr.timer_state.store(state as u8, Ordering::Relaxed);
 }
 
 #[repr(C)]

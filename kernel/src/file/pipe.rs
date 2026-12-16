@@ -522,8 +522,10 @@ impl Pipe {
         !self.read_side
     }
 
+    #[inline(always)]
     pub fn closed(&self) -> bool {
-        self.shared.endpoint_closed.load(Ordering::Acquire)
+        let order = if axtask::SINGLE_CPU { Ordering::Relaxed } else { Ordering::Acquire };
+        self.shared.endpoint_closed.load(order)
     }
 
     pub fn capacity(&self) -> usize {
@@ -805,8 +807,10 @@ impl FileLike for Pipe {
         Ok(())
     }
 
+    #[inline(always)]
     fn nonblocking(&self) -> bool {
-        self.non_blocking.load(Ordering::Acquire)
+        let order = if axtask::SINGLE_CPU { Ordering::Relaxed } else { Ordering::Acquire };
+        self.non_blocking.load(order)
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> AxResult<usize> {

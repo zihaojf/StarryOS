@@ -61,6 +61,10 @@ pub struct Thread {
     pipe_len: AtomicU8,
     /// Ready to exit
     exit: AtomicBool,
+    /// Current timer accounting state (`TimerState as u8`).
+    pub timer_state: AtomicU8,
+    /// Whether any interval timer (`ITIMER_*`) is armed on this thread.
+    pub timers_armed: AtomicBool,
     /// Indicates whether the thread is currently accessing user memory.
     accessing_user_memory: AtomicBool,
     /// The OOM score adjustment value.
@@ -141,6 +145,8 @@ impl Thread {
             robust_list_head: AtomicUsize::new(0),
             time: AssumeSync(RefCell::new(TimeManager::new())),
             exit: AtomicBool::new(false),
+            timer_state: AtomicU8::new(TimerState::Kernel as u8),
+            timers_armed: AtomicBool::new(false),
             oom_score_adj: AtomicI32::new(200),
             accessing_user_memory: AtomicBool::new(false),
             pipe_word: AtomicU64::new(0),
@@ -151,13 +157,17 @@ impl Thread {
         ThreadSlot(Some(slot))
     }
 
+    #[inline(always)]
     pub(crate) fn deliver_pipe_bytes(&self, bytes: [u8; 8], len: u8) {
         self.pipe_word.store(u64::from_ne_bytes(bytes), Ordering::Relaxed);
-        self.pipe_len.store(len, Ordering::Release);
+        let order = if axtask::SINGLE_CPU { Ordering::Relaxed } else { Ordering::Release };
+        self.pipe_len.store(len, order);
     }
 
+    #[inline(always)]
     pub(crate) fn take_pipe_bytes(&self) -> Option<([u8; 8], usize)> {
-        let len = self.pipe_len.load(Ordering::Acquire);
+        let order = if axtask::SINGLE_CPU { Ordering::Relaxed } else { Ordering::Acquire };
+        let len = self.pipe_len.load(order);
         if len == 0 {
             return None;
         }
@@ -208,8 +218,9 @@ impl Thread {
     }
 
     /// Check if the thread is ready to exit.
+    #[inline(always)]
     pub fn pending_exit(&self) -> bool {
-        self.exit.load(Ordering::Acquire)
+        self.exit.load(Ordering::Relaxed)
     }
 
     pub(crate) fn watch_exit(&self) -> ThreadExitWatch {
@@ -239,14 +250,18 @@ impl Thread {
     }
 
     /// Check if the thread is accessing user memory.
+    #[inline(always)]
     pub fn is_accessing_user_memory(&self) -> bool {
-        self.accessing_user_memory.load(Ordering::Acquire)
+        self.accessing_user_memory.load(Ordering::Relaxed)
     }
 
     /// Set the accessing user memory flag.
+    #[inline(always)]
     pub fn set_accessing_user_memory(&self, accessing: bool) {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
         self.accessing_user_memory
-            .store(accessing, Ordering::Release);
+            .store(accessing, Ordering::Relaxed);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 }
 

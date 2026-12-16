@@ -118,8 +118,11 @@ pub fn sys_kill(pid: i32, signo: u32) -> AxResult<isize> {
     let curr = current();
     let thr = curr.as_thread();
     let sender = thr.proc_data.proc.pid();
+    let curr_tid = curr.id().as_u64() as u32;
     let interrupt = |tid: Option<u32>| {
-        if let Some(tid) = tid && let Ok(task) = get_task(tid) { task.interrupt(); }
+        if let Some(tid) = tid && tid != curr_tid && let Ok(task) = get_task(tid) {
+            task.interrupt();
+        }
     };
     let deliver = |pid| -> AxResult<()> {
         let process = get_process_data(pid)?;

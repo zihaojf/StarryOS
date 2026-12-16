@@ -928,7 +928,12 @@ pub(crate) unsafe fn park_user(sp: usize, resume: usize) -> Option<*const axhal:
 /// Reaps exited tasks on the current CPU when IRQs and preemption are enabled.
 #[inline]
 pub(crate) fn reap_exited_tasks() {
-    if EXITED_PENDING.load(Ordering::Acquire) == 0 {
+    let order = if cfg!(feature = "smp") {
+        Ordering::Acquire
+    } else {
+        Ordering::Relaxed
+    };
+    if EXITED_PENDING.load(order) == 0 {
         return;
     }
     reap_exited_tasks_slow();

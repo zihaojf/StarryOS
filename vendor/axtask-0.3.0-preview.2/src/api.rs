@@ -446,6 +446,11 @@ pub fn run_idle() -> ! {
             if crate::future::poll_idle_realtime() {
                 continue;
             }
+            #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+            if !crate::future::has_realtime_timer() {
+                axhal::prepare_idle_pages();
+            }
+            #[cfg(not(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs"))))]
             axhal::prepare_idle_pages();
             #[cfg(feature = "profile")]
             axhal::profile::on_idle_enter();

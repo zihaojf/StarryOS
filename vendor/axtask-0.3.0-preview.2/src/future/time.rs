@@ -202,7 +202,9 @@ pub(crate) fn poll_idle_realtime() -> bool {
         if crate::current_run_queue::<NoPreemptIrqSave>().has_ready_tasks() {
             return true;
         }
-        core::hint::spin_loop();
+        for _ in 0..8 {
+            core::hint::spin_loop();
+        }
     }
 
     // An IRQ or signal may already have removed our timer. Drain the live
@@ -211,6 +213,17 @@ pub(crate) fn poll_idle_realtime() -> bool {
     let _guard = NoPreemptIrqSave::new();
     wake_due_timers();
     true
+}
+
+/// Returns true if a real-time task is currently waiting on a timer.
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+pub(crate) fn has_realtime_timer() -> bool {
+    with_current(|r| {
+        matches!(
+            r.wheel.first_key_value(),
+            Some((_, TimerWaiter::Realtime(task))) if task.is_realtime()
+        )
+    })
 }
 
 /// Future returned by `sleep` and `sleep_until`.

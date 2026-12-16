@@ -33,6 +33,11 @@ ifeq ($(LA_WALK_CACHE),1)
 LA_WALK_FEATURE := ,la-walk-cache
 endif
 
+# Let LLVM inline across the I/O and scheduling layers during full LTO.
+LTO_INLINE := -C llvm-args=-inline-threshold=600
+
+# Allow the linker to replace in-range AUIPC/JALR pairs with direct jumps.
+RV_RELAX := -C target-feature=+relax -C link-arg=--relax
 RV_TARGET := riscv64gc-unknown-none-elf
 LA_TARGET := loongarch64-unknown-none-softfloat
 
@@ -83,7 +88,7 @@ rv: prepare $(MKPHYSELF)
 	 AX_PLATFORM=$(RV_PLATFORM) \
 	 AX_TARGET=$(RV_TARGET) \
 	 $(COMMON_ENV) \
-	 RUSTFLAGS="-C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(RV_TARGET)/release/linker_$(RV_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
+	 RUSTFLAGS="$(LTO_INLINE) $(RV_RELAX) -C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(RV_TARGET)/release/linker_$(RV_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
 	 $(CARGO) build --release --offline --target $(RV_TARGET) --target-dir $(TARGET_DIR) \
 		--features "release-log-error,qemu,axfeat/bus-mmio"
 	@$(MKPHYSELF) $(RV_ELF) kernel-rv 0xffff_ffc0_0000_0000 0x8020_0000
@@ -96,7 +101,7 @@ la: prepare $(MKPHYSELF)
 	 AX_PLATFORM=$(LA_PLATFORM) \
 	 AX_TARGET=$(LA_TARGET) \
 	 $(COMMON_ENV) \
-	 RUSTFLAGS="-C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(LA_TARGET)/release/linker_$(LA_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
+	 RUSTFLAGS="$(LTO_INLINE) -C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(LA_TARGET)/release/linker_$(LA_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
 	 $(CARGO) build --release --offline --target $(LA_TARGET) --target-dir $(TARGET_DIR) \
 		--features "release-log-error,qemu$(LA_WALK_FEATURE)"
 	@$(MKPHYSELF) $(LA_ELF) kernel-la 0xffff_8000_0000_0000 0x0020_0040
@@ -109,7 +114,7 @@ rv-profile: prepare $(MKPHYSELF)
 	 AX_PLATFORM=$(RV_PLATFORM) \
 	 AX_TARGET=$(RV_TARGET) \
 	 $(COMMON_ENV) \
-	 RUSTFLAGS="-C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(RV_TARGET)/release/linker_$(RV_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
+	 RUSTFLAGS="$(LTO_INLINE) $(RV_RELAX) -C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(RV_TARGET)/release/linker_$(RV_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
 	 $(CARGO) build --release --offline --target $(RV_TARGET) --target-dir $(TARGET_DIR) \
 		--features "release-log-error,qemu,axfeat/bus-mmio,profile"
 	@$(MKPHYSELF) $(RV_ELF) kernel-rv-profile 0xffff_ffc0_0000_0000 0x8020_0000
@@ -122,7 +127,7 @@ la-profile: prepare $(MKPHYSELF)
 	 AX_PLATFORM=$(LA_PLATFORM) \
 	 AX_TARGET=$(LA_TARGET) \
 	 $(COMMON_ENV) \
-	 RUSTFLAGS="-C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(LA_TARGET)/release/linker_$(LA_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
+	 RUSTFLAGS="$(LTO_INLINE) -C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(LA_TARGET)/release/linker_$(LA_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
 	 $(CARGO) build --release --offline --target $(LA_TARGET) --target-dir $(TARGET_DIR) \
 		--features "release-log-error,qemu,profile$(LA_WALK_FEATURE)"
 	@$(MKPHYSELF) $(LA_ELF) kernel-la-profile 0xffff_8000_0000_0000 0x0020_0040

@@ -1,10 +1,133 @@
 use alloc::vec::Vec;
 
 use axerrno::{AxError, AxResult};
-use bitmaps::{BitOps, Bitmap};
 
 use super::FileDescriptor;
 use crate::task::AX_FILE_LIMIT;
+
+const WORDS: usize = AX_FILE_LIMIT / 64;
+
+#[derive(Clone, Copy, Default)]
+pub struct FdBits([u64; WORDS]);
+
+impl FdBits {
+    #[inline(always)]
+    pub fn set(&mut self, bit: usize, value: bool) {
+        let idx = bit >> 6;
+        let mask = 1u64 << (bit & 63);
+        if value {
+            self.0[idx] |= mask;
+        } else {
+            self.0[idx] &= !mask;
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `[u64; WORDS]` has no padding and is valid for any byte read.
+        unsafe { core::slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), WORDS * 8) }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    #[inline]
+    pub fn next_false_index(&self, start: usize) -> Option<usize> {
+        if start >= AX_FILE_LIMIT {
+            return None;
+        }
+        let mut word_idx = start >> 6;
+        let bit_off = start & 63;
+        let first_free = (!self.0[word_idx]) & (!0u64 << bit_off);
+        if first_free != 0 {
+            return Some((word_idx << 6) + first_free.trailing_zeros() as usize);
+        }
+        word_idx += 1;
+        while word_idx < WORDS {
+            let free = !self.0[word_idx];
+            if free != 0 {
+                return Some((word_idx << 6) + free.trailing_zeros() as usize);
+            }
+            word_idx += 1;
+        }
+        None
+    }
+}
+
+pub struct FdBitsIter<'a> {
+    bits: &'a FdBits,
+    front_word: usize,
+    front_cur: u64,
+    back_word: usize,
+    back_cur: u64,
+}
+
+impl<'a> FdBitsIter<'a> {
+    fn new(bits: &'a FdBits) -> Self {
+        Self {
+            bits,
+            front_word: 0,
+            front_cur: bits.0[0],
+            back_word: WORDS - 1,
+            back_cur: bits.0[WORDS - 1],
+        }
+    }
+}
+
+impl Iterator for FdBitsIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        while self.front_cur == 0 {
+            if self.front_word >= self.back_word {
+                return None;
+            }
+            self.front_word += 1;
+            self.front_cur = if self.front_word == self.back_word {
+                let w = self.back_cur;
+                self.back_cur = 0;
+                w
+            } else {
+                self.bits.0[self.front_word]
+            };
+        }
+        let tz = self.front_cur.trailing_zeros() as usize;
+        self.front_cur &= self.front_cur - 1;
+        Some((self.front_word << 6) + tz)
+    }
+}
+
+impl DoubleEndedIterator for FdBitsIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<usize> {
+        while self.back_cur == 0 {
+            if self.back_word <= self.front_word {
+                if self.front_cur != 0 {
+                    let lz = self.front_cur.leading_zeros() as usize;
+                    let bit = 63 - lz;
+                    self.front_cur &= !(1u64 << bit);
+                    return Some((self.front_word << 6) + bit);
+                }
+                return None;
+            }
+            self.back_word -= 1;
+            self.back_cur = if self.back_word == self.front_word {
+                let w = self.front_cur;
+                self.front_cur = 0;
+                w
+            } else {
+                self.bits.0[self.back_word]
+            };
+        }
+        let lz = self.back_cur.leading_zeros() as usize;
+        let bit = 63 - lz;
+        self.back_cur &= !(1u64 << bit);
+        Some((self.back_word << 6) + bit)
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct FileTable {
@@ -12,33 +135,59 @@ pub struct FileTable {
     // All fds below this bound are occupied. Defer searching above it until
     // another allocation: a close may make the same slot available again.
     next_fd: usize,
-    occupied: Bitmap<AX_FILE_LIMIT>,
-    always_ready: Bitmap<AX_FILE_LIMIT>,
+    cloexec_count: usize,
+    occupied: FdBits,
+    always_ready: FdBits,
 }
 
 impl FileTable {
+    #[inline(always)]
     pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
         self.slots.get(fd)?.as_ref()
     }
 
     pub fn set_cloexec(&mut self, fd: usize, enabled: bool) -> AxResult<()> {
-        self.slots
+        let entry = self
+            .slots
             .get_mut(fd)
             .and_then(Option::as_mut)
-            .ok_or(AxError::BadFileDescriptor)?
-            .cloexec = enabled;
+            .ok_or(AxError::BadFileDescriptor)?;
+        if entry.cloexec != enabled {
+            entry.cloexec = enabled;
+            if enabled {
+                self.cloexec_count += 1;
+            } else {
+                self.cloexec_count -= 1;
+            }
+        }
         Ok(())
     }
 
+    pub fn close_cloexec(&mut self) {
+        if self.cloexec_count == 0 {
+            return;
+        }
+        let len = self.slots.len();
+        for fd in 0..len {
+            if self.slots.get(fd).and_then(Option::as_ref).is_some_and(|e| e.cloexec) {
+                self.remove(fd);
+                if self.cloexec_count == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn ids(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        (&self.occupied).into_iter()
+        FdBitsIter::new(&self.occupied)
     }
 
     pub fn count(&self) -> usize {
         self.occupied.len()
     }
 
-    pub fn always_ready(&self) -> &Bitmap<AX_FILE_LIMIT> {
+    #[inline(always)]
+    pub fn always_ready(&self) -> &FdBits {
         &self.always_ready
     }
 
@@ -69,8 +218,8 @@ impl FileTable {
             return Err(AxError::TooManyOpenFiles);
         }
         let fd = if self.slots.get(start).is_some_and(Option::is_some) {
-            // Bitmap::next_false_index takes the full bitmap by value.
-            BitOps::next_false_index(self.occupied.as_value(), start)
+            self.occupied
+                .next_false_index(start)
                 .filter(|&fd| fd < limit)
                 .ok_or(AxError::TooManyOpenFiles)?
         } else {
@@ -90,9 +239,13 @@ impl FileTable {
 
     // [start, fd) was occupied. Advance past it only if we searched from
     // the lower bound. F_DUPFD and dup3 can leave lower slots free.
+    #[inline]
     fn install(&mut self, start: usize, fd: usize, entry: FileDescriptor) {
         debug_assert!(fd < AX_FILE_LIMIT && self.get(fd).is_none());
         let ready = entry.inner.always_ready();
+        if entry.cloexec {
+            self.cloexec_count += 1;
+        }
         if fd < self.slots.len() {
             self.slots[fd] = Some(entry);
         } else {
@@ -108,8 +261,12 @@ impl FileTable {
         }
     }
 
+    #[inline]
     pub fn remove(&mut self, fd: usize) -> Option<FileDescriptor> {
         let old = self.slots.get_mut(fd)?.take()?;
+        if old.cloexec {
+            self.cloexec_count -= 1;
+        }
         self.next_fd = self.next_fd.min(fd);
         self.occupied.set(fd, false);
         self.always_ready.set(fd, false);

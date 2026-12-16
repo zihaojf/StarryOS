@@ -47,6 +47,20 @@ pub(crate) fn handle_syscall(uctx: &mut UserContext) -> Option<axtask::UserWait<
         Some(Sysno::write)
     } else if nr == Sysno::unlinkat as usize {
         Some(Sysno::unlinkat)
+    } else if nr == Sysno::openat as usize {
+        Some(Sysno::openat)
+    } else if nr == Sysno::close as usize {
+        Some(Sysno::close)
+    } else if nr == Sysno::kill as usize {
+        Some(Sysno::kill)
+    } else if nr == Sysno::rt_sigreturn as usize {
+        Some(Sysno::rt_sigreturn)
+    } else if nr == Sysno::rt_sigaction as usize {
+        Some(Sysno::rt_sigaction)
+    } else if nr == Sysno::getppid as usize {
+        Some(Sysno::getppid)
+    } else if nr == Sysno::pselect6 as usize {
+        Some(Sysno::pselect6)
     } else {
         Sysno::new(nr)
     };

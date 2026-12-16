@@ -120,14 +120,26 @@ impl ITimer {
 }
 
 /// Represents the state of the timer.
-#[derive(Debug)]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimerState {
     /// Fallback state.
-    None,
+    None = 0,
     /// The timer is running in user space.
-    User,
+    User = 1,
     /// The timer is running in kernel space.
-    Kernel,
+    Kernel = 2,
+}
+
+impl TimerState {
+    #[inline(always)]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::User,
+            2 => Self::Kernel,
+            _ => Self::None,
+        }
+    }
 }
 
 // TODO(mivik): preempting does not change the timer state currently
@@ -138,8 +150,6 @@ pub struct TimeManager {
     utime_ns: usize,
     stime_ns: usize,
     last_wall_ns: usize,
-    state: TimerState,
-    timers_armed: bool,
 
     itimers: [ITimer; 3],
 }
@@ -155,10 +165,8 @@ impl TimeManager {
         Self {
             utime_ns: 0,
             stime_ns: 0,
-            last_wall_ns: 0,
-            state: TimerState::None,
+            last_wall_ns: monotonic_time_nanos() as usize,
             itimers: Default::default(),
-            timers_armed: false,
         }
     }
 
@@ -170,53 +178,64 @@ impl TimeManager {
     }
 
     /// Polls the time manager to update the timers and emit signals if
-    /// necessary.
-    pub fn poll(&mut self, emitter: impl Fn(Signo)) {
+    /// necessary. Returns whether any interval timer remains armed.
+    pub fn poll_with_state(
+        &mut self,
+        state: TimerState,
+        timers_armed: bool,
+        emitter: impl Fn(Signo),
+    ) -> bool {
         let now_ns = monotonic_time_nanos() as usize;
-        let delta = now_ns - self.last_wall_ns;
-        match self.state {
+        let delta = now_ns.saturating_sub(self.last_wall_ns);
+        match state {
             TimerState::User => self.utime_ns += delta,
             TimerState::Kernel => self.stime_ns += delta,
             TimerState::None => {}
         }
-        if self.timers_armed {
-            self.poll_itimers(delta, emitter);
-        }
         self.last_wall_ns = now_ns;
+        if timers_armed {
+            self.poll_itimers(state, delta, emitter)
+        } else {
+            false
+        }
     }
 
     #[inline(never)]
-    fn poll_itimers(&mut self, delta: usize, emitter: impl Fn(Signo)) {
-        if matches!(self.state, TimerState::User) {
+    fn poll_itimers(&mut self, state: TimerState, delta: usize, emitter: impl Fn(Signo)) -> bool {
+        if matches!(state, TimerState::User) {
             self.update_itimer(ITimerType::Virtual, delta, &emitter);
         }
-        if !matches!(self.state, TimerState::None) {
+        if !matches!(state, TimerState::None) {
             self.update_itimer(ITimerType::Prof, delta, &emitter);
         }
         self.update_itimer(ITimerType::Real, delta, &emitter);
-    }
-
-    /// Updates the timer state.
-    pub fn set_state(&mut self, state: TimerState) {
-        self.state = state;
+        self.any_armed()
     }
 
     /// Sets the interval timer of the specified type with the given interval
-    /// and remaining time.
+    /// and remaining time. Returns `(old_interval, old_remained)` and whether
+    /// any interval timer is now armed.
     pub fn set_itimer(
         &mut self,
         ty: ITimerType,
         interval_ns: usize,
         remained_ns: usize,
-    ) -> (TimeValue, TimeValue) {
+        state: TimerState,
+    ) -> ((TimeValue, TimeValue), bool) {
+        // Sync last_wall_ns before arming so prior elapsed time is not charged
+        // to the newly armed interval timer.
+        self.poll_with_state(state, false, |_| {});
         let old = mem::replace(
             &mut self.itimers[ty as usize],
             ITimer::new(interval_ns, remained_ns),
         );
-        self.refresh_armed();
+        let armed = self.any_armed();
         (
-            time_value_from_nanos(old.interval_ns),
-            time_value_from_nanos(old.remained_ns),
+            (
+                time_value_from_nanos(old.interval_ns),
+                time_value_from_nanos(old.remained_ns),
+            ),
+            armed,
         )
     }
 
@@ -229,13 +248,12 @@ impl TimeManager {
         )
     }
 
-    fn refresh_armed(&mut self) {
-        self.timers_armed = self.itimers.iter().any(|timer| timer.remained_ns != 0);
+    fn any_armed(&self) -> bool {
+        self.itimers.iter().any(|timer| timer.remained_ns != 0)
     }
 
     fn update_itimer(&mut self, ty: ITimerType, delta: usize, emitter: impl Fn(Signo)) {
         if self.itimers[ty as usize].update(delta) {
-            self.refresh_armed();
             emitter(ty.signo());
         }
     }
@@ -286,6 +304,9 @@ async fn alarm_task() {
 /// Spawns the alarm task.
 pub fn spawn_alarm_task() {
     info!("Initialize alarm...");
+    axtask::register_timer_irq_callback(|_| {
+        poll_timer(&axtask::current());
+    });
     axtask::spawn_raw(
         || block_on(alarm_task()),
         "alarm_task".to_owned(),

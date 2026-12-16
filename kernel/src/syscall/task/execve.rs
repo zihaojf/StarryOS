@@ -72,15 +72,7 @@ pub fn sys_execve(
     // Close CLOEXEC file descriptors
     curr.as_thread().unshare_files();
     let files = current_files();
-    let mut fd_table = files.write();
-    let cloexec_fds = fd_table
-        .ids()
-        .filter(|it| fd_table.get(*it).unwrap().cloexec)
-        .collect::<Vec<_>>();
-    for fd in cloexec_fds {
-        fd_table.remove(fd);
-    }
-    drop(fd_table);
+    files.write().close_cloexec();
 
     *uctx = UserContext::new(entry_point.as_usize(), user_stack_base, 0);
     #[cfg(target_arch = "loongarch64")]
