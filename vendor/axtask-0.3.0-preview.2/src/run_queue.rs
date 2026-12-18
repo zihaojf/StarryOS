@@ -4,7 +4,7 @@ use alloc::{collections::VecDeque, sync::Arc};
 use core::{
     future::poll_fn,
     mem::MaybeUninit,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll},
 };
 
@@ -199,8 +199,9 @@ pub(crate) struct AxRunQueue {
     scheduler: SpinRaw<Scheduler>,
     /// The ID of the CPU this run queue is associated with.
     cpu_id: usize,
-    /// Fast-path hint indicating whether any real-time task is currently queued.
-    rt_occupied: AtomicBool,
+    /// Avoid acquiring the shared queue on CPUs with no real-time work.
+    #[cfg(feature = "smp")]
+    rt_occupied: core::sync::atomic::AtomicBool,
 
     /// Ready real-time tasks, bucketed by priority. A task in a higher bucket is
     /// always picked before the normal scheduler is consulted.
@@ -208,7 +209,11 @@ pub(crate) struct AxRunQueue {
 }
 
 struct RtReadyQueue {
+    // Own the next task directly. A single wakeup in IRQ context needs
+    // neither a deque allocation nor a priority bitmap scan.
+    next: Option<AxTaskRef>,
     buckets: [VecDeque<AxTaskRef>; RT_PRIO_LEVELS],
+    // Only tasks behind the head contribute to this bitmap.
     occupied: u128,
 }
 
@@ -216,25 +221,47 @@ const _: () = assert!(RT_PRIO_LEVELS <= u128::BITS as usize);
 
 impl RtReadyQueue {
     fn highest(&self) -> Option<usize> {
-        self.occupied.checked_ilog2().map(|p| p as usize)
+        self.next.as_ref().map(|t| t.rt_priority() as usize)
     }
 
-    fn push(&mut self, task: AxTaskRef) {
+    fn push(&mut self, mut task: AxTaskRef, mut front: bool) {
+        let Some(next) = self.next.as_mut() else {
+            self.next = Some(task);
+            return;
+        };
+        if task.rt_priority() > next.rt_priority()
+            || (front && task.rt_priority() == next.rt_priority())
+        {
+            // The displaced head still precedes all peers of its priority.
+            core::mem::swap(&mut task, next);
+            front = true;
+        }
         let p = (task.rt_priority() as usize).min(RT_PRIO_LEVELS - 1);
-        self.buckets[p].push_back(task);
+        if front {
+            self.buckets[p].push_front(task);
+        } else {
+            self.buckets[p].push_back(task);
+        }
         self.occupied |= 1u128 << p;
     }
 
     fn pop(&mut self) -> Option<AxTaskRef> {
-        let p = self.highest()?;
-        let task = self.buckets[p].pop_front();
-        if self.buckets[p].is_empty() {
-            self.occupied &= !(1u128 << p);
+        let task = self.next.take()?;
+        if let Some(p) = self.occupied.checked_ilog2() {
+            let bucket = &mut self.buckets[p as usize];
+            self.next = bucket.pop_front();
+            if bucket.is_empty() {
+                self.occupied &= !(1u128 << p);
+            }
         }
-        task
+        Some(task)
     }
 
     fn remove(&mut self, task: &AxTaskRef) -> bool {
+        if self.next.as_ref().is_some_and(|t| Arc::ptr_eq(t, task)) {
+            self.pop();
+            return true;
+        }
         let p = (task.rt_priority() as usize).min(RT_PRIO_LEVELS - 1);
         let bucket = &mut self.buckets[p];
         let Some(index) = bucket.iter().position(|t| Arc::ptr_eq(t, task)) else {
@@ -316,7 +343,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         peer_ready();
         let should_preempt = task.should_preempt_current() && self.inner.cpu_id == this_cpu_id();
         if task.is_realtime() {
-            self.inner.rt_push(task);
+            self.inner.rt_push(task, false);
         } else {
             self.inner.scheduler.lock().add_task(task);
         }
@@ -351,7 +378,7 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
 
         if was_ready && removed && !task.is_idle() {
             if task.is_realtime() {
-                self.inner.rt_push(task.clone());
+                self.inner.rt_push(task.clone(), false);
             } else {
                 self.inner.scheduler.lock().add_task(task.clone());
             }
@@ -470,7 +497,7 @@ impl CurrentRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
 impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
     pub fn has_ready_tasks(&mut self) -> bool {
-        self.inner.rt_occupied.load(Ordering::Relaxed)
+        self.inner.rt.get_mut().next.is_some()
             || !self.inner.scheduler.get_mut().ready_empty()
     }
 
@@ -695,25 +722,36 @@ impl AxRunQueue {
             cpu_id,
             scheduler: SpinRaw::new(scheduler),
             rt: SpinRaw::new(RtReadyQueue {
+                next: None,
                 buckets: [const { VecDeque::new() }; RT_PRIO_LEVELS],
                 occupied: 0,
             }),
-            rt_occupied: AtomicBool::new(false),
+            #[cfg(feature = "smp")]
+            rt_occupied: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
     #[inline]
-    fn rt_push(&self, task: AxTaskRef) {
+    fn rt_push(&self, task: AxTaskRef, front: bool) {
         let mut rt = self.rt.lock();
-        rt.push(task);
+        rt.push(task, front);
+        #[cfg(feature = "smp")]
         self.rt_occupied.store(true, Ordering::Release);
     }
 
     #[inline]
-    fn rt_pop(&self) -> Option<AxTaskRef> {
+    fn rt_pop(&mut self) -> Option<AxTaskRef> {
+        #[cfg(feature = "smp")]
+        if !self.rt_occupied.load(Ordering::Acquire) {
+            return None;
+        }
+        #[cfg(feature = "smp")]
         let mut rt = self.rt.lock();
+        #[cfg(not(feature = "smp"))]
+        let rt = self.rt.get_mut();
         let task = rt.pop();
-        if rt.occupied == 0 {
+        #[cfg(feature = "smp")]
+        if rt.next.is_none() {
             self.rt_occupied.store(false, Ordering::Release);
         }
         task
@@ -723,7 +761,8 @@ impl AxRunQueue {
     fn rt_remove(&self, task: &AxTaskRef) -> bool {
         let mut rt = self.rt.lock();
         let removed = rt.remove(task);
-        if rt.occupied == 0 {
+        #[cfg(feature = "smp")]
+        if rt.next.is_none() {
             self.rt_occupied.store(false, Ordering::Release);
         }
         removed
@@ -768,10 +807,9 @@ impl AxRunQueue {
             #[cfg(feature = "smp")]
             task.set_cpu_id(self.cpu_id as _);
             if task.is_realtime() {
-                // Real-time tasks never enter the round-robin queue, they are
-                // re-inserted by priority so that `resched()` picks them ahead
-                // of every normal task.
-                self.rt_push(task);
+                // Preemption preserves the running task's position among
+                // its peers. An explicit yield or a wakeup joins the tail.
+                self.rt_push(task, preempt && current_state == TaskState::Running);
             } else {
                 self.scheduler.lock().put_prev_task(task, preempt);
             }
@@ -790,21 +828,7 @@ impl AxRunQueue {
 
     #[inline(always)]
     fn pick_next(&mut self) -> AxTaskRef {
-        // Real-time tasks always win, the normal scheduler is consulted only
-        // when no real-time task is ready.
-        // Local IRQs are disabled here. On UP no concurrent CPU can enqueue
-        // an RT task; the flag still selects RT work ahead of normal tasks.
-        let order = if cfg!(feature = "smp") {
-            Ordering::Acquire
-        } else {
-            Ordering::Relaxed
-        };
-        let rt_task = if self.rt_occupied.load(order) {
-            self.rt_pop()
-        } else {
-            None
-        };
-        let next = rt_task.or_else(|| {
+        let next = self.rt_pop().or_else(|| {
             // On UP the run queue guard already excludes every other accessor.
             #[cfg(not(feature = "smp"))]
             let scheduler = self.scheduler.get_mut();
