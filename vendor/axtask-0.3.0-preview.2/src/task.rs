@@ -394,6 +394,20 @@ impl TaskInner {
         true
     }
 
+    /// Whether a nonblocking return must go through the scheduler checks.
+    #[inline]
+    pub fn user_return_pending(&self) -> bool {
+        #[cfg(feature = "preempt")]
+        if self.is_need_resched() {
+            return true;
+        }
+        #[cfg(all(feature = "irq", not(feature = "smp")))]
+        if crate::future::has_realtime_timer() {
+            return true;
+        }
+        self.interrupted.load(Ordering::Relaxed)
+    }
+
     /// Clears the interrupt state of the task.
     #[inline]
     pub fn clear_interrupt(&self) {

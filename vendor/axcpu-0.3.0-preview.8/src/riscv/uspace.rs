@@ -52,21 +52,28 @@ impl UserContext {
     /// This function returns when an exception or syscall occurs.
     #[inline(always)]
     pub fn run(&mut self) -> ReturnReason {
+        crate::asm::disable_irqs();
+        // SAFETY: supervisor interrupts stay masked until the return below.
+        let reason = unsafe { self.run_irq_off() };
+        crate::asm::enable_irqs();
+        reason
+    }
+
+    /// Run to the next trap, leaving supervisor interrupts disabled.
+    ///
+    /// # Safety
+    /// The caller must hold local IRQ exclusion. Interrupts in user mode
+    /// are controlled independently by the saved SPIE bit.
+    #[inline(always)]
+    pub unsafe fn run_irq_off(&mut self) -> ReturnReason {
+        debug_assert!(!crate::asm::irqs_enabled());
         extern "C" {
             fn enter_user(uctx: &mut UserContext) -> usize;
         }
 
-        #[cfg(not(feature = "fp-simd"))]
-        crate::asm::disable_irqs();
-        let ret = loop {
+        loop {
             #[cfg(feature = "fp-simd")]
             let entered_lazy = {
-                // Capture FS while clearing only SIE. Sample afresh after a
-                // lazy-FP retry, since the trap may have changed hardware FS.
-                let status: usize;
-                unsafe {
-                    core::arch::asm!("csrrci {}, sstatus, 2", out(reg) status, options(nostack));
-                }
                 let pending = super::context::pending_fp_restore();
                 if pending != 0 {
                     // After execve, UserContext::new() sets FS=Initial; ensure a
@@ -79,7 +86,7 @@ impl UserContext {
                     true
                 } else {
                     if self.sstatus.fs() == FS::Initial
-                        && Sstatus::from_bits(status).fs() != FS::Initial
+                        && riscv::register::sstatus::read().fs() != FS::Initial
                     {
                         // Returning with FS=Initial must not relabel a previous image's
                         // dirty registers as pristine (in particular after exec).
@@ -109,10 +116,7 @@ impl UserContext {
             if let Some(reason) = self.handle_non_syscall(raw) {
                 break reason;
             }
-        };
-
-        crate::asm::enable_irqs();
-        ret
+        }
     }
 
     // Keep the interrupt/exception decoder out of the user task loop.

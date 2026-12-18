@@ -41,10 +41,7 @@ pub fn new_user_task_shared(
                     return_to_user(&curr, thr, &mut uctx);
                 }
                 while !thr.pending_exit() {
-                    let reason = {
-                        let _user_prof = crate::profile::UserGuard::enter();
-                        uctx.run()
-                    };
+                    let reason = run_user(&curr, thr, &mut uctx);
 
                     set_timer_state(&curr, thr, TimerState::Kernel);
 
@@ -66,6 +63,29 @@ pub fn new_user_task_shared(
         name,
         crate::config::KERNEL_STACK_SIZE,
     )
+}
+
+#[inline(always)]
+fn run_user(curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext) -> ReturnReason {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if axtask::SINGLE_CPU {
+        let _irq = kernel_guard::IrqSave::new();
+        loop {
+            let reason = {
+                let _user_prof = crate::profile::UserGuard::enter();
+                // SAFETY: _irq covers every entry. A non-query trap leaves
+                // this scope before fault resolution or blocking work.
+                unsafe { uctx.run_irq_off() }
+            };
+            if !matches!(reason, ReturnReason::Syscall)
+                || !crate::syscall::try_user_query(uctx, curr, thr)
+            {
+                return reason;
+            }
+        }
+    }
+    let _user_prof = crate::profile::UserGuard::enter();
+    uctx.run()
 }
 
 #[inline]

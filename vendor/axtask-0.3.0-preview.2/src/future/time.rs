@@ -289,7 +289,7 @@ pub(crate) fn poll_idle_realtime() -> bool {
 }
 
 /// Returns true while any direct real-time sleep is registered.
-#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+#[cfg(all(feature = "irq", not(feature = "smp")))]
 pub(crate) fn has_realtime_timer() -> bool {
     POLL_DEADLINE_NS.load(Ordering::Relaxed) != u64::MAX
 }

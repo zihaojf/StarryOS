@@ -55,25 +55,36 @@ impl UserContext {
     /// This function returns when an exception or syscall occurs.
     #[inline(always)]
     pub fn run(&mut self) -> ReturnReason {
+        Self::set_run_irqs(false);
+        // SAFETY: kernel interrupts stay masked until the return below.
+        let reason = unsafe { self.run_irq_off() };
+        Self::set_run_irqs(true);
+        reason
+    }
+
+    /// Run to the next trap, leaving kernel interrupts disabled.
+    ///
+    /// # Safety
+    /// The caller must hold local IRQ exclusion. User mode restores PIE
+    /// from the saved PRMD on each entry.
+    #[inline(always)]
+    pub unsafe fn run_irq_off(&mut self) -> ReturnReason {
+        debug_assert!(!crate::asm::irqs_enabled());
         extern "C" {
             fn enter_user(uctx: &mut UserContext);
         }
 
-        Self::set_run_irqs(false);
         unsafe { enter_user(self) };
 
         let estat = estat::read();
 
-        let ret = match estat.cause() {
+        match estat.cause() {
             Trap::Exception(Exception::Syscall) => {
                 self.era += 4;
                 ReturnReason::Syscall
             }
             cause => Self::handle_non_syscall(cause),
-        };
-
-        Self::set_run_irqs(true);
-        ret
+        }
     }
 
     // Only CRMD.IE changes, with the same compiler memory barrier as
@@ -84,9 +95,9 @@ impl UserContext {
         let value = if enabled { IE } else { 0 };
         unsafe {
             core::arch::asm!(
-                "csrxchg {}, {}, 0x0",
+                "csrxchg {}, $r12, 0x0",
                 inout(reg) value => _,
-                in(reg) IE,
+                in("$r12") IE,
                 options(nostack),
             );
         }

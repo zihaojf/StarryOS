@@ -242,6 +242,13 @@ impl ThreadSignalManager {
         }
     }
 
+    /// A conservative hint. The dequeue path takes the signal lock.
+    #[inline]
+    pub fn has_signal_work(&self) -> bool {
+        self.possibly_has_signal.load(Ordering::Relaxed)
+            || self.proc.possibly_has_signal.load(Ordering::Relaxed)
+    }
+
     /// Checks pending signals and handle them.
     ///
     /// Returns the signal number and the action the OS should take, if any.
@@ -250,11 +257,7 @@ impl ThreadSignalManager {
         uctx: &mut UserContext,
         restore_blocked: Option<SignalSet>,
     ) -> Option<(SignalInfo, SignalOSAction)> {
-        // Fast path: relaxed loads avoid redundant hardware fences on every
-        // syscall return; `check_signals_slow` acquires the signal lock.
-        if !self.possibly_has_signal.load(Ordering::Relaxed)
-            && !self.proc.possibly_has_signal.load(Ordering::Relaxed)
-        {
+        if !self.has_signal_work() {
             return None;
         }
         self.check_signals_slow(uctx, restore_blocked)

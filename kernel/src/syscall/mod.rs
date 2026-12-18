@@ -36,6 +36,50 @@ impl PendingRead {
     }
 }
 
+// Only side-effect-free queries can re-enter user mode without a second
+// scheduler and signal pass. On UP no producer runs between these checks
+// and the return instruction. An IRQ trap always takes the regular path.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline(always)]
+pub(crate) fn try_user_query(
+    uctx: &mut UserContext,
+    curr: &axtask::CurrentTask,
+    thr: &crate::task::Thread,
+) -> bool {
+    use crate::task::{TimerState, set_timer_state, unblock_next_signal};
+
+    let nr = uctx.sysno();
+    let sysno = if nr == Sysno::getppid as usize {
+        Sysno::getppid
+    } else if nr == Sysno::getpid as usize {
+        Sysno::getpid
+    } else if nr == Sysno::gettid as usize {
+        Sysno::gettid
+    } else {
+        return false;
+    };
+    if curr.user_return_pending()
+        || thr.pending_exit()
+        || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+        || thr.signal.has_signal_work()
+    {
+        return false;
+    }
+    set_timer_state(curr, thr, TimerState::Kernel);
+    crate::profile::record_syscall_entry(true);
+    let _prof = crate::profile::SyscallGuard::enter(nr);
+    let result = match sysno {
+        Sysno::getppid => sys_getppid(),
+        Sysno::getpid => sys_getpid(),
+        Sysno::gettid => sys_gettid(),
+        _ => unreachable!(),
+    };
+    set_result(uctx, result);
+    unblock_next_signal();
+    set_timer_state(curr, thr, TimerState::User);
+    true
+}
+
 // Keep ordinary I/O out of the large syscall dispatch frame. Both paths
 // share accounting and the caller's signal/preemption checks.
 #[inline]
@@ -96,6 +140,11 @@ pub(crate) fn handle_syscall(uctx: &mut UserContext) -> Option<axtask::UserWait<
 #[inline]
 fn finish_io(uctx: &mut UserContext, sysno: Sysno, result: axerrno::AxResult<isize>) {
     debug!("Syscall {sysno} return {result:?}");
+    set_result(uctx, result);
+}
+
+#[inline(always)]
+fn set_result(uctx: &mut UserContext, result: axerrno::AxResult<isize>) {
     uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
 }
 
@@ -735,5 +784,5 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
         }
     }
 
-    uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
+    set_result(uctx, result);
 }
