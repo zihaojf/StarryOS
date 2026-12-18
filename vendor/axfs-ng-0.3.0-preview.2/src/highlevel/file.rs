@@ -573,6 +573,7 @@ impl RetiredData {
     #[inline(always)]
     fn collect(&mut self, data: &mut InitialData) -> Result<bool, ()> {
         match data {
+            InitialData::Zero(_) => Ok(false),
             InitialData::Bytes(buf) => {
                 if buf.capacity() == 0 { return Ok(false); }
                 if buf.capacity() > PAGE_SIZE / 2 { return Err(()); }

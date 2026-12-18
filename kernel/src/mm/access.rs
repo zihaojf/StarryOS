@@ -537,6 +537,58 @@ pub struct VmBytes {
 }
 
 impl VmBytes {
+    /// Consume a complete zero-filled range, or leave the cursor untouched.
+    /// The ordinary copy handles nonzero data, faults and partial writes.
+    pub(crate) fn take_zeroes(&mut self, limit: usize) -> Option<usize> {
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        {
+            let start = self.ptr.addr();
+            let len = self.len;
+            if len < 512 || len > limit || len & 63 != 0 || start & 7 != 0 {
+                return None;
+            }
+            check_access(start, len).ok()?;
+            let zero = access_user_memory(|| {
+                let bits: usize;
+                macro_rules! scan {
+                    ($load:literal, $addi:literal, $jump:literal, $fault:literal) => {
+                        // SAFETY: each iteration consumes 32 aligned bytes
+                        // at both ends of the checked range. Every load has
+                        // a fixup. Either nonzero half ends the scan.
+                        unsafe {
+                            core::arch::asm!(
+                                "2:", concat!($addi, " {end}, {end}, -32"),
+                                ".irp base, {addr}, {end}", ".irp off, 0,8,16,24",
+                                $load, "or {bits}, {bits}, {word}",
+                                ".pushsection __ex_table, \"a\"", ".balign 8",
+                                ".quad 3b, 4f", ".popsection", ".endr",
+                                "bnez {bits}, 5f", ".endr",
+                                concat!($addi, " {addr}, {addr}, 32"),
+                                "bne {addr}, {end}, 2b", $jump, $fault, "5:",
+                                bits = inout(reg) 0usize => bits, word = out(reg) _,
+                                addr = inout(reg) start => _, end = inout(reg) start + len => _,
+                                options(nostack),
+                            );
+                        }
+                    };
+                }
+                #[cfg(target_arch = "riscv64")]
+                scan!("3: ld {word}, \\off(\\base)", "addi", "j 5f", "4: li {bits}, 1");
+                #[cfg(target_arch = "loongarch64")]
+                scan!(
+                    "3: ld.d {word}, \\base, \\off", "addi.d", "b 5f", "4: addi.d {bits}, $zero, 1"
+                );
+                bits == 0
+            });
+            if zero {
+                self.ptr = self.ptr.wrapping_add(len);
+                self.len = 0;
+                return Some(len);
+            }
+        }
+        None
+    }
+
     /// Creates a new `VmBytes` from a raw pointer and a length.
     pub fn new(ptr: *const u8, len: usize) -> Self {
         Self { ptr, len }

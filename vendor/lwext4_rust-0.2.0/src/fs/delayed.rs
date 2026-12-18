@@ -229,8 +229,10 @@ pub(super) enum StagedUnlink<T> {
 
 // Keep the usual byte storage for partial writes, sparse files and direct
 // I/O. An evicted, complete cache can instead donate its existing frames.
-/// Private bytes or exclusively owned frames for a delayed regular file.
+/// Initialized data for a delayed regular file.
 pub enum Payload<P> {
+    /// Written zeroes still reserve and publish the full on-disk range.
+    Zero(usize),
     Bytes(Vec<u8>),
     Pages { owner: P, len: usize },
 }
@@ -238,6 +240,7 @@ pub enum Payload<P> {
 impl<P: StagedPages> Payload<P> {
     pub fn len(&self) -> usize {
         match self {
+            Self::Zero(len) => *len,
             Self::Bytes(data) => data.len(),
             Self::Pages { len, .. } => *len,
         }
@@ -245,6 +248,7 @@ impl<P: StagedPages> Payload<P> {
 
     fn charge(&self) -> usize {
         match self {
+            Self::Zero(_) => 0,
             Self::Bytes(bytes) => bytes.len(),
             Self::Pages { len, .. } => len.next_multiple_of(P::GRANULARITY),
         }
@@ -256,6 +260,7 @@ impl<P: StagedPages> Payload<P> {
 
     fn chunk(&self, offset: usize) -> &[u8] {
         match self {
+            Self::Zero(len) => &[0; 4096][..(*len - offset).min(4096)],
             Self::Bytes(data) => &data[offset..],
             Self::Pages { owner, len } => {
                 let bytes = owner.chunk(offset);
@@ -279,6 +284,7 @@ impl<P: StagedPages> Payload<P> {
 
     pub(super) fn truncate(&mut self, size: usize) {
         match self {
+            Self::Zero(len) => *len = size,
             Self::Bytes(data) => {
                 data.truncate(size);
                 data.shrink_to_fit();
@@ -576,7 +582,7 @@ impl<P: StagedPages> Delayed<P> {
 
     pub(super) fn touch(&mut self, id: u32) {
         let Some(slot) = self.nodes.position(id) else { return };
-        let has_data = !self.nodes.at(slot).data.is_empty();
+        let has_data = self.nodes.at(slot).data.charge() != 0;
         self.nodes.relink(slot, has_data);
     }
 
@@ -1104,7 +1110,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         p.data = data;
         self.delayed.reserved.resize(&mut p.attr, len as u64);
         self.delayed.bytes += charge;
-        self.delayed.nodes.relink(slot, true);
+        self.delayed.nodes.relink(slot, charge != 0);
         true
     }
 
@@ -1130,6 +1136,10 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let budget = self.delayed.byte_limit - self.delayed.bytes;
         let unit = H::Pages::GRANULARITY;
         let extra = match (&mut p.data, &mut data) {
+            (Payload::Zero(len), Payload::Zero(_)) if *len == offset => {
+                *len = end;
+                0
+            }
             (Payload::Bytes(bytes), Payload::Bytes(more)) if end <= unit / 2 => {
                 let extra = more.len();
                 if bytes.len() != offset || extra > budget || bytes.try_reserve_exact(extra).is_err() {
@@ -1225,11 +1235,16 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             .checked_add(buf.len() as u64)
             .ok_or(Ext4Error::new(EFBIG as _, None))?;
         self.check_growth(p.attr.size, end)?;
-        let extra = (end as usize).saturating_sub(p.data.len());
+        // Mutation converts any representation to private bytes. Charge
+        // the resulting allocation, including the previous zero prefix.
+        let len = p.data.len();
+        let charge = p.data.charge();
+        let new_charge = len.max(end as usize);
+        let required = new_charge.saturating_sub(charge);
         let available = self.delayed.byte_limit - self.delayed.bytes;
-        if end > self.delayed.byte_limit as u64 || extra > available {
+        if new_charge > self.delayed.byte_limit || required > available {
             if end > SMALL_BYTES as u64 || end > self.delayed.byte_limit as u64
-                || !self.reclaim_for(id, extra)?
+                || !self.reclaim_for(id, required)?
             {
                 self.materialize_for(id, MaterializeReason::ByteLimit)?;
                 return Ok(false);
@@ -1237,10 +1252,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         }
         let slot = self.delayed.nodes.position(id).unwrap();
         let p = self.delayed.nodes.at_mut(slot);
-        let first_data = p.data.len() == 0 && extra != 0;
-        let slack = p.data.charge() - p.data.len();
+        let extra = new_charge - len;
         let data = p.data.writable(extra)?;
-        self.delayed.bytes -= slack;
+        self.delayed.bytes = self.delayed.bytes - charge + new_charge;
         let start = offset as usize;
         if extra == 0 {
             data[start..end as usize].copy_from_slice(buf);
@@ -1253,12 +1267,11 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             let overlap = data.len() - start;
             data[start..].copy_from_slice(&buf[..overlap]);
             data.extend_from_slice(&buf[overlap..]);
-            self.delayed.bytes += extra;
         }
         if end > p.attr.size {
             self.delayed.reserved.resize(&mut p.attr, end);
         }
-        if first_data {
+        if charge == 0 && new_charge != 0 {
             self.delayed.nodes.relink(slot, true);
         }
         Ok(true)

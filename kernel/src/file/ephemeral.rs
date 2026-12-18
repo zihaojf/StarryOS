@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use axerrno::AxResult;
-use axfs::{EphemeralFile, FileFlags};
+use axfs::{EphemeralFile, FileFlags, InitialData};
 use axfs_ng_vfs::{Location, OpenOptions};
 use axsync::Mutex;
 
@@ -124,8 +124,13 @@ impl Ephemeral {
         let slot = &SLOTS[self.0];
         let room = slot.room.load(Ordering::Relaxed);
         // No descriptor, slot or filesystem lock may span a user fault.
-        let Some(data) = EphemeralFile::prepare_write(src, room)? else {
-            return self.file().inner().write(src);
+        let data = if let Some(len) = src.take_zeroes(room) {
+            InitialData::Zero(len)
+        } else {
+            let Some(data) = EphemeralFile::prepare_write(src, room)? else {
+                return self.file().inner().write(src);
+            };
+            data
         };
         let mut state = slot.state.lock();
         let data = match &mut *state {
