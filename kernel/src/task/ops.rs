@@ -17,7 +17,7 @@ use starry_vm::{VmMutPtr, VmPtr};
 use weak_map::WeakMap;
 
 use super::{
-    AsThread, FutexKey, ProcessData, Thread, TimerState, futex_table_for,
+    AsThread, FutexKey, ITimerType, ProcessData, Thread, TimerState, arm_real_timer, futex_table_for,
     has_shared_futex_tables, send_signal_thread_inner,
     send_signal_to_process, send_signal_to_thread,
 };
@@ -136,17 +136,32 @@ pub fn poll_timer(task: &TaskInner) {
     let Some(thr) = task.try_as_thread() else {
         return;
     };
+    charge_elapsed(task, thr);
+}
+
+fn charge_elapsed(task: &TaskInner, thr: &Thread) {
     let Ok(mut time) = thr.time.try_borrow_mut() else {
         // reentrant borrow, likely IRQ
         return;
     };
     let state = TimerState::from_u8(thr.timer_state.load(Ordering::Relaxed));
     let armed = thr.timers_armed.load(Ordering::Relaxed);
-    let still_armed = time.poll_with_state(state, armed, |signo| {
-        send_signal_thread_inner(task, thr, SignalInfo::new_kernel(signo));
-    });
-    if armed != still_armed {
-        thr.timers_armed.store(still_armed, Ordering::Relaxed);
+    let fired = time.poll_with_state(state, armed);
+    if fired == 0 {
+        return;
+    }
+    let remaining = time.real_remaining();
+    if !time.any_armed() {
+        thr.timers_armed.store(false, Ordering::Relaxed);
+    }
+    drop(time);
+    if fired & (1 << ITimerType::Real as u8) != 0 {
+        arm_real_timer(task, remaining);
+    }
+    for ty in [ITimerType::Virtual, ITimerType::Prof, ITimerType::Real] {
+        if fired & (1 << ty as u8) != 0 {
+            send_signal_thread_inner(task, thr, SignalInfo::new_kernel(ty.signo()));
+        }
     }
 }
 
@@ -163,20 +178,10 @@ pub fn thread_cpu_time(thr: &Thread) -> (axhal::time::TimeValue, axhal::time::Ti
     thr.time.borrow().output()
 }
 
-#[cold]
+/// Close the previous interval even if no interval timer is armed.
 #[inline(never)]
-fn set_timer_state_slow(task: &TaskInner, thr: &Thread, state: TimerState) {
-    let Ok(mut time) = thr.time.try_borrow_mut() else {
-        thr.timer_state.store(state as u8, Ordering::Relaxed);
-        return;
-    };
-    let prev = TimerState::from_u8(thr.timer_state.load(Ordering::Relaxed));
-    let still_armed = time.poll_with_state(prev, true, |signo| {
-        send_signal_thread_inner(task, thr, SignalInfo::new_kernel(signo));
-    });
-    if !still_armed {
-        thr.timers_armed.store(false, Ordering::Relaxed);
-    }
+pub(crate) fn account_timer_state(task: &TaskInner, thr: &Thread, state: TimerState) {
+    charge_elapsed(task, thr);
     thr.timer_state.store(state as u8, Ordering::Relaxed);
 }
 
@@ -184,7 +189,7 @@ fn set_timer_state_slow(task: &TaskInner, thr: &Thread, state: TimerState) {
 #[inline(always)]
 pub fn set_timer_state(task: &TaskInner, thr: &Thread, state: TimerState) {
     if thr.timers_armed.load(Ordering::Relaxed) {
-        set_timer_state_slow(task, thr, state);
+        account_timer_state(task, thr, state);
         return;
     }
     thr.timer_state.store(state as u8, Ordering::Relaxed);

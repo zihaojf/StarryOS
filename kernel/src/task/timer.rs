@@ -1,16 +1,16 @@
 //! Time management module.
 
-use alloc::{borrow::ToOwned, collections::binary_heap::BinaryHeap, sync::Arc};
+use alloc::{borrow::ToOwned, collections::binary_heap::BinaryHeap};
 use core::{mem, time::Duration};
 
 use axhal::time::{NANOS_PER_SEC, TimeValue, monotonic_time_nanos, wall_time};
 use axtask::{
-    WeakAxTaskRef, current,
+    TaskInner, WeakAxTaskRef,
     future::{block_on, timeout_at},
 };
 use event_listener::{Event, listener};
 use lazy_static::lazy_static;
-use kspin::SpinNoPreempt as Mutex;
+use kspin::SpinNoIrq;
 use starry_signal::Signo;
 use strum::FromRepr;
 
@@ -44,7 +44,8 @@ impl Ord for Entry {
 }
 
 lazy_static! {
-    static ref ALARM_LIST: Mutex<BinaryHeap<Entry>> = Mutex::new(BinaryHeap::new());
+    // A periodic real timer can be rearmed by the timer interrupt itself.
+    static ref ALARM_LIST: SpinNoIrq<BinaryHeap<Entry>> = SpinNoIrq::new(BinaryHeap::new());
     static ref EVENT_NEW_TIMER: Event = Event::new();
 }
 
@@ -79,16 +80,7 @@ struct ITimer {
 }
 
 impl ITimer {
-    pub fn new(interval_ns: usize, remained_ns: usize) -> Self {
-        let result = Self {
-            interval_ns,
-            remained_ns,
-        };
-        result.renew_timer();
-        result
-    }
-
-    pub fn update(&mut self, delta: usize) -> bool {
+    fn update(&mut self, delta: usize) -> bool {
         if self.remained_ns == 0 {
             return false;
         }
@@ -96,26 +88,32 @@ impl ITimer {
             self.remained_ns -= delta;
             false
         } else {
-            self.remained_ns = self.interval_ns;
-            self.renew_timer();
+            // Coalesce missed periods while preserving the original phase.
+            self.remained_ns = if self.interval_ns == 0 {
+                0
+            } else {
+                self.interval_ns - (delta - self.remained_ns) % self.interval_ns
+            };
             true
         }
     }
+}
 
-    pub fn renew_timer(&self) {
-        if self.remained_ns > 0 {
-            let deadline = wall_time() + Duration::from_nanos(self.remained_ns as u64);
-            let mut guard = ALARM_LIST.lock();
-            let should_wake = guard.peek().is_none_or(|it| it.deadline > deadline);
-            guard.push(Entry {
-                deadline,
-                task: Arc::downgrade(&current()),
-            });
-            drop(guard);
-            if should_wake {
-                EVENT_NEW_TIMER.notify(1);
-            }
-        }
+/// CPU timers advance at execution boundaries and must not wake a sleeping task.
+pub(crate) fn arm_real_timer(task: &TaskInner, remaining: usize) {
+    if remaining == 0 {
+        return;
+    }
+    let deadline = wall_time() + Duration::from_nanos(remaining as u64);
+    let mut guard = ALARM_LIST.lock();
+    let should_wake = guard.peek().is_none_or(|it| it.deadline > deadline);
+    guard.push(Entry {
+        deadline,
+        task: task.weak_ref(),
+    });
+    drop(guard);
+    if should_wake {
+        EVENT_NEW_TIMER.notify(1);
     }
 }
 
@@ -123,7 +121,7 @@ impl ITimer {
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimerState {
-    /// Fallback state.
+    /// Sleeping. Only the real-time interval timer advances.
     None = 0,
     /// The timer is running in user space.
     User = 1,
@@ -177,14 +175,9 @@ impl TimeManager {
         (utime, stime)
     }
 
-    /// Polls the time manager to update the timers and emit signals if
-    /// necessary. Returns whether any interval timer remains armed.
-    pub fn poll_with_state(
-        &mut self,
-        state: TimerState,
-        timers_armed: bool,
-        emitter: impl Fn(Signo),
-    ) -> bool {
+    /// Account time and return the mask of expired timers. Delivery may
+    /// preempt the caller, so it must take place after releasing the borrow.
+    pub(crate) fn poll_with_state(&mut self, state: TimerState, timers_armed: bool) -> u8 {
         let now_ns = monotonic_time_nanos() as usize;
         let delta = now_ns.saturating_sub(self.last_wall_ns);
         match state {
@@ -194,22 +187,32 @@ impl TimeManager {
         }
         self.last_wall_ns = now_ns;
         if timers_armed {
-            self.poll_itimers(state, delta, emitter)
+            self.poll_itimers(state, delta)
         } else {
-            false
+            0
         }
     }
 
     #[inline(never)]
-    fn poll_itimers(&mut self, state: TimerState, delta: usize, emitter: impl Fn(Signo)) -> bool {
+    fn poll_itimers(&mut self, state: TimerState, delta: usize) -> u8 {
+        let mut fired = 0;
+        let mut update = |ty: ITimerType| {
+            if self.itimers[ty as usize].update(delta) {
+                fired |= 1 << ty as u8;
+            }
+        };
         if matches!(state, TimerState::User) {
-            self.update_itimer(ITimerType::Virtual, delta, &emitter);
+            update(ITimerType::Virtual);
         }
         if !matches!(state, TimerState::None) {
-            self.update_itimer(ITimerType::Prof, delta, &emitter);
+            update(ITimerType::Prof);
         }
-        self.update_itimer(ITimerType::Real, delta, &emitter);
-        self.any_armed()
+        update(ITimerType::Real);
+        fired
+    }
+
+    pub(crate) fn real_remaining(&self) -> usize {
+        self.itimers[ITimerType::Real as usize].remained_ns
     }
 
     /// Sets the interval timer of the specified type with the given interval
@@ -220,14 +223,10 @@ impl TimeManager {
         ty: ITimerType,
         interval_ns: usize,
         remained_ns: usize,
-        state: TimerState,
     ) -> ((TimeValue, TimeValue), bool) {
-        // Sync last_wall_ns before arming so prior elapsed time is not charged
-        // to the newly armed interval timer.
-        self.poll_with_state(state, false, |_| {});
         let old = mem::replace(
             &mut self.itimers[ty as usize],
-            ITimer::new(interval_ns, remained_ns),
+            ITimer { interval_ns, remained_ns },
         );
         let armed = self.any_armed();
         (
@@ -248,20 +247,14 @@ impl TimeManager {
         )
     }
 
-    fn any_armed(&self) -> bool {
+    pub(crate) fn any_armed(&self) -> bool {
         self.itimers.iter().any(|timer| timer.remained_ns != 0)
-    }
-
-    fn update_itimer(&mut self, ty: ITimerType, delta: usize, emitter: impl Fn(Signo)) {
-        if self.itimers[ty as usize].update(delta) {
-            emitter(ty.signo());
-        }
     }
 }
 
 async fn alarm_task() {
     loop {
-        let guard = ALARM_LIST.lock();
+        let mut guard = ALARM_LIST.lock();
         let Some(entry) = guard.peek() else {
             drop(guard);
             listener!(EVENT_NEW_TIMER => listener);
@@ -276,15 +269,11 @@ async fn alarm_task() {
 
         let now = wall_time();
         if entry.deadline <= now {
-            let entry_deadline = entry.deadline;
+            let entry = guard.pop().unwrap();
+            drop(guard);
             if let Some(task) = entry.task.upgrade() {
-                drop(guard);
                 poll_timer(&task);
-            } else {
-                drop(guard);
             }
-            let mut guard = ALARM_LIST.lock();
-            assert!(guard.pop().is_some_and(|it| it.deadline == entry_deadline));
         } else {
             let deadline = entry.deadline;
             drop(guard);

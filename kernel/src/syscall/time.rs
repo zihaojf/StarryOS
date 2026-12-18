@@ -1,7 +1,5 @@
 use axerrno::{AxError, AxResult};
-use axhal::time::{
-    TimeValue, monotonic_time, monotonic_time_nanos, nanos_to_ticks, ticks_to_nanos, wall_time,
-};
+use axhal::time::{TimeValue, monotonic_time, monotonic_time_nanos, nanos_to_ticks, wall_time};
 use axtask::current;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
@@ -69,8 +67,7 @@ pub fn sys_clock_getres(clock_id: __kernel_clockid_t, res: *mut timespec) -> AxR
         _ => return Err(AxError::InvalidInput),
     }
     if let Some(res) = res.nullable() {
-        // Match Linux CONFIG_HIGH_RES_TIMERS=y resolution (1 ns) for high-res
-        // clocks so tools like cyclictest recognize high-resolution timers.
+        // Report the timer API resolution independently of the counter tick.
         let resolution = match clock_id as u32 {
             CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => TimeValue::from_millis(1),
             _ => TimeValue::from_nanos(1),
@@ -107,7 +104,9 @@ pub fn sys_times(tms: *mut Tms) -> AxResult<isize> {
 
 pub fn sys_getitimer(which: i32, value: *mut itimerval) -> AxResult<isize> {
     let ty = ITimerType::from_repr(which).ok_or(AxError::InvalidInput)?;
-    let (it_interval, it_value) = current().as_thread().time.borrow().get_itimer(ty);
+    let curr = current();
+    crate::task::poll_timer(&curr);
+    let (it_interval, it_value) = curr.as_thread().time.borrow().get_itimer(ty);
 
     value.vm_write(itimerval {
         it_interval: timeval::from_time_value(it_interval),
@@ -139,15 +138,13 @@ pub fn sys_setitimer(
     debug!("sys_setitimer <= type: {ty:?}, interval: {interval:?}, remained: {remained:?}");
 
     let thr = curr.as_thread();
-    let state = crate::task::TimerState::from_u8(
-        thr.timer_state.load(core::sync::atomic::Ordering::Relaxed),
-    );
-    let (old, armed) = thr
-        .time
-        .borrow_mut()
-        .set_itimer(ty, interval, remained, state);
+    crate::task::poll_timer(&curr);
+    let (old, armed) = thr.time.borrow_mut().set_itimer(ty, interval, remained);
     thr.timers_armed
         .store(armed, core::sync::atomic::Ordering::Relaxed);
+    if ty == ITimerType::Real {
+        crate::task::arm_real_timer(&curr, remained);
+    }
 
     if let Some(old_value) = old_value.nullable() {
         old_value.vm_write(itimerval {

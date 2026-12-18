@@ -1,6 +1,6 @@
 use axerrno::{AxError, AxResult};
 use axhal::time::TimeValue;
-use axtask::{AxCpuMask, AxTaskRef, current, future::sleep_interruptible_until};
+use axtask::{AxCpuMask, AxTaskRef, current};
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS,
     PRIO_USER, SCHED_FIFO, SCHED_RR, TIMER_ABSTIME, timespec,
@@ -8,7 +8,7 @@ use linux_raw_sys::general::{
 use starry_vm::{VmMutPtr, VmPtr, vm_load, vm_write_slice};
 
 use crate::{
-    task::{get_process_data, get_process_group, get_task},
+    task::{AsThread, TimerState, account_timer_state, get_process_data, get_process_group, get_task},
     time::TimeValueLike,
 };
 
@@ -21,6 +21,17 @@ pub fn sys_sched_yield() -> AxResult<isize> {
 // deadline to the signed nanosecond range used for Linux timers.
 fn timer_deadline(end: TimeValue) -> TimeValue {
     end.min(TimeValue::from_nanos(i64::MAX as u64))
+}
+
+// An idle wait can keep the current stack, so a context switch alone
+// cannot delimit the sleep. Close both intervals on interruption too.
+fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), axtask::future::Interrupted> {
+    let task = current();
+    let thr = task.as_thread();
+    account_timer_state(&task, thr, TimerState::None);
+    let result = axtask::future::sleep_interruptible_until(deadline);
+    account_timer_state(&task, thr, TimerState::Kernel);
+    result
 }
 
 /// Wait for a relative interval. Compute the deadline before registering the
