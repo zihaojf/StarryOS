@@ -15,7 +15,10 @@ use crate::{
         close_file_like, current_files, get_file_like, with_fs,
     },
     mm::UserPtr,
-    pseudofs::{Device, dev::tty},
+    pseudofs::{
+        Device,
+        dev::{CpuDmaLatency, tty},
+    },
     task::AsThread,
 };
 
@@ -63,6 +66,18 @@ fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
                     );
                     let loc = Location::new(file.location().mountpoint().clone(), entry);
                     file = axfs::File::new(FileBackend::Direct(loc), file.flags());
+                } else if inner.is::<CpuDmaLatency>() && flags & O_PATH == 0 {
+                    let loc = file.location();
+                    let entry = loc.entry();
+                    let handle = device.with_ops(Arc::new(CpuDmaLatency::open()));
+                    let entry = DirEntry::new_file(
+                        FileNode::new(handle),
+                        NodeType::CharacterDevice,
+                        Reference::new(entry.parent(), entry.name().to_string()),
+                    );
+                    let loc = Location::new(loc.mountpoint().clone(), entry);
+                    let access = file.flags() & !FileFlags::APPEND;
+                    file = axfs::File::new(FileBackend::Direct(loc), access | FileFlags::CONTROL);
                 } else if inner.is::<tty::CurrentTty>() {
                     let term = current()
                         .as_thread()

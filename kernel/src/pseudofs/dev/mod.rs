@@ -3,6 +3,7 @@
 #[cfg(feature = "input")]
 mod event;
 mod fb;
+mod latency;
 #[cfg(feature = "dev-log")]
 mod log;
 mod r#loop;
@@ -10,6 +11,8 @@ mod r#loop;
 mod memtrack;
 mod rtc;
 pub mod tty;
+
+pub(crate) use latency::CpuDmaLatency;
 
 use alloc::{format, sync::Arc};
 use core::any::Any;
@@ -119,26 +122,6 @@ impl DeviceOps for Full {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::BLOCKING
-    }
-}
-
-struct CpuDmaLatency;
-
-impl DeviceOps for CpuDmaLatency {
-    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
-        Err(AxError::InvalidInput)
-    }
-
-    fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE
     }
 }
 
@@ -265,7 +248,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             fs.clone(),
             NodeType::CharacterDevice,
             DeviceId::new(10, 1024),
-            Arc::new(CpuDmaLatency),
+            Arc::new(CpuDmaLatency::new()),
         ),
     );
 

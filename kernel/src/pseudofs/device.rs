@@ -56,7 +56,7 @@ pub trait DeviceOps: Send + Sync {
 
 /// A device node in the filesystem.
 pub struct Device {
-    node: SimpleFsNode,
+    node: Arc<SimpleFsNode>,
     ops: Arc<dyn DeviceOps>,
 }
 
@@ -68,9 +68,17 @@ impl Device {
         device_id: DeviceId,
         ops: Arc<dyn DeviceOps>,
     ) -> Arc<Self> {
-        let node = SimpleFsNode::new(fs, node_type, NodePermission::default());
+        let node = Arc::new(SimpleFsNode::new(fs, node_type, NodePermission::default()));
         node.metadata.lock().rdev = device_id;
         Arc::new(Self { node, ops })
+    }
+
+    /// Bind per-open state while retaining the device inode and permissions.
+    pub(crate) fn with_ops(&self, ops: Arc<dyn DeviceOps>) -> Arc<Self> {
+        Arc::new(Self {
+            node: self.node.clone(),
+            ops,
+        })
     }
 
     /// Returns the inner device operations.

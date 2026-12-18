@@ -38,6 +38,8 @@ bitflags::bitflags! {
         const APPEND = 8;
         /// Path-only handle, no actual I/O is permitted.
         const PATH = 16;
+        /// Commands do not consume the read position, and seeks leave it unchanged.
+        const CONTROL = 32;
     }
 }
 
@@ -2453,6 +2455,9 @@ impl File {
 
     /// Writes data at the current position (or appends), advancing the cursor.
     pub fn write(&self, src: impl Read + IoBuf) -> axio::Result<usize> {
+        if self.flags.contains(FileFlags::CONTROL) {
+            return self.write_at(src, 0);
+        }
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
             if let Ok(f) = self.access(FileFlags::APPEND) {
@@ -2498,6 +2503,9 @@ impl Seek for &File {
 
         if let Some(guard) = self.position.as_ref() {
             let mut guard = guard.lock();
+            if self.flags.contains(FileFlags::CONTROL) {
+                return Ok(*guard);
+            }
             let new_pos = match pos {
                 SeekFrom::Start(pos) => pos,
                 SeekFrom::End(off) => {

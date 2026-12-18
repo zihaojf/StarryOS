@@ -2,6 +2,7 @@ use alloc::collections::BTreeMap;
 use core::{
     fmt,
     pin::Pin,
+    sync::atomic::{AtomicI32, Ordering},
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -11,7 +12,21 @@ use axhal::time::{TimeValue, wall_time};
 use futures_util::{FutureExt, select_biased};
 
 #[cfg(all(feature = "irq", not(feature = "smp")))]
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::AtomicU64;
+
+/// Default upper bound on CPU wake-up latency when no constraint is active.
+pub const DEFAULT_CPU_LATENCY_US: i32 = 2_000_000_000;
+static CPU_LATENCY_US: AtomicI32 = AtomicI32::new(DEFAULT_CPU_LATENCY_US);
+
+/// Effective minimum across open CPU latency requests, in microseconds.
+pub fn cpu_latency_us() -> i32 {
+    CPU_LATENCY_US.load(Ordering::Relaxed)
+}
+
+/// Publish the effective bound. No data other than the scalar is shared.
+pub fn set_cpu_latency_us(value: i32) {
+    CPU_LATENCY_US.store(value, Ordering::Relaxed);
+}
 
 // A hint for the return-to-user path, never a substitute for the timer tree.
 // The single CPU updates it with interrupts disabled. It publishes no pointers.
@@ -224,6 +239,9 @@ pub(crate) fn request_tick(deadline: u64) {
     with_current(|r| r.arm_earliest(deadline));
 }
 
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+const POLL_WINDOW: Duration = Duration::from_micros(200);
+
 /// When the CPU is otherwise idle, let a one-shot interrupt cover the
 /// host's wake-up delay before a real-time deadline. Only the final bounded
 /// interval is polled, with interrupts enabled and runnable work preferred.
@@ -231,7 +249,6 @@ pub(crate) fn request_tick(deadline: u64) {
 pub(crate) fn poll_idle_realtime() -> bool {
     use kernel_guard::NoPreemptIrqSave;
 
-    const POLL_WINDOW: Duration = Duration::from_micros(200);
     if !has_realtime_timer() {
         return false;
     }
@@ -323,6 +340,42 @@ pub async fn sleep_until(deadline: TimeValue) {
     }
 }
 
+// An explicitly requested low wake-up latency can justify keeping an otherwise
+// idle CPU active. Always leave IRQs enabled between scheduling checks.
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+fn try_short_sleep(task: &crate::TaskInner, deadline: TimeValue) -> bool {
+    // Several sleepers must be woken from the same ordered queue. Only
+    // bypass parking if idle would poll the entire remaining interval.
+    if cpu_latency_us() > 500 || has_realtime_timer() {
+        return false;
+    }
+    let target = TimerRuntime::monotonic_ns(deadline);
+    let now = axhal::time::monotonic_time_nanos();
+    if target.saturating_sub(now) > POLL_WINDOW.as_nanos() as u64 || !axhal::asm::irqs_enabled() {
+        return false;
+    }
+    loop {
+        if task.is_interrupted_seqcst()
+            || crate::current_run_queue::<kernel_guard::NoPreemptIrqSave>().has_ready_tasks()
+            || next_deadline().is_some_and(|other| other <= deadline)
+            || cpu_latency_us() > 500
+            || has_realtime_timer()
+        {
+            return false;
+        }
+        #[cfg(feature = "preempt")]
+        if task.is_need_resched() {
+            return false;
+        }
+        for _ in 0..16 {
+            if axhal::time::monotonic_time_nanos() >= target {
+                return wall_time() >= deadline;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
 /// Sleep until an absolute wall-clock deadline or a pending signal.
 ///
 /// A single-CPU real-time task can park directly on its timer. The IRQ guard
@@ -333,6 +386,10 @@ pub fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), super::Inter
     {
         let task = crate::current();
         if task.is_realtime() {
+            #[cfg(all(feature = "sched-rr", not(feature = "sched-cfs")))]
+            if try_short_sleep(&task, deadline) {
+                return Ok(());
+            }
             let mut rq = crate::current_run_queue::<kernel_guard::NoPreemptIrqSave>();
             if task.take_interrupt() {
                 return Err(super::Interrupted);
