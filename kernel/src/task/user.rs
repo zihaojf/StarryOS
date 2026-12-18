@@ -7,7 +7,7 @@ use starry_signal::{SignalInfo, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
 
 use super::{
-    AsThread, TimerState, check_signals, raise_signal_fatal, set_timer_state, unblock_next_signal,
+    AsThread, TimerState, check_signals, raise_signal_fatal, set_timer_state,
 };
 use crate::syscall::handle_syscall;
 
@@ -90,9 +90,8 @@ fn run_user(curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserCont
 
 #[inline]
 fn return_to_user(curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext) {
-    if !unblock_next_signal() {
-        while check_signals(thr, uctx, None) {}
-    }
+    // Restoring a signal frame may have unblocked more pending signals.
+    while check_signals(thr, uctx, None) {}
 
     // Any trap (syscall, page fault, IRQ, etc.) may have triggered a wakeup
     // or tick that set `need_resched` while returning through kernel mode.

@@ -46,7 +46,7 @@ pub(crate) fn try_user_query(
     curr: &axtask::CurrentTask,
     thr: &crate::task::Thread,
 ) -> bool {
-    use crate::task::{TimerState, set_timer_state, unblock_next_signal};
+    use crate::task::{TimerState, set_timer_state};
 
     let nr = uctx.sysno();
     let sysno = if nr == Sysno::getppid as usize {
@@ -75,7 +75,6 @@ pub(crate) fn try_user_query(
         _ => unreachable!(),
     };
     set_result(uctx, result);
-    unblock_next_signal();
     set_timer_state(curr, thr, TimerState::User);
     true
 }

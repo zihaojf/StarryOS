@@ -16,7 +16,7 @@ use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
     task::{
-        AsThread, block_next_signal, check_signals, get_task, processes, send_signal_to_process,
+        AsThread, check_signals, get_task, processes, send_signal_to_process,
         get_process_data, get_process_group, send_signal_to_thread,
     },
     time::TimeValueLike,
@@ -226,7 +226,6 @@ pub fn sys_rt_sigreturn(uctx: &mut UserContext) -> AxResult<isize> {
         crate::task::raise_signal_fatal(thread, SignalInfo::new_kernel(Signo::SIGSEGV));
         return Err(err.into());
     }
-    block_next_signal();
     Ok(uctx.retval() as isize)
 }
 
