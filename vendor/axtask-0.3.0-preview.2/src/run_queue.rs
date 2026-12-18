@@ -1087,7 +1087,7 @@ pub(crate) fn init() {
     // idle task should be pinned to the current CPU.
     idle_task.set_cpumask(AxCpuMask::one_shot(cpu_id));
     IDLE_TASK.with_current(|i| {
-        i.init_once(idle_task.into_arc());
+        i.init_once(idle_task.into_idle());
     });
 
     // Put the subsequent execution into the `main` task.
@@ -1107,7 +1107,7 @@ pub(crate) fn init_secondary() {
     let cpu_id = this_cpu_id();
 
     // Put the subsequent execution into the `idle` task.
-    let idle_task = TaskInner::new_init("idle".into()).into_arc();
+    let idle_task = TaskInner::new_init("idle".into()).into_idle();
     idle_task.set_state(TaskState::Running);
     IDLE_TASK.with_current(|i| {
         i.init_once(idle_task.clone());

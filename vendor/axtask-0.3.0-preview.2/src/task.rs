@@ -163,7 +163,6 @@ impl TaskInner {
     where
         F: FnOnce() + Send + 'static,
     {
-        let is_idle = &*name == "idle";
         let mut t = Self::new_common(TaskId::new(), name);
         debug!("new task: {}", t.id_name());
         crate::run_queue::reap_exited_tasks();
@@ -178,9 +177,6 @@ impl TaskInner {
         t.ctx_mut()
             .init(task_entry as *const () as usize, kstack.top(), tls);
         t.kstack = Some(kstack);
-        if is_idle {
-            t.is_idle = true;
-        }
         t
     }
 
@@ -479,15 +475,18 @@ impl TaskInner {
     /// And there is no need to set the `entry`, `kstack` or `tls` fields, as
     /// they will be filled automatically when the task is switches out.
     pub(crate) fn new_init(name: String) -> Self {
-        let is_idle = name == "idle";
         let mut t = Self::new_common(TaskId::new(), Arc::from(name.as_str()));
         t.is_init = true;
         #[cfg(feature = "smp")]
         t.set_on_cpu(true);
-        if is_idle {
-            t.is_idle = true;
-        }
         t
+    }
+
+    /// Only scheduler bootstrap may designate an idle task. Ordinary tasks
+    /// can inherit an arbitrary display name across fork.
+    pub(crate) fn into_idle(mut self) -> AxTaskRef {
+        self.is_idle = true;
+        self.into_arc()
     }
 
     #[inline(always)]
