@@ -866,16 +866,13 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         {
             return Ok(None);
         }
-        // Under pressure submit one older entry before accepting another
-        // name. Leave the final directory split to synchronous creation.
+        // A new staged name can consume the last blocks on paper even
+        // when the directory already has room. Let direct creation use
+        // the actual directory layout and settle pending reservations.
         if self.low_space(4) {
-            if let Some(id) = self.delayed.oldest() {
-                self.materialize(id)?;
-            }
-            if self.low_space(2) {
-                return Ok(None);
-            }
-        } else if self.delayed.nodes.len >= self.delayed.file_limit
+            return Ok(None);
+        }
+        if self.delayed.nodes.len >= self.delayed.file_limit
             && let Some(id) = self.delayed.oldest() {
             self.materialize_for(id, MaterializeReason::FileLimit)?;
         }

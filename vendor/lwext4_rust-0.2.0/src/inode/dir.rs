@@ -200,7 +200,7 @@ pub struct DirReader<Hal: SystemHal> {
     inner: ext4_dir_iter,
 }
 impl<Hal: SystemHal> DirReader<Hal> {
-    pub fn current(&self) -> Option<DirEntry<'_>> {
+    pub fn current(&mut self) -> Option<DirEntry<'_>> {
         if self.inner.curr.is_null() {
             return None;
         }
@@ -212,6 +212,9 @@ impl<Hal: SystemHal> DirReader<Hal> {
 
     pub fn step(&mut self) -> Ext4Result {
         if !self.inner.curr.is_null() {
+            // The iterator retains a pointer to its parent. Moving the
+            // reader can change the address since the previous C call.
+            self.inner.inode_ref = &mut self.parent.inner;
             unsafe {
                 ext4_dir_iterator_next(&mut self.inner).context("ext4_dir_iterator_next")?;
             }
@@ -225,6 +228,7 @@ impl<Hal: SystemHal> DirReader<Hal> {
 }
 impl<Hal: SystemHal> Drop for DirReader<Hal> {
     fn drop(&mut self) {
+        self.inner.inode_ref = &mut self.parent.inner;
         unsafe {
             ext4_dir_iterator_fini(&mut self.inner);
         }

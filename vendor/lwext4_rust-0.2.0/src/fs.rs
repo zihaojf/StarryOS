@@ -830,13 +830,39 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         if self.delayed.unallocated >= u32::from_le(self.inner.sb.free_inodes_count) {
             return Err((ENOSPC as i32).into());
         }
-        let mut child = self.alloc_inode(ty)?;
         let mut parent = self.inode_ref(parent)?;
-        parent.add_entry(name, &mut child)?;
+        let mut child = self.alloc_inode(ty)?;
+        // Initialize a directory before exposing its name. Even if the
+        // parent has room, the new directory needs a block of its own.
         if ty == InodeType::Directory {
-            child.add_entry(".", &mut self.clone_ref(&child))?;
-            child.add_entry("..", &mut parent)?;
-            assert_eq!(child.nlink(), 2);
+            let init = self.inode_ref(child.ino())
+                .and_then(|mut dot| child.add_entry(".", &mut dot))
+                .and_then(|_| child.add_entry("..", &mut parent));
+            if let Err(err) = init {
+                child.set_nlink(0);
+                self.release_inode(&mut child)?;
+                return Err(err);
+            }
+        }
+        if let Err(err) = parent.add_entry(name, &mut child) {
+            // A block write can fail after the entry was installed. Never
+            // recycle its inode while a directory still points at it.
+            match self.lookup(parent.ino(), name) {
+                Ok(mut found) => {
+                    if found.entry().ino() == child.ino() {
+                        child.inc_nlink();
+                        found.remove(&mut child)?;
+                    }
+                }
+                Err(e) if e.code == ENOENT as i32 => {}
+                Err(e) => return Err(e),
+            }
+            if ty == InodeType::Directory {
+                parent.dec_nlink();
+                child.set_nlink(0);
+            }
+            self.release_inode(&mut child)?;
+            return Err(err);
         }
         child.set_mode((child.mode() & !0o777) | (mode & 0o777));
 
