@@ -2400,8 +2400,18 @@ impl File {
     /// If `data_only` is `true`, only the file data is synced, not the
     /// metadata.
     pub fn sync(&self, data_only: bool) -> VfsResult<()> {
-        self.access(FileFlags::empty())?.sync(data_only)?;
-        self.inner.location().filesystem().flush()
+        let backend = self.backend()?;
+        backend.sync(data_only)?;
+        // An indexed inode shares one page cache across all opens and
+        // aliases. Its dirty pages, length and inode have just been synced.
+        #[cfg(feature = "ext4")]
+        if let FileBackend::Cached(file) = backend
+            && file.shared.indexed
+            && let Ok(inode) = file.location().entry().downcast::<crate::fs::ext4::Inode>()
+        {
+            return inode.finish_sync();
+        }
+        backend.location().filesystem().flush()
     }
 
     /// Direct streaming I/O on a memory inode. Callbacks must not fault,

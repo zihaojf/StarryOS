@@ -178,6 +178,10 @@ impl Inode {
         fs.write_close_times(self.ino, atime, mtime).map_err(into_vfs_err)
     }
 
+    pub(crate) fn finish_sync(&self) -> VfsResult<()> {
+        self.fs.finish_file_sync(self.ino)
+    }
+
     pub(crate) fn flush_and_evict_retained(&self) -> VfsResult<()> {
         self.initially_empty.store(false, Ordering::Release);
         let _io = self.fs.retained_io.lock();

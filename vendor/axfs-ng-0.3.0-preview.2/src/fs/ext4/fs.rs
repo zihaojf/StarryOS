@@ -748,6 +748,14 @@ impl Ext4Filesystem {
         Ok(())
     }
 
+    pub(super) fn finish_file_sync(&self, ino: u32) -> VfsResult<()> {
+        // Preserve the mount's retry path for a previously failed writeback.
+        if self.retained_files.lock().failed.contains_key(&ino) {
+            return self.flush();
+        }
+        self.lock().flush_device_cache().map_err(into_vfs_err)
+    }
+
     pub(crate) fn flush_retained_shared(&self, ino: u32, shared: &Arc<CachedFileShared>) -> VfsResult<()> {
         let result = shared.flush_dirty_ext4(self, ino).and_then(|()| {
             #[cfg(feature = "times")]

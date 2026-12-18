@@ -993,6 +993,12 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         self.reap_orphans()?;
         while !self.closed.is_empty() { self.flush_closed_at(0)?; }
         self.drain_pending()?;
+        self.flush_device_cache()
+    }
+
+    /// Persist submitted blocks, allocation counters and the device cache.
+    /// Callers must first submit the file data and metadata they need.
+    pub fn flush_device_cache(&mut self) -> Ext4Result<()> {
         unsafe {
             ext4_block_cache_flush(self.bdev.inner.as_mut()).context("ext4_cache_flush")?;
             // Block group descriptors have already reached the device. Persist
