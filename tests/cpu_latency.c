@@ -36,12 +36,16 @@ static void set(int fd, int32_t us)
 
 static void test_sleep(void)
 {
+    static const long periods_us[] = {
+        1, 80, 150, 199, 200, 201, 210, 250, 800, 1000, 1999, 2000, 2001, 2500
+    };
     struct sched_param param = {.sched_priority = 1};
     CHECK(syscall(SYS_sched_setscheduler, 0, SCHED_FIFO, &param) == 0);
-    for (int i = 0; i < 40; ++i) {
+    const size_t count = sizeof(periods_us) / sizeof(periods_us[0]);
+    for (size_t i = 0; i < 64 * count; ++i) {
         struct timespec end, now;
         CHECK(clock_gettime(CLOCK_MONOTONIC, &end) == 0);
-        end.tv_nsec += i & 1 ? 800000 : 150000;
+        end.tv_nsec += periods_us[i % count] * 1000;
         if (end.tv_nsec >= 1000000000) {
             end.tv_nsec -= 1000000000;
             end.tv_sec++;

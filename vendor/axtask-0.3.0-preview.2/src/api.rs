@@ -433,6 +433,24 @@ pub fn exit(exit_code: i32) -> ! {
     current_run_queue::<NoPreemptIrqSave>().exit_current(exit_code)
 }
 
+// Call only after the final ready check, with no live run-queue or
+// timer-tree borrow. The architecture handles pending interrupts at WFI.
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr",
+    not(feature = "sched-cfs"), any(target_arch = "riscv64", target_arch = "loongarch64")))]
+#[inline]
+pub(crate) fn idle_once(_guard: &NoPreemptIrqSave) {
+    #[cfg(feature = "profile")]
+    axhal::profile::on_idle_enter();
+    #[cfg(target_arch = "riscv64")]
+    axhal::asm::wait_for_irqs();
+    #[cfg(target_arch = "loongarch64")]
+    // SAFETY: entry is IRQ-masked and the interrupt handler skips IDLE
+    // if the IRQ arrived immediately after enabling interrupts.
+    unsafe { axhal::asm::loongarch_idle_once() };
+    #[cfg(feature = "profile")]
+    axhal::profile::on_idle_exit();
+}
+
 /// The idle task routine.
 ///
 /// It runs an infinite loop that keeps calling [`yield_now()`].
@@ -452,11 +470,23 @@ pub fn run_idle() -> ! {
             }
             #[cfg(not(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs"))))]
             axhal::prepare_idle_pages();
-            #[cfg(feature = "profile")]
-            axhal::profile::on_idle_enter();
-            axhal::asm::wait_for_irqs();
-            #[cfg(feature = "profile")]
-            axhal::profile::on_idle_exit();
+            cfg_if::cfg_if! {
+                if #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs"),
+                    any(target_arch = "riscv64", target_arch = "loongarch64")))] {
+                    // An IRQ during idle preparation may already have made
+                    // a task runnable and programmed the next, later tick.
+                    let guard = NoPreemptIrqSave::new();
+                    if !current_run_queue::<kernel_guard::NoOp>().has_ready_tasks() {
+                        idle_once(&guard);
+                    }
+                } else {
+                    #[cfg(feature = "profile")]
+                    axhal::profile::on_idle_enter();
+                    axhal::asm::wait_for_irqs();
+                    #[cfg(feature = "profile")]
+                    axhal::profile::on_idle_exit();
+                }
+            }
         }
     }
 }

@@ -69,6 +69,15 @@ pub fn wait_for_irqs() {
     unsafe { loongArch64::asm::idle() }
 }
 
+unsafe extern "C" {
+    /// Wait once with no gap between enabling interrupts and IDLE.
+    ///
+    /// # Safety
+    /// Enter with IRQs masked, no live scheduler borrow and no locks
+    /// needed by IRQ handlers. IRQs are masked again on return.
+    pub fn loongarch_idle_once();
+}
+
 /// Halt the current CPU.
 #[inline]
 pub fn halt() {

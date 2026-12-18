@@ -68,6 +68,17 @@ exception_entry_base:
     addi.d  $sp, $sp, 14 * 8
     ret
 
+.global loongarch_idle_once
+loongarch_idle_once:
+    ori     $t0, $zero, 4
+    csrxchg $t0, $t0, 0       // CRMD.IE
+.global loongarch_idle_pc
+loongarch_idle_pc:
+    idle    0
+    ori     $t0, $zero, 4
+    csrxchg $zero, $t0, 0
+    ret
+
 .global enter_user
 enter_user:
     addi.d  $sp, $sp, -14 * 8

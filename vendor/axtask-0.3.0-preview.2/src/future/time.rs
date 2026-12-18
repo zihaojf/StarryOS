@@ -42,7 +42,7 @@ struct TimerKey {
 enum TimerWaiter {
     Future(Waker),
     #[cfg(all(feature = "irq", not(feature = "smp")))]
-    Realtime(crate::AxTaskRef),
+    Sleeper { task: crate::AxTaskRef, realtime: bool },
 }
 
 struct TimerRuntime {
@@ -107,7 +107,7 @@ impl TimerRuntime {
             key: self.key,
         };
         #[cfg(all(feature = "irq", not(feature = "smp")))]
-        if matches!(waiter, TimerWaiter::Realtime(_)) {
+        if matches!(waiter, TimerWaiter::Sleeper { realtime: true, .. }) {
             self.rt_waiters += 1;
         }
         self.wheel.insert(key, waiter);
@@ -151,7 +151,7 @@ impl TimerRuntime {
     #[cfg(all(feature = "irq", not(feature = "smp")))]
     fn removed(&mut self, waiter: &TimerWaiter) {
         if self.rt_waiters != 0 {
-            if matches!(waiter, TimerWaiter::Realtime(_)) {
+            if matches!(waiter, TimerWaiter::Sleeper { realtime: true, .. }) {
                 self.rt_waiters -= 1;
             }
             self.publish_deadline();
@@ -202,7 +202,7 @@ fn wake_due_timers() {
         match waiter {
             TimerWaiter::Future(waker) => waker.wake(),
             #[cfg(all(feature = "irq", not(feature = "smp")))]
-            TimerWaiter::Realtime(task) => crate::unblock_owned_task(task),
+            TimerWaiter::Sleeper { task, .. } => crate::unblock_owned_task(task),
         }
     }
 }
@@ -340,33 +340,56 @@ pub async fn sleep_until(deadline: TimeValue) {
     }
 }
 
-// An explicitly requested low wake-up latency can justify keeping an otherwise
-// idle CPU active. Always leave IRQs enabled between scheduling checks.
+// Keep the running context only when the scheduler would select idle.
+// The polling tail runs with interrupts enabled.
 #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
 fn try_short_sleep(task: &crate::TaskInner, deadline: TimeValue) -> bool {
-    // Several sleepers must be woken from the same ordered queue. Only
-    // bypass parking if idle would poll the entire remaining interval.
-    if cpu_latency_us() > 500 || has_realtime_timer() {
+    if cpu_latency_us() > 500 || !axhal::asm::irqs_enabled() {
         return false;
     }
     let target = TimerRuntime::monotonic_ns(deadline);
-    let now = axhal::time::monotonic_time_nanos();
-    if target.saturating_sub(now) > POLL_WINDOW.as_nanos() as u64 || !axhal::asm::irqs_enabled() {
+    let mut now = axhal::time::monotonic_time_nanos();
+    if target.saturating_sub(now) > 2_000_000 {
         return false;
     }
-    loop {
-        if task.is_interrupted_seqcst()
-            || crate::current_run_queue::<kernel_guard::NoPreemptIrqSave>().has_ready_tasks()
-            || next_deadline().is_some_and(|other| other <= deadline)
-            || cpu_latency_us() > 500
-            || has_realtime_timer()
-        {
+    // Earlier and equal deadlines stay in queue order. A later deadline
+    // cannot expire before us, regardless of its scheduling policy.
+    let idle = || {
+        if task.is_interrupted_seqcst() || cpu_latency_us() > 500 {
             return false;
         }
         #[cfg(feature = "preempt")]
         if task.is_need_resched() {
             return false;
         }
+        !crate::current_run_queue::<kernel_guard::NoPreemptIrqSave>().has_ready_tasks()
+            && next_deadline().is_none_or(|other| other > deadline)
+    };
+    let wake = target.saturating_sub(POLL_WINDOW.as_nanos() as u64);
+    // A tick may precede the wakeup. Recheck all wait conditions when
+    // that happens. Bound retries on CPUs where WFI behaves like a NOP.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    for _ in 0..3 {
+        if now >= wake {
+            break;
+        }
+        let guard = kernel_guard::NoPreemptIrqSave::new();
+        if !idle() {
+            return false;
+        }
+        if axhal::time::monotonic_time_nanos() >= wake {
+            now = wake;
+            break;
+        }
+        with_current(|r| r.arm_earliest(wake));
+        crate::idle_once(&guard);
+        drop(guard);
+        now = axhal::time::monotonic_time_nanos();
+    }
+    if now < wake {
+        return false;
+    }
+    while idle() {
         for _ in 0..16 {
             if axhal::time::monotonic_time_nanos() >= target {
                 return wall_time() >= deadline;
@@ -374,43 +397,44 @@ fn try_short_sleep(task: &crate::TaskInner, deadline: TimeValue) -> bool {
             core::hint::spin_loop();
         }
     }
+    false
 }
 
 /// Sleep until an absolute wall-clock deadline or a pending signal.
 ///
-/// A single-CPU real-time task can park directly on its timer. The IRQ guard
-/// serializes registration, the blocked state transition and cancellation,
-/// so no separately allocated future waker is needed for this wait.
+/// On one CPU the queue guard serializes timer enrollment, blocking and
+/// cancellation. The timer owns a task reference until it wakes or is
+/// removed. The policy snapshot is only used to maintain the polling hint.
 pub fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), super::Interrupted> {
     #[cfg(all(feature = "irq", not(feature = "smp")))]
     {
         let task = crate::current();
-        if task.is_realtime() {
-            #[cfg(all(feature = "sched-rr", not(feature = "sched-cfs")))]
-            if try_short_sleep(&task, deadline) {
-                return Ok(());
-            }
-            let mut rq = crate::current_run_queue::<kernel_guard::NoPreemptIrqSave>();
+        let realtime = task.is_realtime();
+        #[cfg(all(feature = "sched-rr", not(feature = "sched-cfs")))]
+        if realtime && try_short_sleep(&task, deadline) {
+            return Ok(());
+        }
+        let mut rq = crate::current_run_queue::<kernel_guard::NoPreemptIrqSave>();
+        if task.take_interrupt() {
+            return Err(super::Interrupted);
+        }
+        let waiter = TimerWaiter::Sleeper { task: task.clone(), realtime };
+        let Some(key) = with_current(|r| r.add(deadline, waiter)) else {
+            return Ok(());
+        };
+        loop {
+            rq.block_local();
             if task.take_interrupt() {
+                with_current(|r| r.cancel(&key));
                 return Err(super::Interrupted);
             }
-            let Some(key) = with_current(|r| r.add(deadline, TimerWaiter::Realtime(task.clone())))
-            else {
+            // Only expiration removes this key. Ignore unrelated wakeups.
+            if !with_current(|r| r.wheel.contains_key(&key)) {
                 return Ok(());
-            };
-            loop {
-                rq.block_local();
-                if task.take_interrupt() {
-                    with_current(|r| r.cancel(&key));
-                    return Err(super::Interrupted);
-                }
-                // Only expiration removes this key. Ignore unrelated wakeups.
-                if !with_current(|r| r.wheel.contains_key(&key)) {
-                    return Ok(());
-                }
             }
         }
     }
+    #[cfg(not(all(feature = "irq", not(feature = "smp"))))]
     super::block_on(super::interruptible(sleep_until(deadline)))
 }
 

@@ -108,7 +108,17 @@ fn loongarch64_trap_handler(tf: &mut TrapFrame) {
         Trap::Exception(Exception::AddressNotAligned) => unsafe {
             tf.emulate_unaligned().unwrap();
         },
-        Trap::Interrupt(_) => dispatch_pending_irqs(),
+        Trap::Interrupt(_) => {
+            unsafe extern "C" {
+                static loongarch_idle_pc: u32;
+            }
+            // An IRQ between setting IE and IDLE has already satisfied
+            // the wait. Never sleep again without checking for work.
+            if tf.era == (&raw const loongarch_idle_pc).addr() {
+                tf.era += 4;
+            }
+            dispatch_pending_irqs();
+        }
         trap => {
             panic!(
                 "Unhandled trap {:?} @ {:#x}:\n{:#x?}\n{}",
