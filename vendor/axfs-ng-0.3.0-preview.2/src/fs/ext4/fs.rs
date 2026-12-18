@@ -176,13 +176,10 @@ impl<V> InoMap<V> {
     }
 }
 
-// Delayed inodes use the indexed cache itself for buffered growth. Only
-// physical inodes (whose cache is dentry-local) need the size overlay.
 #[derive(Default)]
 struct BufferedFile {
     node: Weak<Inode>,
     cache: Weak<CachedFileShared>,
-    pending_size: u64,
     retained: Option<Retention>,
 }
 
@@ -223,8 +220,7 @@ pub struct Ext4Filesystem {
     // Both publishers and invalidators hold inner. Cache readers can change
     // recency and overlay timestamps, but cannot add entries.
     metadata_absent: AtomicU32,
-    pending_sizes_len: AtomicUsize,
-    // One index for active, extending and retained files. Never take the page
+    // One index for active and retained files. Never take the page
     // lock or perform writeback while holding this spinlock.
     retained_files: Mutex<RetainedCache>,
     // Serializes detached writeback with last unlink and inode-number reuse.
@@ -307,7 +303,7 @@ impl RetainedCache {
         let entry = file.retained.take()?;
         // A delayed cache may still be opened during detached writeback.
         // Preserve its weak identity until all users have released it.
-        if file.pending_size == 0 && file.cache.strong_count() == 0 {
+        if file.cache.strong_count() == 0 {
             self.files.remove(ino);
         }
         Some(self.unlink(entry))
@@ -408,7 +404,7 @@ impl Ext4Filesystem {
         // Large batches of closed files must not trigger full-table scans.
         if state.files.len() - state.retained_count >= state.sweep_at {
             state.files.retain(|file| {
-                file.retained.is_some() || file.pending_size != 0 || file.cache.strong_count() != 0
+                file.retained.is_some() || file.cache.strong_count() != 0
             });
             state.sweep_at = state.files.len() - state.retained_count + ACTIVE_SWEEP_INTERVAL;
         }
@@ -416,7 +412,6 @@ impl Ext4Filesystem {
         state.files.insert(id, BufferedFile {
             node: Arc::downgrade(node),
             cache: Arc::downgrade(&cache),
-            pending_size: 0,
             retained: None,
         });
         cache
@@ -457,7 +452,6 @@ impl Ext4Filesystem {
             clean_pages_len: AtomicUsize::new(0),
             metadata_cache: Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
             metadata_absent: AtomicU32::new(0),
-            pending_sizes_len: AtomicUsize::new(0),
             retained_files: Mutex::new(RetainedCache::new(file_limit, page_limit)),
             retained_io: Default::default(),
             #[cfg(feature = "times")]
@@ -521,72 +515,16 @@ impl Ext4Filesystem {
         }
     }
 
-    pub(crate) fn set_pending_size(&self, ino: u32, size: u64) {
-        // A zero length is never an extension. Keep it as the empty sentinel.
-        if size == 0 {
-            return;
-        }
-        let files = &mut self.retained_files.lock().files;
-        if let Some(file) = files.get_mut(ino) {
-            if file.pending_size == 0 {
-                self.pending_sizes_len.fetch_add(1, Ordering::Release);
-            }
-            file.pending_size = file.pending_size.max(size);
-        } else {
-            files.insert(ino, BufferedFile { pending_size: size, ..Default::default() });
-            self.pending_sizes_len.fetch_add(1, Ordering::Release);
-        }
-        // Both metadata paths overlay pending_size. Keep the cached backing
-        // attributes untouched until writeback or truncate invalidates them.
-    }
-
     pub(super) fn has_other_cache_owner(&self, shared: &Arc<CachedFileShared>) -> bool {
         let _state = self.retained_files.lock();
         Arc::strong_count(shared) > 1
-    }
-
-    pub(crate) fn clear_pending_size(&self, ino: u32) {
-        if ino >= 1 << 31 {
-            return;
-        }
-        if self.pending_sizes_len.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let files = &mut self.retained_files.lock().files;
-        if let Some(file) = files.get_mut(ino) && file.pending_size != 0 {
-            file.pending_size = 0;
-            self.pending_sizes_len.fetch_sub(1, Ordering::Release);
-            if file.retained.is_none() && file.cache.strong_count() == 0 {
-                files.remove(ino);
-            }
-        }
     }
 
     // Only called after the last link and all open/mapped pins are gone.
     pub(super) fn forget_unlinked(&self, ino: u32) -> Option<Arc<CachedFileShared>> {
         let mut state = self.retained_files.lock();
         let file = state.files.remove(ino)?;
-        if file.pending_size != 0 {
-            self.pending_sizes_len.fetch_sub(1, Ordering::Release);
-        }
         file.retained.map(|entry| state.unlink(entry))
-    }
-
-    pub(crate) fn pending_size(&self, ino: u32) -> Option<u64> {
-        if ino >= 1 << 31 {
-            let state = self.retained_files.lock();
-            let file = state.files.get(ino)?;
-            if let Some(entry) = &file.retained {
-                return entry.shared.buffered_end();
-            }
-            // Drop the temporary reference before unlocking. Last close
-            // serializes its ownership check with this read on SMP.
-            return file.cache.upgrade().and_then(|cache| cache.buffered_end());
-        }
-        if self.pending_sizes_len.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        self.retained_files.lock().files.get(ino).map(|file| file.pending_size).filter(|size| *size != 0)
     }
 
     pub(crate) fn get_retained(&self, ino: u32) -> Option<Arc<CachedFileShared>> {
@@ -644,7 +582,7 @@ impl Ext4Filesystem {
             // Retained and failed writeback caches hold their own strong
             // references. Never retire a shared or replaced cache.
             if file.cache.as_ptr() != Arc::as_ptr(shared) || Arc::strong_count(shared) != 1
-                || file.retained.is_some() || file.pending_size != 0
+                || file.retained.is_some()
             {
                 return None;
             }
@@ -910,13 +848,7 @@ impl Ext4Filesystem {
     /// Cached by inode number so metadata survives transient pathname lookups.
     /// Cache hits can bypass the filesystem lock. A contended cache is a miss.
     pub(crate) fn cached_metadata(&self, ino: u32) -> Option<Metadata> {
-        let mut meta = self.metadata_cache.try_lock()?.get(&ino)?.clone();
-        if let Some(pending) = self.pending_size(ino)
-            && pending > meta.size
-        {
-            meta.size = pending;
-        }
-        Some(meta)
+        self.metadata_cache.try_lock()?.get(&ino).cloned()
     }
 
     pub(crate) fn cache_metadata(&self, ino: u32, metadata: &Metadata) {

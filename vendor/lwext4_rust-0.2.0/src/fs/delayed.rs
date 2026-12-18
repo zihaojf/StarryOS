@@ -314,11 +314,36 @@ impl<P: StagedPages> Payload<P> {
 pub(super) struct Pending<P> {
     parent: u32,
     name_hash: u64,
+    dirent_len: u16,
     // A staged inode owns its live VFS/writeback pins until publication.
     pub(super) pins: InodePins,
     pub(super) attr: FileAttr,
     pub(super) data: Payload<P>,
     allocated: bool,
+}
+
+#[derive(Default)]
+struct Reservations {
+    sectors: u64,
+    dir_bytes: u64,
+}
+
+impl Reservations {
+    // The on-disk size extension allocates even the zero-filled prefix.
+    // Keep the reservation in the same 512-byte units as st_blocks.
+    #[inline]
+    fn resize(&mut self, attr: &mut FileAttr, size: u64) {
+        let mask = attr.block_size - 1;
+        let blocks = ((size + mask) & !mask) >> 9;
+        self.sectors = self.sectors - attr.blocks + blocks;
+        attr.blocks = blocks;
+        attr.size = size;
+    }
+
+    fn release<P>(&mut self, node: &Pending<P>) {
+        self.sectors -= node.attr.blocks;
+        self.dir_bytes -= u64::from(node.dirent_len);
+    }
 }
 
 // A virtual inode keeps its monotone id even after publication. The low
@@ -528,6 +553,7 @@ pub(super) struct Delayed<P> {
     pub(super) disk: InoMap<u32>,
     pub(super) visible: InoMap<u32>,
     pub(super) bytes: usize,
+    reserved: Reservations,
     pub(super) unallocated: u32,
 }
 
@@ -539,7 +565,7 @@ impl<P: StagedPages> Delayed<P> {
             file_limit: file_limit.max(1), byte_limit: byte_limit.max(1),
             nodes: PendingNodes::new(file_limit), names: Names::new(),
             disk: InoMap::new(), visible: InoMap::new(),
-            bytes: 0, unallocated: 0,
+            bytes: 0, reserved: Reservations::default(), unallocated: 0,
         }
     }
 
@@ -552,22 +578,6 @@ impl<P: StagedPages> Delayed<P> {
         let Some(slot) = self.nodes.position(id) else { return };
         let has_data = !self.nodes.at(slot).data.is_empty();
         self.nodes.relink(slot, has_data);
-    }
-
-    pub(super) fn resize(&mut self, id: u32, len: u64) -> bool {
-        let Some(slot) = self.nodes.position(id) else { return false };
-        let p = self.nodes.at_mut(slot);
-        let old = p.data.len();
-        p.attr.size = len;
-        if len < old as u64 {
-            let charge = p.data.charge();
-            p.data.truncate(len as usize);
-            self.bytes -= charge - p.data.charge();
-            if len == 0 {
-                self.nodes.relink(slot, false);
-            }
-        }
-        true
     }
 
     // Release a cell in place. Clearing the Option is also the primary
@@ -591,6 +601,7 @@ impl<P: StagedPages> Delayed<P> {
         debug_assert_eq!(p.attr.ino, id);
         let pins = mem::take(&mut p.pins);
         let (bytes, allocated) = (p.data.charge(), p.allocated);
+        self.reserved.release(p);
         *cell = None;
         self.retire(slot, id, bytes, allocated);
         Some(pins)
@@ -623,6 +634,7 @@ impl<P: StagedPages> Delayed<P> {
             return Some(StagedUnlink::Allocated(id));
         }
         let bytes = node.data.charge();
+        self.reserved.release(node);
         let result = extract(node, dir.len == 1);
         *cell = None;
         dir.erase(index, warm);
@@ -635,6 +647,58 @@ impl<P: StagedPages> Delayed<P> {
 }
 
 impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
+    #[inline]
+    pub(super) fn free_blocks(&self) -> u64 {
+        let sb = &self.inner.sb;
+        let free = (u64::from(u32::from_le(sb.free_blocks_count_hi)) << 32)
+            | u64::from(u32::from_le(sb.free_blocks_count_lo));
+        let staged = self.delayed.reserved.sectors >> (1 + u32::from_le(sb.log_block_size));
+        free.saturating_sub(self.reserved + staged)
+    }
+
+    // Directory blocks are shared. Allow for half-full split blocks and
+    // one partial block per parent until the names are actually linked.
+    #[inline]
+    pub(super) fn low_space(&self, needed: u64) -> bool {
+        let delayed = &self.delayed;
+        let parents = (delayed.names.others.len() + 1).min(delayed.nodes.len);
+        self.free_blocks() < needed + parents as u64 + self.blocks_for(2 * delayed.reserved.dir_bytes)
+    }
+
+    #[inline]
+    fn check_growth(&self, old: u64, end: u64) -> Ext4Result<()> {
+        if end > old {
+            let extra = self.blocks_for(end) - self.blocks_for(old);
+            if extra != 0 && self.low_space(extra) {
+                return Err((ENOSPC as i32).into());
+            }
+        }
+        Ok(())
+    }
+
+    // Return the old size so ensure_len only invalidates caches on growth.
+    pub(super) fn resize_staged(
+        &mut self, id: u32, len: u64, grow_only: bool,
+    ) -> Ext4Result<Option<u64>> {
+        let Some(slot) = self.delayed.nodes.position(id) else { return Ok(None) };
+        let old = self.delayed.nodes.at(slot).attr.size;
+        if len == old || (len < old && grow_only) {
+            return Ok(Some(old));
+        }
+        self.check_growth(old, len)?;
+        let p = self.delayed.nodes.at_mut(slot);
+        self.delayed.reserved.resize(&mut p.attr, len);
+        if len < p.data.len() as u64 {
+            let charge = p.data.charge();
+            p.data.truncate(len as usize);
+            self.delayed.bytes -= charge - p.data.charge();
+            if len == 0 {
+                self.delayed.nodes.relink(slot, false);
+            }
+        }
+        Ok(Some(old))
+    }
+
     pub(super) fn has_pending_children(&self, parent: u32) -> bool {
         self.delayed.names.get(parent).is_some()
     }
@@ -796,7 +860,16 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         {
             return Ok(None);
         }
-        if self.delayed.nodes.len >= self.delayed.file_limit
+        // Under pressure submit one older entry before accepting another
+        // name. Leave the final directory split to synchronous creation.
+        if self.low_space(4) {
+            if let Some(id) = self.delayed.oldest() {
+                self.materialize(id)?;
+            }
+            if self.low_space(2) {
+                return Ok(None);
+            }
+        } else if self.delayed.nodes.len >= self.delayed.file_limit
             && let Some(id) = self.delayed.oldest() {
             self.materialize_for(id, MaterializeReason::FileLimit)?;
         }
@@ -839,9 +912,13 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let mut pins = InodePins::default();
         let result = publish(&mut pins, &attr);
         let (position, record) = self.delayed.nodes.reserve(id);
+        // ext4_dir_entry_2 has an eight-byte header and four-byte alignment.
+        let dirent_len = (8 + name.as_str().len() as u16).next_multiple_of(4);
+        self.delayed.reserved.dir_bytes += u64::from(dirent_len);
         *record = Some(Pending {
             parent,
             name_hash: name.hash(),
+            dirent_len,
             attr,
             pins,
             data: Payload::Bytes(Vec::new()),
@@ -903,7 +980,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             self.inode_ref(disk)?
         } else {
             self.reap_orphans()?;
-            self.make_space(0)?;
+            self.make_pending_space(0)?;
             let node = self.alloc_inode(InodeType::RegularFile)?;
             let disk = node.ino();
             self.delayed.nodes.get_mut(id).unwrap().allocated = true;
@@ -1000,23 +1077,32 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         Ok(extra <= self.delayed.byte_limit - self.delayed.bytes)
     }
 
-    /// First write and last close can publish without reclaim or I/O. Validate
-    /// capacity and identity before consuming the caller's only copy.
+    /// A cache may already have reserved the length. Validate capacity and
+    /// identity before consuming the caller's only copy. Only eviction can
+    /// reclaim space here; first write and last close must not start I/O.
     fn stage_empty(
-        &mut self, id: u32, len: usize, charge: usize,
+        &mut self, id: u32, len: usize, charge: usize, reclaim: bool,
         take: impl FnOnce(&mut Pending<H::Pages>) -> Option<Payload<H::Pages>>,
     ) -> bool {
-        if len == 0 || charge > self.delayed.byte_limit - self.delayed.bytes {
+        if len == 0 || charge > self.delayed.byte_limit {
             return false;
         }
         let Some(slot) = self.delayed.nodes.position(id) else { return false };
-        let p = self.delayed.nodes.at_mut(slot);
-        if p.allocated || p.attr.size != 0 || !p.data.is_empty() {
+        let p = self.delayed.nodes.at(slot);
+        if p.allocated || !p.data.is_empty() || p.attr.size > len as u64
+            || self.check_growth(p.attr.size, len as u64).is_err()
+        {
             return false;
         }
+        if charge > self.delayed.byte_limit - self.delayed.bytes
+            && (!reclaim || !matches!(self.reclaim_for(id, charge), Ok(true)))
+        {
+            return false;
+        }
+        let p = self.delayed.nodes.at_mut(slot);
         let Some(data) = take(p) else { return false };
         p.data = data;
-        p.attr.size = len as u64;
+        self.delayed.reserved.resize(&mut p.attr, len as u64);
         self.delayed.bytes += charge;
         self.delayed.nodes.relink(slot, true);
         true
@@ -1031,13 +1117,16 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if offset == 0 {
             return self.stage_initial(id, data, |pins| pins.creator.is_some() && pins.file.is_none());
         }
-        let Some(p) = self.delayed.nodes.get_mut(id) else { return Err(data) };
+        let Some(slot) = self.delayed.nodes.position(id) else { return Err(data) };
+        let p = self.delayed.nodes.at(slot);
+        let Some(end) = offset.checked_add(data.len()) else { return Err(data) };
         if p.allocated || p.pins.creator.is_none() || p.pins.file.is_some()
             || p.attr.size != offset as u64 || data.is_empty()
+            || self.check_growth(offset as u64, end as u64).is_err()
         {
             return Err(data);
         }
-        let end = offset + data.len();
+        let p = self.delayed.nodes.at_mut(slot);
         let budget = self.delayed.byte_limit - self.delayed.bytes;
         let unit = H::Pages::GRANULARITY;
         let extra = match (&mut p.data, &mut data) {
@@ -1062,7 +1151,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             _ => return Err(data),
         };
         self.delayed.bytes += extra;
-        p.attr.size = end as u64;
+        self.delayed.reserved.resize(&mut p.attr, end as u64);
         if let Some(now) = H::now() {
             p.attr.mtime = now;
             p.attr.ctime = now;
@@ -1084,8 +1173,8 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let len = data.len();
         let charge = data.charge();
         let mut data = Some(data);
-        if self.stage_empty(id, len, charge, |p| {
-            if !claim(&p.pins) {
+        if self.stage_empty(id, len, charge, false, |p| {
+            if p.attr.size != 0 || !claim(&p.pins) {
                 return None;
             }
             let attr = &mut p.attr;
@@ -1108,7 +1197,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         &mut self, id: u32, len: usize, atime: Option<Duration>, mtime: Duration,
         take: impl FnOnce() -> Option<H::Pages>,
     ) -> bool {
-        self.stage_empty(id, len, len.next_multiple_of(H::Pages::GRANULARITY), |p| {
+        self.stage_empty(id, len, len.next_multiple_of(H::Pages::GRANULARITY), false, |p| {
             let owner = take()?;
             let attr = &mut p.attr;
             if let Some(time) = atime {
@@ -1124,27 +1213,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     /// frames, so the existing writeback and retry path remains available.
     pub fn try_stage_pages(&mut self, id: u32, len: usize, take: impl FnOnce() -> H::Pages) -> bool {
         let charge = len.next_multiple_of(H::Pages::GRANULARITY);
-        if len == 0 || charge > self.delayed.byte_limit {
-            return false;
-        }
-        let Some(slot) = self.delayed.nodes.position(id) else { return false };
-        let p = self.delayed.nodes.at_mut(slot);
-        if p.allocated || p.attr.size != 0 || p.data.len() != 0 {
-            return false;
-        }
-        let p = if charge > self.delayed.byte_limit - self.delayed.bytes {
-            if !matches!(self.reclaim_for(id, charge), Ok(true)) {
-                return false;
-            }
-            self.delayed.nodes.get_mut(id).unwrap()
-        } else {
-            p
-        };
-        p.data = Payload::Pages { owner: take(), len };
-        p.attr.size = len as u64;
-        self.delayed.bytes += charge;
-        self.delayed.nodes.relink(slot, true);
-        true
+        self.stage_empty(id, len, charge, true, |_| Some(Payload::Pages { owner: take(), len }))
     }
 
     pub(super) fn stage_write(&mut self, id: u32, buf: &[u8], offset: u64) -> Ext4Result<bool> {
@@ -1155,6 +1224,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or(Ext4Error::new(EFBIG as _, None))?;
+        self.check_growth(p.attr.size, end)?;
         let extra = (end as usize).saturating_sub(p.data.len());
         let available = self.delayed.byte_limit - self.delayed.bytes;
         if end > self.delayed.byte_limit as u64 || extra > available {
@@ -1185,7 +1255,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             data.extend_from_slice(&buf[overlap..]);
             self.delayed.bytes += extra;
         }
-        p.attr.size = p.attr.size.max(end);
+        if end > p.attr.size {
+            self.delayed.reserved.resize(&mut p.attr, end);
+        }
         if first_data {
             self.delayed.nodes.relink(slot, true);
         }

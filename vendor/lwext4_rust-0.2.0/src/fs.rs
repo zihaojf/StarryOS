@@ -331,7 +331,8 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     fn blocks_for(&self, size: u64) -> u64 {
-        size.div_ceil(u64::from(get_block_size(&self.inner.sb)))
+        let shift = 10 + u32::from_le(self.inner.sb.log_block_size);
+        (size >> shift) + u64::from(size & ((1 << shift) - 1) != 0)
     }
 
     fn pending_slot(&self, ino: u32) -> Option<usize> {
@@ -371,9 +372,16 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         Ok(())
     }
 
-    // Leave room for indirect blocks, directory splits and allocation metadata.
     fn make_space(&mut self, bytes: u64) -> Ext4Result<()> {
-        if self.reserved != 0 && self.stat()?.free_blocks_count <= self.blocks_for(bytes) + 64 {
+        if self.delayed.unallocated != 0 && self.low_space(self.blocks_for(bytes) + 64) {
+            self.drain_delayed()?;
+        }
+        self.make_pending_space(bytes)
+    }
+
+    // Publication consumes its own reservation. Do not re-enter drain_delayed.
+    fn make_pending_space(&mut self, bytes: u64) -> Ext4Result<()> {
+        if self.reserved != 0 && self.free_blocks() <= self.blocks_for(bytes) + 64 {
             self.drain_pending()?;
         }
         Ok(())
@@ -683,7 +691,6 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         if buf.is_empty() || self.stage_write(ino,buf,offset)? { return Ok(buf.len()); }
         let ino=self.disk_ino(ino);
 
-        if buf.is_empty() { return Ok(0); }
         let end = offset.checked_add(buf.len() as u64)
             .ok_or(Ext4Error::new(EFBIG as _, "write offset overflow"))?;
         if let Some(slot) = self.pending_slot(ino) {
@@ -700,8 +707,11 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
     pub fn ensure_len(&mut self, ino: u32, end: u64, on_growth: impl FnOnce()) -> Ext4Result<()> {
         if end > self.delayed.byte_limit as u64 { self.materialize_for(ino, MaterializeReason::ByteLimit)?; }
-        if let Some(p)=self.delayed.nodes.get_mut(ino) {
-            if end>p.attr.size {on_growth();p.attr.size=end;} return Ok(());
+        if let Some(old) = self.resize_staged(ino, end, true)? {
+            if end > old {
+                on_growth();
+            }
+            return Ok(());
         }
         let ino=self.disk_ino(ino);
 
@@ -715,7 +725,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
                 inode.size() == 0 && inode.inode_type() == InodeType::RegularFile
             } {
                 let needed = self.blocks_for(end) - self.blocks_for(old.unwrap_or(0) as u64);
-                if self.stat()?.free_blocks_count > needed + 64 {
+                if !self.low_space(needed + 64) {
                     let slot = existing.unwrap_or_else(|| {
                         let base = Self::pending_base(ino);
                         (base..base + SMALL_WAYS).find(|&i| self.pending[i].is_none())
@@ -767,7 +777,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
     pub fn set_len(&mut self, ino: u32, len: u64) -> Ext4Result<()> {
         if len > self.delayed.byte_limit as u64 { self.materialize_for(ino, MaterializeReason::ByteLimit)?; }
-        if self.delayed.resize(ino, len) {
+        if self.resize_staged(ino, len, false)?.is_some() {
             return Ok(());
         }
         let ino=self.disk_ino(ino);
@@ -974,14 +984,13 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn stat(&mut self) -> Ext4Result<StatFs> {
-        let sb = &mut self.inner.as_mut().sb;
+        let sb = &self.inner.sb;
         Ok(StatFs {
             inodes_count: u32::from_le(sb.inodes_count),
             free_inodes_count: u32::from_le(sb.free_inodes_count).saturating_sub(self.delayed.unallocated),
             blocks_count: (u32::from_le(sb.blocks_count_hi) as u64) << 32
                 | u32::from_le(sb.blocks_count_lo) as u64,
-            free_blocks_count: (((u32::from_le(sb.free_blocks_count_hi) as u64) << 32)
-                | u32::from_le(sb.free_blocks_count_lo) as u64).saturating_sub(self.reserved),
+            free_blocks_count: self.free_blocks(),
             block_size: get_block_size(sb),
         })
     }

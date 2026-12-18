@@ -1149,13 +1149,6 @@ impl CachedFileShared {
     }
 
     #[cfg(feature = "ext4")]
-    pub(crate) fn buffered_end(&self) -> Option<u64> {
-        // No page lock here. A page miss may already be waiting for ext4.
-        let end = self.cached_len.load(Ordering::Acquire);
-        (end != LEN_UNKNOWN && end > self.on_disk_len.load(Ordering::Acquire)).then_some(end)
-    }
-
-    #[cfg(feature = "ext4")]
     fn can_retain(&self) -> bool {
         self.evict_listeners.lock().is_empty()
     }
@@ -1322,7 +1315,6 @@ impl CachedFileShared {
         drop(listeners);
 
         self.on_disk_len.store(max_written_end.max(len), Ordering::Release);
-        ext4_fs.clear_pending_size(ino);
         Ok(())
     }
 }
@@ -1799,29 +1791,7 @@ impl CachedFile {
         let mut cache = self.shared.page_cache.lock();
         let (mut cached_len, _) = self.ensure_lengths(file)?;
         let offset = position.unwrap_or(cached_len);
-        let end = offset.checked_add(remaining).ok_or(VfsError::InvalidInput)?;
-        // Publish a single physical ext4 size extension before unlocking the page map,
-        // including when a later page fails. Eviction still needs the current
-        // cached length after every successfully written page.
-        #[cfg(feature = "ext4")]
-        struct PendingExtension {
-            inode: Arc<crate::fs::ext4::Inode>,
-            end: u64,
-        }
-        #[cfg(feature = "ext4")]
-        impl Drop for PendingExtension {
-            fn drop(&mut self) {
-                if self.end != 0 {
-                    self.inode.set_pending_size(self.end);
-                }
-            }
-        }
-        #[cfg(feature = "ext4")]
-        let mut extension = if !self.shared.indexed && end > cached_len {
-            self.inner.entry().downcast().ok().map(|inode| PendingExtension { inode, end: 0 })
-        } else {
-            None
-        };
+        offset.checked_add(remaining).ok_or(VfsError::InvalidInput)?;
         let mut written = 0;
         while buf.remaining() != 0 {
             let pos = offset + written as u64;
@@ -1886,19 +1856,26 @@ impl CachedFile {
             written += n;
             let new_end = offset + written as u64;
             if new_end > cached_len {
-                #[cfg(feature = "ext4")]
-                if self.shared.indexed || extension.is_some() {
-                    if let Some(pending) = &mut extension {
-                        pending.end = new_end;
+                // Reserve before exposing a longer file. A failed extension
+                // can still have overwritten bytes below the original EOF.
+                if let Err(err) = file.ensure_len(new_end) {
+                    if page_start >= cached_len {
+                        cache.pop(pn);
+                    } else if let Some(page) = cache.get_mut(pn) {
+                        page.data()[(cached_len - page_start) as usize..].fill(0);
                     }
-                    self.shared.cached_len.store(new_end, Ordering::Release);
-                    cached_len = new_end;
+                    let done = written - n + n.min(cached_len.saturating_sub(pos) as usize);
+                    return if done == 0 { Err(err) } else { Ok((done, offset + done as u64)) };
+                }
+                self.shared.cached_len.store(new_end, Ordering::Release);
+                cached_len = new_end;
+                // Indexed files can donate these pages on close. Keep
+                // their data watermark at the last submitted byte.
+                #[cfg(feature = "ext4")]
+                if self.shared.indexed {
                     continue;
                 }
-                file.ensure_len(new_end)?;
-                self.shared.cached_len.store(new_end, Ordering::Release);
                 self.shared.on_disk_len.store(new_end, Ordering::Release);
-                cached_len = new_end;
             }
         }
         Ok((written, offset + written as u64))
@@ -1991,10 +1968,6 @@ impl CachedFile {
                 file.ensure_len(cached_len)?;
                 self.shared.on_disk_len.store(cached_len, Ordering::Release);
             }
-            #[cfg(feature = "ext4")]
-            if let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
-                inode.clear_pending_size();
-            }
             return file.sync(data_only);
         }
         let dirty = guard.dirty_pages();
@@ -2086,10 +2059,6 @@ impl CachedFile {
             guard.get_mut(pn).unwrap().dirty = false;
         }
         self.shared.on_disk_len.store(max_written_end.max(len), Ordering::Release);
-        #[cfg(feature = "ext4")]
-        if let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
-            inode.clear_pending_size();
-        }
         if _closing {
             guard.clear();
         }

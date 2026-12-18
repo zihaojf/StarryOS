@@ -100,14 +100,6 @@ impl Inode {
         self.fs.has_other_cache_owner(shared)
     }
 
-    pub(crate) fn set_pending_size(&self, size: u64) {
-        self.fs.set_pending_size(self.ino, size);
-    }
-
-    pub(crate) fn clear_pending_size(&self) {
-        self.fs.clear_pending_size(self.ino);
-    }
-
     pub(crate) fn get_retained(&self) -> Option<Arc<crate::highlevel::CachedFileShared>> {
         let _io = self.fs.retained_io.lock();
         self.fs.get_retained(self.ino)
@@ -270,9 +262,7 @@ impl NodeOps for Inode {
         // Do not duplicate a staged inode in the disk metadata LRU. Close
         // updates its times in place, and a later stat observes them directly.
         if self.has_delayed_id() && let Some(attr) = fs.staged_attr(self.ino) {
-            let mut metadata = Self::metadata_from_attr(attr);
-            metadata.size = metadata.size.max(self.fs.pending_size(self.ino).unwrap_or(0));
-            return Ok(metadata);
+            return Ok(Self::metadata_from_attr(attr));
         }
         let mut attr = FileAttr::default();
         fs.get_attr(self.ino, &mut attr).map_err(into_vfs_err)?;
@@ -280,11 +270,6 @@ impl NodeOps for Inode {
         #[cfg(feature = "times")]
         self.fs.overlay_times(self.ino, &mut metadata);
         self.fs.cache_metadata(self.ino, &metadata);
-        if let Some(pending) = self.fs.pending_size(self.ino)
-            && pending > metadata.size
-        {
-            metadata.size = pending;
-        }
         Ok(metadata)
     }
 
@@ -302,11 +287,7 @@ impl NodeOps for Inode {
 
     fn len(&self) -> VfsResult<u64> {
         if self.has_delayed_id() {
-            // Delayed inodes already keep their length in memory. Include
-            // unflushed page-cache growth just as metadata() does.
-            let mut fs = self.fs.lock();
-            let len = fs.length(self.ino).map_err(into_vfs_err)?;
-            return Ok(len.max(self.fs.pending_size(self.ino).unwrap_or(0)));
+            return self.fs.lock().length(self.ino).map_err(into_vfs_err);
         }
         Ok(self.metadata()?.size)
     }
@@ -375,10 +356,7 @@ impl FileNodeOps for Inode {
         let mut fs = self.fs.lock_for_update();
         self.fs.invalidate_metadata_inode(self.ino);
         self.fs.invalidate_pages(self.ino);
-        // Preserve the length of dirty cached writes on a failed resize.
-        fs.set_len(self.ino, len).map_err(into_vfs_err)?;
-        self.fs.clear_pending_size(self.ino);
-        Ok(())
+        fs.set_len(self.ino, len).map_err(into_vfs_err)
     }
 
     fn set_symlink(&self, target: &str) -> VfsResult<()> {
@@ -553,7 +531,6 @@ impl DirNodeOps for Inode {
         let attr = fs.create_with_attrs(self.ino, name, inode_type, permission.bits() as _, owner)
             .map_err(into_vfs_err)?;
         let ino = attr.ino;
-        self.fs.clear_pending_size(ino);
         self.fs.invalidate_pages(ino);
         self.fs.replace_metadata_inodes(self.ino, ino, Self::metadata_from_attr(&attr));
         Ok(if node_type == NodeType::Directory {
