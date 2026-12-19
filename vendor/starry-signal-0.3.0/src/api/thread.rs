@@ -226,7 +226,7 @@ impl ThreadSignalManager {
                 }
 
                 if action.flags.contains(SignalActionFlags::RESETHAND) {
-                    self.proc.actions().lock()[signo] = SignalAction::default();
+                    self.proc.with_actions_mut(|actions| actions[signo] = SignalAction::default());
                 }
                 self.blocked.fetch_or(add_blocked.as_u64(), Ordering::AcqRel);
                 Some(SignalOSAction::Handler)
@@ -267,7 +267,7 @@ impl ThreadSignalManager {
             } else {
                 self.proc.dequeue_signal(&mask)
             }?;
-            let action = self.proc.actions().lock()[sig.signo()].clone();
+            let action = self.proc.with_actions(|actions| actions[sig.signo()].clone());
 
             if let Some(os_action) = self.handle_signal(uctx, restore_blocked, &sig, &action) {
                 break Some((sig, os_action));

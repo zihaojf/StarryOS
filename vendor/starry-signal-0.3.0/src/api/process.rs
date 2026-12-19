@@ -74,6 +74,20 @@ impl ProcessSignalManager {
         self.actions.lock().clone()
     }
 
+    #[inline]
+    pub fn with_actions<R>(&self, f: impl FnOnce(&SignalActions) -> R) -> R {
+        let table = self.actions.lock();
+        let actions = table.lock();
+        f(&actions)
+    }
+
+    #[inline]
+    pub fn with_actions_mut<R>(&self, f: impl FnOnce(&mut SignalActions) -> R) -> R {
+        let table = self.actions.lock();
+        let mut actions = table.lock();
+        f(&mut actions)
+    }
+
     /// Reset actions after a successful exec without modifying the table
     /// of a suspended vfork parent or any other CLONE_SIGHAND user.
     pub fn reset_actions_on_exec(&self) {
@@ -98,20 +112,18 @@ impl ProcessSignalManager {
 
     /// Checks if a signal is ignored by the process.
     pub fn signal_ignored(&self, signo: Signo) -> bool {
-        match &self.actions().lock()[signo].disposition {
+        self.with_actions(|actions| match &actions[signo].disposition {
             SignalDisposition::Ignore => true,
             SignalDisposition::Default => {
                 matches!(signo.default_action(), DefaultSignalAction::Ignore)
             }
             _ => false,
-        }
+        })
     }
 
     /// Checks if syscalls interrupted by the given signal can be restarted.
     pub fn can_restart(&self, signo: Signo) -> bool {
-        self.actions().lock()[signo]
-            .flags
-            .contains(SignalActionFlags::RESTART)
+        self.with_actions(|actions| actions[signo].flags.contains(SignalActionFlags::RESTART))
     }
 
     pub(crate) fn enqueue_user(&self, signo: Signo, pid: u32) -> bool {

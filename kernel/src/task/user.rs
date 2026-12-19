@@ -44,7 +44,7 @@ pub fn new_user_task_shared(
                     finish_turn(&curr, thr, &mut uctx, &mut irq);
                 }
                 while !thr.pending_exit() {
-                    let reason = run_user(&mut uctx, &mut irq);
+                    let reason = run_user(&curr, thr, &mut uctx, &mut irq);
                     set_timer_state(&curr, thr, TimerState::Kernel);
                     match reason {
                         ReturnReason::Syscall => {
@@ -142,15 +142,56 @@ fn finish_turn(
     }
 }
 
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[inline(always)]
-fn run_user(uctx: &mut UserContext, irq: &mut Option<NoPreemptIrqSave>) -> ReturnReason {
+fn try_user_query_irq_off(
+    curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
+) -> bool {
+    use syscalls::Sysno;
+    let nr = uctx.sysno();
+    let val = if nr == Sysno::getppid as usize {
+        thr.proc_data.proc.parent().map_or(0, |p| p.pid()) as isize
+    } else if nr == Sysno::getpid as usize {
+        thr.proc_data.proc.pid() as isize
+    } else if nr == Sysno::gettid as usize {
+        curr.id().as_u64() as isize
+    } else {
+        return false;
+    };
+    if return_pending(curr, thr)
+        || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return false;
+    }
+    set_timer_state(curr, thr, TimerState::Kernel);
+    crate::profile::record_syscall_entry(true);
+    let _prof = crate::profile::SyscallGuard::enter(nr);
+    uctx.set_retval(val as usize);
+    set_timer_state(curr, thr, TimerState::User);
+    true
+}
+
+#[inline(always)]
+fn run_user(
+    curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
+    irq: &mut Option<NoPreemptIrqSave>,
+) -> ReturnReason {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     if axtask::SINGLE_CPU {
         irq.get_or_insert_with(NoPreemptIrqSave::new);
-        let _user_prof = crate::profile::UserGuard::enter();
-        // SAFETY: the saved guard covers every entry. A user IRQ is
-        // delivered normally and exits this loop before scheduling.
-        return unsafe { uctx.run_irq_off() };
+        loop {
+            let reason = {
+                let _user_prof = crate::profile::UserGuard::enter();
+                // SAFETY: the saved guard covers every entry. A user IRQ is
+                // delivered normally and exits this loop before scheduling.
+                unsafe { uctx.run_irq_off() }
+            };
+            if !matches!(reason, ReturnReason::Syscall)
+                || !try_user_query_irq_off(curr, thr, uctx)
+            {
+                return reason;
+            }
+        }
     }
     let _user_prof = crate::profile::UserGuard::enter();
     uctx.run()

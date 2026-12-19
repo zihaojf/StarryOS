@@ -20,7 +20,7 @@ pub(crate) enum FastCall {
 
 /// Only bounded, nonblocking operations are permitted here. None means
 /// retry with IRQs enabled and no outstanding descriptor or waiter.
-#[inline]
+#[inline(never)]
 pub(crate) fn try_irq_off(
     uctx: &UserContext, thr: &crate::task::Thread, guard: &kernel_guard::NoPreemptIrqSave,
 ) -> Option<FastCall> {
