@@ -113,9 +113,9 @@ page_table_entry = { path = "vendor/page_table_entry-0.6.1" }
 page_table_multiarch = { path = "vendor/page_table_multiarch-0.6.1" }
 memory_set = { path = "vendor/memory_set-0.4.1" }
 starry-signal = { path = "vendor/starry-signal-0.3.0" }
-# 平台提交副本偶尔会漏掉 vendor 下的某些 crate；这里给 axfs-ng-vfs 一份自带副本兜底，
-# 保证 directory source 里缺这个包时仍能编译。
+# 平台提交副本偶尔会漏掉 vendor 下的包，改用 third_party 中的本地源码。
 axfs-ng-vfs = { path = "third_party/axfs-ng-vfs" }
+zerocopy-derive = { path = "third_party/zerocopy-derive-0.8.41" }
 
 # Cross-crate optimization matters on the syscall and filesystem hot paths.
 [profile.release]
