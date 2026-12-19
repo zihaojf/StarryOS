@@ -224,7 +224,7 @@ impl UdpSocket {
         };
         let receiver = sockets.get_mut::<smol::Socket>(handle);
         let was_empty = !receiver.can_recv();
-        let high_water = receiver.payload_recv_capacity() / 2;
+        let high_water = (receiver.payload_recv_capacity() / 4) * 3;
         let metadata = UdpMetadata {
             endpoint: source, local_address: Some(dest.addr), meta: PacketMeta::default(),
         };
