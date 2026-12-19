@@ -30,7 +30,13 @@ enum TimerWaiter {
     Realtime(crate::AxTaskRef),
 }
 
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+const IDLE_LEAD_NS: u64 = 200_000;
+
 struct TimerRuntime {
+    // Per-waiter lead. Never reuse the previous head's larger margin.
+    #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    idle_head: Option<(u64, u64)>,
     key: u64,
     wheel: BTreeMap<TimerKey, TimerWaiter>,
     #[cfg(all(feature = "irq", not(feature = "smp")))]
@@ -43,11 +49,21 @@ struct TimerRuntime {
 impl TimerRuntime {
     const fn new() -> Self {
         TimerRuntime {
+            #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+            idle_head: None,
             key: 0,
             wheel: BTreeMap::new(),
             #[cfg(all(feature = "irq", not(feature = "smp")))]
             rt_waiters: 0,
             armed: 0,
+        }
+    }
+
+    #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    fn idle_lead(&self, key: &TimerKey) -> u64 {
+        match self.idle_head {
+            Some((head, lead)) if head == key.key => lead,
+            _ => IDLE_LEAD_NS,
         }
     }
 
@@ -82,7 +98,12 @@ impl TimerRuntime {
         self.arm_earliest(mono_ns.max(axhal::time::monotonic_time_nanos() + 10_000));
     }
 
-    fn add(&mut self, deadline: TimeValue, waiter: TimerWaiter) -> Option<TimerKey> {
+    fn add(
+        &mut self,
+        deadline: TimeValue,
+        waiter: TimerWaiter,
+        _will_idle: bool,
+    ) -> Option<TimerKey> {
         if deadline <= wall_time() {
             return None;
         }
@@ -105,6 +126,31 @@ impl TimerRuntime {
         // Pull the hardware timer in so that a sub-tick sleep fires exactly at
         // its deadline instead of at the next periodic tick. `arm_earliest`
         // keeps whatever is already programmed if that is still earlier.
+        #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+        if _will_idle && self.wheel.first_key_value().is_some_and(|(first, _)| *first == key) {
+            // No other runnable task. Select the idle comparator now rather
+            // than programming the actual deadline and then replacing it
+            // on the next context switch. Never change the queued deadline.
+            let now = axhal::time::monotonic_time_nanos();
+            let target = Self::monotonic_ns(deadline);
+            let gap = target.saturating_sub(now);
+            // Reserve at most a tenth of an otherwise idle interval for
+            // extra wakeup slack, up to 100 us. Never expand a short
+            // gap or pay this premium repeatedly for competing sleepers.
+            let lead = if self.rt_waiters == 1 && gap >= 2 * IDLE_LEAD_NS {
+                IDLE_LEAD_NS + (gap / 10).min(100_000)
+            } else {
+                IDLE_LEAD_NS
+            };
+            self.idle_head = Some((key.key, lead));
+            let alarm = if gap > lead {
+                target - lead
+            } else {
+                target
+            };
+            self.arm_earliest(alarm.max(now.saturating_add(10_000)));
+            return Some(key);
+        }
         #[cfg(feature = "irq")]
         self.arm_wall_deadline(deadline);
 
@@ -231,7 +277,6 @@ pub(crate) fn request_tick(deadline: u64) {
 pub(crate) fn poll_idle_realtime() -> bool {
     use kernel_guard::NoPreemptIrqSave;
 
-    const POLL_WINDOW: Duration = Duration::from_micros(200);
     let Some(poll_until) = with_current(|r| {
         let (&key, TimerWaiter::Realtime(task)) = r.wheel.first_key_value()? else {
             return None;
@@ -244,9 +289,10 @@ pub(crate) fn poll_idle_realtime() -> bool {
         let now = axhal::time::monotonic_time_nanos();
         let deadline = (key.deadline.as_nanos() as u64)
             .saturating_sub(axhal::time::epochoffset_nanos());
-        if deadline.saturating_sub(now) > POLL_WINDOW.as_nanos() as u64 {
+        let lead = r.idle_lead(&key);
+        if deadline.saturating_sub(now) > lead {
             // Only advance the idle interrupt. The queued deadline is unchanged.
-            r.arm_wall_deadline(key.deadline - POLL_WINDOW);
+            r.arm_wall_deadline(key.deadline - Duration::from_nanos(lead));
             return None;
         }
         Some(deadline)
@@ -331,7 +377,7 @@ pub async fn sleep(duration: Duration) {
 
 /// Waits until `deadline` is reached.
 pub async fn sleep_until(deadline: TimeValue) {
-    let key = with_current(|r| r.add(deadline, TimerWaiter::Future(Waker::noop().clone())));
+    let key = with_current(|r| r.add(deadline, TimerWaiter::Future(Waker::noop().clone()), false));
     if let Some(key) = key {
         TimerFuture(key).await;
     }
@@ -351,8 +397,13 @@ pub fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), super::Inter
             if task.take_interrupt() {
                 return Err(super::Interrupted);
             }
-            let Some(key) = with_current(|r| r.add(deadline, TimerWaiter::Realtime(task.clone())))
-            else {
+            #[cfg(all(feature = "sched-rr", not(feature = "sched-cfs")))]
+            let idle = !rq.has_ready_tasks();
+            #[cfg(not(all(feature = "sched-rr", not(feature = "sched-cfs"))))]
+            let idle = false;
+            let Some(key) = with_current(|r| {
+                r.add(deadline, TimerWaiter::Realtime(task.clone()), idle)
+            }) else {
                 return Ok(());
             };
             loop {
