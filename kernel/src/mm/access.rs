@@ -699,10 +699,21 @@ impl IoBufMut for VmBytesMut {
         let _guard = IrqSave::new();
         let copied = access_user_memory(|| {
             let mut n = 0;
-            for page in pages {
-                let left = unsafe { user_copy(self.ptr.wrapping_add(n), page.as_ptr(), page.len()) };
-                n += page.len() - left;
-                if left != 0 { break; }
+            let mut i = 0;
+            while i < pages.len() {
+                let start = pages[i].as_ptr();
+                let mut run = pages[i].len();
+                let mut j = i + 1;
+                while j < pages.len() && pages[j].as_ptr() == start.wrapping_add(run) {
+                    run += pages[j].len();
+                    j += 1;
+                }
+                let left = unsafe { user_copy(self.ptr.wrapping_add(n), start, run) };
+                n += run - left;
+                if left != 0 {
+                    break;
+                }
+                i = j;
             }
             n
         });

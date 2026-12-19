@@ -268,13 +268,34 @@ impl Endpoint {
                 Err(AxError::WouldBlock)
             };
         }
-        let n = dst.write(stream.bytes.get_allocated(0, dst.remaining_mut()))?;
-        if !peek && n != 0 {
-            stream.bytes.dequeue_allocated(n);
+        let mut total = 0;
+        while dst.remaining_mut() != 0 {
+            let data = stream.bytes.get_allocated(0, dst.remaining_mut());
+            let data_len = data.len();
+            if data_len == 0 {
+                break;
+            }
+            let n = match dst.write(data) {
+                Ok(n) => n,
+                Err(_) if total != 0 => break,
+                Err(err) => return Err(err),
+            };
+            if n == 0 {
+                break;
+            }
+            if !peek {
+                stream.bytes.dequeue_allocated(n);
+            }
+            total += n;
+            if peek || n < data_len {
+                break;
+            }
+        }
+        if !peek && total != 0 {
             drop(stream);
             channel.writers.wake();
         }
-        Ok(n)
+        Ok(total)
     }
 
     pub fn shutdown(&self, how: Shutdown) {
