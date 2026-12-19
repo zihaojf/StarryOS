@@ -288,7 +288,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
                 let _ = send_signal_to_process(parent.pid(), Some(SignalInfo::new_kernel(signo)));
             }
             if let Ok(data) = get_process_data(parent.pid()) {
-                data.child_exit_event.wake();
+                data.notify_child_exit();
             }
         }
         thr.proc_data.exit_event.wake();

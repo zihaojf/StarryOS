@@ -80,24 +80,40 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
 
     // FIXME: add back support for WALL & WCLONE, since ProcessData may drop before
     // Process now.
-    let children = proc
-        .children()
-        .into_iter()
-        .filter(|child| pid.apply(child))
-        .collect::<Vec<_>>();
-    if children.is_empty() {
-        return Err(AxError::from(LinuxError::ECHILD));
-    }
+    // Keep references alive across polls, but never treat a stale reference
+    // as proof that a sibling thread has not already reaped this child.
+    let one;
+    let group;
+    let children = if let WaitPid::Pid(id) = pid {
+        one = proc.child_by_pid(id).ok_or(AxError::from(LinuxError::ECHILD))?;
+        core::slice::from_ref(&one)
+    } else {
+        group = proc
+            .children()
+            .into_iter()
+            .filter(|child| pid.apply(child))
+            .collect::<Vec<_>>();
+        group.as_slice()
+    };
 
     let check_children = || {
-        if let Some(child) = children.iter().find(|child| child.is_zombie()) {
-            if !options.contains(WaitOptions::WNOWAIT) {
-                child.free();
+        let mut running = false;
+        for child in children {
+            if !child.is_zombie() {
+                running = true;
+                continue;
             }
+            if !proc.claim_exited_child(child, !options.contains(WaitOptions::WNOWAIT)) {
+                continue;
+            }
+            // No child-list lock is held while touching userspace.
             if let Some(exit_code) = exit_code.nullable() {
                 exit_code.vm_write(child.exit_code())?;
             }
-            Ok(Some(child.pid() as _))
+            return Ok(Some(child.pid() as _));
+        }
+        if !running {
+            Err(AxError::from(LinuxError::ECHILD))
         } else if options.contains(WaitOptions::WNOHANG) {
             Ok(Some(0))
         } else {
@@ -115,7 +131,7 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
     // Retrying EINTR here delays that handler until the child exits itself.
     block_on(interruptible(poll_fn(|cx| {
         // Register before checking to avoid losing an exit notification.
-        proc_data.child_exit_event.register(cx.waker());
+        proc_data.register_child_exit(cx.waker());
         match check_children().transpose() {
             Some(res) => Poll::Ready(res),
             None => Poll::Pending,

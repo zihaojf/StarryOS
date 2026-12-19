@@ -68,6 +68,35 @@ impl Process {
         }
     }
 
+    /// Look up a single child without cloning the whole child list.
+    pub fn child_by_pid(&self, pid: Pid) -> Option<Arc<Process>> {
+        self.children.lock().get(&pid).cloned()
+    }
+
+    /// Claim a completed child under its parent's child-list lock.
+    ///
+    /// Concurrent waiters can hold the same child snapshot. Only the
+    /// caller removing the live entry may consume its exit status.
+    /// A non-consuming observation still checks identity under the lock.
+    pub fn claim_exited_child(&self, child: &Arc<Process>, consume: bool) -> bool {
+        use alloc::collections::btree_map::Entry;
+
+        if !child.is_zombie() {
+            return false;
+        }
+        let mut children = self.children.lock();
+        let Entry::Occupied(entry) = children.entry(child.pid()) else {
+            return false;
+        };
+        if !Arc::ptr_eq(entry.get(), child) {
+            return false;
+        }
+        if consume {
+            entry.remove();
+        }
+        true
+    }
+
     /// The child [`Process`]es.
     pub fn children(&self) -> Vec<Arc<Process>> {
         self.children.lock().values().cloned().collect()

@@ -78,7 +78,7 @@ fn return_to_user(curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut Us
     // or tick that set `need_resched` while returning through kernel mode.
     // Check `need_resched` before re-entering user space without extra
     // preempt-counter RMWs when no reschedule is pending.
-    axtask::check_preempt_pending();
+    axtask::check_user_return(curr);
 
     set_timer_state(curr, thr, TimerState::User);
     curr.clear_interrupt();

@@ -10,6 +10,14 @@ use axerrno::AxError;
 use axhal::time::{TimeValue, wall_time};
 use futures_util::{FutureExt, select_biased};
 
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+use core::sync::atomic::{AtomicU64, Ordering};
+
+// A hint for the return-to-user path, never a substitute for the timer tree.
+// The single CPU updates it with interrupts disabled. It publishes no pointers.
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+static POLL_DEADLINE_NS: AtomicU64 = AtomicU64::new(u64::MAX);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct TimerKey {
     deadline: TimeValue,
@@ -25,6 +33,8 @@ enum TimerWaiter {
 struct TimerRuntime {
     key: u64,
     wheel: BTreeMap<TimerKey, TimerWaiter>,
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    rt_waiters: usize,
     /// Monotonic deadline (ns) currently programmed into the hardware timer,
     /// `0` when this runtime has not armed it (e.g. the timer just fired).
     armed: u64,
@@ -35,6 +45,8 @@ impl TimerRuntime {
         TimerRuntime {
             key: 0,
             wheel: BTreeMap::new(),
+            #[cfg(all(feature = "irq", not(feature = "smp")))]
+            rt_waiters: 0,
             armed: 0,
         }
     }
@@ -59,9 +71,13 @@ impl TimerRuntime {
     }
 
     #[cfg(feature = "irq")]
+    fn monotonic_ns(deadline: TimeValue) -> u64 {
+        (deadline.as_nanos() as u64).saturating_sub(axhal::time::epochoffset_nanos())
+    }
+
+    #[cfg(feature = "irq")]
     fn arm_wall_deadline(&mut self, deadline: TimeValue) {
-        let mono_ns = (deadline.as_nanos() as u64)
-            .saturating_sub(axhal::time::epochoffset_nanos());
+        let mono_ns = Self::monotonic_ns(deadline);
         // Keep a 10 us floor to avoid zero-length IRQ storms from tick rounding.
         self.arm_earliest(mono_ns.max(axhal::time::monotonic_time_nanos() + 10_000));
     }
@@ -75,7 +91,15 @@ impl TimerRuntime {
             deadline,
             key: self.key,
         };
+        #[cfg(all(feature = "irq", not(feature = "smp")))]
+        if matches!(waiter, TimerWaiter::Realtime(_)) {
+            self.rt_waiters += 1;
+        }
         self.wheel.insert(key, waiter);
+        #[cfg(all(feature = "irq", not(feature = "smp")))]
+        if self.rt_waiters != 0 {
+            self.publish_deadline();
+        }
         self.key += 1;
 
         // Pull the hardware timer in so that a sub-tick sleep fires exactly at
@@ -96,13 +120,45 @@ impl TimerRuntime {
         }
     }
 
+    // Keep ordinary timers ahead of a real-time sleeper in expiry order. A
+    // scheduling policy change cannot unbalance the count: it describes the
+    // outstanding direct sleeps, not the task's priority at removal time.
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    fn publish_deadline(&self) {
+        let next = if self.rt_waiters == 0 {
+            u64::MAX
+        } else {
+            Self::monotonic_ns(self.wheel.first_key_value().unwrap().0.deadline)
+        };
+        POLL_DEADLINE_NS.store(next, Ordering::Relaxed);
+    }
+
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    fn removed(&mut self, waiter: &TimerWaiter) {
+        if self.rt_waiters != 0 {
+            if matches!(waiter, TimerWaiter::Realtime(_)) {
+                self.rt_waiters -= 1;
+            }
+            self.publish_deadline();
+        }
+    }
+
     fn cancel(&mut self, key: &TimerKey) {
-        self.wheel.remove(key);
+        if let Some(_waiter) = self.wheel.remove(key) {
+            #[cfg(all(feature = "irq", not(feature = "smp")))]
+            self.removed(&_waiter);
+        }
     }
 
     fn pop_due(&mut self, now: TimeValue) -> Option<TimerWaiter> {
         let entry = self.wheel.first_entry()?;
-        (entry.key().deadline <= now).then(|| entry.remove())
+        if entry.key().deadline > now {
+            return None;
+        }
+        let waiter = entry.remove();
+        #[cfg(all(feature = "irq", not(feature = "smp")))]
+        self.removed(&waiter);
+        Some(waiter)
     }
 }
 
@@ -224,6 +280,30 @@ pub(crate) fn has_realtime_timer() -> bool {
             Some((_, TimerWaiter::Realtime(task))) if task.is_realtime()
         )
     })
+}
+
+// Keep the clock read and the timer tree off the common return path.
+// Interrupts remain the primary wakeup. This also catches a timer whose
+// interrupt has been delayed while the CPU is busy running other tasks.
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+#[inline(always)]
+pub(crate) fn check_rt_expiry() {
+    let deadline = POLL_DEADLINE_NS.load(Ordering::Relaxed);
+    if deadline != u64::MAX {
+        check_deadline_slow(deadline);
+    }
+}
+
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+#[cold]
+#[inline(never)]
+fn check_deadline_slow(deadline: u64) {
+    if axhal::time::monotonic_time_nanos() >= deadline {
+        // IRQs or cancellation may already have removed this waiter.
+        // Revalidate in deadline order. Do not consume the pending tick.
+        let _guard = kernel_guard::NoPreemptIrqSave::new();
+        wake_due_timers();
+    }
 }
 
 /// Future returned by `sleep` and `sleep_until`.

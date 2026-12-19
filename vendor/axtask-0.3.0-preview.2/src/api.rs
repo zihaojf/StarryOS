@@ -109,6 +109,23 @@ pub fn init_scheduler_secondary() {
     crate::run_queue::init_secondary();
 }
 
+/// Recheck delayed real-time deadlines before restoring a user context.
+/// The caller already holds the current task. The slow path checks both
+/// the pending flag and preemption depth again before touching the queue.
+#[inline(always)]
+pub fn check_user_return(_current: &CurrentTask) {
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    {
+        crate::future::check_rt_expiry();
+        #[cfg(feature = "preempt")]
+        if _current.is_need_resched() {
+            TaskInner::current_check_preempt_pending();
+        }
+    }
+    #[cfg(not(all(feature = "irq", not(feature = "smp"))))]
+    check_preempt_pending();
+}
+
 /// Checks whether the current task should be preempted without modifying
 /// the preempt disable counter when no reschedule is pending.
 #[inline]

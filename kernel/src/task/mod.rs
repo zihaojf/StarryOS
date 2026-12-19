@@ -460,7 +460,7 @@ pub struct ProcessData {
     pub rlim: RwLock<Rlimits>,
 
     /// The child exit wait event
-    pub child_exit_event: PollSet,
+    child_exit_event: PollSet,
     // Only the currently enrolled pipe writer may publish to this mailbox.
     pipe_word: AtomicU64,
     pipe_len: AtomicU8,
@@ -481,6 +481,20 @@ pub struct ProcessData {
 }
 
 impl ProcessData {
+    // PollSet uses a plain spin lock. On one CPU an RT child must not
+    // preempt its parent while that parent holds the registration lock.
+    // The only waiters here are task wakers from wait4/waitid. Keep
+    // interrupts enabled and restore preemption before checking children.
+    pub(crate) fn register_child_exit(&self, waker: &core::task::Waker) {
+        let _guard = kernel_guard::NoPreempt::new();
+        self.child_exit_event.register(waker);
+    }
+
+    fn notify_child_exit(&self) {
+        let _guard = kernel_guard::NoPreempt::new();
+        self.child_exit_event.wake();
+    }
+
     /// Create a new [`ProcessData`].
     pub fn new(
         proc: Arc<Process>,
