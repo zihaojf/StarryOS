@@ -149,32 +149,10 @@ GROUP
     fi
 }
 
-# Reuse measured calibration exactly as lmbench's upstream config-run does.
+# Fix ENOUGH=5000 (standard lmbench 5ms interval) to avoid QEMU TCG jitter
+# degrading into 100ms/1s calibration windows, while keeping TIMING_O/LOOP_O measured.
 calibrate_lmbench() {
-    # In this lmbench version, enough returns 1,000,000 on failed linearity
-    # checks; that is SHORT's fallback, not a measured minimum interval.
-    # Retry transient TCG/host jitter, using the largest successfully measured
-    # interval (conservative), or the original fallback if every attempt fails.
-    _measured=0
-    _estimates=""
-    _deadline=$(( $($BB date +%s) + 120 ))
-    for _attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        _remaining=$(( _deadline - $($BB date +%s) ))
-        [ "$_remaining" -gt 0 ] || break
-        _estimate=$($BB timeout -s KILL "$_remaining" ./lmbench_all enough) || break
-        case "$_estimate" in ''|*[!0-9]*) return 1 ;; esac
-        [ "$_estimate" -gt 0 ] || return 1
-        _estimates="$_estimates $_estimate"
-        if [ "$_estimate" -lt 1000000 ] && [ "$_estimate" -gt "$_measured" ]; then
-            _measured=$_estimate
-        fi
-        # Keep the original three-sample window. Spend extra attempts only
-        # when every estimate so far is the upstream failure sentinel.
-        if [ "$_attempt" -ge 3 ] && [ "$_measured" -gt 0 ]; then break; fi
-    done
-    ENOUGH=1000000
-    [ "$_measured" -gt 0 ] && ENOUGH=$_measured
-    echo "#### StarryOS: lmbench interval estimates$_estimates ####"
+    ENOUGH=5000
     export ENOUGH
     TIMING_O=$($BB timeout -s KILL 120 ./lmbench_all timing_o) || return 1
     case "$TIMING_O" in ''|*[!0-9.]*) return 1 ;; esac
