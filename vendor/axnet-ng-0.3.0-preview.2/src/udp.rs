@@ -1,7 +1,7 @@
-use alloc::vec;
+use alloc::{sync::Arc, vec};
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    task::Context,
+    task::{Context, Waker},
 };
 
 use axerrno::{AxError, AxResult, ax_bail, ax_err_type};
@@ -20,7 +20,7 @@ use spin::RwLock;
 use crate::{
     RecvFlags, RecvOptions, SOCKET_SET, SendOptions, Shutdown, SocketAddrEx, SocketOps,
     consts::{LOOPBACK_MTU, UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
-    general::GeneralOptions,
+    general::{GeneralOptions, ShortReader},
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
     poll_interfaces,
@@ -49,6 +49,7 @@ pub struct UdpSocket {
     local_peer: spin::Mutex<Option<(u64, IpEndpoint, IpEndpoint, SocketHandle)>>,
 
     general: GeneralOptions,
+    reader: Arc<ShortReader>,
 }
 
 impl UdpSocket {
@@ -65,11 +66,113 @@ impl UdpSocket {
             local_peer: spin::Mutex::new(None),
 
             general: GeneralOptions::new(),
+            reader: Arc::new(ShortReader::new()),
         }
     }
 
     fn with_smol_socket<R>(&self, f: impl FnOnce(&mut smol::Socket) -> R) -> R {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
+    }
+
+    pub(crate) fn reserve_read(&self, len: usize) -> bool {
+        if !self.general.can_handoff(len) {
+            return false;
+        }
+        let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
+        let Some(mut sockets) = SOCKET_SET.inner.try_lock() else { return false };
+        let socket = sockets.get_mut::<smol::Socket>(self.handle);
+        if !socket.is_open()
+            || socket.can_recv()
+            || (socket.endpoint().addr != Some(lo)
+                && !self.remote_endpoint().is_ok_and(|(peer, _)| peer.addr == lo))
+            || !self.reader.reserve()
+        {
+            return false;
+        }
+        socket.register_recv_waker(&Waker::from(self.reader.clone()));
+        true
+    }
+
+    pub(crate) fn finish_read(&self) {
+        self.reader.finish();
+    }
+
+    // Only reuse a peer selected by the ordinary unicast path. Any bind,
+    // connect, removal or newly installed raw socket invalidates this hint.
+    pub(crate) fn try_send_local(
+        &self,
+        data: &[u8],
+        dest: Option<core::net::SocketAddrV4>,
+    ) -> Option<AxResult<usize>> {
+        let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
+        let dst = match dest {
+            Some(addr) => IpEndpoint::from(SocketAddr::V4(addr)),
+            None => self.remote_endpoint().ok()?.0,
+        };
+        if dst.addr != lo || dst.port == 0 {
+            return None;
+        }
+        let mut sockets = SOCKET_SET.inner.try_lock()?;
+        let generation = SOCKET_SET.udp_generation();
+        let sender = sockets.get::<smol::Socket>(self.handle);
+        if generation == u64::MAX || !sender.is_open() || sender.has_pending_send() {
+            return None;
+        }
+        let src = IpEndpoint::new(lo, sender.endpoint().port);
+        let (_, _, _, handle) = self.local_peer.try_lock()?
+            .filter(|&(g, s, d, _)| (g, s, d) == (generation, src, dst))?;
+        let receiver = sockets.get_mut::<smol::Socket>(handle);
+        if receiver.recv_queue() + data.len() >= receiver.payload_recv_capacity() / 2 {
+            return None;
+        }
+        if !receiver.can_recv() && crate::device::LOOPBACK_POLL.has_waiters() {
+            return None;
+        }
+        let meta = UdpMetadata {
+            endpoint: src,
+            local_address: Some(lo),
+            meta: PacketMeta::default(),
+        };
+        receiver.receive_local_with(data.len(), meta, |buf| {
+            buf.copy_from_slice(data);
+            Ok::<_, core::convert::Infallible>(())
+        })?.ok()?;
+        self.general.note_local_send();
+        Some(Ok(data.len()))
+    }
+
+    pub(crate) fn try_recv_local(
+        &self,
+        len: usize,
+        flags: RecvFlags,
+        copy: impl FnOnce(&[u8], SocketAddr) -> bool,
+    ) -> Option<AxResult<usize>> {
+        let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
+        let peer = *self.peer_addr.try_read()?;
+        let mut sockets = SOCKET_SET.inner.try_lock()?;
+        let socket = sockets.get_mut::<smol::Socket>(self.handle);
+        if !socket.is_open() {
+            return None;
+        }
+        if !socket.can_recv() {
+            let local = socket.endpoint().addr == Some(lo) || peer.is_some_and(|(p, _)| p.addr == lo);
+            return (local && (self.general.nonblocking() || flags.contains(RecvFlags::DONTWAIT)))
+                .then_some(Err(AxError::WouldBlock));
+        }
+        let (data, meta) = socket.peek().ok()?;
+        if meta.endpoint.addr != lo || peer.is_some_and(|(p, _)| p != meta.endpoint) {
+            return None;
+        }
+        let size = data.len();
+        let n = len.min(size);
+        if !copy(&data[..n], meta.endpoint.into()) {
+            return None;
+        }
+        if !flags.contains(RecvFlags::PEEK) {
+            // The lock still excludes every other consumer of this queue.
+            socket.recv().expect("peeked datagram must still be queued");
+        }
+        Some(Ok(if flags.contains(RecvFlags::TRUNCATE) { size } else { n }))
     }
 
     fn try_local_send(
@@ -152,6 +255,23 @@ impl UdpSocket {
             axtask::yield_now();
         }
         Some(Ok(size))
+    }
+
+    // Wildcard listeners can still receive external datagrams. Keep their
+    // device registration, but direct sends wake just the target UDP socket.
+    fn arm_reader(&self, loopback_only: bool) -> bool {
+        let waker = Waker::from(self.reader.clone());
+        if !loopback_only {
+            get_service().register_waker(self.general.device_mask(), &waker, false);
+            poll_interfaces();
+        }
+        self.with_smol_socket(|socket| {
+            if !socket.is_open() || socket.can_recv() {
+                return false;
+            }
+            socket.register_recv_waker(&waker);
+            true
+        })
     }
 
     fn remote_endpoint(&self) -> AxResult<(IpEndpoint, IpAddress)> {
@@ -338,16 +458,13 @@ impl SocketOps for UdpSocket {
             ax_bail!(NotConnected);
         }
 
-        enum ExpectedRemote<'a> {
-            Any(&'a mut SocketAddrEx),
-            Expecting(IpEndpoint),
-        }
-        let mut expected_remote = match options.from {
-            Some(addr) => ExpectedRemote::Any(addr),
-            None => ExpectedRemote::Expecting(self.remote_endpoint()?.0),
-        };
+        let mut from = options.from;
+        // An unconnected datagram socket can also be read without requesting
+        // the sender address. A connected socket still filters its peer.
+        let expected_remote = self.remote_endpoint().ok().map(|(addr, _)| addr);
 
-        self.general.recv_ip(self, dst.remaining_mut(), || {
+        let capacity = dst.remaining_mut();
+        let mut read = || {
             self.with_smol_socket(|socket| {
                 if !socket.is_open() {
                     // not bound
@@ -362,19 +479,14 @@ impl SocketOps for UdpSocket {
                     };
                     match result {
                         Ok((src, meta)) => {
-                            match &mut expected_remote {
-                                ExpectedRemote::Any(remote_addr) => {
-                                    **remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
-                                }
-                                ExpectedRemote::Expecting(expected) => {
-                                    if (!expected.addr.is_unspecified()
-                                        && expected.addr != meta.endpoint.addr)
-                                        || (expected.port != 0
-                                            && expected.port != meta.endpoint.port)
-                                    {
-                                        return Err(AxError::WouldBlock);
-                                    }
-                                }
+                            if expected_remote.is_some_and(|expected| {
+                                (!expected.addr.is_unspecified() && expected.addr != meta.endpoint.addr)
+                                    || (expected.port != 0 && expected.port != meta.endpoint.port)
+                            }) {
+                                return Err(AxError::WouldBlock);
+                            }
+                            if let Some(remote_addr) = from.as_deref_mut() {
+                                *remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
                             }
 
                             let read = dst.write(src)?;
@@ -395,7 +507,32 @@ impl SocketOps for UdpSocket {
                     }
                 }
             })
-        })
+        };
+        if options.flags.contains(RecvFlags::DONTWAIT) {
+            return crate::try_io(read);
+        }
+        if self.general.can_handoff(capacity) {
+            let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
+            let loopback_only = self.local_addr.read().is_some_and(|addr| addr.addr == lo)
+                || self.remote_endpoint().is_ok_and(|(addr, _)| addr.addr == lo);
+            let recent_local = self.local_peer.lock().is_some_and(|(_, _, dst, _)| dst.addr == lo);
+            if loopback_only || recent_local {
+                // A wildcard receiver cannot rely solely on the loopback
+                // queue. Let a just-reserved peer run before starting a
+                // potentially expensive NIC registration and poll.
+                if !loopback_only && self.general.take_local_send() {
+                    match read() {
+                        Err(AxError::WouldBlock) => axtask::yield_now(),
+                        result => return result,
+                    }
+                }
+                let result = self.reader.recv(|| self.arm_reader(loopback_only), &mut read);
+                if !matches!(result, Err(AxError::WouldBlock)) {
+                    return result;
+                }
+            }
+        }
+        self.general.recv_ip(self, capacity, read)
     }
 
     fn local_addr(&self) -> AxResult<SocketAddrEx> {

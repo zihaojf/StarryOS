@@ -14,7 +14,47 @@ use crate::mem::{phys_to_virt, virt_to_phys};
 /// the [page_table_multiarch] crate.
 pub struct PagingHandlerImpl;
 
+// Table pages are private to this pool until removed, never mixed with
+// general or anonymous frames. CPU-local storage is initialized before paging.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[percpu::def_percpu]
+static ZERO_TABLES: heapless::Vec<PhysAddr, 64> = heapless::Vec::new();
+
 impl PagingHandler for PagingHandlerImpl {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[inline]
+    fn take_zeroed_table() -> Option<PhysAddr> {
+        let _irq = kernel_guard::IrqSave::new();
+        // SAFETY: no migration, IRQs or callbacks during the pop.
+        unsafe { ZERO_TABLES.current_ref_mut_raw() }.pop()
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    unsafe fn recycle_table(paddr: PhysAddr, mut dirty: u32) {
+        let page: *mut u8 = phys_to_virt(paddr).as_mut_ptr();
+        // Clear before publication, with interrupts in the caller's state.
+        // SAFETY: the page is detached and each set bit covers 128 bytes.
+        if dirty == u32::MAX {
+            unsafe { zero_page_4k(page) };
+        } else {
+            while dirty != 0 {
+                let block = dirty.trailing_zeros() as usize;
+                unsafe { page.add(block * 128).write_bytes(0, 128) };
+                dirty &= dirty - 1;
+            }
+        }
+        debug_assert!(unsafe { core::slice::from_raw_parts(page, PAGE_SIZE_4K) }
+            .iter().all(|&b| b == 0));
+        let overflow = {
+            let _irq = kernel_guard::IrqSave::new();
+            // SAFETY: only this CPU accesses this stack with IRQs masked.
+            unsafe { ZERO_TABLES.current_ref_mut_raw() }.push(paddr).is_err()
+        };
+        if overflow {
+            Self::dealloc_frame(paddr);
+        }
+    }
+
     fn alloc_frame() -> Option<PhysAddr> {
         Self::alloc_frames(1, PAGE_SIZE_4K)
     }

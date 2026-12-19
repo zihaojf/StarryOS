@@ -179,6 +179,26 @@ impl<T: Default> Default for NoPreemptRwLock<T> {
     }
 }
 
+/// One parent, one child. Keep the completion independent of their task
+/// lifetimes so neither a fast exit nor an early wake can lose the handoff.
+#[derive(Default)]
+pub(crate) struct VforkDone {
+    finished: AtomicBool,
+    waiters: axtask::WaitQueue,
+}
+
+impl VforkDone {
+    pub(crate) fn wait(&self) {
+        self.waiters.wait_until(|| self.finished.load(Ordering::Acquire));
+    }
+
+    fn complete(&self) {
+        if !self.finished.swap(true, Ordering::Release) {
+            self.waiters.notify_one(false);
+        }
+    }
+}
+
 /// The inner data of a thread.
 // Group the per-thread handles, delivery and return flags used at a wake-up.
 #[repr(C)]
@@ -219,6 +239,7 @@ pub struct Thread {
     clear_child_tid: AtomicUsize,
     /// The head of the robust list
     robust_list_head: AtomicUsize,
+    vfork: Option<Arc<VforkDone>>,
     /// Only a thread pidfd needs exit state that outlives the task.
     exit_watch: SpinNoIrq<Option<ThreadExitWatch>>,
     /// Per-thread profiling state (zero-sized when `profile` feature is disabled).
@@ -233,7 +254,31 @@ pub(crate) struct ThreadExitWatch {
 }
 
 type ThreadAllocation = Box<core::mem::MaybeUninit<Thread>>;
-static THREAD_SLOTS: SpinNoIrq<[Option<ThreadAllocation>; 32]> = SpinNoIrq::new([const { None }; 32]);
+type RetiredThread = (ThreadAllocation, Option<starry_signal::api::SignalSlot>);
+
+struct ThreadPool {
+    slots: [Option<RetiredThread>; 32],
+    len: usize,
+}
+
+impl ThreadPool {
+    fn take(&mut self) -> Option<RetiredThread> {
+        self.len = self.len.checked_sub(1)?;
+        self.slots[self.len].take()
+    }
+
+    fn put(&mut self, item: RetiredThread) -> Option<RetiredThread> {
+        if self.len == self.slots.len() { return Some(item); }
+        self.slots[self.len] = Some(item);
+        self.len += 1;
+        None
+    }
+}
+
+static THREAD_SLOTS: SpinNoIrq<ThreadPool> = SpinNoIrq::new(ThreadPool {
+    slots: [const { None }; 32],
+    len: 0,
+});
 
 /// A pointer-sized task extension. Only empty storage can outlive a task.
 pub(crate) struct ThreadSlot(Option<ThreadAllocation>);
@@ -248,13 +293,13 @@ impl Deref for ThreadSlot {
 
 impl Drop for ThreadSlot {
     fn drop(&mut self) {
-        let mut slot = self.0.take().unwrap();
-        // Drop files, process, signals, timer and pidfd state outside the pool.
-        unsafe { slot.assume_init_drop() };
-        let mut slots = THREAD_SLOTS.lock();
-        if let Some(free) = slots.iter_mut().find(|s| s.is_none()) {
-            *free = Some(slot);
-        }
+        let slot = self.0.take().unwrap();
+        // SAFETY: this is the only owner, and the slot is now uninitialized.
+        // Drop everything (including the process reference) before pooling.
+        let Thread { signal, .. } = unsafe { slot.assume_init_read() };
+        let empty = ThreadSignalManager::retire(signal);
+        let overflow = THREAD_SLOTS.lock().put((slot, empty));
+        drop(overflow);
     }
 }
 
@@ -265,14 +310,16 @@ impl Thread {
         proc_data: Arc<ProcessData>,
         files: SharedFileTable,
         credentials: Credentials,
+        vfork: Option<Arc<VforkDone>>,
     ) -> ThreadSlot {
-        let cached = THREAD_SLOTS.lock().iter_mut().find_map(Option::take);
+        let cached = THREAD_SLOTS.lock().take();
         if cached.is_some() { crate::profile::thread_reused(); }
-        let mut slot = cached.unwrap_or_else(Box::<Thread>::new_uninit);
+        let (mut slot, signals) = cached.unwrap_or_else(|| (Box::<Thread>::new_uninit(), None));
         slot.write(Thread {
-            signal: ThreadSignalManager::new(tid, proc_data.signal.clone()),
+            signal: ThreadSignalManager::new_in(tid, proc_data.signal.clone(), signals),
             proc_data,
             file_table: RwLock::new(files),
+            vfork,
             credentials: RwLock::new(credentials),
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
@@ -308,6 +355,16 @@ impl Thread {
         // Only this thread can enroll its next read.
         self.pipe_len.store(0, Ordering::Relaxed);
         Some((bytes, usize::from(len)))
+    }
+
+    pub(crate) fn vfork_active(&self) -> bool {
+        self.vfork.as_ref().is_some_and(|v| !v.finished.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn complete_vfork(&self) {
+        if let Some(v) = &self.vfork {
+            v.complete();
+        }
     }
 
     pub fn unshare_files(&self) {
@@ -440,6 +497,33 @@ impl AsThread for TaskInner {
     }
 }
 
+/// CLONE_VM shares the break and private futex namespace along with the
+/// page tables. File eviction listeners retain a weak reference to the
+/// original address space, even when an exec installs another one.
+pub(crate) struct ProcessMemory {
+    pub aspace: Arc<Mutex<AddrSpace>>,
+    pub futex_table: Arc<FutexTable>,
+    heap_top: AtomicUsize,
+}
+
+impl ProcessMemory {
+    pub(crate) fn new(aspace: Arc<Mutex<AddrSpace>>, heap_top: usize) -> Arc<Self> {
+        Arc::new(Self {
+            aspace,
+            futex_table: Arc::default(),
+            heap_top: AtomicUsize::new(heap_top),
+        })
+    }
+
+    pub(crate) fn get_heap_top(&self) -> usize {
+        self.heap_top.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_heap_top(&self, top: usize) {
+        self.heap_top.store(top, Ordering::Release);
+    }
+}
+
 /// [`Process`]-shared data.
 pub struct ProcessData {
     /// The process.
@@ -448,13 +532,10 @@ pub struct ProcessData {
     pub exe_path: RwLock<String>,
     /// The command line arguments
     pub cmdline: RwLock<Arc<Vec<String>>>,
-    /// The virtual memory address space.
-    // TODO: scopify
-    pub aspace: Arc<Mutex<AddrSpace>>,
+    /// Take a snapshot before any blocking operation.
+    pub(crate) memory: RwLock<Arc<ProcessMemory>>,
     /// The resource scope
     pub scope: Scope,
-    /// The user heap top
-    heap_top: AtomicUsize,
 
     /// The resource limits
     pub rlim: RwLock<Rlimits>,
@@ -473,21 +554,17 @@ pub struct ProcessData {
     /// The process signal manager
     pub signal: Arc<ProcessSignalManager>,
 
-    /// The futex table.
-    pub(crate) futex_table: Arc<FutexTable>,
-
     /// The default mask for file permissions.
     umask: AtomicU32,
 }
 
 impl ProcessData {
     /// Create a new [`ProcessData`].
-    pub fn new(
+    pub(crate) fn new(
         proc: Arc<Process>,
         exe_path: String,
         cmdline: Arc<Vec<String>>,
-        aspace: Arc<Mutex<AddrSpace>>,
-        futex_table: Arc<FutexTable>,
+        memory: Arc<ProcessMemory>,
         signal_actions: Arc<SpinNoIrq<SignalActions>>,
         exit_signal: Option<Signo>,
     ) -> Arc<Self> {
@@ -495,9 +572,8 @@ impl ProcessData {
             proc,
             exe_path: RwLock::new(exe_path),
             cmdline: RwLock::new(cmdline),
-            aspace,
+            memory: RwLock::new(memory),
             scope: Scope::new(),
-            heap_top: AtomicUsize::new(crate::config::USER_HEAP_BASE),
 
             rlim: RwLock::default(),
 
@@ -512,20 +588,13 @@ impl ProcessData {
                 crate::config::SIGNAL_TRAMPOLINE,
             )),
 
-            futex_table,
-
             umask: AtomicU32::new(0o022),
         })
     }
 
-    /// Get the top address of the user heap.
-    pub fn get_heap_top(&self) -> usize {
-        self.heap_top.load(Ordering::Acquire)
-    }
-
-    /// Set the top address of the user heap.
-    pub fn set_heap_top(&self, top: usize) {
-        self.heap_top.store(top, Ordering::Release)
+    #[inline]
+    pub(crate) fn memory(&self) -> Arc<ProcessMemory> {
+        self.memory.read().clone()
     }
 
     /// Linux manual: A "clone" child is one which delivers no signal, or a

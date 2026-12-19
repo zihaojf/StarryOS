@@ -96,7 +96,11 @@ pub fn sys_listen(fd: i32, backlog: i32) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
 
-    Socket::from_fd(fd)?.listen()?;
+    let socket = Socket::from_fd(fd)?;
+    match &socket.0 {
+        SocketInner::Tcp(tcp) => tcp.listen_with_backlog(backlog as usize)?,
+        _ => socket.listen()?,
+    }
 
     Ok(0)
 }
@@ -125,7 +129,10 @@ pub fn sys_accept4(
         socket.set_nonblocking(true)?;
     }
 
-    let remote_addr = socket.local_addr()?;
+    let remote_addr = match &socket.0 {
+        SocketInner::Tcp(tcp) if tcp.is_local() => socket.peer_addr()?,
+        _ => socket.local_addr()?,
+    };
     let fd = socket.add_to_fd_table(cloexec).map(|fd| fd as isize)?;
     debug!("sys_accept => fd: {fd}, addr: {remote_addr:?}");
 

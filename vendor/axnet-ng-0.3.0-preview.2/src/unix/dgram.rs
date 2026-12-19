@@ -183,6 +183,7 @@ impl TransportOps for DgramTransport {
     }
 
     fn send(&self, mut src: impl Read, options: SendOptions) -> AxResult<usize> {
+        axtask::future::poll_rt_preempt();
         let mut message = Vec::new();
         src.read_to_end(&mut message)?;
         let len = message.len();
@@ -219,6 +220,7 @@ impl TransportOps for DgramTransport {
 
     fn recv(&self, mut dst: impl Write, mut options: RecvOptions) -> AxResult<usize> {
         self.general.recv_poller(self, move || {
+            axtask::future::poll_rt_preempt();
             let mut guard = self.data_rx.lock();
             let Some((rx, _)) = guard.as_mut() else {
                 return Err(AxError::NotConnected);

@@ -4,7 +4,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-#[cfg(feature = "times")]
+#[cfg(any(feature = "times", feature = "ext4"))]
 use core::sync::atomic::AtomicU8;
 use core::{
     ops::Range,
@@ -548,7 +548,116 @@ pub type InitialData = lwext4_rust::StagedData<DetachedPages>;
 #[cfg(feature = "ext4")]
 const INITIAL_LIMIT: usize = DetachedPages::CAPACITY * PAGE_SIZE;
 
-/// Bounded, per-mount owners. A full batch, the last name in a directory,
+// Only storage detached from an unpublished or retired inode enters
+// these caches. They never accept PageMap pages, dirty data, references,
+// or sharing metadata. SpinNoPreempt is a preemption guard on UP.
+#[cfg(feature = "ext4")]
+mod staged_storage {
+    use super::*;
+    use kspin::SpinNoPreempt;
+
+    struct Stack<T, const N: usize> {
+        entries: [Option<T>; N],
+        len: usize,
+    }
+
+    impl<T, const N: usize> Stack<T, N> {
+        const fn new() -> Self {
+            Self { entries: [const { None }; N], len: 0 }
+        }
+
+        #[inline]
+        fn pop(&mut self) -> Option<T> {
+            self.len = self.len.checked_sub(1)?;
+            self.entries[self.len].take()
+        }
+
+        #[inline]
+        fn push(&mut self, item: T) {
+            self.entries[self.len] = Some(item);
+            self.len += 1;
+        }
+    }
+
+    // Two byte size classes avoid retaining 2 KiB for a 1 KiB inode.
+    // At most 3 MiB of byte storage and 4 MiB of frame storage.
+    const BUFS: usize = 1024;
+    const PAGES: usize = 1024;
+    type Buffers = SpinNoPreempt<Stack<Vec<u8>, BUFS>>;
+    static SMALL: Buffers = SpinNoPreempt::new(Stack::new());
+    static LARGE: Buffers = SpinNoPreempt::new(Stack::new());
+    static FRAMES: SpinNoPreempt<Stack<usize, PAGES>> = SpinNoPreempt::new(Stack::new());
+
+    fn bin(size: usize) -> &'static Buffers {
+        if size <= 1024 { &SMALL } else { &LARGE }
+    }
+
+    pub(super) fn bytes(size: usize) -> VfsResult<Vec<u8>> {
+        let mut bytes = bin(size).lock().pop().unwrap_or_default();
+        if bytes.len() < size {
+            bytes.try_reserve_exact(size - bytes.len()).map_err(|_| VfsError::NoMemory)?;
+        }
+        // Reused bytes are initialized. Only the successfully copied
+        // prefix is published by copy_initial, including on a short read.
+        bytes.resize(size, 0);
+        Ok(bytes)
+    }
+
+    pub(super) fn page() -> VfsResult<PageCache> {
+        let frame = FRAMES.lock().pop();
+        match frame {
+            Some(addr) => Ok(PageCache {
+                addr: addr.into(), dirty: false, mapped: false, snapshot_id: None,
+            }),
+            None => PageCache::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn retire_bytes(buf: &mut Vec<u8>) -> bool {
+        let mut stack = bin(buf.capacity()).lock();
+        if stack.len == BUFS { return false; }
+        stack.push(core::mem::take(buf));
+        true
+    }
+
+    #[inline]
+    pub(super) fn retire_frames(owner: &mut DetachedPages) -> bool {
+        let mut stack = FRAMES.lock();
+        if owner.count > PAGES - stack.len { return false; }
+        for &addr in &owner.frames[..owner.count] { stack.push(addr); }
+        owner.count = 0;
+        true
+    }
+
+    // Never deallocate under the free-stack guard. Bound each acquisition
+    // and each pass even if another task is still retiring files.
+    pub(crate) fn drain_staged_storage() {
+        for bin in [&SMALL, &LARGE] {
+            for _ in 0..BUFS {
+                let buf = bin.lock().pop();
+                if buf.is_none() { break; }
+                drop(buf);
+            }
+        }
+        let mut frames = [0usize; 32];
+        for _ in 0..PAGES.div_ceil(frames.len()) {
+            let n = {
+                let mut stack = FRAMES.lock();
+                let n = stack.len.min(frames.len());
+                for slot in &mut frames[..n] { *slot = stack.pop().unwrap(); }
+                n
+            };
+            if n == 0 { break; }
+            global_allocator().dealloc_pages_4k_batch(&frames[..n], UsageKind::PageCache);
+        }
+    }
+}
+
+#[cfg(feature = "ext4")]
+pub(crate) use staged_storage::drain_staged_storage;
+
+/// Bounded, per-mount overflow. A full batch, the last name in a directory,
 /// sync or unmount returns storage to the existing allocators. No pathname,
 /// inode, live reference or dirty writeback state survives in the batch.
 #[cfg(feature = "ext4")]
@@ -577,6 +686,7 @@ impl RetiredData {
             InitialData::Bytes(buf) => {
                 if buf.capacity() == 0 { return Ok(false); }
                 if buf.capacity() > PAGE_SIZE / 2 { return Err(()); }
+                if staged_storage::retire_bytes(buf) { return Ok(false); }
                 if self.bytes.capacity() == 0 {
                     Self::reserve(&mut self.bytes, Self::BUFFERS)?;
                 }
@@ -584,6 +694,7 @@ impl RetiredData {
                 Ok(self.bytes.len() == Self::BUFFERS)
             }
             InitialData::Pages { owner, .. } => {
+                if staged_storage::retire_frames(owner) { return Ok(false); }
                 if self.frames.capacity() == 0 {
                     Self::reserve(&mut self.frames, Self::FRAMES)?;
                 }
@@ -758,9 +869,7 @@ impl Read for Replay<'_> {
 fn copy_initial(mut src: impl Read + IoBuf, size: usize) -> VfsResult<InitialData> {
     if size <= PAGE_SIZE / 2 {
         // Match the byte budget for sub-page files instead of pinning a frame.
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(size).map_err(|_| VfsError::NoMemory)?;
-        bytes.resize(size, 0);
+        let mut bytes = staged_storage::bytes(size)?;
         let n = src.read(&mut bytes)?;
         bytes.truncate(n);
         return Ok(InitialData::Bytes(bytes));
@@ -777,7 +886,7 @@ fn copy_pages(mut src: impl Read + IoBuf, size: usize) -> VfsResult<InitialData>
         let count = (size - len).min(PAGE_SIZE);
         // The new page is private until this read succeeds. A later fault
         // commits only the complete prefix and drops the failed page.
-        let next = PageCache::new().and_then(|mut page| {
+        let next = staged_storage::page().and_then(|mut page| {
             let n = src.read(&mut page.data()[..count])?;
             Ok((page, n))
         });
@@ -1017,6 +1126,10 @@ pub(crate) struct CachedFileShared {
     pub(crate) close_times: kspin::SpinNoPreempt<(Option<core::time::Duration>, core::time::Duration)>,
     #[cfg(feature = "ext4")]
     mapping_reuse: Mutex<MappingReuse>,
+    // Published only after leaving Unused. Write mappings must still
+    // take the locks to revoke a previously read-only reuse decision.
+    #[cfg(feature = "ext4")]
+    mapping_prepared: AtomicU8,
     // Delayed ext4 inodes have a mount-wide cache identity, including after
     // materialization. Their metadata readers can sample cached_len directly.
     #[cfg(feature = "ext4")]
@@ -1111,6 +1224,8 @@ impl CachedFileShared {
             #[cfg(feature = "ext4")]
             mapping_reuse: Mutex::new(MappingReuse::Unused),
             #[cfg(feature = "ext4")]
+            mapping_prepared: AtomicU8::new(0),
+            #[cfg(feature = "ext4")]
             indexed: false,
             #[cfg(all(feature = "ext4", feature = "times"))]
             close_times: Default::default(),
@@ -1137,6 +1252,8 @@ impl CachedFileShared {
         Self {
             #[cfg(feature = "ext4")]
             mapping_reuse: Mutex::new(MappingReuse::Unused),
+            #[cfg(feature = "ext4")]
+            mapping_prepared: AtomicU8::new(0),
             #[cfg(feature = "ext4")]
             indexed: false,
             #[cfg(all(feature = "ext4", feature = "times"))]
@@ -1488,6 +1605,11 @@ impl CachedFile {
         if self.in_memory { self.materialize_memory(); }
         #[cfg(feature = "ext4")]
         {
+            if !_file_flags.contains(FileFlags::WRITE)
+                && self.shared.mapping_prepared.load(Ordering::Acquire) != 0
+            {
+                return;
+            }
             let mut pages = self.shared.page_cache.lock();
             let mut reuse = self.shared.mapping_reuse.lock();
             if _file_flags.contains(FileFlags::WRITE) {
@@ -1500,6 +1622,9 @@ impl CachedFile {
                     }
                     *reuse = MappingReuse::ReadOnly(Arc::downgrade(&slot));
                 }
+            }
+            if !matches!(*reuse, MappingReuse::Unused) {
+                self.shared.mapping_prepared.store(1, Ordering::Release);
             }
         }
     }
@@ -1658,11 +1783,20 @@ impl CachedFile {
     }
 
     /// Visit consecutive complete snapshot pages under a single cache lock.
-    pub fn visit_resident_snapshots(&self, offset: u64, limit: usize, mut visit: impl FnMut(u64, &[u8]) -> bool) {
+    /// Nonblocking callers may only reuse existing snapshot identities.
+    pub fn visit_resident_snapshots<const NOWAIT: bool>(
+        &self, offset: u64, limit: usize, mut visit: impl FnMut(u64, &[u8]) -> bool,
+    ) {
         if offset % PAGE_SIZE as u64 != 0 || limit == 0 { return; }
         let Ok(first) = u32::try_from(offset / PAGE_SIZE as u64) else { return };
-        let mut pages = self.shared.page_cache.lock();
+        let mut pages = if NOWAIT {
+            let Some(pages) = self.shared.page_cache.try_lock() else { return };
+            pages
+        } else {
+            self.shared.page_cache.lock()
+        };
         let size = match self.shared.cached_len.load(Ordering::Acquire) {
+            LEN_UNKNOWN if NOWAIT => return,
             LEN_UNKNOWN => match self.inner.len() { Ok(n) => n, Err(_) => return },
             size => size,
         };
@@ -1670,7 +1804,7 @@ impl CachedFile {
         for index in 0..count {
             let Some(pn) = first.checked_add(index as u32) else { break };
             let Some(page) = pages.get_mut(pn) else { break };
-            if page.mapped { break; }
+            if page.mapped || (NOWAIT && page.snapshot_id.is_none()) { break; }
             let id = *page.snapshot_id.get_or_insert_with(|| NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed));
             if !visit(id, page.bytes()) { break; }
         }
@@ -2384,17 +2518,77 @@ impl File {
         backend.location().filesystem().flush()
     }
 
+    /// A cached fstat with the same node type and mount overrides as
+    /// Location::metadata. Never materialize a lazy file here.
+    pub fn try_metadata(&self) -> Option<axfs_ng_vfs::Metadata> {
+        let loc = self.location();
+        let mut metadata = loc.entry().as_file().ok()?.try_metadata()?;
+        metadata.node_type = loc.node_type();
+        metadata.device = loc.mountpoint().device();
+        Some(metadata)
+    }
+
+    fn ready_memory(&self, need: FileFlags) -> Option<&CachedFile> {
+        if self.is_path() || !self.flags.contains(need) { return None; }
+        let backend = match &self.inner {
+            OpenBackend::Ready(f) => f,
+            OpenBackend::Lazy(_, once) => once.get()?,
+        };
+        match backend {
+            FileBackend::Cached(file) if file.shared.memory.is_some() => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Seek without lazy initialization or sleeping. SEEK_END must
+    /// observe the same published length as an append.
+    pub fn try_memory_seek(&self, pos: SeekFrom) -> Option<u64> {
+        let cache = self.ready_memory(FileFlags::empty())?;
+        let mut position = self.position.as_ref()?.try_lock()?;
+        let next = match pos {
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(delta) => position.checked_add_signed(delta)?,
+            SeekFrom::End(delta) => {
+                let state = cache.shared.memory.as_ref()?.try_lock()?;
+                (state.as_ref()?.len as u64).checked_add_signed(delta)?
+            }
+        };
+        *position = next;
+        Some(next)
+    }
+
+    /// Nonblocking variant for a resident scalar or short vectored buffer.
+    /// Never allocate an extent, wait for a mutex, or publish a partial append.
+    pub fn try_resident_memory_io(
+        &self, write: bool, len: usize, copy: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<usize> {
+        if len > 4 * PAGE_SIZE { return None; }
+        self.memory_io::<true>(write, len, copy)
+    }
+
     /// Direct streaming I/O on a memory inode. Callbacks must not fault,
     /// block, or re-enter the filesystem. None requests a normal retry.
     pub fn try_memory_io(
         &self, write: bool, len: usize, copy: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Option<usize> {
+        self.memory_io::<false>(write, len, copy)
+    }
+
+    fn memory_io<const RESIDENT: bool>(
+        &self, write: bool, len: usize, copy: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<usize> {
         if len == 0 || len > MEM_CHUNK || self.sync_writes { return None; }
         let need = if write { FileFlags::WRITE } else { FileFlags::READ };
-        let FileBackend::Cached(cache) = self.access(need).ok()? else { return None };
+        let cache = if RESIDENT {
+            self.ready_memory(need)?
+        } else {
+            let FileBackend::Cached(file) = self.access(need).ok()? else { return None };
+            file
+        };
         let memory = cache.shared.memory.as_ref()?;
-        let mut position = self.position.as_ref()?.lock();
-        let mut state = memory.lock();
+        let pos = self.position.as_ref()?;
+        let mut position = if RESIDENT { pos.try_lock()? } else { pos.lock() };
+        let mut state = if RESIDENT { memory.try_lock()? } else { memory.lock() };
         let data = state.as_mut()?;
         let offset = if write && self.flags.contains(FileFlags::APPEND) {
             data.len
@@ -2406,9 +2600,18 @@ impl File {
         if count == 0 { return Some(0); }
         let end = offset.checked_add(count)?;
         if end.div_ceil(PAGE_SIZE) > u32::MAX as usize { return None; }
+        if RESIDENT && write {
+            let required = 1 + end.saturating_sub(PAGE_SIZE).div_ceil(MEM_CHUNK);
+            if required > data.runs.len() { return None; }
+        }
         if !data.copy(offset, count, write, copy) { return None; }
         if write {
-            cache.inner.entry().as_file().ok()?.set_len(end as u64).ok()?;
+            let node = cache.inner.entry().as_file().ok()?;
+            if RESIDENT {
+                if !node.try_set_memory_len(end as u64) { return None; }
+            } else {
+                node.set_len(end as u64).ok()?;
+            }
             data.len = end;
             cache.shared.cached_len.store(end as u64, Ordering::Release);
             cache.shared.on_disk_len.store(end as u64, Ordering::Release);

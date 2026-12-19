@@ -10,7 +10,7 @@ use starry_vm::{vm_load, vm_write_slice};
 
 use crate::{
     file::{File, FileLike},
-    mm::{Backend, SharedPages},
+    mm::{AddrSpace, Backend, SharedPages},
     pseudofs::{Device, DeviceMmap},
     task::AsThread,
 };
@@ -87,6 +87,77 @@ bitflags::bitflags! {
     }
 }
 
+fn place_mapping(
+    aspace: &mut AddrSpace, addr: usize, length: usize, page_size: PageSize, private_anon: bool,
+) -> AxResult<VirtAddr> {
+    let align = page_size as usize;
+    let hint = VirtAddr::from(addr.align_down(page_size));
+    let preferred = if addr == 0 && page_size == PageSize::Size4K
+        && private_anon
+        && (length >= PageSize::Size2M as usize
+            || (cfg!(target_arch = "loongarch64") && length >= 16384))
+    {
+        let alignment = if length >= PageSize::Size2M as usize {
+            PageSize::Size2M as usize
+        } else {
+            32 * 1024 // LA64 pair of 16 KiB translations
+        };
+        // Round the search span only. Neither padding nor a partial
+        // final superpage becomes accessible to the caller.
+        length.checked_add(alignment - 1)
+            .and_then(|n| aspace.find_mmap_area(hint, n & !(alignment - 1), alignment))
+    } else { None };
+    preferred.or_else(|| aspace.find_mmap_area(hint, length, align)).ok_or(AxError::NoMemory)
+}
+
+/// Only unhinted private anonymous reservations and small, one-area
+/// releases. Every refusal precedes the first change to the VMA tree.
+pub(crate) fn try_anon_syscall(
+    ctx: &axhal::uspace::UserContext,
+    proc: &crate::task::ProcessData,
+    _irq: &kernel_guard::NoPreemptIrqSave,
+) -> Option<AxResult<isize>> {
+    use syscalls::Sysno;
+    let nr = ctx.sysno();
+    let memory = proc.memory.read();
+    if nr == Sysno::brk as usize {
+        return super::adjust_brk::<true>(&memory, ctx.arg0()).map(Ok);
+    }
+    let length = ctx.arg1().checked_add(4095)? & !4095;
+    if length == 0 { return None; }
+    let mut space = memory.aspace.try_lock()?;
+    if nr == Sysno::mmap as usize {
+        let flags = MmapFlags::from_bits(ctx.arg3() as u32)?;
+        let required = MmapFlags::PRIVATE | MmapFlags::ANONYMOUS;
+        if ctx.arg0() != 0 || ctx.arg4() as i32 > 0 || ctx.arg5() != 0
+            || !flags.contains(required)
+            || !(required | MmapFlags::NORESERVE | MmapFlags::STACK).contains(flags)
+            || !space.short_mmap_scan()
+        {
+            return None;
+        }
+        let prot = MmapProt::from_bits(ctx.arg2() as u32)?;
+        let start = match place_mapping(&mut space, 0, length, PageSize::Size4K, true) {
+            Ok(addr) => addr,
+            Err(err) => return Some(Err(err)),
+        };
+        let backend = Backend::new_alloc(start, PageSize::Size4K);
+        return Some(space.map(start, length, prot.into(), false, backend)
+            .map(|()| start.as_usize() as isize));
+    }
+    let start = VirtAddr::from(ctx.arg0());
+    let discard = nr == Sysno::madvise as usize && ctx.arg2() as i32 == MADV_DONTNEED as i32;
+    if (!discard && nr != Sysno::munmap as usize) || !space.simple_anon_edit(start, length, discard) {
+        return None;
+    }
+    let result = if discard {
+        space.discard_pages(start, length)
+    } else {
+        space.unmap(start, length)
+    };
+    Some(result.map(|()| 0))
+}
+
 pub fn sys_mmap(
     addr: usize,
     length: usize,
@@ -100,7 +171,8 @@ pub fn sys_mmap(
     }
 
     let curr = current();
-    let mut aspace = curr.as_thread().proc_data.aspace.lock();
+    let memory = curr.as_thread().proc_data.memory();
+    let mut aspace = memory.aspace.lock();
     let permission_flags = MmapProt::from_bits_truncate(prot);
     // TODO: check illegal flags for mmap
     let map_flags = match MmapFlags::from_bits(flags) {
@@ -155,24 +227,8 @@ pub fn sys_mmap(
         }
         dst_addr
     } else {
-        let align = page_size as usize;
-        let hint = VirtAddr::from(start);
-        let preferred = if addr == 0 && page_size == PageSize::Size4K
-            && map_type == MmapFlags::PRIVATE && map_flags.contains(MmapFlags::ANONYMOUS)
-            && (length >= PageSize::Size2M as usize
-                || (cfg!(target_arch = "loongarch64") && length >= 16384))
-        {
-            let alignment = if length >= PageSize::Size2M as usize {
-                PageSize::Size2M as usize
-            } else {
-                32 * 1024 // LA64 pair of 16 KiB translations
-            };
-            // Round the search span only. Neither padding nor a partial
-            // final superpage becomes accessible to the caller.
-            length.checked_add(alignment - 1)
-                .and_then(|n| aspace.find_mmap_area(hint, n & !(alignment - 1), alignment))
-        } else { None };
-        preferred.or_else(|| aspace.find_mmap_area(hint, length, align)).ok_or(AxError::NoMemory)?
+        let private = map_type == MmapFlags::PRIVATE && map_flags.contains(MmapFlags::ANONYMOUS);
+        place_mapping(&mut aspace, addr, length, page_size, private)?
     };
 
     let file = if fd > 0 {
@@ -194,7 +250,7 @@ pub fn sys_mmap(
                             cache,
                             file.flags(),
                             offset,
-                            &curr.as_thread().proc_data.aspace,
+                            &memory.aspace,
                         )
                     }
                     FileBackend::Direct(loc) => {
@@ -225,7 +281,7 @@ pub fn sys_mmap(
                                 cache,
                                 file.flags(),
                                 offset,
-                                &curr.as_thread().proc_data.aspace,
+                                &memory.aspace,
                             ),
                         }
                     }
@@ -266,7 +322,8 @@ pub fn sys_mmap(
 pub fn sys_munmap(addr: usize, length: usize) -> AxResult<isize> {
     debug!("sys_munmap <= addr: {addr:#x}, length: {length:x}");
     let curr = current();
-    let mut aspace = curr.as_thread().proc_data.aspace.lock();
+    let memory = curr.as_thread().proc_data.memory();
+    let mut aspace = memory.aspace.lock();
     let length = align_up_4k(length);
     let start_addr = VirtAddr::from(addr);
     aspace.unmap(start_addr, length)?;
@@ -285,7 +342,8 @@ pub fn sys_mprotect(addr: usize, length: usize, prot: u32) -> AxResult<isize> {
     }
 
     let curr = current();
-    let mut aspace = curr.as_thread().proc_data.aspace.lock();
+    let memory = curr.as_thread().proc_data.memory();
+    let mut aspace = memory.aspace.lock();
     let length = align_up_4k(length);
     let start_addr = VirtAddr::from(addr);
     aspace.protect(start_addr, length, permission_flags.into())?;
@@ -307,7 +365,8 @@ pub fn sys_mremap(addr: usize, old_size: usize, new_size: usize, flags: u32) -> 
     let addr = VirtAddr::from(addr);
 
     let curr = current();
-    let aspace = curr.as_thread().proc_data.aspace.lock();
+    let memory = curr.as_thread().proc_data.memory();
+    let aspace = memory.aspace.lock();
     let old_size = align_up_4k(old_size);
     let new_size = align_up_4k(new_size);
 
@@ -338,7 +397,7 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> AxResult<isize> {
         if length == 0 { return Ok(0); }
         let rounded = length.checked_add(4095).ok_or(AxError::InvalidInput)? & !4095;
         addr.checked_add(rounded).ok_or(AxError::InvalidInput)?;
-        current().as_thread().proc_data.aspace.lock().discard_pages(addr.into(), rounded)?;
+        current().as_thread().proc_data.memory().aspace.lock().discard_pages(addr.into(), rounded)?;
     }
     Ok(0)
 }

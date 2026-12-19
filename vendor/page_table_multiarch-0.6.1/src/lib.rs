@@ -163,6 +163,21 @@ pub trait PagingMetaData: Sync + Send {
 /// The low-level **OS-dependent** helpers that must be provided for
 /// [`PageTable64`].
 pub trait PagingHandler: Sized {
+    /// Return an exclusively owned, fully zeroed page table from the local cache.
+    fn take_zeroed_table() -> Option<PhysAddr> {
+        None
+    }
+
+    /// Retire an exclusively owned 4 KiB page table.
+    ///
+    /// # Safety
+    /// The table is detached and no longer accessible by a hardware walker.
+    /// Bit i covers PTEs 16*i through 16*i+15. All groups with a clear bit
+    /// must still be zero. Other handlers can simply free the frame.
+    unsafe fn recycle_table(paddr: PhysAddr, _dirty: u32) {
+        Self::dealloc_frame(paddr);
+    }
+
     /// Request to allocate a 4K-sized physical frame.
     fn alloc_frame() -> Option<PhysAddr> {
         Self::alloc_frames(1, PAGE_SIZE_4K)

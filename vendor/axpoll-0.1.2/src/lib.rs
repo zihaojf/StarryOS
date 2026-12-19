@@ -119,6 +119,13 @@ impl PollSet {
         }
     }
 
+    /// Whether a wake may run poll callbacks. This is a snapshot, usable as
+    /// a stable fast-path predicate only while registration is excluded.
+    #[inline]
+    pub fn has_waiters(&self) -> bool {
+        self.1.load(Ordering::Acquire)
+    }
+
     /// Wakes up all registered wakers.
     pub fn wake(&self) -> usize {
         if !self.1.load(Ordering::Acquire) { return 0; }

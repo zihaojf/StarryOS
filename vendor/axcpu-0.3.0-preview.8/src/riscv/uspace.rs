@@ -86,7 +86,7 @@ impl UserContext {
                     true
                 } else {
                     if self.sstatus.fs() == FS::Initial
-                        && riscv::register::sstatus::read().fs() != FS::Initial
+                        && super::context::live_fs(crate::asm::local_asids_enabled()) != FS::Initial
                     {
                         // Returning with FS=Initial must not relabel a previous image's
                         // dirty registers as pristine (in particular after exec).
@@ -108,6 +108,11 @@ impl UserContext {
                 } else if pending != 0 {
                     self.sstatus.set_fs(FS::Clean);
                 }
+            }
+            #[cfg(feature = "fp-simd")]
+            if !entered_lazy {
+                // Record the hardware FS before handling a preempting IRQ.
+                super::context::note_user_fs(self.sstatus.fs());
             }
             if raw == E::UserEnvCall as usize {
                 self.sepc += 4;

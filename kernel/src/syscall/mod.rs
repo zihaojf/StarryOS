@@ -1,3 +1,5 @@
+mod fast;
+pub(crate) use fast::{FastCall, try_irq_off};
 mod fs;
 mod io_mpx;
 mod ipc;
@@ -20,69 +22,87 @@ pub use self::{
 };
 use crate::task::AsThread;
 
+pub(crate) enum ReadEndpoint {
+    Pipe(alloc::sync::Arc<crate::file::Pipe>),
+    Socket(alloc::sync::Arc<crate::file::Socket>),
+}
+
 /// The trap frame already owns the read arguments. It cannot be modified
 /// by signal delivery until this operation has completed on the original mm.
 pub(crate) struct PendingRead {
-    endpoint: alloc::sync::Arc<crate::file::Pipe>,
+    endpoint: ReadEndpoint,
     _accounting: crate::profile::SyscallGuard,
 }
 
 impl PendingRead {
     #[inline]
-    pub(crate) fn complete(self, thread: &crate::task::Thread, uctx: &mut UserContext) {
-        let result = self.endpoint.complete_short_read(thread, uctx.arg1() as _, uctx.arg2() as _)
-            .map(|n| n as isize);
-        finish_io(uctx, Sysno::read, result);
+    pub(crate) fn new(endpoint: ReadEndpoint, accounting: crate::profile::SyscallGuard) -> Self {
+        Self { endpoint, _accounting: accounting }
     }
-}
 
-// Only side-effect-free queries can re-enter user mode without a second
-// scheduler and signal pass. On UP no producer runs between these checks
-// and the return instruction. An IRQ trap always takes the regular path.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-#[inline(always)]
-pub(crate) fn try_user_query(
-    uctx: &mut UserContext,
-    curr: &axtask::CurrentTask,
-    thr: &crate::task::Thread,
-) -> bool {
-    use crate::task::{TimerState, set_timer_state};
-
-    let nr = uctx.sysno();
-    let sysno = if nr == Sysno::getppid as usize {
-        Sysno::getppid
-    } else if nr == Sysno::getpid as usize {
-        Sysno::getpid
-    } else if nr == Sysno::gettid as usize {
-        Sysno::gettid
-    } else {
-        return false;
-    };
-    if curr.user_return_pending()
-        || thr.pending_exit()
-        || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
-        || thr.signal.has_signal_work()
-    {
-        return false;
+    #[inline]
+    pub(crate) fn complete(
+        self, thread: &crate::task::Thread, uctx: &mut UserContext,
+        irq: &mut Option<kernel_guard::NoPreemptIrqSave>,
+    ) {
+        let buf = uctx.arg1() as *mut u8;
+        let len = uctx.arg2();
+        let endpoint = match self.endpoint {
+            ReadEndpoint::Pipe(pipe) => pipe,
+            ReadEndpoint::Socket(socket) => {
+                socket.0.finish_loopback_read();
+                if let Some(guard) = irq.as_ref()
+                    && alloc::sync::Arc::strong_count(&socket) > 1
+                    && !axtask::current().user_return_pending()
+                    && let Some(FastCall::Done(result)) = fast::socket_io(&socket, uctx, guard, false)
+                {
+                    set_result(uctx, result);
+                    return;
+                }
+                drop(irq.take());
+                // A sibling may have closed and reused the original fd.
+                // On a signal, cold user page or lost race, keep using the
+                // socket pinned before sleeping.
+                let from = uctx.sysno() == Sysno::recvfrom as usize;
+                let result = net::recv_impl(
+                    &socket,
+                    crate::mm::VmBytesMut::new(buf, len),
+                    if from { uctx.arg3() as _ } else { 0 },
+                    crate::mm::UserPtr::from(if from { uctx.arg4() } else { 0 }),
+                    crate::mm::UserPtr::from(if from { uctx.arg5() } else { 0 }),
+                    None,
+                );
+                set_result(uctx, result);
+                return;
+            }
+        };
+        // A close by another thread can leave this pin as the final
+        // reference. Release it with IRQs restored in that case.
+        let result = if let Some(guard) = irq.as_ref()
+            && alloc::sync::Arc::strong_count(&endpoint) > 1
+            && let Some((bytes, n)) = thread.take_pipe_bytes()
+        {
+            debug_assert!(n <= len);
+            if crate::mm::write_resident_guarded(buf, &bytes[..n], guard) {
+                Ok(n)
+            } else {
+                drop(irq.take());
+                starry_vm::vm_write_slice(buf, &bytes[..n]).map(|_| n).map_err(AxError::from)
+            }
+        } else {
+            drop(irq.take());
+            endpoint.complete_short_read(thread, buf, len)
+        };
+        finish_io(uctx, Sysno::read, result.map(|n| n as isize));
     }
-    set_timer_state(curr, thr, TimerState::Kernel);
-    crate::profile::record_syscall_entry(true);
-    let _prof = crate::profile::SyscallGuard::enter(nr);
-    let result = match sysno {
-        Sysno::getppid => sys_getppid(),
-        Sysno::getpid => sys_getpid(),
-        Sysno::gettid => sys_gettid(),
-        _ => unreachable!(),
-    };
-    set_result(uctx, result);
-    set_timer_state(curr, thr, TimerState::User);
-    true
 }
 
 // Keep ordinary I/O out of the large syscall dispatch frame. Both paths
 // share accounting and the caller's signal/preemption checks.
 #[inline]
-pub(crate) fn handle_syscall(uctx: &mut UserContext) -> Option<axtask::UserWait<PendingRead>> {
+pub(crate) fn handle_syscall(
+    uctx: &mut UserContext, _syscall_prof: crate::profile::SyscallGuard,
+) -> Option<axtask::UserWait<PendingRead>> {
     let nr = uctx.sysno();
     let sysno = if nr == Sysno::read as usize {
         Some(Sysno::read)
@@ -114,15 +134,13 @@ pub(crate) fn handle_syscall(uctx: &mut UserContext) -> Option<axtask::UserWait<
         return None;
     };
 
-    let _syscall_prof = crate::profile::SyscallGuard::enter(sysno as usize);
-
     trace!("Syscall {sysno:?}");
 
     let result = match sysno {
         Sysno::read => match sys_read(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _) {
             core::ops::ControlFlow::Continue(result) => result,
             core::ops::ControlFlow::Break(wait) => {
-                return Some(wait.map(|endpoint| PendingRead { endpoint, _accounting: _syscall_prof }));
+                return Some(wait.map(|endpoint| PendingRead::new(ReadEndpoint::Pipe(endpoint), _syscall_prof)));
             }
         },
         Sysno::write => sys_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
@@ -143,7 +161,7 @@ fn finish_io(uctx: &mut UserContext, sysno: Sysno, result: axerrno::AxResult<isi
 }
 
 #[inline(always)]
-fn set_result(uctx: &mut UserContext, result: axerrno::AxResult<isize>) {
+pub(crate) fn set_result(uctx: &mut UserContext, result: axerrno::AxResult<isize>) {
     uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
 }
 

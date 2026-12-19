@@ -73,6 +73,8 @@ bitflags! {
     /// See [`SocketOps::send`].
     #[derive(Default, Debug, Clone, Copy)]
     pub struct SendFlags: u32 {
+        /// Do not wait for space on this operation.
+        const DONTWAIT = 0x01;
     }
 }
 
@@ -88,6 +90,8 @@ bitflags! {
         /// the real size of the datagram, even when it is larger than the
         /// buffer.
         const TRUNCATE = 0x02;
+        /// Do not wait for data on this operation.
+        const DONTWAIT = 0x04;
     }
 }
 
@@ -205,8 +209,74 @@ impl Socket {
         }
     }
 
+    /// Enroll the sole short reader if loopback delivery is sufficient to
+    /// wake it. Wildcard UDP listeners keep their device-aware wait path.
+    ///
+    /// # Safety
+    /// The caller must hold the UP IRQ/preemption guard from registration
+    /// through UserWait entry, pin this socket and finish the wait on resume.
+    pub unsafe fn reserve_loopback_read(&self, len: usize) -> bool {
+        if !axtask::USER_WAIT_SUPPORTED {
+            return false;
+        }
+        match self {
+            Self::Tcp(tcp) => tcp.reserve_read(len),
+            Self::Udp(udp) => udp.reserve_read(len),
+            _ => false,
+        }
+    }
+
+    /// Release the registration held by the current user wait, including
+    /// after a signal or an interrupted transition to the blocked state.
+    pub fn finish_loopback_read(&self) {
+        match self {
+            Self::Tcp(tcp) => tcp.finish_read(),
+            Self::Udp(udp) => udp.finish_read(),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Try one bounded send without waiting for locks or polling devices.
+    /// A miss has not published any bytes to the peer.
+    pub fn try_send_loopback(
+        &self,
+        data: &[u8],
+        dest: Option<core::net::SocketAddrV4>,
+        nonblock: bool,
+    ) -> Option<AxResult<usize>> {
+        if !axtask::SINGLE_CPU || !(1..=crate::general::SHORT_MESSAGE).contains(&data.len()) {
+            return None;
+        }
+        match self {
+            Self::Tcp(tcp) if dest.is_none() => tcp.try_send_local(data, nonblock),
+            Self::Udp(udp) => udp.try_send_local(data, dest),
+            _ => None,
+        }
+    }
+
+    /// Try to copy a ready loopback message without waiting. The callback
+    /// must only access resident memory. A failed copy leaves the queue intact.
+    pub fn try_recv_loopback(
+        &self,
+        len: usize,
+        flags: RecvFlags,
+        copy: impl FnOnce(&[u8], SocketAddr) -> bool,
+    ) -> Option<AxResult<usize>> {
+        if !axtask::SINGLE_CPU || !(1..=crate::general::SHORT_MESSAGE).contains(&len) {
+            return None;
+        }
+        match self {
+            Self::Tcp(tcp) => tcp.try_recv_local(len, flags, copy),
+            Self::Udp(udp) => udp.try_recv_local(len, flags, copy),
+            _ => None,
+        }
+    }
+
     /// Poll the IP stack once across all TCP/UDP descriptors in one readiness scan.
     pub fn poll_in_batch(&self, network_polled: &mut bool) -> IoEvents {
+        if matches!(self, Self::Tcp(tcp) if tcp.is_local()) {
+            return self.readiness();
+        }
         if !matches!(self, Self::Tcp(_) | Self::Udp(_)) {
             return self.poll();
         }

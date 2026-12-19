@@ -5,7 +5,7 @@ use axerrno::{AxError, AxResult};
 use axio::prelude::*;
 use axnet::{CMsgData, RecvFlags, RecvOptions, SendFlags, SendOptions, SocketAddrEx, SocketOps};
 use linux_raw_sys::net::{
-    MSG_PEEK, MSG_TRUNC, SCM_RIGHTS, SOL_SOCKET, cmsghdr, msghdr, sockaddr, socklen_t,
+    MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, SCM_RIGHTS, SOL_SOCKET, cmsghdr, msghdr, sockaddr, socklen_t,
 };
 
 use super::addr::SocketAddrExt;
@@ -36,7 +36,7 @@ fn send_impl(
         &mut src,
         SendOptions {
             to: addr,
-            flags: SendFlags::default(),
+            flags: if flags & MSG_DONTWAIT != 0 { SendFlags::DONTWAIT } else { SendFlags::empty() },
             cmsg,
         },
     )?;
@@ -80,18 +80,17 @@ pub fn sys_sendmsg(fd: i32, msg: UserConstPtr<msghdr>, flags: u32) -> AxResult<i
     )
 }
 
-fn recv_impl(
-    fd: i32,
+pub(crate) fn recv_impl(
+    socket: &Socket,
     mut dst: impl Write + IoBufMut,
     flags: u32,
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
     cmsg_builder: Option<CMsgBuilder>,
 ) -> AxResult<isize> {
-    debug!("sys_recv <= fd: {fd}, flags: {flags}");
-
-    let socket = Socket::from_fd(fd)?;
+    debug!("sys_recv <= flags: {flags}");
     let mut recv_flags = RecvFlags::empty();
+    recv_flags.set(RecvFlags::DONTWAIT, flags & MSG_DONTWAIT != 0);
     if flags & MSG_PEEK != 0 {
         recv_flags |= RecvFlags::PEEK;
     }
@@ -140,7 +139,7 @@ fn recv_impl(
         }
     }
 
-    debug!("sys_recv => fd: {fd}, recv: {recv}");
+    debug!("sys_recv => recv: {recv}");
     Ok(recv as isize)
 }
 
@@ -152,13 +151,15 @@ pub fn sys_recvfrom(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> AxResult<isize> {
-    recv_impl(fd, VmBytesMut::new(buf, len), flags, addr, addrlen, None)
+    let socket = Socket::from_fd(fd)?;
+    recv_impl(&socket, VmBytesMut::new(buf, len), flags, addr, addrlen, None)
 }
 
 pub fn sys_recvmsg(fd: i32, msg: UserPtr<msghdr>, flags: u32) -> AxResult<isize> {
     let msg = msg.get_as_mut()?;
+    let socket = Socket::from_fd(fd)?;
     recv_impl(
-        fd,
+        &socket,
         IoVectorBuf::new(msg.msg_iov as *mut IoVec, msg.msg_iovlen)?.into_io(),
         flags,
         UserPtr::from(msg.msg_name as usize),

@@ -314,6 +314,10 @@ impl NodeOps for Inode {
 }
 
 impl FileNodeOps for Inode {
+    fn try_metadata(&self) -> Option<Metadata> {
+        self.fs.cached_metadata(self.ino)
+    }
+
     fn read_page(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.fs.read_page(self.ino, buf, offset)
     }

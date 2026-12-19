@@ -188,6 +188,9 @@ pub fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -> AxRes
     };
 
     let task = task_for_sched_call(pid)?;
+    if kernel_policy != axtask::SCHED_OTHER && !task.is_realtime() {
+        axtask::drain_before_realtime();
+    }
     axtask::set_task_sched_param(&task, kernel_policy, kernel_prio, reset_on_fork);
     Ok(0)
 }

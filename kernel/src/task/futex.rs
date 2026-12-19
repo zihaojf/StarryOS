@@ -297,7 +297,7 @@ impl FutexKey {
 
     /// Shortcut to create a `FutexKey` for the current task's address space.
     pub fn new_current(address: usize) -> Self {
-        Self::new(&current().as_thread().proc_data.aspace.lock(), address)
+        Self::new(&current().as_thread().proc_data.memory().aspace.lock(), address)
     }
 
     fn as_usize(&self) -> usize {
@@ -342,6 +342,18 @@ impl FutexTable {
     /// Checks if the futex table is empty.
     pub fn is_empty(&self) -> bool {
         self.len.load(Ordering::Acquire) == 0 && self.map.lock().is_empty()
+    }
+
+    /// No queue mutation while UP IRQs and preemption are excluded. Do
+    /// not clone an entry or perform lazy garbage collection on a miss.
+    #[inline]
+    pub(crate) fn empty_irq_off(&self, addr: usize, guard: &kernel_guard::NoPreemptIrqSave) -> bool {
+        if self.len.load(Ordering::Relaxed) == 0 { return true; }
+        // SAFETY: called on syscall entry with no map guard held. No
+        // scheduler or user-memory calls occur inside the borrow.
+        unsafe { self.map.with_irq_guard(guard, |map| {
+            map.get(&addr).is_none_or(|entry| entry.wq.is_empty())
+        }) }
     }
 
     /// Gets the wait queue associated with a raw key address, without allocating
@@ -465,7 +477,7 @@ pub fn has_shared_futex_tables() -> bool {
 /// Returns the futex table for the given key.
 pub fn futex_table_for(key: &FutexKey) -> Arc<FutexTable> {
     match key {
-        FutexKey::Private { .. } => current().as_thread().proc_data.futex_table.clone(),
+        FutexKey::Private { .. } => current().as_thread().proc_data.memory.read().futex_table.clone(),
         FutexKey::Shared { region, .. } => {
             let ptr = match region {
                 Ok(pages) => Weak::as_ptr(pages) as usize,

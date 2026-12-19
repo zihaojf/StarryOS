@@ -27,6 +27,7 @@ fn do_poll(
     let mut fds = Vec::with_capacity(poll_fds.len());
     let mut revents = Vec::with_capacity(poll_fds.len());
     for fd in poll_fds.iter_mut() {
+        axtask::future::poll_rt_preempt();
         if fd.fd == -1 {
             // Skip -1
             continue;
@@ -58,6 +59,7 @@ fn do_poll(
             poll_io(&fds, IoEvents::empty(), false, || {
                 let mut res = 0usize;
                 for ((fd, events), revents) in fds.0.iter().zip(revents.iter_mut()) {
+                    axtask::future::poll_rt_preempt();
                     let mut result = fd.readiness();
                     if result.contains(IoEvents::IN) {
                         result |= IoEvents::RDNORM;
@@ -77,6 +79,7 @@ fn do_poll(
                 }
                 let mut network_polled = false;
                 for ((fd, events), revents) in fds.0.iter().zip(revents.iter_mut()) {
+                    axtask::future::poll_rt_preempt();
                     let mut result = fd.poll_in_batch(&mut network_polled);
                     if result.contains(IoEvents::IN) {
                         result |= IoEvents::RDNORM;

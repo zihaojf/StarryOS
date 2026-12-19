@@ -17,6 +17,22 @@ mod backend;
 
 pub use self::backend::*;
 
+// Avoid splitting 2 MiB leaves or iterating over an empty virtual reservation.
+// With no RT deadline this retains the single sparse walk for the entire VMA.
+#[inline]
+fn edit_end(
+    cursor: &mut axhal::paging::PageTableCursor,
+    start: VirtAddr,
+    end: VirtAddr,
+) -> VirtAddr {
+    const SLOTS: usize = 128;
+    if end - start > SLOTS * PAGE_SIZE_4K && axtask::future::has_realtime_timer() {
+        cursor.leaf_batch_end(start, end, SLOTS).unwrap_or(end)
+    } else {
+        end
+    }
+}
+
 /// The virtual memory address space.
 pub struct AddrSpace {
     va_range: VirtAddrRange,
@@ -133,6 +149,22 @@ impl AddrSpace {
             self.mmap_hint = address;
         }
         Some(address)
+    }
+
+    /// Limit IRQ-off placement scans to short VMA trees.
+    pub(crate) fn short_mmap_scan(&self) -> bool {
+        self.areas.len() <= 128
+    }
+
+    /// One base-page anonymous mapping, no THP demotion, file callbacks,
+    /// VMA split or unbounded frame release under the interrupt guard.
+    pub(crate) fn simple_anon_edit(&self, start: VirtAddr, size: usize, discard: bool) -> bool {
+        if size == 0 || size > 64 * PAGE_SIZE_4K || !start.is_aligned_4k() { return false; }
+        let Some(area) = self.areas.find(start) else { return false; };
+        area.size() < PageSize::Size2M as usize
+            && (if discard { size <= area.end() - start } else { size == area.end() - start })
+            && matches!(area.backend(), Backend::Cow(cow)
+                if cow.is_anonymous() && cow.page_size() == PageSize::Size4K)
     }
 
     pub fn find_area(&self, vaddr: VirtAddr) -> Option<&MemoryArea<Backend>> {
@@ -391,11 +423,31 @@ impl AddrSpace {
             // on this CPU until the stale translations have been invalidated.
             let areas = core::mem::take(&mut self.areas);
             {
-                let _guard = kernel_guard::NoPreempt::new();
+                let mut guard = kernel_guard::NoPreempt::new();
                 let mut cursor = self.pt.cursor();
                 cursor.request_root_flush();
                 for area in areas.iter() {
-                    BackendOps::unmap(area.backend(), area.va_range(), &mut cursor).unwrap();
+                    let mut range = area.va_range();
+                    let end = range.end;
+                    while range.start < end {
+                        if matches!(area.backend(), Backend::Cow(_) | Backend::File(_))
+                            && area.backend().page_size() == PageSize::Size4K
+                        {
+                            range.end = edit_end(&mut cursor, range.start, end);
+                        }
+                        BackendOps::unmap(area.backend(), range, &mut cursor).unwrap();
+                        range.start = range.end;
+                        // An IRQ may have removed the last timer while the
+                        // guard was held. Fence before allowing another task
+                        // to use translations for frames we just released.
+                        if axtask::future::rt_timer_due() || axtask::preempt_pending() {
+                            cursor.flush();
+                            drop(guard);
+                            axtask::future::poll_rt_preempt();
+                            guard = kernel_guard::NoPreempt::new();
+                            cursor.request_root_flush();
+                        }
+                    }
                 }
             }
             // File and shared backends can run destructors. Drop them only
@@ -451,6 +503,72 @@ impl AddrSpace {
         false
     }
 
+    /// A single sparse write stays lazy. A sequential stream grows from
+    /// four to sixteen pages, without crossing an area boundary.
+    fn anon_window(&self, page: VirtAddr, start: VirtAddr, end: VirtAddr) -> (bool, usize) {
+        let sequential = self.last_anon_fault >= start
+            && self.last_anon_fault.as_usize() != 0
+            && page == self.last_anon_fault + PAGE_SIZE_4K;
+        let limit = if sequential { 4 << self.anon_fault_streak.min(2) } else { 1 };
+        (sequential, ((end - page) / PAGE_SIZE_4K).min(limit))
+    }
+
+    fn note_anon_run(&mut self, page: VirtAddr, n: usize, sequential: bool) {
+        self.last_anon_fault = page + (n - 1) * PAGE_SIZE_4K;
+        self.anon_fault_streak = if sequential && n > 1 {
+            self.anon_fault_streak.saturating_add(1)
+        } else {
+            0
+        };
+    }
+
+    /// The caller holds the address space via try_lock and has not
+    /// re-enabled interrupts since returning from the user trap.
+    pub(crate) fn try_fault_irq_off(
+        &mut self, vaddr: VirtAddr, access: PageFaultFlags,
+        _irq: &kernel_guard::NoPreemptIrqSave,
+    ) -> bool {
+        let Some(area) = self.areas.find(vaddr) else { return false };
+        let flags = area.flags();
+        if !flags.contains(access) { return false; }
+        let Backend::Cow(cow) = area.backend() else { return false };
+        let page = vaddr.align_down_4k();
+        if cow.is_anonymous() && cow.page_size() == PageSize::Size4K {
+            let write = access.contains(MappingFlags::WRITE);
+            let stack = area.end().as_usize() == crate::config::USER_STACK_TOP;
+            // Preserve huge-page admission and splitting on the regular path.
+            if write && !stack && area.size() >= PageSize::Size2M as usize { return false; }
+            let (sequential, limit) = self.anon_window(page, area.start(), area.end());
+            #[cfg(target_arch = "loongarch64")]
+            let limit = if write {
+                let base = page.align_down(16384usize);
+                if base >= area.start() && base + 16384 <= area.end()
+                    && (area.size() <= 256 * 1024 || stack
+                        || area.start().as_usize() == crate::config::USER_HEAP_BASE)
+                {
+                    // The ordinary path also groups unaligned first writes and
+                    // partially mapped blocks. Do not fracture those here.
+                    if page != base || self.scattered_writes >= 2 { return false; }
+                    limit.max(4)
+                } else if page != base {
+                    limit.min((base + 16384 - page) / PAGE_SIZE_4K)
+                } else { limit }
+            } else { limit };
+            let n = cow.try_anon_irq_off(page, limit, flags, access, &mut self.pt.cursor());
+            if n == 0 { return false; }
+            #[cfg(feature = "profile")]
+            if write && !stack { crate::profile::anon_write_fault(area.size()); }
+            #[cfg(target_arch = "loongarch64")]
+            if write && n >= 4 { self.last_group_fault = page; }
+            for _ in 0..n { crate::profile::inc_pf_anon(); }
+            self.note_anon_run(page, n, sequential);
+            return true;
+        }
+        if flags.contains(MappingFlags::WRITE) || !cow.has_snapshots() { return false; }
+        let count = (area.end() - page) / PAGE_SIZE_4K;
+        cow.map_ro_file_followers::<true>(page, count, flags, &mut self.pt.cursor()) != 0
+    }
+
     /// Handles a page fault at the given address.
     ///
     /// `access_flags` indicates the access type that caused the page fault.
@@ -475,10 +593,7 @@ impl AddrSpace {
                     {
                         crate::profile::anon_write_fault(area.size());
                     }
-                    // Adjacent but distinct reservations do not establish a stream.
-                    let sequential = self.last_anon_fault >= area.start()
-                        && self.last_anon_fault.as_usize() != 0
-                        && fault_page == self.last_anon_fault + PAGE_SIZE_4K;
+                    let (sequential, max_pages) = self.anon_window(fault_page, area.start(), area.end());
                     // Keep isolated writes in sparse reservations lazy. Besides
                     // compact VMAs, accept a naturally aligned first write or
                     // a short stride crossing a leaf boundary in either direction.
@@ -505,17 +620,6 @@ impl AddrSpace {
                             return true;
                         }
                     }
-                    let max_pages = if sequential {
-                        let avail_pages = (area.end() - fault_page) / PAGE_SIZE_4K;
-                        let target = match self.anon_fault_streak {
-                            0 => 4,
-                            1 => 8,
-                            _ => 16,
-                        };
-                        avail_pages.clamp(1, target)
-                    } else {
-                        1
-                    };
                     #[cfg(target_arch = "loongarch64")]
                     let max_pages = if access_flags.contains(MappingFlags::WRITE) {
                         const BLOCK: usize = 4 * PAGE_SIZE_4K;
@@ -584,24 +688,26 @@ impl AddrSpace {
                     } else {
                         max_pages
                     };
-                    return match cow.populate_anon_batch(
+                    let populated = cow.populate_anon_batch(
                         fault_page,
                         max_pages,
                         flags,
                         access_flags,
                         &mut self.pt.cursor(),
-                    ) {
+                    );
+                    return match populated {
                         Ok(0) => {
                             warn!("No pages populated for {vaddr:?} ({flags:?})");
                             false
                         }
                         Ok(n) => {
-                            self.last_anon_fault = fault_page + (n - 1) * PAGE_SIZE_4K;
-                            self.anon_fault_streak = if sequential && n > 1 {
-                                self.anon_fault_streak.saturating_add(1)
-                            } else {
-                                0
-                            };
+                            let replenish = axtask::SINGLE_CPU
+                                && access_flags.contains(MappingFlags::WRITE)
+                                && area.size() < THP
+                                && axhal::asm::irqs_enabled()
+                                && !axtask::future::has_realtime_timer();
+                            self.note_anon_run(fault_page, n, sequential);
+                            if replenish { axalloc::global_allocator().prezero_after_fault(); }
                             true
                         }
                         Err(err) => {
@@ -611,6 +717,17 @@ impl AddrSpace {
                     };
                 }
                 let page_size = area.backend().page_size();
+                if let Backend::Cow(cow) = area.backend()
+                    && !flags.contains(MappingFlags::WRITE) && cow.has_snapshots()
+                {
+                    let page = vaddr.align_down_4k();
+                    let count = (area.end() - page) / PAGE_SIZE_4K;
+                    if self.pt.query(page).is_err()
+                        && cow.map_ro_file_followers::<false>(page, count, flags, &mut self.pt.cursor()) > 0
+                    {
+                        return true;
+                    }
+                }
                 #[cfg(target_arch = "loongarch64")]
                 if let Backend::Cow(cow) = area.backend()
                     && !flags.contains(MappingFlags::WRITE) && page_size == PageSize::Size4K {
@@ -656,10 +773,15 @@ impl AddrSpace {
                             self.next_file_fault = Some(first + extra * PAGE_SIZE_4K);
                         }
                         Backend::Cow(cow) if !flags.contains(MappingFlags::WRITE) => {
-                            let extra = if self.next_file_fault == Some(page) {
+                            let extra = if cow.has_snapshots() {
+                                // The faulting page was cold. The rest of the window
+                                // may still be present in the page cache.
+                                let count = ((area.end() - first) / PAGE_SIZE_4K).min(63);
+                                cow.map_ro_file_followers::<false>(first, count, flags, &mut self.pt.cursor())
+                            } else if self.next_file_fault == Some(page) {
                                 let count = ((area.end() - first) / PAGE_SIZE_4K)
                                     .min(self.file_window - 1);
-                                let mapped = cow.map_ro_file_followers::<1>(
+                                let mapped = cow.map_ro_file_followers::<false>(
                                     first,
                                     count,
                                     flags,
@@ -723,6 +845,10 @@ impl AddrSpace {
 
         let mut self_modify = self.pt.cursor();
         for area in self.areas.iter() {
+            if axtask::future::rt_timer_due() {
+                self_modify.flush();
+                axtask::future::poll_rt_preempt();
+            }
             let new_backend = area.backend().clone_map(
                 area.va_range(),
                 area.flags(),

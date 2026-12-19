@@ -103,10 +103,29 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamDevice { Other, Null, Zero }
+
+impl StreamDevice {
+    fn identify(file: &axfs::File) -> Self {
+        use crate::pseudofs::{Device, dev};
+        let loc = file.location();
+        if loc.node_type() == axfs_ng_vfs::NodeType::CharacterDevice
+            && let Ok(device) = loc.entry().downcast::<Device>()
+        {
+            let ops = device.inner().as_any();
+            if ops.is::<dev::Null>() { return Self::Null; }
+            if ops.is::<dev::Zero>() { return Self::Zero; }
+        }
+        Self::Other
+    }
+}
+
 /// File wrapper for `axfs::fops::File`.
 pub struct File {
     inner: axfs::File,
     node_flags: NodeFlags,
+    device: StreamDevice,
     nonblock: AtomicBool,
 }
 
@@ -114,9 +133,35 @@ impl File {
     pub fn new(inner: axfs::File) -> Self {
         Self {
             node_flags: inner.location().flags(),
+            device: StreamDevice::identify(&inner),
             inner,
             nonblock: AtomicBool::new(false),
         }
+    }
+
+    /// Null and zero discard writes without reading any user pages. Use
+    /// the device identity captured at open, including for dup and O_PATH.
+    pub(crate) fn discard(&self, buf: *const u8, len: usize) -> Option<AxResult<usize>> {
+        if self.device == StreamDevice::Other { return None; }
+        if self.inner.is_path() || !self.inner.flags().contains(axfs::FileFlags::WRITE) {
+            return Some(Err(AxError::BadFileDescriptor));
+        }
+        if len != 0 && crate::mm::check_access(buf.addr(), len).is_err() {
+            return Some(Err(AxError::BadAddress));
+        }
+        Some(Ok(len.min(0x7fff_f000)))
+    }
+
+    pub(crate) fn read_device(
+        &self, buf: *mut u8, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
+    ) -> Option<AxResult<usize>> {
+        if self.device == StreamDevice::Other { return None; }
+        if self.inner.is_path() || !self.inner.flags().contains(axfs::FileFlags::READ) {
+            return Some(Err(AxError::BadFileDescriptor));
+        }
+        if self.device == StreamDevice::Null || len == 0 { return Some(Ok(0)); }
+        static ZERO: [u8; 4096] = [0; 4096];
+        crate::mm::write_resident_guarded(buf, ZERO.get(..len)?, guard).then_some(Ok(len))
     }
 
     pub(crate) fn direct_memory(&self) -> bool {

@@ -1,4 +1,4 @@
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 use core::{
     net::{Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicBool, Ordering},
@@ -22,12 +22,14 @@ use crate::{
     consts::{TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
     general::GeneralOptions,
     get_service,
+    listen_table::Pending,
+    local_tcp::{Endpoint, MSS},
     options::{Configurable, GetSocketOption, SetSocketOption},
     poll_interfaces,
     state::*,
 };
 
-type TcpBuffers = (smol::SocketBuffer<'static>, smol::SocketBuffer<'static>);
+pub(crate) type TcpBuffers = (smol::SocketBuffer<'static>, smol::SocketBuffer<'static>);
 
 // Retain up to 16 send/receive pairs so parallel/short-lived connections avoid
 // repeatedly allocating and zeroing 512 KiB socket buffers.
@@ -49,18 +51,36 @@ pub(crate) fn remove_tcp_socket(handle: SocketHandle) {
     let smoltcp::socket::Socket::Tcp(socket) = socket else {
         unreachable!("TCP handle referred to a different socket type");
     };
-    let buffers = socket.into_empty_buffers();
+    recycle_buffers(socket.into_empty_buffers());
+    debug!("socket {}: destroyed", handle);
+}
+
+pub(crate) fn recycle_buffers(buffers: TcpBuffers) {
+    if buffers.0.capacity() == 0 || buffers.1.capacity() == 0 {
+        return;
+    }
     let mut spares = SPARE_BUFFERS.lock();
     if let Some(slot) = spares.iter_mut().find(|slot| slot.is_none()) {
         *slot = Some(buffers);
     }
-    debug!("socket {}: destroyed", handle);
+}
+
+// Direct connections retain only an idle socket for bind/option bookkeeping.
+// Its former data buffers now belong to the two directions of the local pair.
+fn metadata_socket(bound: IpListenEndpoint) -> smol::Socket<'static> {
+    let mut socket = smol::Socket::new(
+        smol::SocketBuffer::new(Vec::new()),
+        smol::SocketBuffer::new(Vec::new()),
+    );
+    socket.set_bound_endpoint(bound);
+    socket
 }
 
 /// A TCP socket that provides POSIX-like APIs.
 pub struct TcpSocket {
     state: StateLock,
     handle: SocketHandle,
+    local: spin::Once<Endpoint>,
 
     general: GeneralOptions,
     rx_closed: AtomicBool,
@@ -77,11 +97,87 @@ impl TcpSocket {
             state: StateLock::new(State::Idle),
             handle: SOCKET_SET.add(new_tcp_socket()),
 
+            local: spin::Once::new(),
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
             was_connected: AtomicBool::new(false),
             poll_rx_closed: PollSet::new(),
         }
+    }
+
+    /// Start listening with a bounded accept queue for direct connections.
+    pub fn listen_with_backlog(&self, backlog: usize) -> AxResult {
+        if let Ok(guard) = self.state.lock(State::Idle) {
+            guard.transit(State::Listening, || {
+                let bound_endpoint = self.with_smol_socket(|socket| socket.get_bound_endpoint());
+                LISTEN_TABLE.listen(bound_endpoint, backlog)?;
+                debug!("listening on {}", bound_endpoint);
+                Ok(())
+            })?;
+        } else {
+            // ignore simultaneous `listen`s.
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_read(&self, len: usize) -> bool {
+        self.general.can_handoff(len) && self.local.get().is_some_and(Endpoint::reserve_read)
+    }
+
+    pub(crate) fn finish_read(&self) {
+        self.local.get().unwrap().finish_read();
+    }
+
+    pub(crate) fn try_send_local(&self, data: &[u8], nonblock: bool) -> Option<AxResult<usize>> {
+        self.local.get()?.try_send(data, nonblock || self.general.nonblocking())
+    }
+
+    pub(crate) fn try_recv_local(
+        &self,
+        len: usize,
+        flags: RecvFlags,
+        copy: impl FnOnce(&[u8], SocketAddr) -> bool,
+    ) -> Option<AxResult<usize>> {
+        self.local.get()?.try_recv(
+            len,
+            flags.contains(RecvFlags::PEEK),
+            flags.contains(RecvFlags::DONTWAIT) || self.general.nonblocking(),
+            copy,
+        )
+    }
+
+    /// Whether this socket uses a direct IPv4 loopback stream.
+    pub fn is_local(&self) -> bool {
+        self.local.get().is_some()
+    }
+
+    // Check raw listeners, move the buffers and publish the server endpoint
+    // under one socket-set lock. Failure leaves the normal handshake intact.
+    fn connect_local(&self, source: IpListenEndpoint, dst: IpEndpoint) -> bool {
+        if dst.addr != Ipv4Addr::LOCALHOST.into()
+            || source.addr != Some(dst.addr)
+            || dst.port == 0
+            || dst.port == source.port
+        {
+            return false;
+        }
+        let mut sockets = SOCKET_SET.inner.lock();
+        if sockets.iter().any(|(_, socket)| matches!(socket, smoltcp::socket::Socket::Raw(_))) {
+            return false;
+        }
+        let socket = sockets.get_mut::<smol::Socket>(self.handle);
+        if socket.state() != smol::State::Closed {
+            return false;
+        }
+        LISTEN_TABLE.connect_local(dst, || {
+            let mut idle = metadata_socket(source);
+            idle.set_nagle_enabled(socket.nagle_enabled());
+            idle.set_keep_alive(socket.keep_alive());
+            let buffers = core::mem::replace(socket, idle).into_empty_buffers();
+            let (client, server) = Endpoint::pair(IpEndpoint::new(dst.addr, source.port), dst, buffers);
+            self.local.call_once(|| client);
+            server
+        })
     }
 
     /// Creates a new TCP socket that is already connected.
@@ -90,6 +186,7 @@ impl TcpSocket {
             state: StateLock::new(State::Connected),
             handle,
 
+            local: spin::Once::new(),
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
             was_connected: AtomicBool::new(true),
@@ -128,7 +225,10 @@ impl TcpSocket {
     /// Return transport measurements, including the wrapper's passive listener state.
     pub fn connection_info(&self) -> smol::ConnectionInfo {
         let mut info = self.with_smol_socket(|socket| socket.connection_info());
-        if self.is_listening() {
+        if let Some(local) = self.local.get() {
+            info.state = local.state();
+            info.mss = MSS;
+        } else if self.is_listening() {
             info.state = smol::State::Listen;
         }
         info
@@ -182,9 +282,7 @@ impl TcpSocket {
         let mut events = IoEvents::empty();
         events.set(
             IoEvents::IN,
-            LISTEN_TABLE
-                .can_accept(self.bound_endpoint().unwrap().port)
-                .unwrap(),
+            self.bound_endpoint().is_ok_and(|addr| LISTEN_TABLE.can_accept(addr.port).unwrap_or(false)),
         );
         events
     }
@@ -206,7 +304,11 @@ impl Configurable for TcpSocket {
                 **keep_alive = self.with_smol_socket(|socket| socket.keep_alive().is_some());
             }
             O::MaxSegment(max_segment) => {
-                **max_segment = self.with_smol_socket(|socket| socket.max_segment_size());
+                **max_segment = if self.is_local() {
+                    MSS
+                } else {
+                    self.with_smol_socket(|socket| socket.max_segment_size())
+                };
             }
             O::SendBuffer(size) => {
                 **size = TCP_TX_BUF_LEN;
@@ -309,10 +411,14 @@ impl SocketOps for TcpSocket {
                     bound_endpoint, remote_endpoint
                 );
 
+                self.general
+                    .set_device_mask(get_service().device_mask_for(&bound_endpoint));
+                if self.connect_local(bound_endpoint, remote_endpoint) {
+                    return Ok(());
+                }
+
                 self.with_smol_socket(|socket| {
                     socket.set_bound_endpoint(bound_endpoint);
-                    self.general
-                        .set_device_mask(get_service().device_mask_for(&bound_endpoint));
                     socket
                         .connect(
                             get_service().iface.context(),
@@ -330,6 +436,12 @@ impl SocketOps for TcpSocket {
                     Ok(())
                 })
             })?;
+
+        if self.is_local() {
+            self.was_connected.store(true, Ordering::Release);
+            self.state.set(State::Connected);
+            return Ok(());
+        }
 
         // Only yield when no listener is registered on the target port yet
         // (preserves compatibility with racy fork+connect tests without taxing
@@ -353,17 +465,7 @@ impl SocketOps for TcpSocket {
     }
 
     fn listen(&self) -> AxResult {
-        if let Ok(guard) = self.state.lock(State::Idle) {
-            guard.transit(State::Listening, || {
-                let bound_endpoint = self.with_smol_socket(|socket| socket.get_bound_endpoint());
-                LISTEN_TABLE.listen(bound_endpoint)?;
-                debug!("listening on {}", bound_endpoint);
-                Ok(())
-            })?;
-        } else {
-            // ignore simultaneous `listen`s.
-        }
-        Ok(())
+        self.listen_with_backlog(crate::consts::LISTEN_QUEUE_SIZE)
     }
 
     fn accept(&self) -> AxResult<Socket> {
@@ -372,21 +474,37 @@ impl SocketOps for TcpSocket {
         }
 
         let bound_port = self.bound_endpoint()?.port;
-        self.general.recv_poller(self, || {
-            poll_interfaces();
-            LISTEN_TABLE.accept(bound_port).map(|handle| {
-                let socket = TcpSocket::new_connected(handle);
-                debug!(
-                    "accepted connection from {}, {}",
-                    handle,
-                    socket.with_smol_socket(|socket| socket.remote_endpoint().unwrap())
-                );
-                Socket::Tcp(socket)
-            })
-        })
+        let pending = self.general.recv_poller(self, || {
+            crate::try_io(|| LISTEN_TABLE.accept(bound_port))
+        })?;
+        let socket = match pending {
+            Pending::Remote(handle) => TcpSocket::new_connected(handle),
+            Pending::Local(local) => {
+                let meta = metadata_socket(IpListenEndpoint {
+                    addr: Some(local.local.addr),
+                    port: local.local.port,
+                });
+                let connected = TcpSocket::new_connected(SOCKET_SET.add(meta));
+                connected.local.call_once(|| local);
+                connected
+            }
+        };
+        Ok(Socket::Tcp(socket))
     }
 
-    fn send(&self, mut src: impl Read + IoBuf, _options: SendOptions) -> AxResult<usize> {
+    fn send(&self, mut src: impl Read + IoBuf, options: SendOptions) -> AxResult<usize> {
+        if let Some(local) = self.local.get() {
+            let mut sent = 0;
+            let result = if options.flags.contains(crate::SendFlags::DONTWAIT) {
+                local.send(&mut src, &mut sent)
+            } else {
+                self.general.send_poller(self, || local.send(&mut src, &mut sent))
+            };
+            if sent == 0 {
+                result?;
+            }
+            return Ok(sent);
+        }
         let short = src.remaining() <= crate::consts::STANDARD_MTU;
         let mut local = false;
         let mut sent = 0;
@@ -448,6 +566,27 @@ impl SocketOps for TcpSocket {
     }
 
     fn recv(&self, mut dst: impl Write + IoBufMut, options: RecvOptions<'_>) -> AxResult<usize> {
+        if let Some(local) = self.local.get() {
+            let peek = options.flags.contains(RecvFlags::PEEK);
+            let nonblock = options.flags.contains(RecvFlags::DONTWAIT);
+            let result = if nonblock {
+                local.recv(&mut dst, peek)
+            } else if self.general.can_handoff(dst.remaining_mut()) {
+                local.recv_short(&mut dst, peek)
+            } else {
+                Err(AxError::WouldBlock)
+            };
+            let n = match result {
+                Err(AxError::WouldBlock) if !nonblock => {
+                    self.general.recv_poller(self, || local.recv(&mut dst, peek))?
+                }
+                result => result?,
+            };
+            if let Some(from) = options.from {
+                *from = SocketAddrEx::Ip(local.peer.into());
+            }
+            return Ok(n);
+        }
         if self.rx_closed.load(Ordering::Acquire) {
             return Err(AxError::NotConnected);
         }
@@ -495,6 +634,9 @@ impl SocketOps for TcpSocket {
     }
 
     fn local_addr(&self) -> AxResult<SocketAddrEx> {
+        if let Some(local) = self.local.get() {
+            return Ok(SocketAddrEx::Ip(local.local.into()));
+        }
         self.with_smol_socket(|socket| {
             let endpoint = socket.get_bound_endpoint();
             Ok(SocketAddrEx::Ip(SocketAddr::new(
@@ -507,6 +649,9 @@ impl SocketOps for TcpSocket {
     }
 
     fn peer_addr(&self) -> AxResult<SocketAddrEx> {
+        if let Some(local) = self.local.get() {
+            return Ok(SocketAddrEx::Ip(local.peer.into()));
+        }
         self.with_smol_socket(|socket| {
             Ok(SocketAddrEx::Ip(
                 socket
@@ -518,6 +663,10 @@ impl SocketOps for TcpSocket {
     }
 
     fn shutdown(&self, how: Shutdown) -> AxResult {
+        if let Some(local) = self.local.get() {
+            local.shutdown(how);
+            return Ok(());
+        }
         // TODO(mivik): shutdown
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
@@ -554,6 +703,9 @@ impl SocketOps for TcpSocket {
 
 impl TcpSocket {
     pub(crate) fn readiness(&self) -> IoEvents {
+        if let Some(local) = self.local.get() {
+            return local.readiness();
+        }
         let mut events = match self.state() {
             State::Connecting => self.poll_connect(),
             State::Connected | State::Idle | State::Closed => self.poll_stream(),
@@ -569,6 +721,10 @@ impl TcpSocket {
         events: IoEvents,
         registered_mask: &mut u64,
     ) {
+        if let Some(local) = self.local.get() {
+            local.register(context.waker(), events);
+            return;
+        }
         if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
             let waiting_for_syn = self.is_listening()
                 && self.bound_endpoint().is_ok_and(|endpoint| {
@@ -590,11 +746,17 @@ impl TcpSocket {
 
 impl Pollable for TcpSocket {
     fn poll(&self) -> IoEvents {
-        poll_interfaces();
+        if !self.is_local() {
+            poll_interfaces();
+        }
         self.readiness()
     }
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
+        if let Some(local) = self.local.get() {
+            local.register(context.waker(), events);
+            return;
+        }
         if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
             let waiting_for_syn = self.is_listening()
                 && self.bound_endpoint().is_ok_and(|endpoint| {
@@ -610,6 +772,12 @@ impl Pollable for TcpSocket {
 
 impl Drop for TcpSocket {
     fn drop(&mut self) {
+        if self.is_local() {
+            // Dropping the endpoint below publishes FIN and releases the pair
+            // once the peer has also closed or left the accept queue.
+            remove_tcp_socket(self.handle);
+            return;
+        }
         let was_active = matches!(self.state(), State::Connected | State::Listening);
         if let Err(err) = self.shutdown(Shutdown::Both) {
             warn!("TCP socket {}: shutdown failed: {}", self.handle, err);

@@ -30,7 +30,7 @@ pub struct SharedFsContext {
 }
 
 // The most recent proof belongs to exactly this published root/cwd.
-// Eviction from the shared four-slot cache must still release the directory.
+// Eviction from the shared prefix cache must still release the directory.
 struct Published {
     fs: Arc<FsContext>,
     recent: Weak<Prefix>,
@@ -55,30 +55,66 @@ impl SharedFsContext {
     /// A hit needs no second cache lock, separator search or ancestor walk.
     #[inline]
     pub fn unlink_sibling(&self, path: &str) -> Option<VfsResult<()>> {
+        self.unlink_sibling_at(path, path.rfind('/'))
+    }
+
+    /// Reuse the separator already found while copying the path from userspace.
+    #[inline]
+    pub fn unlink_sibling_at(&self, path: &str, separator: Option<usize>) -> Option<VfsResult<()>> {
+        let Some(sep) = separator else {
+            if path.is_empty() || matches!(path, "." | "..") {
+                return None;
+            }
+            let dir = self.published.lock().fs.current_dir.clone();
+            return Some(dir.unlink(path, false));
+        };
+        if path.as_bytes().get(sep) != Some(&b'/') {
+            return None;
+        }
+        let (prefix, leaf) = (&path[..sep], &path[sep + 1..]);
+        if leaf.is_empty() || matches!(leaf, "." | "..") {
+            return None;
+        }
         let cached = self.published.lock().recent.upgrade();
         if let Some(parent) = cached
-            && let Some(leaf) = parent.leaf(path)
             && parent.epoch == axfs_ng_vfs::path_epoch()
+            && parent.same_bytes(prefix.as_bytes())
         {
             return Some(parent.dir.unlink(leaf, false));
         }
-        self.refill_sibling(path)
+        self.refill_sibling(prefix, leaf)
     }
 
     #[inline(never)]
-    fn refill_sibling(&self, path: &str) -> Option<VfsResult<()>> {
-        let (prefix, leaf) = path.rsplit_once('/')?;
-        if prefix.is_empty() || leaf.is_empty() || matches!(leaf, "." | "..") {
+    fn refill_sibling(&self, prefix: &str, leaf: &str) -> Option<VfsResult<()>> {
+        if prefix.is_empty() {
             return None;
         }
-        let (parent, old) = {
+        let (fs, base, epoch) = {
             let mut published = self.published.lock();
             let fs = &published.fs;
             let base = fs.prefix_base(prefix);
             let epoch = axfs_ng_vfs::path_epoch();
-            let parent = fs.prefixes.lock().find(base, prefix, epoch)?;
-            let old = core::mem::replace(&mut published.recent, Arc::downgrade(&parent));
-            (parent, old)
+            let found = fs.prefixes.lock().find(base, prefix, epoch);
+            if let Some(parent) = found {
+                let old = core::mem::replace(&mut published.recent, Arc::downgrade(&parent));
+                drop(published);
+                drop(old);
+                if parent.epoch != axfs_ng_vfs::path_epoch() {
+                    return None;
+                }
+                return Some(parent.dir.unlink(leaf, false));
+            }
+            (fs.clone(), base.clone(), epoch)
+        };
+        let parent = fs.walk_prefix_arc(&base, prefix, epoch, None)?;
+        let old = {
+            let mut published = self.published.lock();
+            if Arc::ptr_eq(&published.fs, &fs) {
+                core::mem::replace(&mut published.recent, Arc::downgrade(&parent))
+            } else {
+                Weak::new()
+            }
         };
         drop(old);
         if parent.epoch != axfs_ng_vfs::path_epoch() {
@@ -209,41 +245,39 @@ impl Prefix {
     }
 
     #[inline(always)]
-    fn leaf<'a>(&self, path: &'a str) -> Option<&'a str> {
-        let n = self.path.len();
-        let bytes = path.as_bytes();
-        if bytes.len() <= n + 1 || bytes[n] != b'/' || !self.same_bytes(&bytes[..n]) {
-            return None;
-        }
-        let leaf = &path[n + 1..];
-        if matches!(leaf, "." | "..") || leaf.as_bytes().contains(&b'/') {
-            return None;
-        }
-        Some(leaf)
-    }
-
-    #[inline(always)]
     fn matches(&self, base: &Location, path: &str, epoch: usize) -> bool {
         self.epoch == epoch && self.base.ptr_eq(base) && self.same_bytes(path.as_bytes())
     }
 }
 
-/// Front entry plus three alternatives. Only pointers move, never a
-/// directory or an ancestor list. Drop evicted references outside the lock.
-#[derive(Debug, Default)]
+// SpinNoPreempt has no lock word on UP. Index by the variable tail of
+// the directory name, then validate the entire key (including cwd/root).
+// A collision can only evict a hint. Drop the old Arc outside the guard.
+#[derive(Debug)]
 struct PrefixCache {
-    slots: [Option<Arc<Prefix>>; 4],
+    slots: [Option<Arc<Prefix>>; 64],
+}
+
+impl Default for PrefixCache {
+    fn default() -> Self {
+        Self { slots: [const { None }; 64] }
+    }
 }
 
 impl PrefixCache {
-    fn find(&mut self, base: &Location, path: &str, epoch: usize) -> Option<Arc<Prefix>> {
-        let i = self.slots.iter().position(|slot| {
-            slot.as_ref().is_some_and(|p| p.matches(base, path, epoch))
-        })?;
-        if i != 0 {
-            self.slots.swap(0, i);
+    #[inline]
+    fn index(path: &str) -> usize {
+        let bytes = path.as_bytes();
+        let mut key = bytes.len() as u32;
+        for &b in &bytes[bytes.len().saturating_sub(4)..] {
+            key = key.rotate_left(8) ^ u32::from(b);
         }
-        self.slots[0].clone()
+        (key.wrapping_mul(0x9e37_79b1) >> 26) as usize
+    }
+
+    fn find(&self, base: &Location, path: &str, epoch: usize) -> Option<Arc<Prefix>> {
+        let entry = self.slots[Self::index(path)].as_ref()?;
+        entry.matches(base, path, epoch).then(|| entry.clone())
     }
 }
 
@@ -335,7 +369,15 @@ impl FsContext {
         &self, base: &Location, prefix: &str, epoch: usize,
         check: Option<&dyn Fn(&Location) -> bool>,
     ) -> Option<Location> {
-        let mut ancestors=Vec::new();
+        self.walk_prefix_arc(base, prefix, epoch, check).map(|p| p.dir.clone())
+    }
+
+    #[inline(never)]
+    fn walk_prefix_arc(
+        &self, base: &Location, prefix: &str, epoch: usize,
+        check: Option<&dyn Fn(&Location) -> bool>,
+    ) -> Option<Arc<Prefix>> {
+        let mut ancestors = Vec::new();
         let mut dir = base.clone();
         for component in prefix.strip_prefix('/').unwrap_or(prefix).split('/') {
             if component.is_empty() || matches!(component, "." | "..")
@@ -347,15 +389,14 @@ impl FsContext {
         }
         if axfs_ng_vfs::path_epoch() != epoch { return None; }
         let new = Arc::new(Prefix {
-            ancestors, base: base.clone(), path: prefix.into(), epoch, dir: dir.clone(),
+            ancestors, base: base.clone(), path: prefix.into(), epoch, dir,
         });
         let old = {
             let mut cache = self.prefixes.lock();
-            cache.slots.rotate_right(1);
-            cache.slots[0].replace(new)
+            cache.slots[PrefixCache::index(prefix)].replace(new.clone())
         };
         drop(old);
-        Some(dir)
+        Some(new)
     }
 
     /// Attempts to resolve a possible symlink, at the current location (this

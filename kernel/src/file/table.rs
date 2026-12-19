@@ -163,6 +163,15 @@ impl FileTable {
         Ok(())
     }
 
+    /// The last reference to this table has been detached. Large tables
+    /// may release many pipes and sockets, each with its own wait queues.
+    pub(crate) fn close_on_exit(&mut self) {
+        for file in self.slots.drain(..).flatten() {
+            drop(file);
+            axtask::future::poll_rt_preempt();
+        }
+    }
+
     pub fn close_cloexec(&mut self) {
         if self.cloexec_count == 0 {
             return;

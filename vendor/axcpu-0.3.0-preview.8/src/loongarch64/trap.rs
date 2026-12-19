@@ -31,6 +31,21 @@ fn handle_page_fault(
         let asid = loongArch64::register::asid::read().asid();
         page_table_multiarch::loongarch64::LA64MetaData::flush_invalid_user_page(asid, vaddr);
     }
+    // A user-copy vector load/store may have borrowed user registers.
+    // Its exception-table fixup restores EUEN and the saved registers,
+    // then replays the remaining bytes through the faultable scalar loop.
+    #[cfg(feature = "uspace")]
+    {
+        unsafe extern "C" {
+            static __user_vec_begin: u8;
+            static __user_vec_end: u8;
+        }
+        if (core::ptr::addr_of!(__user_vec_begin).addr()..core::ptr::addr_of!(__user_vec_end).addr())
+            .contains(&tf.era) && tf.fixup_exception()
+        {
+            return;
+        }
+    }
     if handle_trap!(PAGE_FAULT, vaddr, access_flags) {
         return;
     }

@@ -8,6 +8,7 @@ pub use table::FileTable;
 mod net;
 mod pidfd;
 mod pipe;
+pub(crate) use pipe::LocalRead;
 pub mod signalfd;
 
 use alloc::{borrow::Cow, sync::Arc};
@@ -250,7 +251,14 @@ impl DescriptorFile {
         match self {
             Self::Ephemeral(handle) => handle.write(&mut src),
             Self::Pipe(pipe) => pipe.write(&mut src),
-            Self::Other(file) => file.write(&mut src),
+            Self::Other(file) => {
+                if let Some(f) = file.downcast_ref::<File>()
+                    && let Some(result) = f.discard(src.ptr, src.len)
+                {
+                    return result;
+                }
+                file.write(&mut src)
+            }
         }
     }
 }
@@ -262,6 +270,24 @@ pub struct FileDescriptor {
 }
 
 pub type SharedFileTable = Arc<RwLock<FileTable>>;
+
+// SAFETY: UP, IRQs and preemption disabled. A suspended writer can own either
+// lock; retry after leaving this section in that case. No reference escapes.
+#[inline]
+pub(crate) unsafe fn local_descriptor<T>(
+    fd: i32, op: impl FnOnce(&DescriptorFile) -> T,
+) -> Option<T> {
+    debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+    use core::sync::atomic::Ordering;
+    let curr = current();
+    let outer = &curr.as_thread().file_table;
+    if outer.writer_count() != 0 { return None; }
+    core::sync::atomic::compiler_fence(Ordering::Acquire);
+    let inner = unsafe { &*outer.as_mut_ptr() };
+    if inner.writer_count() != 0 { return None; }
+    core::sync::atomic::compiler_fence(Ordering::Acquire);
+    unsafe { &*inner.as_mut_ptr() }.get(fd as usize).map(|entry| op(&entry.inner))
+}
 
 pub fn current_files() -> SharedFileTable {
     current().as_thread().file_table.read().clone()

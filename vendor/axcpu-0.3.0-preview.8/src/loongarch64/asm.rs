@@ -18,6 +18,61 @@ pub unsafe fn enable_local_asids() {
     }
 }
 
+/// Whether installing a user root already handles tag invalidation.
+#[inline]
+pub fn local_asids_enabled() -> bool {
+    local_asid::enabled()
+}
+
+// Probe with invalid, non-global pairs before any user address space runs.
+// Use the real TLB search result rather than assuming an STLB index layout.
+// Preserve the caller's TLB management CSRs and remove both probe entries.
+unsafe fn indexed_base_tlb() -> bool {
+    let cfg: usize;
+    let ps: usize;
+    let asid: usize;
+    unsafe {
+        asm!("csrrd {}, 0x23", "csrrd {}, 0x1e", "csrrd {}, 0x18",
+             out(reg) cfg, out(reg) ps, out(reg) asid, options(nostack));
+    }
+    if cfg != 0x8073f2 || ps != 12 || asid & 1023 != 0 { return false; }
+    let stlb: usize;
+    let mtlb: usize;
+    unsafe {
+        asm!(
+            "csrwr {index}, 0x10",
+            "csrwr {hi}, 0x11",
+            "csrwr {even}, 0x12",
+            "csrwr {odd}, 0x13",
+            "tlbfill",
+            "tlbsrch",
+            "csrrd {stlb}, 0x10",
+            "invtlb 0x05, $r0, {first}",
+            "move {temp}, {second}",
+            "csrwr {temp}, 0x11",
+            "move {temp}, {want}",
+            "csrwr {temp}, 0x10",
+            "tlbwr",
+            "tlbsrch",
+            "csrrd {mtlb}, 0x10",
+            "invtlb 0x05, $r0, {second}",
+            "csrwr {odd}, 0x13",
+            "csrwr {even}, 0x12",
+            "csrwr {hi}, 0x11",
+            "csrwr {index}, 0x10",
+            index = inout(reg) 12usize << 24 => _,
+            hi = inout(reg) 8192usize => _,
+            even = inout(reg) 0usize => _,
+            odd = inout(reg) 0usize => _,
+            first = in(reg) 8192usize, second = in(reg) 16384usize,
+            want = in(reg) (12usize << 24) | 2048,
+            temp = out(reg) _, stlb = out(reg) stlb, mtlb = out(reg) mtlb,
+            options(nostack),
+        );
+    }
+    stlb & 0x8000_f8ff == 1 && mtlb & 0x8000_ffff == 2048
+}
+
 /// Install the coalescing refill handler on a single CPU with spare scratch CSRs.
 ///
 /// # Safety
@@ -38,6 +93,12 @@ pub unsafe fn enable_large_refill(to_phys: impl Fn(VirtAddr) -> PhysAddr) {
     let current: usize;
     unsafe { asm!("csrrd {}, 0x88", out(reg) current) };
     if current == to_phys(VirtAddr::from(handle_tlb_refill as *const () as usize)).as_usize() {
+        let was_enabled = irqs_enabled();
+        disable_irqs();
+        if local_asid::enabled() && unsafe { indexed_base_tlb() } {
+            unsafe { local_asid::enable_base_slots() };
+        }
+        if was_enabled { enable_irqs(); }
         let handler = VirtAddr::from(handle_large_tlb_refill as *const () as usize);
         tlbrentry::set_tlbrentry(to_phys(handler).as_usize());
     }

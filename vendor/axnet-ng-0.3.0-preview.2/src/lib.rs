@@ -21,6 +21,7 @@ mod consts;
 mod device;
 mod general;
 mod listen_table;
+mod local_tcp;
 /// Socket option types and the [`Configurable`](options::Configurable) trait.
 pub mod options;
 mod router;

@@ -50,6 +50,26 @@ percpu_static! {
 static EXITED_PENDING: AtomicUsize = AtomicUsize::new(0);
 
 const GC_WAKE_THRESHOLD: usize = 16;
+const REAP_BATCH: usize = 2;
+
+#[inline]
+fn defer_gc(pending: usize) -> bool {
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    if pending < 512 && crate::future::is_rt_busy() {
+        return true;
+    }
+    let _ = pending;
+    false
+}
+
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+pub(crate) fn resume_deferred_gc() {
+    if EXITED_PENDING.load(Ordering::Relaxed) != 0 {
+        // SAFETY: called from the timer IRQ on the only CPU.
+        unsafe { WAIT_FOR_EXIT.current_ref_raw() }.wake();
+    }
+}
+
 ///
 /// This static variable holds references to the run queues for each CPU in the system.
 ///
@@ -316,10 +336,21 @@ impl<G: BaseGuard> Drop for CurrentRunQueueRef<'_, G> {
 #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
 static DEFERRED_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+// Only the local, IRQ-excluded scheduler publishes a newly ready peer.
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+static WAKE_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+#[inline]
+pub(crate) fn wake_seq() -> u32 {
+    WAKE_SEQ.load(Ordering::Relaxed)
+}
+
 #[inline]
 pub(crate) fn peer_ready() {
     #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
     {
+        WAKE_SEQ.store(wake_seq().wrapping_add(1), Ordering::Relaxed);
         let deadline = DEFERRED_TICK.load(Ordering::Relaxed);
         if deadline != 0 {
             DEFERRED_TICK.store(0, Ordering::Relaxed);
@@ -630,10 +661,11 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
                 }
                 #[cfg(feature = "smp")]
                 exited.push_back(curr.clone());
-                EXITED_PENDING.fetch_add(1, Ordering::Release);
-                // Fallback wake for the GC task if exited tasks accumulate.
-                if exited.len() >= GC_WAKE_THRESHOLD {
-                    WAIT_FOR_EXIT.current_ref_mut_raw().wake();
+                let pending = EXITED_PENDING.fetch_add(1, Ordering::Release) + 1;
+                // Do not put a parked collector back on the run queue for
+                // every exit in a burst while real-time timers are active.
+                if exited.len() >= GC_WAKE_THRESHOLD && !defer_gc(pending) {
+                    WAIT_FOR_EXIT.current_ref_raw().wake();
                 }
             }
 
@@ -949,40 +981,55 @@ pub(crate) unsafe fn park_user(sp: usize, resume: usize) -> Option<*const axhal:
     Some(next)
 }
 
-/// Reaps exited tasks on the current CPU when IRQs and preemption are enabled.
 #[inline]
-pub(crate) fn reap_exited_tasks() {
+pub(crate) fn has_exited_tasks() -> bool {
     let order = if cfg!(feature = "smp") {
         Ordering::Acquire
     } else {
         Ordering::Relaxed
     };
-    if EXITED_PENDING.load(order) == 0 {
-        return;
+    EXITED_PENDING.load(order) != 0
+}
+
+/// Reaps exited tasks on the current CPU when IRQs and preemption are enabled.
+#[inline]
+pub(crate) fn reap_exited_tasks() {
+    if has_exited_tasks() {
+        reap_exited_tasks_slow(false);
     }
-    reap_exited_tasks_slow();
+}
+
+/// Scan at most one snapshot of the backlog. A held reference must not
+/// pin the caller in a retry loop. Stop if a new RT sleeper intervenes.
+pub fn drain_before_realtime() {
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    if !crate::current().is_realtime() {
+        let pending = EXITED_PENDING.load(Ordering::Relaxed);
+        for _ in 0..pending.div_ceil(REAP_BATCH) {
+            if crate::future::has_realtime_timer() || EXITED_PENDING.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            reap_exited_tasks_slow(true);
+        }
+    }
 }
 
 #[inline(never)]
-fn reap_exited_tasks_slow() {
-    #[cfg(feature = "profile")]
-    crate::profile::REAP_PASSES.fetch_add(1, Ordering::Relaxed);
+fn reap_exited_tasks_slow(draining: bool) {
     #[cfg(feature = "smp")]
     let n = EXITED_TASKS.with_current(|tasks| tasks.len());
-    // On UP this counter already bounds the local queue. A concurrent
-    // preemption can drain it, so still handle an empty pop below.
     #[cfg(not(feature = "smp"))]
-    let mut n = EXITED_PENDING.load(Ordering::Acquire);
-    // Defer bulk zombie reaping while a real-time timer is armed so releasing
-    // hundreds of exited tasks (e.g. after hackbench) cannot stall cyclictest.
-    #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-    if crate::future::has_realtime_timer() {
-        if n < 512 {
-            return;
-        }
-        n = 1;
+    let n = EXITED_PENDING.load(Ordering::Relaxed);
+    if !draining && defer_gc(n) {
+        return;
     }
-    for _ in 0..n {
+    #[cfg(feature = "profile")]
+    crate::profile::REAP_PASSES.fetch_add(1, Ordering::Relaxed);
+    for _ in 0..n.min(REAP_BATCH) {
+        #[cfg(all(feature = "irq", not(feature = "smp")))]
+        if draining && crate::future::has_realtime_timer() {
+            break;
+        }
         #[cfg(feature = "smp")]
         let Some(task) = EXITED_TASKS.with_current(|tasks| tasks.pop_front()) else {
             break;
@@ -1004,35 +1051,37 @@ fn reap_exited_tasks_slow() {
             }
             (task, sole_owner)
         };
-        #[cfg(not(feature = "smp"))]
-        if sole_owner {
-            #[cfg(feature = "profile")]
-            crate::profile::REAP_SCANNED.fetch_add(1, Ordering::Relaxed);
-            crate::task::recycle_exited(task);
-            continue;
-        }
+        #[cfg(feature = "smp")]
+        let sole_owner = false;
         #[cfg(feature = "profile")]
         crate::profile::REAP_SCANNED.fetch_add(1, Ordering::Relaxed);
-        match Arc::try_unwrap(task) {
-            Ok(task) => {
-                EXITED_PENDING.fetch_sub(1, Ordering::Release);
-                // If I'm the last holder of the task, drop it immediately.
-                drop(task);
+        if sole_owner {
+            #[cfg(not(feature = "smp"))]
+            crate::task::recycle_exited(task);
+        } else {
+            match Arc::try_unwrap(task) {
+                Ok(task) => {
+                    EXITED_PENDING.fetch_sub(1, Ordering::Release);
+                    drop(task);
+                }
+                Err(task) => {
+                    #[cfg(feature = "profile")]
+                    crate::profile::REAP_REQUEUED.fetch_add(1, Ordering::Relaxed);
+                    EXITED_TASKS.with_current(|tasks| tasks.push_back(task));
+                }
             }
-            Err(task) => {
-                // Otherwise (e.g, `switch_to` is not completed, held by the
-                // joiner, etc), push it back and wait for them to drop first.
-                #[cfg(feature = "profile")]
-                crate::profile::REAP_REQUEUED.fetch_add(1, Ordering::Relaxed);
-                EXITED_TASKS.with_current(|exited_tasks| exited_tasks.push_back(task));
-            }
+        }
+        crate::future::poll_due_timers();
+        crate::check_preempt_pending();
+        if !draining && defer_gc(EXITED_PENDING.load(Ordering::Relaxed)) {
+            break;
         }
     }
 }
 
 fn poll_gc(cx: &mut Context<'_>) -> Poll<()> {
     loop {
-        reap_exited_tasks_slow();
+        reap_exited_tasks_slow(false);
         // Note: we cannot block current task with preemption disabled,
         // use `current_ref_raw` to get the `WAIT_FOR_EXIT`'s reference here to avoid
         // the use of `NoPreemptGuard`. Since gc task is pinned to the current
@@ -1041,7 +1090,9 @@ fn poll_gc(cx: &mut Context<'_>) -> Poll<()> {
 
         // New tasks might be added during the above section, recheck it to
         // prevent us from sleeping indefinitely.
-        if EXITED_TASKS.with_current(|exited_tasks| exited_tasks.is_empty()) {
+        if defer_gc(EXITED_PENDING.load(Ordering::Relaxed))
+            || EXITED_TASKS.with_current(|exited_tasks| exited_tasks.is_empty())
+        {
             break;
         }
 

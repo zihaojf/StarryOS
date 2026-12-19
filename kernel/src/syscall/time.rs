@@ -13,8 +13,8 @@ use crate::{
     time::TimeValueLike,
 };
 
-pub fn sys_clock_gettime(clock_id: __kernel_clockid_t, ts: *mut timespec) -> AxResult<isize> {
-    let now = match clock_id as u32 {
+pub(super) fn system_clock(clock: u32) -> Option<TimeValue> {
+    Some(match clock {
         CLOCK_REALTIME
         | CLOCK_REALTIME_COARSE
         | linux_raw_sys::general::CLOCK_REALTIME_ALARM
@@ -24,11 +24,17 @@ pub fn sys_clock_gettime(clock_id: __kernel_clockid_t, ts: *mut timespec) -> AxR
         | CLOCK_MONOTONIC_COARSE
         | CLOCK_BOOTTIME
         | linux_raw_sys::general::CLOCK_BOOTTIME_ALARM => monotonic_time(),
+        _ => return None,
+    })
+}
+
+pub fn sys_clock_gettime(clock_id: __kernel_clockid_t, ts: *mut timespec) -> AxResult<isize> {
+    let now = match clock_id as u32 {
         CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
             let (utime, stime) = crate::task::thread_cpu_time(current().as_thread());
             utime + stime
         }
-        _ => return Err(AxError::InvalidInput),
+        clock => system_clock(clock).ok_or(AxError::InvalidInput)?,
     };
     ts.vm_write(timespec::from_time_value(now))?;
     Ok(0)

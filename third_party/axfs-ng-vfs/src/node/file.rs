@@ -7,6 +7,14 @@ use super::NodeOps;
 use crate::{VfsError, VfsResult};
 
 pub trait FileNodeOps: NodeOps + Pollable {
+    /// Snapshot without sleeping, allocating, or doing I/O. A cache miss
+    /// or a contended metadata lock must return None.
+    fn try_metadata(&self) -> Option<crate::Metadata> { None }
+
+    /// Publish a direct-memory append without sleeping. A miss must leave
+    /// the visible length unchanged so the ordinary path can retry.
+    fn try_set_memory_len(&self, _len: u64) -> bool { false }
+
     /// Storage shared by all names for an in-memory inode.
     fn memory_storage(&self) -> Option<&spin::Mutex<super::TypeMap>> {
         None

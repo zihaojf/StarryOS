@@ -33,6 +33,27 @@ pub fn set_cpu_latency_us(value: i32) {
 #[cfg(all(feature = "irq", not(feature = "smp")))]
 static POLL_DEADLINE_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 
+// A timer can leave the tree before its task runs or re-enrolls. Do not
+// start reclaiming its peers' address spaces in that gap.
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+static RT_COOLDOWN_NS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+#[inline]
+fn note_rt_wakeup(now: u64) {
+    RT_COOLDOWN_NS.store(now.saturating_add(20_000_000), Ordering::Relaxed);
+}
+
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+#[inline]
+pub(crate) fn is_rt_busy() -> bool {
+    if has_realtime_timer() || crate::current().is_realtime() {
+        return true;
+    }
+    let until = RT_COOLDOWN_NS.load(Ordering::Relaxed);
+    until != 0 && axhal::time::monotonic_time_nanos() < until
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct TimerKey {
     deadline: TimeValue,
@@ -161,7 +182,12 @@ impl TimerRuntime {
     fn cancel(&mut self, key: &TimerKey) {
         if let Some(_waiter) = self.wheel.remove(key) {
             #[cfg(all(feature = "irq", not(feature = "smp")))]
-            self.removed(&_waiter);
+            {
+                self.removed(&_waiter);
+                if matches!(_waiter, TimerWaiter::Sleeper { realtime: true, .. }) {
+                    note_rt_wakeup(axhal::time::monotonic_time_nanos());
+                }
+            }
         }
     }
 
@@ -190,6 +216,16 @@ pub(crate) fn check_timer_events() {
     if pending {
         wake_due_timers();
     }
+    // The GC may have parked with a nonempty queue. Use the next timer
+    // interrupt after the cooldown, without adding a new timer per wakeup.
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    if !has_realtime_timer() {
+        let until = RT_COOLDOWN_NS.load(Ordering::Relaxed);
+        if until != 0 && axhal::time::monotonic_time_nanos() >= until {
+            RT_COOLDOWN_NS.store(0, Ordering::Relaxed);
+            crate::run_queue::resume_deferred_gc();
+        }
+    }
 }
 
 fn wake_due_timers() {
@@ -202,7 +238,12 @@ fn wake_due_timers() {
         match waiter {
             TimerWaiter::Future(waker) => waker.wake(),
             #[cfg(all(feature = "irq", not(feature = "smp")))]
-            TimerWaiter::Sleeper { task, .. } => crate::unblock_owned_task(task),
+            TimerWaiter::Sleeper { task, realtime } => {
+                if realtime {
+                    note_rt_wakeup(TimerRuntime::monotonic_ns(now));
+                }
+                crate::unblock_owned_task(task);
+            }
         }
     }
 }
@@ -240,72 +281,94 @@ pub(crate) fn request_tick(deadline: u64) {
 }
 
 #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-const POLL_WINDOW: Duration = Duration::from_micros(200);
+const DEFAULT_POLL_NS: u64 = 200_000;
 
-/// When the CPU is otherwise idle, let a one-shot interrupt cover the
-/// host's wake-up delay before a real-time deadline. Only the final bounded
-/// interval is polled, with interrupts enabled and runnable work preferred.
+/// Only widen the idle poll window for an explicit low-latency request.
+/// The hardware timer remains armed even when a peer is running in FIFO.
 #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
 pub(crate) fn poll_idle_realtime() -> bool {
-    use kernel_guard::NoPreemptIrqSave;
+    use kernel_guard::{NoOp, NoPreemptIrqSave};
 
     if !has_realtime_timer() {
         return false;
     }
-    let Some(poll_until) = with_current(|r| {
-        if r.rt_waiters == 0 {
-            return None;
-        }
-        let key = r.wheel.first_key_value()?.0;
-        // Bound this idle interval in monotonic time even if the wall
-        // clock changes. Expiration still checks the actual wall deadline.
-        let now = axhal::time::monotonic_time_nanos();
-        let deadline = TimerRuntime::monotonic_ns(key.deadline);
-        if deadline.saturating_sub(now) > POLL_WINDOW.as_nanos() as u64 {
-            // Only advance the idle interrupt. The queued deadline is unchanged.
-            r.arm_wall_deadline(key.deadline - POLL_WINDOW);
-            return None;
-        }
-        Some(deadline)
-    }) else {
-        return false;
-    };
-
-    while axhal::time::monotonic_time_nanos() < poll_until {
-        if crate::current_run_queue::<NoPreemptIrqSave>().has_ready_tasks() {
+    let (deadline, seq) = {
+        let _guard = NoPreemptIrqSave::new();
+        if crate::current_run_queue::<NoOp>().has_ready_tasks() {
             return true;
         }
-        for _ in 0..8 {
-            core::hint::spin_loop();
+        let deadline = POLL_DEADLINE_NS.load(Ordering::Relaxed);
+        if deadline == u64::MAX {
+            return false;
         }
-    }
+        let window = if cpu_latency_us() <= 500 { 10_000_000 } else { DEFAULT_POLL_NS };
+        let now = axhal::time::monotonic_time_nanos();
+        if deadline.saturating_sub(now) > window {
+            // Keep ordinary sleeps interrupt-driven until the polling tail.
+            with_current(|r| r.arm_earliest((deadline - window).max(now + 10_000)));
+            return false;
+        }
+        (deadline, crate::run_queue::wake_seq())
+    };
 
-    // An IRQ or signal may already have removed our timer. Drain the live
-    // queue in deadline order, including peers at the same deadline. Leave
-    // the hardware IRQ armed so the scheduler still accounts for its tick.
-    let _guard = NoPreemptIrqSave::new();
-    wake_due_timers();
+    // IRQs stay enabled. Do not borrow the run queue (or toggle interrupt
+    // state) on every iteration. A changed sequence invalidates the snapshot.
+    while axhal::time::monotonic_time_nanos() < deadline {
+        if crate::run_queue::wake_seq() != seq {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    poll_due_timers();
     true
 }
 
 /// Returns true while any direct real-time sleep is registered.
 #[cfg(all(feature = "irq", not(feature = "smp")))]
-pub(crate) fn has_realtime_timer() -> bool {
+pub fn has_realtime_timer() -> bool {
     POLL_DEADLINE_NS.load(Ordering::Relaxed) != u64::MAX
 }
 
-/// Catch a late timer interrupt at a scheduling boundary. Do not reset
-/// `armed` or charge another scheduler tick: the hardware IRQ is still due.
+/// Direct sleeps on other scheduler configurations use the ordinary timer path.
+#[cfg(not(all(feature = "irq", not(feature = "smp"))))]
 #[inline]
-pub fn poll_due_timers() {
+pub fn has_realtime_timer() -> bool {
+    false
+}
+
+/// Cheap hint for contexts that must leave IRQ exclusion before rescheduling.
+#[inline(always)]
+pub fn rt_timer_due() -> bool {
     #[cfg(all(feature = "irq", not(feature = "smp")))]
     {
         let deadline = POLL_DEADLINE_NS.load(Ordering::Relaxed);
-        if deadline != u64::MAX && axhal::time::monotonic_time_nanos() >= deadline {
-            // pop_due revalidates against wall time and the current tree.
-            let _guard = kernel_guard::NoPreemptIrqSave::new();
-            wake_due_timers();
-        }
+        deadline != u64::MAX && axhal::time::monotonic_time_nanos() >= deadline
+    }
+    #[cfg(not(all(feature = "irq", not(feature = "smp"))))]
+    false
+}
+
+/// Catch a late timer interrupt at a scheduling boundary. Do not reset
+/// the armed deadline or charge another tick: the IRQ is still due.
+#[inline]
+pub fn poll_due_timers() {
+    if rt_timer_due() {
+        poll_expired();
+    }
+}
+
+#[cold]
+fn poll_expired() {
+    let _guard = kernel_guard::NoPreemptIrqSave::new();
+    wake_due_timers();
+}
+
+/// Yield to a newly runnable real-time task at a preemptible boundary.
+#[inline(always)]
+pub fn poll_rt_preempt() {
+    if rt_timer_due() {
+        poll_expired();
+        crate::check_preempt_pending();
     }
 }
 
@@ -348,56 +411,38 @@ fn try_short_sleep(task: &crate::TaskInner, deadline: TimeValue) -> bool {
         return false;
     }
     let target = TimerRuntime::monotonic_ns(deadline);
-    let mut now = axhal::time::monotonic_time_nanos();
-    if target.saturating_sub(now) > 2_000_000 {
+    if target.saturating_sub(axhal::time::monotonic_time_nanos()) > 5_000_000 {
         return false;
     }
-    // Earlier and equal deadlines stay in queue order. A later deadline
-    // cannot expire before us, regardless of its scheduling policy.
-    let idle = || {
-        if task.is_interrupted_seqcst() || cpu_latency_us() > 500 {
+    // Snapshot all eligibility checks together. Earlier or equal sleepers
+    // retain their place in the tree and their hardware fallback.
+    let seq = {
+        let _guard = kernel_guard::NoPreemptIrqSave::new();
+        if crate::current_run_queue::<kernel_guard::NoOp>().has_ready_tasks()
+            || next_deadline().is_some_and(|other| other <= deadline)
+        {
+            return false;
+        }
+        crate::run_queue::wake_seq()
+    };
+    loop {
+        if crate::run_queue::wake_seq() != seq || task.is_interrupted_seqcst() {
             return false;
         }
         #[cfg(feature = "preempt")]
         if task.is_need_resched() {
             return false;
         }
-        !crate::current_run_queue::<kernel_guard::NoPreemptIrqSave>().has_ready_tasks()
-            && next_deadline().is_none_or(|other| other > deadline)
-    };
-    let wake = target.saturating_sub(POLL_WINDOW.as_nanos() as u64);
-    // A tick may precede the wakeup. Recheck all wait conditions when
-    // that happens. Bound retries on CPUs where WFI behaves like a NOP.
-    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    for _ in 0..3 {
-        if now >= wake {
-            break;
-        }
-        let guard = kernel_guard::NoPreemptIrqSave::new();
-        if !idle() {
-            return false;
-        }
-        if axhal::time::monotonic_time_nanos() >= wake {
-            now = wake;
-            break;
-        }
-        with_current(|r| r.arm_earliest(wake));
-        crate::idle_once(&guard);
-        drop(guard);
-        now = axhal::time::monotonic_time_nanos();
-    }
-    if now < wake {
-        return false;
-    }
-    while idle() {
-        for _ in 0..16 {
-            if axhal::time::monotonic_time_nanos() >= target {
-                return wall_time() >= deadline;
+        let now = axhal::time::monotonic_time_nanos();
+        if now >= target {
+            if wall_time() < deadline {
+                return false;
             }
-            core::hint::spin_loop();
+            note_rt_wakeup(now);
+            return true;
         }
+        core::hint::spin_loop();
     }
-    false
 }
 
 /// Sleep until an absolute wall-clock deadline or a pending signal.

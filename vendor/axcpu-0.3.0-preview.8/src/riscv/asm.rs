@@ -111,7 +111,8 @@ pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
 }
 
 #[inline]
-pub(crate) fn local_asids_enabled() -> bool {
+/// Whether installing a user root already handles tag invalidation.
+pub fn local_asids_enabled() -> bool {
     #[cfg(target_arch = "riscv64")]
     { page_table_multiarch::local_asid::enabled() }
     #[cfg(not(target_arch = "riscv64"))]

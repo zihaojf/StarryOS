@@ -82,7 +82,8 @@ pub fn sys_rt_sigaction(
     }
 
     let curr = current();
-    let mut actions = curr.as_thread().proc_data.signal.actions.lock();
+    let table = curr.as_thread().proc_data.signal.actions();
+    let mut actions = table.lock();
     if let Some(oldact) = oldact.nullable() {
         oldact.vm_write(actions[signo].clone().into())?;
     }

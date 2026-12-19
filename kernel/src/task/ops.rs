@@ -273,7 +273,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     if !clear_child_tid.is_null() && clear_child_tid.vm_write(0).is_ok() {
         let addr = clear_child_tid as usize;
         if !has_shared_futex_tables() {
-            if let Some(futex) = thr.proc_data.futex_table.get_addr(addr) {
+            if let Some(futex) = thr.proc_data.memory().futex_table.get_addr(addr) {
                 futex.wq.wake(1, u32::MAX);
             }
         } else {
@@ -283,6 +283,20 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
                 futex.wq.wake(1, u32::MAX);
             }
         }
+    }
+
+    // Announcing exit lets waiters close the last descriptor or expect
+    // pipe EOF immediately. Drop our file-table reference before notifying
+    // them, even if task/stack reclamation is deferred for RT sleepers.
+    // CLONE_FILES peers retain their own references. Destructors must run
+    // outside the handle guard (they may wake another task).
+    static EMPTY_FILES: Lazy<crate::file::SharedFileTable> = Lazy::new(Default::default);
+    let files = {
+        let mut handle = thr.file_table.write();
+        core::mem::replace(&mut *handle, EMPTY_FILES.clone())
+    };
+    if let Some(mut table) = Arc::into_inner(files) {
+        table.get_mut().close_on_exit();
     }
 
     let process = &thr.proc_data.proc;
@@ -311,5 +325,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         }
     }
     thr.set_exit();
+    thr.complete_vfork();
     TASK_TABLE.lock().remove(&(curr.id().as_u64() as Pid));
 }

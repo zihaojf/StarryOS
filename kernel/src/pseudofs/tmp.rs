@@ -109,7 +109,7 @@ fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
 struct FileContent {
     // Lives with the inode, including across hard links and unlink-while-open.
     storage: spin::Mutex<axfs_ng_vfs::TypeMap>,
-    length: Mutex<u64>,
+    length: core::sync::atomic::AtomicU64,
     symlink: Mutex<Option<String>>,
 }
 
@@ -255,7 +255,7 @@ impl NodeOps for MemoryNode {
         let mut metadata = self.inode.metadata.lock().clone();
         match &self.inode.content {
             NodeContent::File(content) => {
-                metadata.size = *content.length.lock();
+                metadata.size = content.length.load(core::sync::atomic::Ordering::Acquire);
             }
             NodeContent::Dir(dir) => {
                 metadata.size = dir.entries.lock().len() as u64;
@@ -304,6 +304,16 @@ impl NodeOps for MemoryNode {
 }
 
 impl FileNodeOps for MemoryNode {
+    fn try_metadata(&self) -> Option<Metadata> {
+        let mut metadata = self.inode.metadata.try_lock()?.clone();
+        metadata.size = self.inode.as_file().ok()?.length.load(core::sync::atomic::Ordering::Acquire);
+        Some(metadata)
+    }
+
+    fn try_set_memory_len(&self, len: u64) -> bool {
+        self.set_len(len).is_ok()
+    }
+
     fn memory_storage(&self) -> Option<&spin::Mutex<axfs_ng_vfs::TypeMap>> {
         Some(&self.inode.as_file().ok()?.storage)
     }
@@ -328,13 +338,13 @@ impl FileNodeOps for MemoryNode {
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        *self.inode.as_file()?.length.lock() = len;
+        self.inode.as_file()?.length.store(len, core::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     fn set_symlink(&self, target: &str) -> VfsResult<()> {
         let file = self.inode.as_file()?;
-        *file.length.lock() = target.len() as u64;
+        file.length.store(target.len() as u64, core::sync::atomic::Ordering::Release);
         *file.symlink.lock() = Some(target.to_owned());
         Ok(())
     }

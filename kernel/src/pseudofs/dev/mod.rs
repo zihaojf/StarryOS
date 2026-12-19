@@ -32,7 +32,7 @@ pub(crate) fn new_devfs() -> Filesystem {
     SimpleFs::new_with("devfs".into(), 0x01021994, builder)
 }
 
-struct Null;
+pub(crate) struct Null;
 
 impl DeviceOps for Null {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
@@ -52,7 +52,7 @@ impl DeviceOps for Null {
     }
 }
 
-struct Zero;
+pub(crate) struct Zero;
 
 impl DeviceOps for Zero {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {

@@ -893,6 +893,7 @@ impl FilesystemOps for Ext4Filesystem {
     }
 
     fn flush(&self) -> VfsResult<()> {
+        crate::highlevel::drain_staged_storage();
         let _io = self.retained_io.lock();
         let active: Vec<_> = {
             // retained_io stabilizes the retained set until both passes finish.

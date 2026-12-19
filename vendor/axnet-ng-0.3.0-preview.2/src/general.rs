@@ -1,10 +1,13 @@
+use alloc::{sync::Arc, task::Wake};
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     task::Waker,
     time::Duration,
 };
 
-use axerrno::AxResult;
+use axerrno::{AxError, AxResult};
+use axsync::spin::SpinNoIrq;
+use axtask::AxTaskRef;
 use axpoll::{IoEvents, Pollable};
 use axtask::future::{block_on, blocking_io, poll_io, timeout};
 
@@ -12,6 +15,111 @@ use crate::{
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
 };
+
+pub(crate) const SHORT_MESSAGE: usize = 64;
+
+// One direct reader per socket direction. While registering device wakes
+// and rechecking the queue we must remember a concurrent send. Only the
+// owner can return the slot to Idle, including on a signal or failed park.
+enum ReadSlot {
+    Idle,
+    Arming,
+    Waiting(AxTaskRef),
+    Notified,
+}
+
+pub(crate) struct ShortReader {
+    slot: SpinNoIrq<ReadSlot>,
+    active: AtomicBool,
+}
+
+impl ShortReader {
+    pub fn new() -> Self {
+        Self {
+            slot: SpinNoIrq::new(ReadSlot::Idle),
+            active: AtomicBool::new(false),
+        }
+    }
+
+    pub fn reserve(&self) -> bool {
+        let mut slot = self.slot.lock();
+        if !matches!(*slot, ReadSlot::Idle) {
+            return false;
+        }
+        *slot = ReadSlot::Waiting(axtask::current().clone());
+        self.active.store(true, Ordering::Release);
+        true
+    }
+
+    pub fn finish(&self) {
+        let mut slot = self.slot.lock();
+        self.active.store(false, Ordering::Release);
+        *slot = ReadSlot::Idle;
+    }
+
+    pub fn notify(&self) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut slot = self.slot.lock();
+        if matches!(*slot, ReadSlot::Idle) {
+            return;
+        }
+        if let ReadSlot::Waiting(task) = core::mem::replace(&mut *slot, ReadSlot::Notified) {
+            // The UP scheduler reserves this reader for the next dispatch,
+            // behind real-time work. The sender still owns its time slice.
+            axtask::unblock_pipe_reader(task);
+        }
+    }
+
+    pub fn recv<T>(
+        &self,
+        mut arm_if_empty: impl FnMut() -> bool,
+        mut read: impl FnMut() -> AxResult<T>,
+    ) -> AxResult<T> {
+        loop {
+            if axtask::current().take_interrupt() {
+                return Err(AxError::Interrupted);
+            }
+            match read() {
+                Err(AxError::WouldBlock) => {}
+                result => return result,
+            }
+            {
+                let mut slot = self.slot.lock();
+                if !matches!(*slot, ReadSlot::Idle) {
+                    return Err(AxError::WouldBlock);
+                }
+                *slot = ReadSlot::Arming;
+                self.active.store(true, Ordering::Release);
+            }
+            let armed = arm_if_empty();
+            if armed {
+                axtask::park_with(&self.slot, |task, slot| {
+                    if !matches!(slot, ReadSlot::Arming) {
+                        return false;
+                    }
+                    *slot = ReadSlot::Waiting(task.clone());
+                    true
+                });
+            }
+            self.finish();
+            if !armed {
+                return Err(AxError::WouldBlock);
+            }
+        }
+    }
+}
+
+impl Wake for ShortReader {
+    fn wake(self: Arc<Self>) {
+        self.notify();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notify();
+    }
+}
 
 /// General options for all sockets.
 pub(crate) struct GeneralOptions {
@@ -43,6 +151,13 @@ impl GeneralOptions {
             device_mask: AtomicU32::new(0),
             local_send_pending: AtomicBool::new(false),
         }
+    }
+
+    pub fn can_handoff(&self, capacity: usize) -> bool {
+        axtask::SINGLE_CPU
+            && (1..=SHORT_MESSAGE).contains(&capacity)
+            && !self.nonblocking()
+            && self.recv_timeout().is_none()
     }
 
     pub fn nonblocking(&self) -> bool {
@@ -94,6 +209,10 @@ impl GeneralOptions {
         self.local_send_pending.store(true, Ordering::Relaxed);
     }
 
+    pub fn take_local_send(&self) -> bool {
+        self.local_send_pending.swap(false, Ordering::Relaxed)
+    }
+
     /// After a short loopback send the peer can already be runnable. Give it
     /// one scheduling turn if a blocking read would otherwise poll and sleep.
     pub(crate) fn recv_ip<P: Pollable, T>(
@@ -106,7 +225,7 @@ impl GeneralOptions {
         if capacity > crate::consts::STANDARD_MTU || !self.local_send_pending.load(Ordering::Relaxed) {
             return self.recv_poller(socket, || crate::try_io(&mut read));
         }
-        let mut handoff = self.local_send_pending.swap(false, Ordering::Relaxed)
+        let mut handoff = self.take_local_send()
             && !self.nonblocking() && self.recv_timeout().is_none();
         self.recv_poller(socket, || {
             crate::try_io(|| match read() {

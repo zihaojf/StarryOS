@@ -64,6 +64,20 @@ impl kernel_guard::KernelGuardIf for KernelGuardIfImpl {
     }
 }
 
+/// Update the running task's saved context during an address-space switch.
+///
+/// # Safety
+/// The caller must also switch the active hardware context before releasing
+/// the guard. The callback must not yield, schedule or access the saved
+/// context through another reference.
+pub unsafe fn update_current_context(
+    _guard: &NoPreemptIrqSave,
+    update: impl FnOnce(&mut axhal::context::TaskContext),
+) {
+    // SAFETY: the current task is pinned and its scheduler is excluded.
+    update(unsafe { &mut *current().ctx_mut_ptr() });
+}
+
 /// Gets the current task, or returns [`None`] if the current task is not
 /// initialized.
 pub fn current_may_uninit() -> Option<CurrentTask> {
@@ -107,6 +121,15 @@ pub(crate) fn cpu_mask_full() -> AxCpuMask {
 /// Initializes the task scheduler for secondary CPUs.
 pub fn init_scheduler_secondary() {
     crate::run_queue::init_secondary();
+}
+
+/// Whether an interrupt requested a switch inside a non-preemptible region.
+#[inline]
+pub fn preempt_pending() -> bool {
+    #[cfg(feature = "preempt")]
+    return current_may_uninit().is_some_and(|task| task.is_need_resched());
+    #[cfg(not(feature = "preempt"))]
+    false
 }
 
 /// Checks whether the current task should be preempted without modifying
@@ -163,6 +186,7 @@ pub struct UserWait<T> {
     value: T,
     pin: AxTaskRef,
     guard: NoPreemptIrqSave,
+    resume_irq_off: bool,
     local: core::marker::PhantomData<*mut ()>,
 }
 
@@ -171,31 +195,43 @@ impl<T> UserWait<T> {
     #[inline]
     pub fn new(value: T, guard: NoPreemptIrqSave) -> Self {
         assert!(USER_WAIT_SUPPORTED);
-        Self { value, pin: current().clone(), guard, local: core::marker::PhantomData }
+        Self { value, pin: current().clone(), guard, resume_irq_off: false, local: core::marker::PhantomData }
+    }
+
+    /// Enroll directly from the UP user loop. The guard already covers
+    /// lookup, mailbox registration and (on success) the next user entry.
+    #[inline]
+    pub fn new_irq_off(value: T, guard: NoPreemptIrqSave) -> Self {
+        Self { resume_irq_off: true, ..Self::new(value, guard) }
     }
 
     /// Attach syscall accounting without releasing the enrollment guard.
     #[inline]
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> UserWait<U> {
-        UserWait { value: f(self.value), pin: self.pin, guard: self.guard, local: self.local }
+        UserWait { value: f(self.value), pin: self.pin, guard: self.guard, resume_irq_off: self.resume_irq_off, local: self.local }
     }
 
     #[cfg(all(not(feature = "smp"), any(target_arch = "riscv64", target_arch = "loongarch64")))]
     #[inline]
-    fn finish(self) -> T {
+    fn finish(self) -> (T, Option<NoPreemptIrqSave>) {
         debug_assert!(current().ptr_eq(&self.pin));
         self.pin.end_local_wait();
         drop(self.pin);
+        if self.resume_irq_off && !crate::run_queue::has_exited_tasks() {
+            return (self.value, Some(self.guard));
+        }
         drop(self.guard);
         crate::run_queue::reap_exited_tasks();
-        self.value
+        (self.value, None)
     }
 }
 
 /// Runs a user task until exit. Each invocation begins on initial entry or
 /// at the unique completion point of a previously suspended syscall.
 #[inline]
-pub fn run_user_loop<T>(mut enter: impl FnMut(Option<T>) -> Option<UserWait<T>>) {
+pub fn run_user_loop<T>(
+    mut enter: impl FnMut(Option<(T, Option<NoPreemptIrqSave>)>) -> Option<UserWait<T>>,
+) {
     #[cfg(any(feature = "smp", not(any(target_arch = "riscv64", target_arch = "loongarch64"))))]
     assert!(enter(None).is_none());
 
@@ -295,6 +331,7 @@ pub fn scheduler_deadline(normal: u64, _now: u64) -> u64 {
 }
 
 pub use crate::future::{next_deadline, set_armed_timer};
+pub use crate::run_queue::drain_before_realtime;
 
 /// Adds the given task to the run queue, returns the task reference.
 pub fn spawn_task(task: TaskInner) -> AxTaskRef {

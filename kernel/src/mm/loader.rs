@@ -120,7 +120,7 @@ fn map_elf<'a>(
             ph.offset,
             Some(ph.offset + ph.file_size),
         );
-        let backend = if (static_exec || cfg!(target_arch = "loongarch64")) && !ph.flags.is_write() && seg_pad == 0 {
+        let backend = if !ph.flags.is_write() && seg_pad == 0 {
             backend.with_elf_pages(entry.borrow_pages().clone())
         } else {
             backend

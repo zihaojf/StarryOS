@@ -5,63 +5,37 @@ use memory_addr::{VirtAddr, align_up_4k};
 
 use crate::{
     config::{USER_HEAP_BASE, USER_HEAP_SIZE, USER_HEAP_SIZE_MAX},
-    task::AsThread,
+    task::{AsThread, ProcessMemory},
 };
 
 pub fn sys_brk(addr: usize) -> AxResult<isize> {
     let curr = current();
-    let proc_data = &curr.as_thread().proc_data;
-    let current_top = proc_data.get_heap_top() as usize;
-    let heap_limit = USER_HEAP_BASE + USER_HEAP_SIZE_MAX;
+    let memory = curr.as_thread().proc_data.memory();
+    Ok(adjust_brk::<false>(&memory, addr).unwrap())
+}
 
-    if addr == 0 {
-        return Ok(current_top as isize);
+pub(crate) fn adjust_brk<const NOWAIT: bool>(memory: &ProcessMemory, addr: usize) -> Option<isize> {
+    let old = memory.get_heap_top();
+    if !(USER_HEAP_BASE..=USER_HEAP_BASE + USER_HEAP_SIZE_MAX).contains(&addr) {
+        return Some(old as isize);
     }
-
-    if addr < USER_HEAP_BASE || addr > heap_limit {
-        return Ok(current_top as isize);
+    // The loader already mapped the initial heap. Updates inside it do not
+    // need a page-table operation or a VMA lock.
+    let initial_end = USER_HEAP_BASE + USER_HEAP_SIZE;
+    let before = align_up_4k(old).max(initial_end);
+    let after = align_up_4k(addr).max(initial_end);
+    if before != after {
+        let mut space = if NOWAIT { memory.aspace.try_lock()? } else { memory.aspace.lock() };
+        let start = VirtAddr::from(before.min(after));
+        let size = before.abs_diff(after);
+        let result = if after > before {
+            space.map_brk(start, size, MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER)
+        } else {
+            if NOWAIT && !space.simple_anon_edit(start, size, false) { return None; }
+            space.unmap(start, size)
+        };
+        if result.is_err() { return Some(old as isize); }
     }
-
-    let new_top_aligned = align_up_4k(addr);
-    let current_top_aligned = align_up_4k(current_top);
-    // Initial heap region end address (already mapped during ELF loading)
-    let initial_heap_end = USER_HEAP_BASE + USER_HEAP_SIZE;
-
-    // Only map new pages when expanding beyond already mapped region
-    // Expansion start should be the greater of initial_heap_end and current_top_aligned
-    if new_top_aligned > current_top_aligned {
-        let expand_start = VirtAddr::from(initial_heap_end.max(current_top_aligned));
-        let expand_size = new_top_aligned.saturating_sub(expand_start.as_usize());
-
-        if expand_size > 0
-            && proc_data
-                .aspace
-                .lock()
-                .map_brk(
-                    expand_start,
-                    expand_size,
-                    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
-                )
-                .is_err()
-        {
-            return Ok(current_top as isize);
-        }
-    } else if new_top_aligned < current_top_aligned {
-        // Only unmap pages beyond the initially mapped heap region.
-        let shrink_start = VirtAddr::from(initial_heap_end.max(new_top_aligned));
-        let shrink_size = current_top_aligned.saturating_sub(shrink_start.as_usize());
-
-        if shrink_size > 0
-            && proc_data
-                .aspace
-                .lock()
-                .unmap(shrink_start, shrink_size)
-                .is_err()
-        {
-            return Ok(current_top as isize);
-        }
-    }
-
-    proc_data.set_heap_top(addr);
-    Ok(addr as isize)
+    memory.set_heap_top(addr);
+    Some(addr as isize)
 }

@@ -15,7 +15,7 @@ use crate::{
     file::{FileLike, PidFd, close_file_like},
     mm::copy_from_kernel,
     task::{
-        AsThread, ProcessData, Thread, add_task_to_table, add_thread_to_table,
+        AsThread, ProcessData, ProcessMemory, Thread, VforkDone, add_task_to_table, add_thread_to_table,
         new_user_task_shared,
     },
 };
@@ -138,7 +138,7 @@ impl CloneArgs {
         self.validate()?;
 
         let Self {
-            mut flags,
+            flags,
             exit_signal,
             stack,
             tls,
@@ -146,11 +146,6 @@ impl CloneArgs {
             child_tid,
             pidfd,
         } = self;
-
-        if flags.contains(CloneFlags::VFORK) {
-            debug!("do_clone: CLONE_VFORK slow path");
-            flags.remove(CloneFlags::VM);
-        }
 
         debug!(
             "do_clone <= flags: {:?}, exit_signal: {}, stack: {:#x}, tls: {:#x}",
@@ -203,7 +198,7 @@ impl CloneArgs {
         let new_proc_data = if flags.contains(CloneFlags::THREAD) {
             new_task
                 .ctx_mut()
-                .set_page_table_root(old_proc_data.aspace.lock().page_table_root());
+                .set_page_table_root(old_proc_data.memory().aspace.lock().page_table_root());
             old_proc_data.clone()
         } else {
             let proc = if flags.contains(CloneFlags::PARENT) {
@@ -213,41 +208,35 @@ impl CloneArgs {
             }
             .fork(tid);
 
-            let aspace = if flags.contains(CloneFlags::VM) {
-                old_proc_data.aspace.clone()
+            let memory = if flags.contains(CloneFlags::VM) {
+                old_proc_data.memory()
             } else {
-                let mut aspace = old_proc_data.aspace.lock();
-                let aspace = aspace.try_clone()?;
+                let parent = old_proc_data.memory();
+                let aspace = parent.aspace.lock().try_clone()?;
                 copy_from_kernel(&mut aspace.lock())?;
-                aspace
+                ProcessMemory::new(aspace, parent.get_heap_top())
             };
             new_task
                 .ctx_mut()
-                .set_page_table_root(aspace.lock().page_table_root());
+                .set_page_table_root(memory.aspace.lock().page_table_root());
 
             let signal_actions = if flags.contains(CloneFlags::SIGHAND) {
-                old_proc_data.signal.actions.clone()
+                old_proc_data.signal.actions()
             } else if flags.contains(CloneFlags::CLEAR_SIGHAND) {
                 Arc::new(SpinNoIrq::new(Default::default()))
             } else {
-                Arc::new(SpinNoIrq::new(old_proc_data.signal.actions.lock().clone()))
+                Arc::new(SpinNoIrq::new(old_proc_data.signal.actions().lock().clone()))
             };
 
             let mut proc_data = ProcessData::new(
                 proc,
                 old_proc_data.exe_path.read().clone(),
                 old_proc_data.cmdline.read().clone(),
-                aspace,
-                if flags.contains(CloneFlags::VM) {
-                    old_proc_data.futex_table.clone()
-                } else {
-                    Arc::default()
-                },
+                memory,
                 signal_actions,
                 exit_signal,
             );
             proc_data.set_umask(old_proc_data.umask());
-            proc_data.set_heap_top(old_proc_data.get_heap_top());
 
             {
                 let scope = &mut Arc::get_mut(&mut proc_data).unwrap().scope;
@@ -273,11 +262,13 @@ impl CloneArgs {
             Arc::new(crate::task::NoPreemptRwLock::new(parent_files.read().clone()))
         };
         drop(parent_files);
+        let vfork = flags.contains(CloneFlags::VFORK).then(Arc::<VforkDone>::default);
         let thr = Thread::allocate(
             tid,
             new_proc_data,
             files,
             curr.as_thread().credentials.read().clone(),
+            vfork.clone(),
         );
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
@@ -304,6 +295,10 @@ impl CloneArgs {
             }
         });
 
+        // Publish first, then sleep with no task, address-space or fd locks.
+        if let Some(done) = vfork {
+            done.wait();
+        }
         Ok(tid as _)
     }
 }

@@ -116,14 +116,16 @@ user_copy:
     bnez    a3, .Lshift_copy
 
 .Lword_copy:
-        /*
-     * Both src and dst are aligned, unrolled word copy
+    /*
+     * Both src and dst are aligned, unrolled word copy.
+     * Use 256-byte iterations for aligned bulk transfers
+     * to amortize QEMU TCG loop/TB overhead, then fall through to 64-byte
+     * and scalar tails.
      *
      * a0 - start of aligned dst
      * a1 - start of aligned src
      * t0 - end of aligned dst
      */
-    addi    t0, t0, -(8*XLENB) /* not to over run */
     // Group reads before writes to avoid alternating conflicting translations.
     // Load faults replay this group; stores have already committed a prefix.
     .macro copy_four w0, w1, w2, w3
@@ -144,15 +146,36 @@ user_copy:
 8:  STR a7, a0, \w3
     _asm_extable 8b, .Lword_fault\w3
     .endm
+
+    sub     t1, t0, a0
+    li      t2, 32*XLENB
+    bltu    t1, t2, .Lword_copy64
+    addi    t1, t0, -(32*XLENB)
+.Lword_copy256:
+    copy_four 0, 1, 2, 3
+    copy_four 4, 5, 6, 7
+    copy_four 8, 9, 10, 11
+    copy_four 12, 13, 14, 15
+    copy_four 16, 17, 18, 19
+    copy_four 20, 21, 22, 23
+    copy_four 24, 25, 26, 27
+    copy_four 28, 29, 30, 31
+    addi    a0, a0, 32*XLENB
+    addi    a1, a1, 32*XLENB
+    bleu    a0, t1, .Lword_copy256
+
+.Lword_copy64:
+    sub     t1, t0, a0
+    li      t2, 8*XLENB
+    bltu    t1, t2, .Laligned_tail
+    addi    t1, t0, -(8*XLENB)
 2:
     copy_four 0, 1, 2, 3
     copy_four 4, 5, 6, 7
     .purgem copy_four
     addi    a0, a0, 8*XLENB
     addi    a1, a1, 8*XLENB
-    bleu    a0, t0, 2b
-
-    addi    t0, t0, 8*XLENB /* revert to original value */
+    bleu    a0, t1, 2b
     j       .Laligned_tail
 
 .Lsmall_copy:
@@ -257,9 +280,13 @@ user_copy:
 .Lout_copy_user:
     li  a0, 0
     ret
-.Lretry_group4:
-    addi a0, a0, 4*XLENB
-    addi a1, a1, 4*XLENB
+    .irp grp,4,8,12,16,20,24,28
+.Lretry_group\grp:
+    addi a0, a0, \grp*XLENB
+    addi a1, a1, \grp*XLENB
+    mv t0, t5
+    j .Laligned_tail
+    .endr
 .Lretry_group0:
     // Replay scalar loads up to the fault to preserve the valid prefix.
     mv t0, t5
@@ -267,7 +294,7 @@ user_copy:
 .Lerr_copy_user:
     sub a0, t5, a0
     ret
-    .irp word,0,1,2,3,4,5,6,7
+    .irp word,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
 .Lword_fault\word:
     addi a0, a0, \word*XLENB
     j .Lerr_copy_user

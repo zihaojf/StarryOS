@@ -76,9 +76,39 @@ pub struct ThreadSignalManager {
     possibly_has_signal: AtomicBool,
 }
 
+/// Exclusively owned, empty allocation. No signal masks, queued signals,
+/// alternate stack, process reference or weak target survives retirement.
+pub struct SignalSlot(Arc<core::mem::MaybeUninit<ThreadSignalManager>>);
+
 impl ThreadSignalManager {
     pub fn new(tid: u32, proc: Arc<ProcessSignalManager>) -> Arc<Self> {
-        let this = Arc::new(Self {
+        Self::new_in(tid, proc, None)
+    }
+
+    /// Detach before checking uniqueness. A concurrent sender may still
+    /// own the manager. In that case normal Arc destruction takes over.
+    pub fn retire(mut this: Arc<Self>) -> Option<SignalSlot> {
+        {
+            let mut children = this.proc.children.lock();
+            if let Some(i) = children.iter().rposition(|(_, w)| w.as_ptr() == Arc::as_ptr(&this)) {
+                children.remove(i);
+            }
+        }
+        Arc::get_mut(&mut this)?;
+        // SAFETY: no outstanding strong or weak references. MaybeUninit
+        // has the same size and alignment, and ownership moves exactly once.
+        let mut slot = unsafe {
+            Arc::from_raw(Arc::into_raw(this).cast::<core::mem::MaybeUninit<Self>>())
+        };
+        // SAFETY: the allocation still contains its original manager.
+        unsafe { Arc::get_mut(&mut slot).unwrap().assume_init_drop() };
+        Some(SignalSlot(slot))
+    }
+
+    /// Initialize all state before making the new thread visible.
+    pub fn new_in(tid: u32, proc: Arc<ProcessSignalManager>, slot: Option<SignalSlot>) -> Arc<Self> {
+        let mut storage = slot.map_or_else(Arc::new_uninit, |slot| slot.0);
+        Arc::get_mut(&mut storage).unwrap().write(Self {
             proc: proc.clone(),
 
             pending: SpinNoIrq::new(PendingSignals::default()),
@@ -88,6 +118,9 @@ impl ThreadSignalManager {
             has_pending_local: AtomicBool::new(false),
             possibly_has_signal: AtomicBool::new(false),
         });
+        // SAFETY: all fields were written above, and no weak handle has
+        // been handed out to the new incarnation yet.
+        let this = unsafe { storage.assume_init() };
         let mut children = proc.children.lock();
         if children.len() >= 16 && children.len() == children.capacity() {
             children.retain(|(_, w)| w.strong_count() > 0);
@@ -193,7 +226,7 @@ impl ThreadSignalManager {
                 }
 
                 if action.flags.contains(SignalActionFlags::RESETHAND) {
-                    self.proc.actions.lock()[signo] = SignalAction::default();
+                    self.proc.actions().lock()[signo] = SignalAction::default();
                 }
                 self.blocked.fetch_or(add_blocked.as_u64(), Ordering::AcqRel);
                 Some(SignalOSAction::Handler)
@@ -234,7 +267,7 @@ impl ThreadSignalManager {
             } else {
                 self.proc.dequeue_signal(&mask)
             }?;
-            let action = self.proc.actions.lock()[sig.signo()].clone();
+            let action = self.proc.actions().lock()[sig.signo()].clone();
 
             if let Some(os_action) = self.handle_signal(uctx, restore_blocked, &sig, &action) {
                 break Some((sig, os_action));

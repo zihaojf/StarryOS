@@ -193,7 +193,7 @@ handle_tlb_refill:
 .Lpromoted_pairs:
     .zero 8192
 // Direct-mode UP placement hints, indexed by base-page pair. Each holds
-// the last exact virtual pair, a five-bit victim cursor and the set learned
+// the last exact virtual pair and the set learned
 // from a completed hardware fill. There is no PFN, permission or ASID here.
 .Lsmall_placement:
     .zero 2048
@@ -494,14 +494,20 @@ mtlb16_fill:
     bstrins.d $t1, $t0, 12, 0
     bne     $t1, $t0, .Llearn_set
 
-    // Rotate through ways in short bursts. Reusing one victim for a
-    // burst leaves other ways resident during a stream of colliding ASIDs.
-    // A stale cursor can only change the victim, never the translation.
-    addi.d  $t2, $t0, 256
-    srli.d  $t2, $t2, 8
-    bstrins.d $t1, $t2, 12, 8
-    st.d    $t1, $t3, 0
-    bstrpick.d $t2, $t0, 12, 10
+    // Preserve seven private ways under contention. A tag gets a slot
+    // only on a repeated base-page refill, never simply by being created.
+    csrrd   $t2, 0x18
+    andi    $t2, $t2, 1023
+    beqz    $t2, .Lrandom_small
+    la.pcrel $t3, LA_BASE_SLOTS
+    add.d   $t3, $t3, $t2
+    ld.bu   $t2, $t3, 0
+    beqz    $t2, .Lreserve_way
+.Lplaced:
+    sltui   $t1, $t2, 8
+    beqz    $t1, .Lbase_mtlb
+    addi.d  $t2, $t2, -1
+.Lprivate_way:
     andi    $t0, $t0, 255
     bstrins.d $t0, $t2, 10, 8
     lu12i.w $t2, 0xc000
@@ -512,14 +518,57 @@ small_indexed_write:
     csrwr   $t0, 0x10
     b       .Llarge_done
 
+.Lbase_mtlb:
+    // Six eight-entry groups. Leave sixteen entries outside this range
+    // for promoted pairs. Advance only the low three cursor bits.
+    addi.d  $t1, $t2, 1
+    move    $t0, $t2
+    bstrins.d $t0, $t1, 2, 0
+    st.b    $t0, $t3, 0
+    addi.d  $t0, $t2, 2040
+    lu12i.w $t2, 0xc000
+    or      $t0, $t0, $t2
+    csrwr   $t0, 0x10
+small_associative_fill:
+    tlbwr
+    csrwr   $t0, 0x10
+    b       .Llarge_done
+
+.Lreserve_way:
+    // No nested refills or scheduling in direct mode. The ASID owner
+    // returns this bit on release or replacement, with IRQs disabled.
+    csrwr   $t4, 0x35
+    la.pcrel $t4, LA_BASE_FREE
+    ld.wu   $t2, $t4, 0
+    bstrpick.d $t1, $t2, 12, 0
+    beqz    $t1, .Lshared_way
+    sub.w   $t1, $zero, $t2
+    and     $t1, $t1, $t2
+    xor     $t2, $t2, $t1
+    st.w    $t2, $t4, 0
+    csrrd   $t4, 0x35
+    ctz.w   $t2, $t1
+    addi.w  $t2, $t2, 1
+    sltui   $t1, $t2, 8
+    bnez    $t1, .Lsave_way
+    addi.w  $t2, $t2, -7
+    slli.w  $t2, $t2, 3
+.Lsave_way:
+    st.b    $t2, $t3, 0
+    b       .Lplaced
+.Lshared_way:
+    csrrd   $t4, 0x35
+    addi.d  $t2, $zero, 7
+    b       .Lprivate_way
+
 .Llearn_set:
     // PRCFG3: split TLB, 8 ways of 256 sets, 64 MTLB entries. The STLB
     // size is fixed at 4 KiB after boot. Verify the true set via TLBSRCH
     // on TLBREHI after an ordinary TLBFILL. Restore the caller's TLBIDX.
     tlbfill
-    csrrd   $t0, 0x23
-    li.w    $t2, 0x8073f2
-    bne     $t0, $t2, .Llarge_done
+    la.pcrel $t0, LA_BASE_FREE
+    ld.wu   $t0, $t0, 0
+    beqz    $t0, .Llarge_done
     csrrd   $t0, 0x1e
     xori    $t0, $t0, 12
     bnez    $t0, .Llarge_done

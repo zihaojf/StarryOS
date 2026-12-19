@@ -173,6 +173,69 @@ pub(crate) struct PipeDescriptor {
 }
 
 impl PipeDescriptor {
+    #[inline]
+    pub(crate) fn read_irq_off(
+        &self, buf: *mut u8, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
+    ) -> AxResult<LocalRead> {
+        debug_assert!(axtask::USER_WAIT_SUPPORTED && (1..=8).contains(&len));
+        let curr = current();
+        if !self.is_read() { return Err(AxError::BadFileDescriptor); }
+        // The same guard protects lookup, registration and the park.
+        // SAFETY: no other tiny guard is held, and a user-copy failure
+        // returns a pinned endpoint without resolving the fault here.
+        unsafe { self.shared.tiny.with_irq_guard(guard, |tiny| {
+            if !tiny.bulk_active && tiny.len != 0 {
+                if curr.take_interrupt() { return Err(AxError::Interrupted); }
+                let old_len = usize::from(tiny.len);
+                let n = len.min(old_len);
+                if !crate::mm::write_resident_guarded(buf, &tiny.buf[..n], guard) {
+                    return Ok(LocalRead::SlowPipe(self.endpoint.clone()));
+                }
+                tiny.buf.copy_within(n..old_len, 0);
+                tiny.len -= n as u8;
+                return Ok(LocalRead::Copied(n));
+            }
+            if tiny.bulk_active || tiny.reader.is_some() || self.closed() || self.nonblocking() {
+                return Ok(LocalRead::SlowPipe(self.endpoint.clone()));
+            }
+            if curr.take_interrupt() { return Err(AxError::Interrupted); }
+            // Keep the original endpoint alive across a concurrent close or
+            // dup2. Drop this reference directly without reopening the fd table.
+            let pin = self.endpoint.clone();
+            tiny.reader_capacity = len;
+            tiny.reader = Some(curr.clone());
+            Ok(LocalRead::Wait(pin))
+        }) }
+    }
+
+    /// A poll registration or an oversized write requires an ordinary wake
+    /// outside the descriptor borrow. Decline before publishing any bytes.
+    #[inline]
+    pub(crate) fn write_irq_off(
+        &self, buf: *const u8, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
+    ) -> Option<Option<axtask::AxTaskRef>> {
+        debug_assert!(axtask::USER_WAIT_SUPPORTED && (1..=8).contains(&len));
+        if !self.is_write() || self.closed() { return None; }
+        let mut bytes = [0u8; 8];
+        if !crate::mm::read_resident_guarded(buf, &mut bytes[..len], guard) { return None; }
+        // SAFETY: UP, no other access to tiny until this borrow ends.
+        unsafe { self.shared.tiny.with_irq_guard(guard, |tiny| {
+            if self.shared.read_generation.load(Ordering::Relaxed) & 1 != 0
+                || self.shared.poll_rx_waiters.load(Ordering::Relaxed)
+                || (tiny.reader.is_some() && (tiny.len != 0 || len > tiny.reader_capacity))
+            {
+                return None;
+            }
+            match self.publish_short(tiny, bytes, len)? {
+                ShortWriteWake::None => Some(None),
+                ShortWriteWake::Reader(reader) => Some(Some(reader)),
+                // A tiny reader is registered only by a user thread. It
+                // holds a reference to its task until completion.
+                ShortWriteWake::Buffered(..) => unreachable!(),
+            }
+        }) }
+    }
+
     pub(super) fn new(endpoint: Arc<Pipe>) -> Self {
         Self { endpoint }
     }
@@ -183,23 +246,9 @@ impl core::ops::Deref for PipeDescriptor {
     fn deref(&self) -> &Pipe { &self.endpoint }
 }
 
-// SAFETY: UP, IRQs and preemption disabled. A suspended writer can own either
-// lock; retry after leaving this section in that case. No reference escapes.
-unsafe fn local_descriptor<T>(
-    fd: i32, op: impl FnOnce(&DescriptorFile) -> T,
-) -> Option<T> {
-    debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
-    let curr = current();
-    let outer = &curr.as_thread().file_table;
-    if outer.writer_count() != 0 { return None; }
-    core::sync::atomic::compiler_fence(Ordering::Acquire);
-    let inner = unsafe { &*outer.as_mut_ptr() };
-    if inner.writer_count() != 0 { return None; }
-    core::sync::atomic::compiler_fence(Ordering::Acquire);
-    unsafe { &*inner.as_mut_ptr() }.get(fd as usize).map(|entry| op(&entry.inner))
-}
+use super::local_descriptor;
 
-enum LocalRead {
+pub(crate) enum LocalRead {
     Copied(usize),
     Wait(Arc<Pipe>),
     SlowPipe(Arc<Pipe>),
@@ -272,40 +321,13 @@ impl Pipe {
         let mut other = None;
         if axtask::USER_WAIT_SUPPORTED {
             let guard = kernel_guard::NoPreemptIrqSave::new();
-            let curr = current();
             // SAFETY: local_descriptor's borrow ends before transferring guard.
             let result = unsafe { local_descriptor(fd, |file| {
                 let DescriptorFile::Pipe(pipe) = file else {
                     other = Some(file.pin());
                     return Ok(LocalRead::Retry);
                 };
-                if !pipe.is_read() { return Err(AxError::BadFileDescriptor); }
-                // The same guard protects lookup, registration and the park.
-                // SAFETY: no other tiny guard is held, and a user-copy failure
-                // returns a pinned endpoint without resolving the fault here.
-                pipe.shared.tiny.with_irq_guard(&guard, |tiny| {
-                    if !tiny.bulk_active && tiny.len != 0 {
-                        if curr.take_interrupt() { return Err(AxError::Interrupted); }
-                        let old_len = usize::from(tiny.len);
-                        let n = len.min(old_len);
-                        if !crate::mm::try_write_resident(buf, &tiny.buf[..n]) {
-                            return Ok(LocalRead::SlowPipe(pipe.endpoint.clone()));
-                        }
-                        tiny.buf.copy_within(n..old_len, 0);
-                        tiny.len -= n as u8;
-                        return Ok(LocalRead::Copied(n));
-                    }
-                    if tiny.bulk_active || tiny.reader.is_some() || pipe.closed() || pipe.nonblocking() {
-                        return Ok(LocalRead::SlowPipe(pipe.endpoint.clone()));
-                    }
-                    if curr.take_interrupt() { return Err(AxError::Interrupted); }
-                    // Keep the original endpoint alive across a concurrent close or
-                    // dup2. Drop this reference directly without reopening the fd table.
-                    let pin = pipe.endpoint.clone();
-                    tiny.reader_capacity = len;
-                    tiny.reader = Some(curr.clone());
-                    Ok(LocalRead::Wait(pin))
-                })
+                pipe.read_irq_off(buf, len, &guard)
             }) }.unwrap_or(Ok(LocalRead::Retry));
             match result {
                 Ok(LocalRead::Wait(endpoint)) => {
@@ -571,6 +593,7 @@ impl Pipe {
     fn read_token(&self, capacity: usize) -> AxResult<Option<([u8; 8], usize)>> {
         let curr = current();
         loop {
+            axtask::future::poll_rt_preempt();
             if curr.take_interrupt() {
                 return Err(AxError::Interrupted);
             }
@@ -831,6 +854,7 @@ impl Pipe {
         let total_written = core::cell::Cell::new(already_written);
 
         let mut attempt = |waiter: Option<&Waker>| {
+            axtask::future::poll_rt_preempt();
             if self.closed() {
                 raise_pipe();
                 return if total_written.get() == 0 { Err(AxError::BrokenPipe) } else { Ok(total_written.get()) };
@@ -905,6 +929,7 @@ impl Pipe {
         };
         let curr = current();
         loop {
+            axtask::future::poll_rt_preempt();
             if curr.take_interrupt() {
                 return if total_written.get() == 0 { Err(AxError::Interrupted) } else { Ok(total_written.get()) };
             }

@@ -110,12 +110,14 @@ where
         }
         (fixed_count, count)
     };
+    axtask::future::poll_rt_preempt();
     let count = if immediate_count != 0 {
         immediate_count
     } else {
         let mut scan_ready = |allow_poll: bool| {
             let mut count = fixed_count;
             for entry in &files.0 {
+                axtask::future::poll_rt_preempt();
                 let raw = entry.file.readiness();
                 if entry.interest.contains(IoEvents::IN)
                     && raw.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR)
@@ -142,6 +144,7 @@ where
             if allow_poll && !files.0.is_empty() {
                 let mut network_polled = false;
                 for entry in &files.0 {
+                    axtask::future::poll_rt_preempt();
                     let raw = entry.file.poll_in_batch(&mut network_polled);
                     if entry.interest.contains(IoEvents::IN)
                         && raw.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR)

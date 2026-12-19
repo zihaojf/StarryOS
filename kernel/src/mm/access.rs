@@ -46,7 +46,8 @@ fn check_region(start: VirtAddr, layout: Layout, access_flags: MappingFlags) -> 
     }
 
     let curr = current();
-    let mut aspace = curr.as_thread().proc_data.aspace.lock();
+    let memory = curr.as_thread().proc_data.memory();
+    let mut aspace = memory.aspace.lock();
 
     if !aspace.can_access_range(start, layout.size(), access_flags) {
         return Err(AxError::BadAddress);
@@ -89,7 +90,8 @@ fn check_null_terminated<T: PartialEq + Default>(
                 // querying the page table since the page might has not been
                 // allocated yet.
                 let curr = current();
-                let aspace = curr.as_thread().proc_data.aspace.lock();
+                let memory = curr.as_thread().proc_data.memory();
+                let aspace = memory.aspace.lock();
                 if !aspace.can_access_range(page, PAGE_SIZE_4K, access_flags) {
                     return Err(AxError::BadAddress);
                 }
@@ -270,6 +272,7 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags) -> bool {
     }
 
     thr.proc_data
+        .memory()
         .aspace
         .lock()
         .handle_page_fault(vaddr, access_flags)
@@ -303,6 +306,17 @@ pub(crate) fn read_resident_guarded(
     check_access(src.addr(), dst.len()).is_ok()
         && !current().as_thread().is_accessing_user_memory()
         && unsafe { copy_irq_off::<true>(dst.as_mut_ptr(), src, dst.len()) }
+}
+
+/// Store without resolving faults or changing the IRQ state. On a miss,
+/// the caller may retry the same bytes only after releasing the local guard.
+#[inline]
+pub(crate) fn write_resident_guarded(
+    dst: *mut u8, src: &[u8], _guard: &kernel_guard::NoPreemptIrqSave,
+) -> bool {
+    check_access(dst.addr(), src.len()).is_ok()
+        && !current().as_thread().is_accessing_user_memory()
+        && unsafe { copy_irq_off::<false>(dst, src.as_ptr(), src.len()) }
 }
 
 // The kernel slice is valid for len bytes and the user range has been checked.
@@ -365,15 +379,16 @@ unsafe fn copy_irq_off<const FROM_USER: bool>(dst: *mut u8, src: *const u8, len:
 /// fixup and cannot cross a page boundary. Stop before loading the next
 /// word if this one contains the terminator.
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-fn copy_path_words(
+fn copy_path_words<const SPLIT: bool>(
     start: usize,
     storage: &mut [MaybeUninit<u64>; 16],
-) -> AxResult<Option<&str>> {
+) -> AxResult<Option<(&str, Option<usize>)>> {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const ONES: u64 = 0x0101_0101_0101_0101;
 
     access_user_memory(|| {
         let mut high = 0;
+        let mut separator = None;
         for (i, slot) in storage.iter_mut().enumerate() {
             let offset = i * 8;
             let word: u64;
@@ -404,6 +419,17 @@ fn copy_path_words(
             slot.write(word);
 
             let nul = word.wrapping_sub(ONES) & !word & HIGH;
+            if SPLIT {
+                // Test each byte exactly: the subtract-and-borrow NUL
+                // detector alone would give spurious trailing matches.
+                let x = word ^ (ONES * u64::from(b'/'));
+                let low = !HIGH;
+                let hits = !((x & low).wrapping_add(low) | x | low)
+                    & (nul.wrapping_sub(1) & !nul);
+                if hits != 0 {
+                    separator = Some(offset + 7 - hits.leading_zeros() as usize / 8);
+                }
+            }
             if nul == 0 {
                 high |= word;
                 continue;
@@ -428,28 +454,34 @@ fn copy_path_words(
             } else {
                 str::from_utf8(bytes).map_err(|_| AxError::IllegalBytes)?
             };
-            return Ok(Some(path));
+            return Ok(Some((path, separator)));
         }
         Ok(None)
     })
 }
 
-/// Leave the user-access scope before looking up a directory. The VFS
-/// can split a hit at the cached prefix length, so the copy need not
-/// search for separators. Long paths always use one complete snapshot.
+/// Leave the user-access scope before looking up a directory.
 pub(crate) fn with_vm_path<R>(
     ptr: *const c_char,
     f: impl FnOnce(&str) -> AxResult<R>,
 ) -> AxResult<R> {
+    with_vm_path_info::<false, _>(ptr, |path, _| f(path))
+}
+
+/// When requested, capture the last separator in the same aligned loads
+/// as the NUL terminator. The fallback scans the kernel snapshot only.
+pub(crate) fn with_vm_path_info<const SPLIT: bool, R>(
+    ptr: *const c_char,
+    f: impl FnOnce(&str, Option<usize>) -> AxResult<R>,
+) -> AxResult<R> {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     if ptr.addr() & 7 == 0 && check_access(ptr.addr(), 128).is_ok() {
         let mut words = [MaybeUninit::uninit(); 16];
-        if let Some(path) = copy_path_words(ptr.addr(), &mut words)? {
-            return f(path);
+        if let Some((path, separator)) = copy_path_words::<SPLIT>(ptr.addr(), &mut words)? {
+            return f(path, separator);
         }
-        return f(&vm_load_string(ptr)?);
     }
-    with_vm_string(ptr, f)
+    with_vm_string(ptr, |path| f(path, if SPLIT { path.rfind('/') } else { None }))
 }
 
 /// Load short paths on the stack, including paths straddling a page boundary.

@@ -9,7 +9,8 @@ use starry_vm::{VmMutPtr, VmPtr};
 use super::{
     AsThread, TimerState, check_signals, raise_signal_fatal, set_timer_state,
 };
-use crate::syscall::handle_syscall;
+use crate::syscall::{FastCall, PendingRead, handle_syscall};
+use kernel_guard::NoPreemptIrqSave;
 
 /// Create a new user task.
 pub fn new_user_task(name: &str, uctx: UserContext, set_child_tid: usize) -> TaskInner {
@@ -33,28 +34,73 @@ pub fn new_user_task_shared(
 
             info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-            axtask::run_user_loop(|pending: Option<crate::syscall::PendingRead>| {
+            axtask::run_user_loop(|completed| {
                 let curr = axtask::current();
                 let thr = curr.as_thread();
-                if let Some(read) = pending {
-                    read.complete(thr, &mut uctx);
-                    return_to_user(&curr, thr, &mut uctx);
+                let mut irq = None;
+                if let Some((read, saved)) = completed {
+                    irq = saved;
+                    PendingRead::complete(read, thr, &mut uctx, &mut irq);
+                    finish_turn(&curr, thr, &mut uctx, &mut irq);
                 }
                 while !thr.pending_exit() {
-                    let reason = run_user(&curr, thr, &mut uctx);
-
+                    let reason = run_user(&mut uctx, &mut irq);
                     set_timer_state(&curr, thr, TimerState::Kernel);
-
                     match reason {
                         ReturnReason::Syscall => {
-                            if let Some(wait) = handle_syscall(&mut uctx) {
+                            let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
+                            if let Some(guard) = irq.as_ref()
+                                && !return_pending(&curr, thr)
+                                && let Some(action) = crate::syscall::try_irq_off(&uctx, thr, guard)
+                            {
+                                crate::profile::record_syscall_entry(true);
+                                match action {
+                                    FastCall::Wait(endpoint) => {
+                                        let read = PendingRead::new(endpoint, accounting);
+                                        return Some(axtask::UserWait::new_irq_off(read, irq.take().unwrap()));
+                                    }
+                                    FastCall::Done(result) => {
+                                        crate::syscall::set_result(&mut uctx, result);
+                                        #[cfg(feature = "profile")]
+                                        drop(accounting);
+                                        finish_turn(&curr, thr, &mut uctx, &mut irq);
+                                        continue;
+                                    }
+                                }
+                            }
+                            // Fall back before blocking, resolving faults or
+                            // running arbitrary file operations. Count only once.
+                            drop(irq.take());
+                            axtask::future::poll_rt_preempt();
+                            if let Some(wait) = handle_syscall(&mut uctx, accounting) {
                                 return Some(wait);
                             }
                         }
-                        ReturnReason::Interrupt => {}
-                        other => handle_user_exception(thr, &mut uctx, other),
+                        ReturnReason::PageFault(addr, flags) => {
+                            let _pf_prof = crate::profile::PageFaultGuard::enter();
+                            if let Some(guard) = irq.as_ref()
+                                && !return_pending(&curr, thr)
+                                && {
+                                    let memory = thr.proc_data.memory.read();
+                                    memory.aspace.try_lock().is_some_and(|mut space| {
+                                        space.try_fault_irq_off(addr, flags, guard)
+                                    })
+                                }
+                            {
+                                #[cfg(feature = "profile")]
+                                drop(_pf_prof);
+                                finish_turn(&curr, thr, &mut uctx, &mut irq);
+                                continue;
+                            }
+                            drop(irq.take());
+                            handle_user_exception(thr, &mut uctx, reason);
+                        }
+                        ReturnReason::Interrupt => drop(irq.take()),
+                        other => {
+                            drop(irq.take());
+                            handle_user_exception(thr, &mut uctx, other);
+                        }
                     }
-
                     return_to_user(&curr, thr, &mut uctx);
                 }
                 None
@@ -66,23 +112,45 @@ pub fn new_user_task_shared(
 }
 
 #[inline(always)]
-fn run_user(curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext) -> ReturnReason {
+fn return_pending(curr: &axtask::CurrentTask, thr: &super::Thread) -> bool {
+    curr.user_return_pending()
+        || thr.pending_exit()
+        || thr.signal.has_signal_work()
+}
+
+#[inline]
+fn finish_turn(
+    curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
+    irq: &mut Option<NoPreemptIrqSave>,
+) {
+    // A wake or a signal may have arrived during a blocked call. The
+    // result has already been committed, so never replay that syscall.
+    // The trap already charged the user interval before testing eligibility.
+    // An armed timer alone does not forbid a bounded operation. Charge the
+    // kernel interval here too and recheck for a signal raised by that charge.
+    if irq.is_some() && !return_pending(curr, thr) {
+        let armed = thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed);
+        set_timer_state(curr, thr, TimerState::User);
+        if armed && return_pending(curr, thr) {
+            set_timer_state(curr, thr, TimerState::Kernel);
+            drop(irq.take());
+            return_to_user(curr, thr, uctx);
+        }
+    } else {
+        drop(irq.take());
+        return_to_user(curr, thr, uctx);
+    }
+}
+
+#[inline(always)]
+fn run_user(uctx: &mut UserContext, irq: &mut Option<NoPreemptIrqSave>) -> ReturnReason {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     if axtask::SINGLE_CPU {
-        let _irq = kernel_guard::IrqSave::new();
-        loop {
-            let reason = {
-                let _user_prof = crate::profile::UserGuard::enter();
-                // SAFETY: _irq covers every entry. A non-query trap leaves
-                // this scope before fault resolution or blocking work.
-                unsafe { uctx.run_irq_off() }
-            };
-            if !matches!(reason, ReturnReason::Syscall)
-                || !crate::syscall::try_user_query(uctx, curr, thr)
-            {
-                return reason;
-            }
-        }
+        irq.get_or_insert_with(NoPreemptIrqSave::new);
+        let _user_prof = crate::profile::UserGuard::enter();
+        // SAFETY: the saved guard covers every entry. A user IRQ is
+        // delivered normally and exits this loop before scheduling.
+        return unsafe { uctx.run_irq_off() };
     }
     let _user_prof = crate::profile::UserGuard::enter();
     uctx.run()
@@ -108,8 +176,7 @@ fn return_to_user(curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut Us
 fn handle_user_exception(thr: &super::Thread, _uctx: &mut UserContext, reason: ReturnReason) {
     match reason {
         ReturnReason::PageFault(addr, flags) => {
-            let _pf_prof = crate::profile::PageFaultGuard::enter();
-            if !thr.proc_data.aspace.lock().handle_page_fault(addr, flags) {
+            if !thr.proc_data.memory().aspace.lock().handle_page_fault(addr, flags) {
                 info!(
                     "{:?}: segmentation fault at {:#x} {:?}",
                     thr.proc_data.proc, addr, flags

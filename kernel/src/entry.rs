@@ -13,7 +13,7 @@ use crate::{
     file::SharedFileTable,
     mm::{copy_from_kernel, load_user_app_at, new_user_aspace_empty},
     pseudofs::{self, dev::tty::N_TTY},
-    task::{ProcessData, Thread, add_task_to_table, new_user_task, spawn_alarm_task},
+    task::{ProcessData, ProcessMemory, Thread, add_task_to_table, new_user_task, spawn_alarm_task},
 };
 
 /// Initialize and run initproc.
@@ -93,15 +93,14 @@ pub fn init(args: &[String], envs: &[String]) {
         proc,
         path.to_string(),
         Arc::new(args.to_vec()),
-        Arc::new(Mutex::new(uspace)),
-        Arc::default(),
+        ProcessMemory::new(Arc::new(Mutex::new(uspace)), crate::config::USER_HEAP_BASE),
         Arc::default(),
         None,
     );
 
     let files = SharedFileTable::default();
     crate::file::add_stdio(&mut files.write()).expect("Failed to add stdio");
-    let thr = Thread::allocate(pid, proc, files, Default::default());
+    let thr = Thread::allocate(pid, proc, files, Default::default(), None);
     *task.task_ext_mut() = Some(AxTaskExt::from_impl(thr));
 
     let task = spawn_task(task);

@@ -106,6 +106,10 @@ impl GlobalAllocator {
     pub fn try_anon_run(&self, _: usize, _: usize) -> Option<usize> { None }
     /// No idle frame cache on this allocator.
     pub fn prezero_idle(&self) {}
+    /// No spare frames are held here.
+    pub fn prezero_after_fault(&self) {}
+    /// Fall back to normal allocation with interrupts enabled.
+    pub fn take_clean_anon(&self, _: &mut [usize], _: bool) -> usize { 0 }
     /// Fall back to single-page allocations with caller-side clearing.
     pub fn take_anon_pages(&self, out: &mut [usize]) -> (usize, usize) {
         if !out.is_empty() && let Ok(addr) = self.alloc_pages(1, 4096, UsageKind::VirtMem) {

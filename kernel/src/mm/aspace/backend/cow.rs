@@ -307,7 +307,7 @@ fn acquire_elf_page(
 }
 
 const SHARED_RO_FILE_LIMIT: usize = 16;
-const RO_PREFAULT_PAGES: usize = 16;
+const RO_PREFAULT_PAGES: usize = 64;
 const ELF_PAGES_SLOTS: usize = 256;
 
 static RO_FILE_PAGES: Mutex<BTreeMap<u64, ElfPages>> = Mutex::new(BTreeMap::new());
@@ -378,6 +378,30 @@ impl CowBackend {
             crate::profile::inc_thp_map();
         }
         mapped
+    }
+
+    /// Map a bounded prefix using only a present leaf and an existing
+    /// immutable zero page or a pre-cleared private run. A miss consumes no PTE.
+    pub(crate) fn try_anon_irq_off(
+        &self, page: VirtAddr, limit: usize, flags: MappingFlags, access: MappingFlags,
+        pt: &mut PageTableCursor,
+    ) -> usize {
+        debug_assert!(self.is_anonymous() && self.size == PageSize::Size4K);
+        let count = limit.min(pt.vacant_leaf_capacity(page));
+        if count == 0 { return 0; }
+        if access.contains(MappingFlags::READ) && !access.contains(MappingFlags::WRITE) {
+            let Some(&zero) = ZERO_FRAME.get() else { return 0 };
+            return pt.map_4k_run(page, count, flags - MappingFlags::WRITE, || {
+                share_frame(zero).ok().map(|()| zero)
+            }).unwrap_or(0);
+        }
+        let mut batch = AnonBatch::default();
+        let block = cfg!(target_arch = "loongarch64") && page.is_aligned(16384usize) && count >= 4;
+        batch.end = global_allocator().take_clean_anon(&mut batch.frames[..count], block);
+        if batch.end == 0 { return 0; }
+        batch.clean = batch.end;
+        let len = batch.end;
+        pt.map_4k_run(page, len, flags, || batch.take(0)).unwrap_or(0)
     }
 
     pub(crate) fn populate_anon_batch(
@@ -649,7 +673,7 @@ impl CowBackend {
             let off = offset + first as u64 * 4096;
             // Installing the resident prefix also tells us where the
             // first miss is. Hot blocks need just one cache traversal.
-            let resident = self.map_ro_file_followers::<1>(base + first * 4096, count, flags, pt);
+            let resident = self.map_ro_file_followers::<false>(base + first * 4096, count, flags, pt);
             if resident == count {
                 continue;
             }
@@ -660,14 +684,20 @@ impl CowBackend {
             }
             let left = count - resident;
             let next = base + (first + resident) * 4096;
-            if self.map_ro_file_followers::<1>(next, left, flags, pt) != left {
+            if self.map_ro_file_followers::<false>(next, left, flags, pt) != left {
                 return false;
             }
         }
         true
     }
 
-    pub(crate) fn map_ro_file_followers<const GROUP_PAGES: usize>(
+    pub(crate) fn has_snapshots(&self) -> bool {
+        self.file.as_ref().is_some_and(|f| f.elf_pages.is_some())
+    }
+
+    /// Use only pinned immutable snapshots and existing page tables on the
+    /// interrupt-disabled path. Always stop at a hole or a different generation.
+    pub(crate) fn map_ro_file_followers<const NOWAIT: bool>(
         &self,
         first: VirtAddr,
         max_pages: usize,
@@ -694,6 +724,11 @@ impl CowBackend {
         };
         let end = backing.file_end.unwrap_or(u64::MAX);
         let count = max_pages.min(RO_PREFAULT_PAGES).min((end.saturating_sub(start) / 4096) as usize);
+        let count = if NOWAIT {
+            if backing.elf_pages.is_none() { return 0; }
+            count.min(pt.vacant_leaf_capacity(first))
+        } else { count };
+        if count == 0 { return 0; }
         let mut frames = [PhysAddr::from(0); RO_PREFAULT_PAGES];
         let mut len = 0;
         #[cfg(target_arch = "loongarch64")]
@@ -701,7 +736,7 @@ impl CowBackend {
         // Acquire the snapshot map once, inside the file-cache lock.
         // Release it before the page-table walk, including on short reads.
         let mut snapshots = None;
-        cache.visit_resident_snapshots(start, count, |id, bytes| {
+        cache.visit_resident_snapshots::<NOWAIT>(start, count, |id, bytes| {
             let index = len;
             let offset = start + index as u64 * 4096;
             let allocate = || {
@@ -712,13 +747,38 @@ impl CowBackend {
                 alloc_frame(false, PageSize::Size4K)
             };
             let result = if let Some(pages) = &backing.elf_pages {
-                let pages = snapshots.get_or_insert_with(|| pages.lock());
-                #[cfg(target_arch = "loongarch64")]
-                { acquire_elf_page(pages, first + index * 4096, offset, id, bytes) }
-                #[cfg(not(target_arch = "loongarch64"))]
-                {
-                    let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
-                    ElfEntryPage::acquire(slot, (id, offset), bytes, 0, allocate)
+                if snapshots.is_none() {
+                    snapshots = if NOWAIT { pages.try_lock() } else { Some(pages.lock()) };
+                }
+                let Some(pages) = snapshots.as_mut() else { return false };
+                if NOWAIT {
+                    #[cfg(target_arch = "loongarch64")]
+                    let frame = {
+                        let lane = ((first.as_usize() >> 12) + index) & 3;
+                        let base = offset.wrapping_sub(lane as u64 * 4096);
+                        let key = (base / 4096) as usize % ELF_PAGES_SLOTS;
+                        let Some(block) = pages.get(&key) else { return false };
+                        if block.offset != base || block.snapshots[lane] != Some(id) {
+                            return false;
+                        }
+                        block.base + lane * 4096
+                    };
+                    #[cfg(not(target_arch = "loongarch64"))]
+                    let frame = {
+                        let key = (offset as usize / 4096) % ELF_PAGES_SLOTS;
+                        let Some(Some(page)) = pages.get(&key) else { return false };
+                        if page.snapshot != (id, offset, 0, 4096) { return false; }
+                        page.frame
+                    };
+                    share_frame(frame).map(|()| frame)
+                } else {
+                    #[cfg(target_arch = "loongarch64")]
+                    { acquire_elf_page(pages, first + index * 4096, offset, id, bytes) }
+                    #[cfg(not(target_arch = "loongarch64"))]
+                    {
+                        let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
+                        ElfEntryPage::acquire(slot, (id, offset), bytes, 0, allocate)
+                    }
                 }
             } else {
                 let mut allocate = allocate;
@@ -732,9 +792,9 @@ impl CowBackend {
             true
         });
         drop(snapshots);
-        // A cache miss may truncate an eager window mid-group. Leave its
-        // tail for demand faults and release the unused snapshot references.
-        let ready = len / GROUP_PAGES * GROUP_PAGES;
+        // Every collected frame covers a complete initialized file page.
+        // A PTE collision can still shorten the installed prefix.
+        let ready = len;
         let mut mapped = 0;
         while mapped < ready {
             let mut frames = frames[mapped..ready].iter().copied();
@@ -893,19 +953,12 @@ impl BackendOps for CowBackend {
             && !flags.contains(MappingFlags::WRITE)
             && self.file.as_ref().is_some_and(|file| file.elf_pages.is_some())
         {
-            // Leave ragged edges to demand faults. Only prefault complete
-            // 16 KiB groups inside both the VMA and the initialized segment.
-            let first = range.start.max(self.start).align_up(16 * 1024usize);
+            // Include unaligned 16 KiB group edges, but never map a
+            // partial ELF/file page, a hole or the next VMA.
+            let first = range.start.max(self.start).align_up_4k();
             if first < range.end {
-                let backing = self.file.as_ref().unwrap();
-                let file_bytes = backing.file_end.unwrap_or(u64::MAX)
-                    .saturating_sub(backing.file_start)
-                    .saturating_sub((first - self.start) as u64);
-                let available = (range.end - first).min(file_bytes as usize);
-                let pages = (available / 16384 * 4).min(RO_PREFAULT_PAGES);
-                #[cfg(target_arch = "loongarch64")]
-                let pages = if backing.file_end.is_some() { pages.min(4) } else { pages };
-                self.map_ro_file_followers::<4>(first, pages, flags, pt);
+                let count = (range.end - first) / 4096;
+                self.map_ro_file_followers::<false>(first, count, flags, pt);
             }
         }
         Ok(())
@@ -1040,13 +1093,22 @@ impl BackendOps for CowBackend {
         _new_aspace: &Arc<Mutex<AddrSpace>>,
     ) -> AxResult<Backend> {
         if self.size == PageSize::Size4K {
-            if let Err((failed, err)) = old_pt.share_cow_range(
-                new_pt, range.start, range.end, flags, retain_leaf,
-            ) {
-                if failed > range.start {
-                    self.unmap(VirtAddrRange::new(range.start, failed), new_pt)?;
+            let mut start = range.start;
+            while start < range.end {
+                let end = super::super::edit_end(old_pt, start, range.end);
+                if let Err((failed, err)) = old_pt.share_cow_range(
+                    new_pt, start, end, flags, retain_leaf,
+                ) {
+                    if failed > range.start {
+                        self.unmap(VirtAddrRange::new(range.start, failed), new_pt)?;
+                    }
+                    return Err(err.into());
                 }
-                return Err(err.into());
+                if end < range.end && axtask::future::rt_timer_due() {
+                    old_pt.flush();
+                    axtask::future::poll_rt_preempt();
+                }
+                start = end;
             }
             return Ok(Backend::Cow(self.clone()));
         }

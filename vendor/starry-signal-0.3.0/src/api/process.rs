@@ -44,8 +44,9 @@ pub struct ProcessSignalManager {
     /// The process-level shared pending signals
     pending: SpinNoIrq<PendingSignals>,
 
-    /// The signal actions
-    pub actions: Arc<SpinNoIrq<SignalActions>>,
+    // CLONE_SIGHAND shares the inner table, not the process's reference
+    // to it. A successful exec can therefore detach one process.
+    actions: SpinNoIrq<Arc<SpinNoIrq<SignalActions>>>,
 
     /// The default restorer function.
     pub(crate) default_restorer: usize,
@@ -61,11 +62,29 @@ impl ProcessSignalManager {
     pub fn new(actions: Arc<SpinNoIrq<SignalActions>>, default_restorer: usize) -> Self {
         Self {
             pending: SpinNoIrq::new(PendingSignals::default()),
-            actions,
+            actions: SpinNoIrq::new(actions),
             default_restorer,
             children: SpinNoIrq::new(Vec::new()),
             possibly_has_signal: AtomicBool::new(false),
         }
+    }
+
+    /// Pin this process's current signal table.
+    pub fn actions(&self) -> Arc<SpinNoIrq<SignalActions>> {
+        self.actions.lock().clone()
+    }
+
+    /// Reset actions after a successful exec without modifying the table
+    /// of a suspended vfork parent or any other CLONE_SIGHAND user.
+    pub fn reset_actions_on_exec(&self) {
+        let mut table = self.actions.lock();
+        if let Some(owned) = Arc::get_mut(&mut *table) {
+            *owned.get_mut() = SignalActions::default();
+            return;
+        }
+        drop(table);
+        let private = Arc::new(SpinNoIrq::new(SignalActions::default()));
+        *self.actions.lock() = private;
     }
 
     pub(crate) fn dequeue_signal(&self, mask: &SignalSet) -> Option<SignalInfo> {
@@ -79,7 +98,7 @@ impl ProcessSignalManager {
 
     /// Checks if a signal is ignored by the process.
     pub fn signal_ignored(&self, signo: Signo) -> bool {
-        match &self.actions.lock()[signo].disposition {
+        match &self.actions().lock()[signo].disposition {
             SignalDisposition::Ignore => true,
             SignalDisposition::Default => {
                 matches!(signo.default_action(), DefaultSignalAction::Ignore)
@@ -90,7 +109,7 @@ impl ProcessSignalManager {
 
     /// Checks if syscalls interrupted by the given signal can be restarted.
     pub fn can_restart(&self, signo: Signo) -> bool {
-        self.actions.lock()[signo]
+        self.actions().lock()[signo]
             .flags
             .contains(SignalActionFlags::RESTART)
     }

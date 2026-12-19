@@ -43,7 +43,7 @@ struct PageStack<const N: usize> {
 struct PageCache4K {
     general: PageStack<PAGE_CACHE_CAP>,
     file: PageStack<FILE_PAGE_CACHE_CAP>,
-    // Only the idle scrubber publishes here, after clearing the whole page.
+    // Only the scrubber publishes here, after clearing the whole page.
     zero: PageStack<128>,
 }
 
@@ -447,6 +447,45 @@ impl GlobalAllocator {
         }
     }
 
+    /// Consume only previously scrubbed pages. No allocator refill, clearing
+    /// or bitmap walk while the caller is servicing an IRQ-off fault.
+    pub fn take_clean_anon(&self, out: &mut [usize], block: bool) -> usize {
+        #[cfg(feature = "level-1")]
+        { let _ = (out, block); 0 }
+        #[cfg(not(feature = "level-1"))]
+        {
+            let Some(mut cache) = self.page_cache_4k.try_lock() else { return 0 };
+            let zero = &mut cache.zero;
+            let mut n = out.len().min(zero.len);
+            if block {
+                // Keep aligned 16 KiB LoongArch groups contiguous, even
+                // when the idle scrubber reversed the free-stack order.
+                if n < 4 { return 0; }
+                let start = zero.len - 4;
+                let tail = &zero.pages[start..zero.len];
+                let base = tail[0].min(tail[3]);
+                if base & (4 * PAGE_SIZE - 1) != 0 { return 0; }
+                let reverse = tail[0] > tail[3];
+                for (i, slot) in out[..4].iter_mut().enumerate() {
+                    let addr = base + i * PAGE_SIZE;
+                    if tail[if reverse { 3 - i } else { i }] != addr { return 0; }
+                    *slot = addr;
+                }
+                n = 4;
+                zero.len = start;
+            } else {
+                for slot in &mut out[..n] { *slot = zero.pop().unwrap(); }
+            }
+            drop(cache);
+            if n > 0 {
+                self.record_usage_alloc(UsageKind::VirtMem, n * PAGE_SIZE);
+                #[cfg(feature = "profile")]
+                crate::profile::record_alloc(UsageKind::VirtMem, n);
+            }
+            n
+        }
+    }
+
     /// Pull a batch for anonymous faults under one local guard. The first
     /// returned count is the number of frames, the second the zeroed prefix.
     /// On a cold miss the regular bitmap refill supplies the first frame.
@@ -486,11 +525,24 @@ impl GlobalAllocator {
     /// Convert up to eight cached frames per idle pass. Never scrub with
     /// interrupts disabled or publish a partially initialized user page.
     pub fn prezero_idle(&self) {
+        self.prezero(false);
+    }
+
+    /// A busy task may have no idle passes between two allocation bursts.
+    /// Only replenish a nearly empty cache from detached general frames.
+    pub fn prezero_after_fault(&self) {
+        self.prezero(true);
+    }
+
+    fn prezero(&self, low_only: bool) {
+        #[cfg(feature = "level-1")]
+        let _ = low_only;
         #[cfg(not(feature = "level-1"))]
         {
             let mut batch = [0usize; 8];
             let n = {
                 let mut cache = self.page_cache_4k.lock();
+                if low_only && cache.zero.len >= 4 { return; }
                 let n = batch.len().min(128 - cache.zero.len).min(cache.general.len);
                 for slot in &mut batch[..n] {
                     *slot = cache.general.pop().unwrap();

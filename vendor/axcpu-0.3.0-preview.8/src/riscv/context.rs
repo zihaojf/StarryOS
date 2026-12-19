@@ -10,6 +10,35 @@ pub(super) const LAZY_FP_CLEAR_SENTINEL: usize = 1;
 #[cfg(feature = "fp-simd")]
 static PENDING_FP_RESTORE: AtomicUsize = AtomicUsize::new(0);
 
+// Only used on the single CPU with tagged translations. The kernel never
+// uses FP for computation, so the saved user trap status describes the
+// live registers until we install a lazy restore or return to user mode.
+#[cfg(feature = "fp-simd")]
+static USER_FS: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(FS::Initial as u8);
+
+#[cfg(all(feature = "fp-simd", feature = "uspace"))]
+#[inline(always)]
+pub(super) fn note_user_fs(fs: FS) {
+    if crate::asm::local_asids_enabled() {
+        USER_FS.store(fs as u8, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "fp-simd")]
+#[inline(always)]
+pub(super) fn live_fs(lazy: bool) -> FS {
+    if !lazy {
+        return sstatus::read().fs();
+    }
+    match USER_FS.load(Ordering::Relaxed) {
+        n if n == FS::Dirty as u8 => FS::Dirty,
+        n if n == FS::Clean as u8 => FS::Clean,
+        n if n == FS::Initial as u8 => FS::Initial,
+        _ => FS::Off,
+    }
+}
+
 #[cfg(all(feature = "fp-simd", feature = "uspace"))]
 #[inline]
 pub(super) fn pending_fp_restore() -> usize {
@@ -137,58 +166,43 @@ impl FpState {
 
     #[inline(always)]
     fn switch_with_mode(&mut self, next_fp_state: &FpState, lazy: bool) {
-
-        // get the real FP state of the current task
-        let current_fs = sstatus::read().fs();
-        let prev_pending = if lazy {
-            PENDING_FP_RESTORE.load(Ordering::Relaxed)
-        } else {
-            0
-        };
-
-        // save the current task's FP state
-        if prev_pending == LAZY_FP_CLEAR_SENTINEL {
-            // Task exec'd and never touched FP before switching out.
-            self.fs = FS::Initial;
-        } else if prev_pending == 0 {
-            if current_fs == FS::Dirty {
-                self.save();
-                self.fs = FS::Clean;
-            } else if current_fs == FS::Initial {
-                // exec can replace a previously used FP image with a pristine one.
+        let pending = if lazy { PENDING_FP_RESTORE.load(Ordering::Relaxed) } else { 0 };
+        // With a pending restore the saved image is authoritative. In
+        // particular, an exec followed by no FP use must discard the old one.
+        let current_fs = if pending != 0 {
+            if pending == LAZY_FP_CLEAR_SENTINEL {
                 self.fs = FS::Initial;
             }
-        }
+            FS::Off
+        } else {
+            let fs = live_fs(lazy);
+            if fs == FS::Dirty {
+                self.save();
+                self.fs = FS::Clean;
+            } else if fs == FS::Initial {
+                self.fs = FS::Initial;
+            }
+            fs
+        };
 
         if lazy {
-            match next_fp_state.fs {
-                FS::Clean => {
-                    PENDING_FP_RESTORE
-                        .store(next_fp_state as *const FpState as usize, Ordering::Relaxed);
-                    if current_fs != FS::Off {
-                        unsafe { sstatus::set_fs(FS::Off) };
-                    }
-                    return;
-                }
-                FS::Initial => {
-                    if current_fs == FS::Initial && prev_pending == 0 {
-                        return;
-                    }
-                    PENDING_FP_RESTORE.store(LAZY_FP_CLEAR_SENTINEL, Ordering::Relaxed);
-                    if current_fs != FS::Off {
-                        unsafe { sstatus::set_fs(FS::Off) };
-                    }
-                    return;
-                }
+            let next = match next_fp_state.fs {
+                FS::Clean => next_fp_state as *const FpState as usize,
+                FS::Initial if current_fs == FS::Initial => return,
+                FS::Initial => LAZY_FP_CLEAR_SENTINEL,
                 FS::Off => {
-                    PENDING_FP_RESTORE.store(0, Ordering::Relaxed);
-                    if current_fs != FS::Off {
-                        unsafe { sstatus::set_fs(FS::Off) };
-                    }
-                    return;
+                    USER_FS.store(FS::Off as u8, Ordering::Relaxed);
+                    0
                 }
                 FS::Dirty => unreachable!("FP state of the next task should not be dirty"),
+            };
+            if next != pending {
+                PENDING_FP_RESTORE.store(next, Ordering::Relaxed);
             }
+            if current_fs != FS::Off {
+                unsafe { sstatus::set_fs(FS::Off) };
+            }
+            return;
         }
 
         if current_fs == FS::Off && next_fp_state.fs != FS::Off {

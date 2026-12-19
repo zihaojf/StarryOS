@@ -7,6 +7,41 @@ const BITS: usize = if cfg!(target_arch = "loongarch64") { 10 } else { 16 };
 const TAGS: usize = 1 << BITS;
 const BUCKETS: usize = TAGS / 4;
 
+// UP only. The direct-mode refill handler reserves a replacement slot
+// on repeated collisions. It always fetches fresh PTEs. These bytes name
+// victims only. IDs 1..7 protect STLB ways 0..6, 8..55 select a group of
+// eight MTLB entries and a three-bit cursor. Zero means no reservation.
+#[cfg(target_arch = "loongarch64")]
+#[used]
+#[unsafe(no_mangle)]
+static LA_BASE_SLOTS: [core::sync::atomic::AtomicU8; TAGS] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; TAGS];
+
+#[cfg(target_arch = "loongarch64")]
+#[used]
+#[unsafe(no_mangle)]
+static LA_BASE_FREE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Activate indexed placement after the CPU has verified the TLB layout.
+///
+/// # Safety
+/// Called once at boot on a single CPU before installing the refill vector.
+#[cfg(target_arch = "loongarch64")]
+pub unsafe fn enable_base_slots() {
+    // Bit 31 distinguishes a full set of reservations from an unsupported TLB.
+    LA_BASE_FREE.store((1 << 31) | 0x1fff, Ordering::Release);
+}
+
+#[cfg(target_arch = "loongarch64")]
+fn release_base_slot(id: usize) {
+    let value = LA_BASE_SLOTS[id].load(Ordering::Relaxed);
+    if value != 0 {
+        let slot = if value < 8 { value - 1 } else { (value >> 3) + 6 };
+        LA_BASE_SLOTS[id].store(0, Ordering::Relaxed);
+        LA_BASE_FREE.fetch_or(1 << slot, Ordering::Relaxed);
+    }
+}
+
 // The UP LoongArch refill handler accesses this array in direct mode with
 // PC-relative addressing. Each 64-byte bank contains eight packed entries.
 // Hash collisions may evict entries, but a lookup checks the entire tag.
@@ -93,6 +128,8 @@ impl Pool {
         // happens to have the very same physical root and ASID.
         #[cfg(all(target_arch = "loongarch64", feature = "la-walk-cache"))]
         clear_walk_bank(id);
+        #[cfg(target_arch = "loongarch64")]
+        release_base_slot(id);
         hint(self.roots[id]).store(0, Ordering::Relaxed);
         let bucket = Self::bucket(self.roots[id]);
         let next = self.links[id];

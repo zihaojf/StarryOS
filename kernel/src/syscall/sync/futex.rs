@@ -99,10 +99,8 @@ pub fn sys_futex(
 
             if futex_op & FUTEX_PRIVATE_FLAG != 0 {
                 let curr = current();
-                let futex = curr
-                    .as_thread()
-                    .proc_data
-                    .futex_table
+                let memory = curr.as_thread().proc_data.memory();
+                let futex = memory.futex_table
                     .get_or_insert_addr(uaddr.addr());
                 wait_futex(&futex, uaddr, value, bitset, deadline)
             } else {
@@ -117,6 +115,7 @@ pub fn sys_futex(
                 current()
                     .as_thread()
                     .proc_data
+                    .memory()
                     .futex_table
                     .get_addr(uaddr.addr())
                     .map_or(0, |futex| futex.wq.wake(value as _, bitset))
