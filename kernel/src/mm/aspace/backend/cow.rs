@@ -307,7 +307,7 @@ fn acquire_elf_page(
 }
 
 const SHARED_RO_FILE_LIMIT: usize = 16;
-const RO_PREFAULT_PAGES: usize = 64;
+const RO_PREFAULT_PAGES: usize = 32;
 const ELF_PAGES_SLOTS: usize = 256;
 
 static RO_FILE_PAGES: Mutex<BTreeMap<u64, ElfPages>> = Mutex::new(BTreeMap::new());

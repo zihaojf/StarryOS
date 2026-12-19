@@ -50,6 +50,7 @@ pub fn new_user_task_shared(
                         ReturnReason::Syscall => {
                             let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
                             if let Some(guard) = irq.as_ref()
+                                && is_fast_irq_off_sysno(uctx.sysno())
                                 && !return_pending(&curr, thr)
                                 && let Some(action) = crate::syscall::try_irq_off(&uctx, thr, guard)
                             {
@@ -109,6 +110,20 @@ pub fn new_user_task_shared(
         name,
         crate::config::KERNEL_STACK_SIZE,
     )
+}
+
+#[inline(always)]
+fn is_fast_irq_off_sysno(nr: usize) -> bool {
+    use syscalls::Sysno;
+    // Bitset covering only syscalls handled in `try_irq_off` (all <= 255).
+    const fn bit(s: Sysno) -> u64 { 1u64 << ((s as usize) & 63) }
+    const W0: u64 = bit(Sysno::lseek) | bit(Sysno::read);
+    const W1: u64 = bit(Sysno::write) | bit(Sysno::readv) | bit(Sysno::writev)
+        | bit(Sysno::futex) | bit(Sysno::clock_gettime);
+    const W3: u64 = bit(Sysno::sendto) | bit(Sysno::recvfrom)
+        | bit(Sysno::brk) | bit(Sysno::munmap) | bit(Sysno::mmap) | bit(Sysno::madvise);
+    const BITMAP: [u64; 4] = [W0, W1, 0, W3];
+    nr < 256 && ((BITMAP[nr >> 6] >> (nr & 63)) & 1) != 0
 }
 
 #[inline(always)]

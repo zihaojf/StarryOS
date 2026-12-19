@@ -24,10 +24,6 @@ pub(crate) enum FastCall {
 pub(crate) fn try_irq_off(
     uctx: &UserContext, thr: &crate::task::Thread, guard: &kernel_guard::NoPreemptIrqSave,
 ) -> Option<FastCall> {
-    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
-    const FSTATAT: usize = Sysno::newfstatat as usize;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
-    const FSTATAT: usize = Sysno::fstatat as usize;
     let nr = uctx.sysno();
     if nr == Sysno::sendto as usize || nr == Sysno::recvfrom as usize {
         if !(1..=64).contains(&uctx.arg2()) {
@@ -130,8 +126,6 @@ pub(crate) fn try_irq_off(
             vector_io(file, nr == Sysno::writev as usize, uctx.arg1(), uctx.arg2(), guard)
         }) }??;
         Ok(n)
-    } else if nr == Sysno::fstat as usize || nr == FSTATAT {
-        return cached_stat(uctx, guard);
     } else {
         return None;
     }))
@@ -286,37 +280,3 @@ fn vector_io(
     crate::profile::memory_io();
     Some(n as isize)
 }
-
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-fn cached_stat(uctx: &UserContext, guard: &NoPreemptIrqSave) -> Option<FastCall> {
-    use linux_raw_sys::general::{AT_EMPTY_PATH, stat};
-    let out = if uctx.sysno() == Sysno::fstat as usize {
-        uctx.arg1()
-    } else {
-        let mut first = [0u8];
-        if uctx.arg3() as u32 != AT_EMPTY_PATH
-            || (uctx.arg1() != 0 && (!read_resident_guarded(uctx.arg1() as _, &mut first, guard) || first[0] != 0))
-        {
-            return None;
-        }
-        uctx.arg2()
-    };
-    // SAFETY: UP, no callbacks to blocking stat or promotion paths.
-    let value = unsafe { local_descriptor(uctx.arg0() as i32, |fd| match fd {
-        DescriptorFile::Pipe(pipe) => pipe.stat().ok(),
-        DescriptorFile::Other(file) => {
-            let meta = file.downcast_ref::<File>()?.inner().try_metadata()?;
-            Some(crate::file::metadata_to_kstat(&meta))
-        }
-        _ => None,
-    }) }??;
-    let stat = stat::from(value);
-    // SAFETY: on these two 64-bit ABIs all padding is represented by
-    // explicit fields, zero-initialized by From<Kstat>.
-    const { assert!(size_of::<stat>() == 128) };
-    let bytes = unsafe { core::slice::from_raw_parts((&raw const stat).cast::<u8>(), size_of::<stat>()) };
-    write_resident_guarded(out as _, bytes, guard).then_some(FastCall::Done(Ok(0)))
-}
-
-#[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-fn cached_stat(_: &UserContext, _: &NoPreemptIrqSave) -> Option<FastCall> { None }
