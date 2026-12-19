@@ -384,6 +384,17 @@ impl AddrSpace {
     ///
     /// * `start` - The start virtual address to read.
     /// * `buf` - The buffer to store the data.
+    // Query a user-writable mapping, returning the exact physical address
+    // and bytes remaining within the mapped page.
+    pub fn query_user_writable(&self, vaddr: VirtAddr) -> Option<(axhal::mem::PhysAddr, usize)> {
+        let (paddr, flags, page_size) = self.pt.query(vaddr).ok()?;
+        if !flags.contains(MappingFlags::USER | MappingFlags::WRITE) {
+            return None;
+        }
+        let off = page_size.align_offset(vaddr.as_usize());
+        Some((paddr, (page_size as usize) - off))
+    }
+
     pub fn read(&self, start: VirtAddr, buf: &mut [u8]) -> AxResult {
         self.process_area_data(start, buf.len(), MappingFlags::READ, |src, offset, read_size| unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), buf.as_mut_ptr().add(offset), read_size);

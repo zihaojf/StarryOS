@@ -38,6 +38,12 @@ struct TinyPipe {
     reader_capacity: usize,
 }
 
+struct DirectRx {
+    memory: Arc<crate::task::ProcessMemory>,
+    va: usize,
+    len: usize,
+}
+
 struct Shared {
     /// Fast single-lock state for tiny messages (<= 8 bytes, e.g. lat_ctx / lat_pipe).
     /// Lock ordering: always `buffer` -> `tiny` (never `tiny` -> `buffer`).
@@ -54,6 +60,9 @@ struct Shared {
     write_generation: AtomicUsize,
     sleeping_writer: kspin::SpinNoIrq<Option<axtask::AxTaskRef>>,
     sleeping_reader: kspin::SpinNoIrq<Option<axtask::AxTaskRef>>,
+    direct_rx: kspin::SpinNoIrq<Option<DirectRx>>,
+    direct_rx_filled: AtomicUsize,
+    direct_rx_busy: AtomicBool,
 }
 
 impl Shared {
@@ -116,6 +125,7 @@ impl Shared {
         if enrolled {
             let reader = {
                 let mut slot = self.sleeping_reader.lock();
+                self.direct_rx.lock().take();
                 self.read_generation.fetch_and(!1, Ordering::Relaxed);
                 slot.take()
             };
@@ -522,6 +532,9 @@ impl Pipe {
             write_generation: AtomicUsize::new(0),
             sleeping_writer: kspin::SpinNoIrq::new(None),
             sleeping_reader: kspin::SpinNoIrq::new(None),
+            direct_rx: kspin::SpinNoIrq::new(None),
+            direct_rx_filled: AtomicUsize::new(0),
+            direct_rx_busy: AtomicBool::new(false),
         });
         let read_end = Pipe {
             read_side: true,
@@ -699,6 +712,161 @@ impl Pipe {
             self.shared.notify_writers();
         }
         Ok(count)
+    }
+
+    pub fn read_user(&self, buf: *mut u8, len: usize) -> AxResult<usize> {
+        let mut dst = crate::mm::VmBytesMut::new(buf, len);
+        if !self.is_read() {
+            return Err(AxError::BadFileDescriptor);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        if self.nonblocking() || len < PAGE_SIZE_4K || !axtask::SINGLE_CPU {
+            return self.read(&mut dst);
+        }
+        let curr = current();
+        let memory = curr.as_thread().proc_data.memory();
+        let va = buf as usize;
+        loop {
+            axtask::future::poll_rt_preempt();
+            if curr.take_interrupt() {
+                return Err(AxError::Interrupted);
+            }
+            let observed = self.shared.read_generation.load(Ordering::Acquire);
+            match self.try_read(&mut dst, None) {
+                Err(AxError::WouldBlock) if !self.nonblocking() => {}
+                result => return result,
+            }
+
+            let mut occupied = false;
+            let mut enrolled = false;
+            let allow_direct = crate::mm::check_access(va, len).is_ok();
+            if allow_direct {
+                self.shared.direct_rx_filled.store(0, Ordering::Release);
+            }
+            axtask::park_with(&self.shared.sleeping_reader, |task, slot| {
+                if self.closed() {
+                    return false;
+                }
+                occupied = slot.is_some();
+                if occupied {
+                    return false;
+                }
+                if self.shared.read_generation.compare_exchange(
+                    observed & !1, observed | 1, Ordering::AcqRel, Ordering::Relaxed,
+                ).is_err() {
+                    return false;
+                }
+                if allow_direct {
+                    *self.shared.direct_rx.lock() = Some(DirectRx {
+                        memory: memory.clone(),
+                        va,
+                        len,
+                    });
+                }
+                *slot = Some(task.clone());
+                enrolled = true;
+                true
+            });
+            if occupied {
+                return self.blocking_io(IoEvents::IN, |w| self.try_read(&mut dst, w));
+            }
+            if enrolled {
+                let mut slot = self.shared.sleeping_reader.lock();
+                if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
+                    self.shared.direct_rx.lock().take();
+                    self.shared.read_generation.fetch_and(!1, Ordering::Relaxed);
+                    slot.take();
+                }
+                drop(slot);
+                // If a writer claimed our DirectRx before a signal woke us, wait
+                // until the in-flight copy into our pinned writable pages ends.
+                while self.shared.direct_rx_busy.load(Ordering::Acquire) {
+                    axtask::yield_now();
+                }
+                let filled = self.shared.direct_rx_filled.swap(0, Ordering::AcqRel);
+                if filled > 0 {
+                    return Ok(filled);
+                }
+            }
+        }
+    }
+
+    fn try_direct_write(&self, src: &mut IoSrc) -> Option<(axtask::AxTaskRef, AxResult<usize>)> {
+        if !axtask::SINGLE_CPU || src.remaining() < PAGE_SIZE_4K {
+            return None;
+        }
+        let (reader, rx) = {
+            let mut slot = self.shared.sleeping_reader.try_lock()?;
+            let mut drx = self.shared.direct_rx.lock();
+            let rx = drx.take()?;
+            let reader = slot.take()?;
+            self.shared.read_generation.fetch_add(2, Ordering::AcqRel);
+            self.shared.read_generation.fetch_and(!1, Ordering::Relaxed);
+            self.shared.direct_rx_busy.store(true, Ordering::Release);
+            (reader, rx)
+        };
+        let curr_mem = current().as_thread().proc_data.memory();
+        let mut copied = 0usize;
+        let mut err = None;
+        if !Arc::ptr_eq(&rx.memory, &curr_mem)
+            && crate::mm::check_access(rx.va, rx.len).is_ok()
+            && let Some(aspace) = rx.memory.aspace.try_lock()
+        {
+            let total = rx.len.min(src.remaining());
+            while copied < total {
+                let va = memory_addr::VirtAddr::from(rx.va + copied);
+                let Some((start_pa, mut run_len)) = aspace.query_user_writable(va) else {
+                    break;
+                };
+                run_len = run_len.min(total - copied);
+                let mut next_pa = start_pa.as_usize() + run_len;
+                while copied + run_len < total {
+                    let next_va = memory_addr::VirtAddr::from(rx.va + copied + run_len);
+                    let Some((pa, avail)) = aspace.query_user_writable(next_va) else {
+                        break;
+                    };
+                    if pa.as_usize() != next_pa {
+                        break;
+                    }
+                    let take = avail.min(total - copied - run_len);
+                    run_len += take;
+                    next_pa += take;
+                }
+                // SAFETY: `rx.memory.aspace` is locked so these contiguous pages stay
+                // mapped and writable for the reader process; `rx.va` is checked user RAM;
+                // `direct_rx_busy` keeps the reader from returning before we finish.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        axhal::mem::phys_to_virt(start_pa).as_mut_ptr(),
+                        run_len,
+                    )
+                };
+                match src.read(dst) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        copied += n;
+                        if n < run_len {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if copied == 0 {
+                            err = Some(e);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        self.shared.direct_rx_filled.store(copied, Ordering::Release);
+        self.shared.direct_rx_busy.store(false, Ordering::Release);
+        let res = match err {
+            Some(e) => Err(e),
+            None => Ok(copied),
+        };
+        Some((reader, res))
     }
 }
 
@@ -882,6 +1050,62 @@ impl Pipe {
                     return Err(AxError::WouldBlock);
                 }
                 let was_empty = prod.is_empty();
+                if was_empty && self.shared.tiny.lock().len == 0
+                    && let Some((reader, res)) = self.try_direct_write(src)
+                {
+                    match res {
+                        Ok(n) if n > 0 => {
+                            drop(prod);
+                            axtask::unblock_owned_task(reader);
+                            if self.shared.poll_rx_waiters.load(Ordering::Acquire)
+                                && self.shared.poll_rx_waiters.swap(false, Ordering::AcqRel)
+                            {
+                                self.shared.poll_rx.wake();
+                            }
+                            total_written.set(total_written.get() + n);
+                            if total_written.get() == size || self.nonblocking() {
+                                return Ok(total_written.get());
+                            }
+                            return Err(AxError::WouldBlock);
+                        }
+                        Err(e) => {
+                            drop(prod);
+                            axtask::unblock_owned_task(reader);
+                            return Err(e);
+                        }
+                        Ok(_) => {
+                            // Zero bytes copied directly (e.g., COW or unresident rx page).
+                            // Wake reader after pushing to the ring below so it can fault normally.
+                            let (left, right) = prod.vacant_slices_mut();
+                            let left = unsafe {
+                                core::slice::from_raw_parts_mut(left.as_mut_ptr().cast::<u8>(), left.len())
+                            };
+                            let right = unsafe {
+                                core::slice::from_raw_parts_mut(right.as_mut_ptr().cast::<u8>(), right.len())
+                            };
+                            let mut count = src.read(left)?;
+                            if count == left.len() && !right.is_empty() && src.remaining() != 0 {
+                                count += src.read(right)?;
+                            }
+                            unsafe { prod.advance_write_index(count) };
+                            if count > 0 {
+                                self.shared.tiny.lock().bulk_active = true;
+                            }
+                            drop(prod);
+                            axtask::unblock_owned_task(reader);
+                            if self.shared.poll_rx_waiters.load(Ordering::Acquire)
+                                && self.shared.poll_rx_waiters.swap(false, Ordering::AcqRel)
+                            {
+                                self.shared.poll_rx.wake();
+                            }
+                            total_written.set(total_written.get() + count);
+                            if total_written.get() == size || self.nonblocking() {
+                                return Ok(total_written.get());
+                            }
+                            return Err(AxError::WouldBlock);
+                        }
+                    }
+                }
                 let (left, right) = prod.vacant_slices_mut();
                 // `MaybeUninit::slice_assume_init_mut` is not available on the
                 // toolchain used by the evaluation image; the ring buffer

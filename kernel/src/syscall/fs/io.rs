@@ -93,6 +93,11 @@ fn read_file(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
     if let Some(n) = memory_io(&*file, false, &[IoVec { iov_base: buf, iov_len: len as _ }]) {
         return Ok(n);
     }
+    if len >= 4096
+        && let Some(pipe) = file.downcast_ref::<crate::file::Pipe>()
+    {
+        return Ok(pipe.read_user(buf, len)? as _);
+    }
     Ok(file.read(&mut VmBytesMut::new(buf, len))? as _)
 }
 
