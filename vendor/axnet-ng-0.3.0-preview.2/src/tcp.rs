@@ -31,9 +31,9 @@ use crate::{
 
 pub(crate) type TcpBuffers = (smol::SocketBuffer<'static>, smol::SocketBuffer<'static>);
 
-// Retain up to 16 send/receive pairs so parallel/short-lived connections avoid
-// repeatedly allocating and zeroing 512 KiB socket buffers.
-static SPARE_BUFFERS: Mutex<[Option<TcpBuffers>; 16]> = Mutex::new([const { None }; 16]);
+// Retain up to 8 send/receive pairs so parallel/short-lived connections avoid
+// repeatedly allocating and zeroing 2 MiB socket buffers.
+static SPARE_BUFFERS: Mutex<[Option<TcpBuffers>; 8]> = Mutex::new([const { None }; 8]);
 
 pub(crate) fn new_tcp_socket() -> smol::Socket<'static> {
     let cached = SPARE_BUFFERS.lock().iter_mut().find_map(Option::take);

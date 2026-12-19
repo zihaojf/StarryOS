@@ -16,10 +16,10 @@ pub const STANDARD_MTU: usize = 1500;
 // 65528 <= u16::MAX, 8-byte aligned, TCP MSS = 65488 (16-byte aligned), fits 128 KiB in 2 segments.
 pub const LOOPBACK_MTU: usize = 65528;
 
-pub const TCP_RX_BUF_LEN: usize = 256 * 1024;
-pub const TCP_TX_BUF_LEN: usize = 256 * 1024;
-pub const UDP_RX_BUF_LEN: usize = 256 * 1024;
-pub const UDP_TX_BUF_LEN: usize = 64 * 1024;
+pub const TCP_RX_BUF_LEN: usize = 1024 * 1024;
+pub const TCP_TX_BUF_LEN: usize = 1024 * 1024;
+pub const UDP_RX_BUF_LEN: usize = 1024 * 1024;
+pub const UDP_TX_BUF_LEN: usize = 256 * 1024;
 pub const LISTEN_QUEUE_SIZE: usize = 512;
 
 pub const SOCKET_BUFFER_SIZE: usize = 64;
