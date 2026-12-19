@@ -28,7 +28,7 @@ use crate::{
 };
 
 const RING_BUFFER_INIT_SIZE: usize = PAGE_SIZE_4K; // 4 KiB initial allocation
-const RING_BUFFER_DEFAULT_CAPACITY: usize = 65536; // 64 KiB logical default capacity
+const RING_BUFFER_DEFAULT_CAPACITY: usize = 256 * 1024; // 256 KiB logical default capacity
 
 struct TinyPipe {
     buf: [u8; 8],
