@@ -52,7 +52,9 @@ fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
     let f: Arc<dyn FileLike> = match result {
         OpenResult::File(mut file) => {
             // /dev/xx handling
-            if let Ok(device) = file.location().entry().downcast::<Device>() {
+            if file.location().node_type() != NodeType::RegularFile
+                && let Ok(device) = file.location().entry().downcast::<Device>()
+            {
                 let inner = device.inner().as_any();
                 if let Some(ptmx) = inner.downcast_ref::<tty::Ptmx>() {
                     // Opening /dev/ptmx creates a new pseudo-terminal
@@ -157,13 +159,18 @@ pub fn sys_openat(
         let thread = curr.as_thread();
         let (uid, gid, groups) = {
             let cred = thread.credentials.read();
+            let uid = cred.uid.effective;
             let gid = cred.gid.effective;
-            let groups = match cred.groups.as_ref() {
-                [] => None,
-                [group] if *group == gid => None,
-                _ => Some(cred.groups.clone()),
+            let groups = if uid == 0 {
+                None
+            } else {
+                match cred.groups.as_ref() {
+                    [] => None,
+                    [group] if *group == gid => None,
+                    _ => Some(cred.groups.clone()),
+                }
             };
-            (cred.uid.effective, gid, groups)
+            (uid, gid, groups)
         };
         let groups = groups.as_deref().unwrap_or_default();
         let who = AccessIdentity::effective(uid, gid, groups);

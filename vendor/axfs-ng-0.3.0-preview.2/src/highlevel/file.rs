@@ -1871,12 +1871,24 @@ impl CachedFile {
     pub fn read_at(&self, mut dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         if self.in_memory { self.materialize_memory(); }
         let file = self.inner.entry().as_file()?;
-        let (len, _) = self.ensure_lengths(file)?;
+        let len = {
+            let cached = self.shared.cached_len.load(Ordering::Acquire);
+            if cached != LEN_UNKNOWN {
+                cached
+            } else {
+                self.ensure_lengths(file)?.0
+            }
+        };
         let end = offset.saturating_add(dst.remaining_mut() as u64).min(len);
         if end <= offset { return Ok(0); }
-        if offset == 0 && !self.in_memory {
+        #[cfg(feature = "ext4")]
+        if offset == 0
+            && !self.in_memory
+            && self.shared.mapping_prepared.load(Ordering::Acquire) == 0
+        {
             self.prepare_shared_mapping(FileFlags::READ);
         }
+        const BATCH_PAGES: usize = 128;
         let mut pos = offset;
         while pos < end {
             let mut guard = self.shared.page_cache.lock();
@@ -1884,12 +1896,26 @@ impl CachedFile {
             let within = pos as usize % PAGE_SIZE;
             let remaining = (end - pos) as usize;
             if within == 0 && remaining >= 2 * PAGE_SIZE {
-                let mut chunks: [&[u8]; 16] = [&[]; 16];
+                let mut chunks: [&[u8]; BATCH_PAGES] = [&[]; BATCH_PAGES];
                 let mut n = 0;
-                for slot in guard.direct.iter().skip(pn as usize).take((remaining / PAGE_SIZE).min(16)) {
-                    let Some(page) = slot else { break };
-                    chunks[n] = page.bytes();
-                    n += 1;
+                let max_pages = (remaining / PAGE_SIZE).min(BATCH_PAGES);
+                let idx = pn as usize;
+                if idx < guard.direct.len() {
+                    for slot in guard.direct.iter().skip(idx).take(max_pages) {
+                        let Some(page) = slot else { break };
+                        chunks[n] = page.bytes();
+                        n += 1;
+                    }
+                } else {
+                    let mut expect = pn;
+                    for (&page_pn, page) in guard.overflow.range(pn..) {
+                        if page_pn != expect || n >= max_pages {
+                            break;
+                        }
+                        chunks[n] = page.bytes();
+                        n += 1;
+                        expect += 1;
+                    }
                 }
                 if n >= 2 && let Some(result) = dst.write_page_batch(&chunks[..n]) {
                     let copied = match result {
