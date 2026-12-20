@@ -179,6 +179,95 @@ impl Drop for AnonBatch {
 // A permanent owner keeps the frame immutable even with a single mapped PTE.
 static ZERO_FRAME: Once<PhysAddr> = Once::new();
 
+impl AddrSpace {
+    /// Avoid repeatedly overwriting a private anonymous buffer with zeroes.
+    /// The caller holds the address-space mutex with local interrupts disabled.
+    /// No source page or file reference survives the page-cache lock.
+    pub(crate) fn try_zero_read(&mut self, start: VirtAddr, len: usize) -> bool {
+        const PAGE: usize = 4096;
+        const MAX: usize = 16;
+        if !axtask::SINGLE_CPU || !(2 * PAGE..=MAX * PAGE).contains(&len)
+            || !start.is_aligned(PAGE) || len % PAGE != 0
+        {
+            return false;
+        }
+        let key = (start, len);
+        if self.last_zero_read.replace(key) != Some(key) {
+            self.zero_read_shared = false;
+            self.zero_read_backoff = 0;
+            return false;
+        }
+        if self.zero_read_backoff != 0 {
+            self.zero_read_backoff -= 1;
+            return false;
+        }
+        let Some(&zero) = ZERO_FRAME.get() else { return false };
+        let Some(area) = self.areas.find(start) else { return false };
+        let flags = area.flags();
+        if start + len > area.end()
+            || !flags.contains(MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER)
+            || flags.contains(MappingFlags::EXECUTE)
+            || !matches!(area.backend(), Backend::Cow(cow)
+                if cow.is_anonymous() && cow.size == PageSize::Size4K)
+        {
+            return false;
+        }
+
+        // Revalidate all PTEs, even on a hit. Never split a huge page,
+        // instantiate a missing page, or override a write-protected mapping.
+        let mut old = [zero; MAX];
+        let count = len / PAGE;
+        let mut changed = false;
+        for (i, slot) in old[..count].iter_mut().enumerate() {
+            let Ok((pa, perm, PageSize::Size4K)) = self.pt.query(start + i * PAGE) else {
+                return false;
+            };
+            if !perm.contains(MappingFlags::USER | MappingFlags::READ) {
+                return false;
+            }
+            if pa == zero {
+                if perm.contains(MappingFlags::WRITE) { return false; }
+            } else {
+                if !perm.contains(MappingFlags::WRITE) { return false; }
+                changed = true;
+                *slot = pa;
+            }
+        }
+        if !changed {
+            self.zero_read_shared = true;
+            return true;
+        }
+        if self.zero_read_shared {
+            // A consumer wrote into a previously shared buffer. Prefer direct
+            // stores for a while to avoid a COW fault on every read/write pair.
+            self.zero_read_shared = false;
+            self.zero_read_backoff = 32;
+            return false;
+        }
+        let mut pt = self.pt.cursor();
+        let mut done = 0;
+        for (i, &pa) in old[..count].iter().enumerate() {
+            if pa != zero {
+                if share_frame(zero).is_err() { break; }
+                if pt.remap(start + i * PAGE, zero, flags - MappingFlags::WRITE).is_err() {
+                    release_frame(zero, PageSize::Size4K);
+                    break;
+                }
+            }
+            done += 1;
+        }
+        // Invalidate stale writable translations before releasing their frames.
+        pt.flush();
+        for &pa in &old[..done] {
+            if pa != zero { release_frame(pa, PageSize::Size4K); }
+        }
+        // Partial success is safe: the fallback writes the entire buffer,
+        // using ordinary COW faults on any pages that were already replaced.
+        self.zero_read_shared = done == count;
+        self.zero_read_shared
+    }
+}
+
 fn acquire_zero_frame() -> AxResult<PhysAddr> {
     let frame = *ZERO_FRAME.try_call_once(|| alloc_frame(true, PageSize::Size4K))?;
     share_frame(frame)?;

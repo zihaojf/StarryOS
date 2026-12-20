@@ -701,6 +701,17 @@ impl IoBufMut for VmBytesMut {
         }
         check_access(start, len).ok()?;
         let _guard = IrqSave::new();
+        if axtask::SINGLE_CPU && start & (PAGE_SIZE_4K - 1) == 0 {
+            let task = current();
+            let memory = task.as_thread().proc_data.memory();
+            if let Some(mut space) = memory.aspace.try_lock()
+                && space.try_zero_read(VirtAddr::from(start), len)
+            {
+                self.ptr = self.ptr.wrapping_add(len);
+                self.len -= len;
+                return Some(Ok(len));
+            }
+        }
         let copied = access_user_memory(|| {
             let next: usize;
             macro_rules! clear {

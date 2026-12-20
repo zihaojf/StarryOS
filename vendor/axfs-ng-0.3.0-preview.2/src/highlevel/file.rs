@@ -1912,8 +1912,30 @@ impl CachedFile {
                     chunks[n] = page.bytes();
                     n += 1;
                 }
-                let fill = if zero && n >= 2 { dst.write_zero_run(n * PAGE_SIZE) } else { None };
-                if n >= 2 && let Some(result) = fill.or_else(|| dst.write_page_batch(&chunks[..n])) {
+                if zero && n >= 2 {
+                    // The value snapshot is independent of the source frames.
+                    // A fault on dst (e.g. MAP_PRIVATE of this file) may itself
+                    // read from the same cache, so release the lock first.
+                    drop(guard);
+                    let size = n * PAGE_SIZE;
+                    let mut requested = size;
+                    let result = dst.write_zero_run(size).unwrap_or_else(|| {
+                        static ZERO: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+                        let pages = [&ZERO[..]; 16];
+                        dst.write_page_batch(&pages[..n]).unwrap_or_else(|| {
+                            requested = PAGE_SIZE;
+                            dst.write(&ZERO)
+                        })
+                    });
+                    let copied = match result {
+                        Err(_) if pos != offset => break,
+                        other => other?,
+                    };
+                    pos += copied as u64;
+                    if copied < requested { break; }
+                    continue;
+                }
+                if n >= 2 && let Some(result) = dst.write_page_batch(&chunks[..n]) {
                     let copied = match result {
                         Err(_) if pos != offset => break,
                         other => other?,

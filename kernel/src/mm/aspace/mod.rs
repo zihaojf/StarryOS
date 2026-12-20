@@ -47,6 +47,10 @@ pub struct AddrSpace {
     last_group_fault: VirtAddr,
     next_file_fault: Option<VirtAddr>,
     file_window: usize,
+    // A hint only. Never assume that the virtual mapping is unchanged.
+    last_zero_read: Option<(VirtAddr, usize)>,
+    zero_read_shared: bool,
+    zero_read_backoff: u8,
 }
 
 impl AddrSpace {
@@ -101,6 +105,9 @@ impl AddrSpace {
             last_group_fault: VirtAddr::from(0),
             next_file_fault: None,
             file_window: 4,
+            last_zero_read: None,
+            zero_read_shared: false,
+            zero_read_backoff: 0,
         })
     }
 
