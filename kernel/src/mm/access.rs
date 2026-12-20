@@ -693,6 +693,47 @@ impl Write for VmBytesMut {
 }
 
 impl IoBufMut for VmBytesMut {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    fn write_zero_run(&mut self, len: usize) -> Option<axio::Result<usize>> {
+        let start = self.ptr.addr();
+        if len == 0 || len > self.len || (start | len) & 255 != 0 {
+            return None;
+        }
+        check_access(start, len).ok()?;
+        let _guard = IrqSave::new();
+        let copied = access_user_memory(|| {
+            let next: usize;
+            macro_rules! clear {
+                ($store:literal, $addi:literal) => {
+                    // SAFETY: every store has a user-copy fixup. Each aligned
+                    // 256-byte block fits one page; an inaccessible page faults
+                    // on its first store and leaves addr at the first unwritten byte.
+                    unsafe {
+                        core::arch::asm!(
+                            "2:",
+                            ".irp off,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248",
+                            $store,
+                            ".pushsection __ex_table, \"a\"", ".balign 8",
+                            ".quad 3b, 4f", ".popsection", ".endr",
+                            concat!($addi, " {addr}, {addr}, 256"),
+                            "bne {addr}, {end}, 2b", "4:",
+                            addr = inout(reg) start => next, end = in(reg) start + len,
+                            options(nostack),
+                        );
+                    }
+                };
+            }
+            #[cfg(target_arch = "riscv64")]
+            clear!("3: sd zero, \\off({addr})", "addi");
+            #[cfg(target_arch = "loongarch64")]
+            clear!("3: st.d $zero, {addr}, \\off", "addi.d");
+            next - start
+        });
+        self.ptr = self.ptr.wrapping_add(copied);
+        self.len -= copied;
+        Some(if copied == 0 { Err(AxError::BadAddress) } else { Ok(copied) })
+    }
+
     fn write_page_batch(&mut self, pages: &[&[u8]]) -> Option<axio::Result<usize>> {
         let len = pages.iter().try_fold(0usize, |sum, page| sum.checked_add(page.len()))?;
         if len > self.len || check_access(self.ptr.addr(), len).is_err() { return None; }

@@ -378,6 +378,8 @@ pub struct PageCache {
     // Assigned on the first ELF snapshot and invalidated before mutable access.
     snapshot_id: Option<u64>,
     mapped: bool,
+    // Invalidated before mutable access or exposing a shared alias.
+    zero: Option<bool>,
 }
 
 impl PageCache {
@@ -392,6 +394,7 @@ impl PageCache {
             dirty: false,
             snapshot_id: None,
             mapped: false,
+            zero: None,
         })
     }
 
@@ -402,6 +405,7 @@ impl PageCache {
 
     /// Exposing a frame to a shared mapping allows writes outside the cache lock.
     pub fn mapping_paddr(&mut self) -> PhysAddr {
+        self.zero = None;
         self.mapped = true;
         self.paddr()
     }
@@ -417,13 +421,26 @@ impl PageCache {
         unsafe { core::slice::from_raw_parts(self.addr.as_ptr(), PAGE_SIZE) }
     }
 
+    // Caller holds the page-cache lock and has excluded live file mappings.
+    fn is_zero(&mut self) -> bool {
+        if let Some(zero) = self.zero {
+            return zero;
+        }
+        static ZERO: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+        let zero = self.bytes() == ZERO;
+        self.zero = Some(zero);
+        zero
+    }
+
     /// Marks this page as dirty so it will be flushed on eviction.
     pub fn mark_dirty(&mut self) {
+        self.zero = None;
         self.dirty = true;
     }
 
     /// Returns a mutable slice over the page data.
     pub fn data(&mut self) -> &mut [u8] {
+        self.zero = None;
         self.snapshot_id = None;
         unsafe { core::slice::from_raw_parts_mut(self.addr.as_mut_ptr(), PAGE_SIZE) }
     }
@@ -607,7 +624,7 @@ mod staged_storage {
         let frame = FRAMES.lock().pop();
         match frame {
             Some(addr) => Ok(PageCache {
-                addr: addr.into(), dirty: false, mapped: false, snapshot_id: None,
+                addr: addr.into(), dirty: false, mapped: false, zero: None, snapshot_id: None,
             }),
             None => PageCache::new(),
         }
@@ -1205,7 +1222,7 @@ impl DirectMemFile {
         for mut run in self.runs {
             while run.pages != 0 && pn * PAGE_SIZE < self.len {
                 let mut page = PageCache {
-                    addr: run.base.into(), dirty: false, snapshot_id: None, mapped: false,
+                    addr: run.base.into(), dirty: false, snapshot_id: None, mapped: false, zero: None,
                 };
                 run.base += PAGE_SIZE;
                 run.pages -= 1;
@@ -1886,12 +1903,17 @@ impl CachedFile {
             if within == 0 && remaining >= 2 * PAGE_SIZE {
                 let mut chunks: [&[u8]; 16] = [&[]; 16];
                 let mut n = 0;
-                for slot in guard.direct.iter().skip(pn as usize).take((remaining / PAGE_SIZE).min(16)) {
+                // A shared mapping can mutate a page without calling data().
+                // New mappings must take this lock and call mapping_paddr().
+                let mut zero = self.shared.evict_listeners.lock().is_empty();
+                for slot in guard.direct.iter_mut().skip(pn as usize).take((remaining / PAGE_SIZE).min(16)) {
                     let Some(page) = slot else { break };
+                    zero = zero && page.is_zero();
                     chunks[n] = page.bytes();
                     n += 1;
                 }
-                if n >= 2 && let Some(result) = dst.write_page_batch(&chunks[..n]) {
+                let fill = if zero && n >= 2 { dst.write_zero_run(n * PAGE_SIZE) } else { None };
+                if n >= 2 && let Some(result) = fill.or_else(|| dst.write_page_batch(&chunks[..n])) {
                     let copied = match result {
                         Err(_) if pos != offset => break,
                         other => other?,

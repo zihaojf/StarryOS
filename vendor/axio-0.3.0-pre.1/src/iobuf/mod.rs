@@ -26,6 +26,9 @@ pub trait IoBuf {
 /// This is an optional extension to [`Write`](crate::Write). A writer may not have a deterministic
 /// length, but an `IoBufMut` can report how much space is remaining to be written.
 pub trait IoBufMut {
+    /// Fill a verified zero run. None leaves the destination untouched.
+    fn write_zero_run(&mut self, _len: usize) -> Option<crate::Result<usize>> { None }
+
     /// Optional scatter-source write under one destination access guard.
     fn write_page_batch(&mut self, _pages: &[&[u8]]) -> Option<crate::Result<usize>> { None }
 

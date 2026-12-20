@@ -32,6 +32,10 @@ impl<R: IoBuf + ?Sized> IoBuf for &mut R {
 }
 
 impl<W: IoBufMut + ?Sized> IoBufMut for &mut W {
+    fn write_zero_run(&mut self, len: usize) -> Option<crate::Result<usize>> {
+        (**self).write_zero_run(len)
+    }
+
     fn write_page_batch(&mut self, pages: &[&[u8]]) -> Option<crate::Result<usize>> {
         (**self).write_page_batch(pages)
     }
