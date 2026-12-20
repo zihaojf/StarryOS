@@ -395,6 +395,21 @@ impl PageCache {
         })
     }
 
+    fn alloc_contiguous(pages: usize) -> VfsResult<usize> {
+        global_allocator()
+            .alloc_pages(pages, PAGE_SIZE, UsageKind::PageCache)
+            .map_err(|_| VfsError::NoMemory)
+    }
+
+    unsafe fn from_raw(addr: usize, dirty: bool) -> Self {
+        Self {
+            addr: VirtAddr::from(addr),
+            dirty,
+            snapshot_id: None,
+            mapped: false,
+        }
+    }
+
     /// Returns the physical address of this page.
     pub fn paddr(&self) -> PhysAddr {
         virt_to_phys(self.addr)
@@ -1896,28 +1911,35 @@ impl CachedFile {
             let within = pos as usize % PAGE_SIZE;
             let remaining = (end - pos) as usize;
             if within == 0 && remaining >= 2 * PAGE_SIZE {
-                let mut chunks: [&[u8]; BATCH_PAGES] = [&[]; BATCH_PAGES];
-                let mut n = 0;
                 let max_pages = (remaining / PAGE_SIZE).min(BATCH_PAGES);
-                let idx = pn as usize;
-                if idx < guard.direct.len() {
-                    for slot in guard.direct.iter().skip(idx).take(max_pages) {
-                        let Some(page) = slot else { break };
-                        chunks[n] = page.bytes();
-                        n += 1;
-                    }
-                } else {
-                    let mut expect = pn;
-                    for (&page_pn, page) in guard.overflow.range(pn..) {
-                        if page_pn != expect || n >= max_pages {
-                            break;
+                let hit_result = {
+                    let mut chunks: [&[u8]; BATCH_PAGES] = [&[]; BATCH_PAGES];
+                    let mut n = 0;
+                    let idx = pn as usize;
+                    if idx < guard.direct.len() {
+                        for slot in guard.direct.iter().skip(idx).take(max_pages) {
+                            let Some(page) = slot else { break };
+                            chunks[n] = page.bytes();
+                            n += 1;
                         }
-                        chunks[n] = page.bytes();
-                        n += 1;
-                        expect += 1;
+                    } else {
+                        let mut expect = pn;
+                        for (&page_pn, page) in guard.overflow.range(pn..) {
+                            if page_pn != expect || n >= max_pages {
+                                break;
+                            }
+                            chunks[n] = page.bytes();
+                            n += 1;
+                            expect += 1;
+                        }
                     }
-                }
-                if n >= 2 && let Some(result) = dst.write_page_batch(&chunks[..n]) {
+                    if n >= 2 {
+                        dst.write_page_batch(&chunks[..n]).map(|res| (n, res))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((n, result)) = hit_result {
                     let copied = match result {
                         Err(_) if pos != offset => break,
                         other => other?,
@@ -1925,6 +1947,66 @@ impl CachedFile {
                     pos += copied as u64;
                     if copied < n * PAGE_SIZE { break; }
                     continue;
+                }
+                if !self.in_memory && guard.get_mut(pn).is_none() {
+                    let headroom = guard.cap.map_or(max_pages, |c| c.saturating_sub(guard.len()));
+                    let mut want = 0;
+                    while want < max_pages.min(headroom)
+                        && guard.get_mut(pn + want as u32).is_none()
+                    {
+                        want += 1;
+                    }
+                    if want >= 2
+                        && let Ok(base) = PageCache::alloc_contiguous(want)
+                    {
+                        let page_start = pn as u64 * PAGE_SIZE as u64;
+                        let total_bytes = want * PAGE_SIZE;
+                        let on_disk = self.shared.on_disk_len.load(Ordering::Acquire);
+                        let raw = unsafe {
+                            core::slice::from_raw_parts_mut(base as *mut u8, total_bytes)
+                        };
+                        let read_res = if on_disk != LEN_UNKNOWN && page_start >= on_disk {
+                            raw.fill(0);
+                            Ok(0)
+                        } else {
+                            file.read_at(raw, page_start)
+                        };
+                        match read_res {
+                            Ok(read_len) => {
+                                if read_len < total_bytes {
+                                    raw[read_len..].fill(0);
+                                }
+                                for i in 0..want {
+                                    let p = unsafe { PageCache::from_raw(base + i * PAGE_SIZE, false) };
+                                    guard.put(pn + i as u32, p);
+                                }
+                                let slice = unsafe {
+                                    core::slice::from_raw_parts(base as *const u8, total_bytes)
+                                };
+                                let copied = if let Some(result) = dst.write_page_batch(&[slice]) {
+                                    match result {
+                                        Err(_) if pos != offset => break,
+                                        other => other?,
+                                    }
+                                } else {
+                                    match dst.write(slice) {
+                                        Err(_) if pos != offset => break,
+                                        other => other?,
+                                    }
+                                };
+                                pos += copied as u64;
+                                if copied < total_bytes { break; }
+                                continue;
+                            }
+                            Err(err) => {
+                                global_allocator().dealloc_pages(base, want, UsageKind::PageCache);
+                                if pos != offset {
+                                    break;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
             }
             let count = remaining.min(PAGE_SIZE - within);
@@ -1974,6 +2056,42 @@ impl CachedFile {
                 crate::profile::inc_page_cache_hit();
                 overwrite(page)?
             } else if count == PAGE_SIZE {
+                let max_pages = (buf.remaining() / PAGE_SIZE).min(128);
+                let headroom = cache.cap.map_or(max_pages, |c| c.saturating_sub(cache.len()));
+                let mut contiguous = 0;
+                while contiguous < max_pages.min(headroom)
+                    && cache.get_mut(pn + contiguous as u32).is_none()
+                {
+                    contiguous += 1;
+                }
+                if contiguous >= 2
+                    && let Ok(base) = PageCache::alloc_contiguous(contiguous)
+                {
+                    let total_bytes = contiguous * PAGE_SIZE;
+                    let raw = unsafe {
+                        core::slice::from_raw_parts_mut(base as *mut u8, total_bytes)
+                    };
+                    if let Err(err) = buf.read_exact(raw) {
+                        global_allocator().dealloc_pages(base, contiguous, UsageKind::PageCache);
+                        return Err(err.into());
+                    }
+                    let dirty = !self.in_memory;
+                    for i in 0..contiguous {
+                        let page = unsafe { PageCache::from_raw(base + i * PAGE_SIZE, dirty) };
+                        cache.put(pn + i as u32, page);
+                    }
+                    #[cfg(feature = "profile")]
+                    for _ in 0..contiguous {
+                        crate::profile::inc_page_cache_miss();
+                    }
+                    written += total_bytes;
+                    let new_len = offset + written as u64;
+                    if new_len > cached_len {
+                        cached_len = new_len;
+                        self.shared.cached_len.store(cached_len, Ordering::Release);
+                    }
+                    continue;
+                }
                 #[cfg(feature = "profile")]
                 crate::profile::inc_page_cache_miss();
                 // The old bytes are all replaced. Publish only after the input
