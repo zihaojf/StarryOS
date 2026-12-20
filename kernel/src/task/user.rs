@@ -81,12 +81,7 @@ pub fn new_user_task_shared(
                             let _pf_prof = crate::profile::PageFaultGuard::enter();
                             if let Some(guard) = irq.as_ref()
                                 && !return_pending(&curr, thr)
-                                && {
-                                    let memory = thr.proc_data.memory.read();
-                                    memory.aspace.try_lock().is_some_and(|mut space| {
-                                        space.try_fault_irq_off(addr, flags, guard)
-                                    })
-                                }
+                                && try_resident_fault(thr, addr, flags, guard)
                             {
                                 #[cfg(feature = "profile")]
                                 drop(_pf_prof);
@@ -133,7 +128,7 @@ fn return_pending(curr: &axtask::CurrentTask, thr: &super::Thread) -> bool {
         || thr.signal.has_signal_work()
 }
 
-#[inline]
+#[unsafe(link_section = ".text.switch.read.finish")]
 fn finish_turn(
     curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
     irq: &mut Option<NoPreemptIrqSave>,
@@ -226,6 +221,19 @@ fn return_to_user(curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut Us
 
     set_timer_state(curr, thr, TimerState::User);
     curr.clear_interrupt();
+}
+
+// Keep page table walks and frame allocation out of the stack frame used
+// to restore a waiting user task on every pipe handoff.
+#[inline(never)]
+fn try_resident_fault(
+    thr: &super::Thread, addr: memory_addr::VirtAddr, flags: axhal::trap::PageFaultFlags,
+    guard: &NoPreemptIrqSave,
+) -> bool {
+    let memory = thr.proc_data.memory.read();
+    memory.aspace.try_lock().is_some_and(|mut space| {
+        space.try_fault_irq_off(addr, flags, guard)
+    })
 }
 
 #[inline(never)]

@@ -183,7 +183,7 @@ pub(crate) struct PipeDescriptor {
 }
 
 impl PipeDescriptor {
-    #[inline]
+    #[unsafe(link_section = ".text.switch.core.read")]
     pub(crate) fn read_irq_off(
         &self, buf: *mut u8, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
     ) -> AxResult<LocalRead> {

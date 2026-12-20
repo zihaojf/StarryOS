@@ -99,7 +99,7 @@ impl PendingRead {
 
 // Keep ordinary I/O out of the large syscall dispatch frame. Both paths
 // share accounting and the caller's signal/preemption checks.
-#[inline]
+#[inline(never)]
 pub(crate) fn handle_syscall(
     uctx: &mut UserContext, _syscall_prof: crate::profile::SyscallGuard,
 ) -> Option<axtask::UserWait<PendingRead>> {

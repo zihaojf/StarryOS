@@ -20,8 +20,64 @@ pub(crate) enum FastCall {
 
 /// Only bounded, nonblocking operations are permitted here. None means
 /// retry with IRQs enabled and no outstanding descriptor or waiter.
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn try_irq_off(
+    uctx: &UserContext, thr: &crate::task::Thread, guard: &NoPreemptIrqSave,
+) -> Option<FastCall> {
+    let nr = uctx.sysno();
+    if nr == Sysno::read as usize || nr == Sysno::write as usize {
+        scalar_descriptor(uctx, guard)
+    } else {
+        other_irq_off(uctx, thr, guard)
+    }
+}
+
+// This is the first dispatch after a blocked reader resumes. Keep the
+// descriptor lookup and the pipe cases together, separate from mmap,
+// futex and vectored I/O, even when whole-program inlining is enabled.
+#[inline(never)]
+#[unsafe(link_section = ".text.switch.read.scalar")]
+fn scalar_descriptor(uctx: &UserContext, guard: &NoPreemptIrqSave) -> Option<FastCall> {
+    let nr = uctx.sysno();
+    let fd = uctx.arg0() as i32;
+    let buf = uctx.arg1() as *mut u8;
+    let len = uctx.arg2();
+    let mut reader = None;
+    let mut socket = None;
+    // SAFETY: UP only. No sleeping, wakeup or fault handling under the
+    // fd borrow. A suspended operation owns the original endpoint.
+    let action = unsafe { local_descriptor(fd, |file| {
+        if let DescriptorFile::Other(file) = file {
+            if let Some(regular) = file.downcast_ref::<File>() {
+                return scalar_io(regular, nr == Sysno::write as usize, buf, len, guard);
+            }
+            if (1..=64).contains(&len) && file.is::<crate::file::Socket>() {
+                socket = Some(file.clone());
+            }
+            return None;
+        }
+        let DescriptorFile::Pipe(pipe) = file else { return None };
+        if !(1..=8).contains(&len) { return None; }
+        if nr == Sysno::write as usize {
+            reader = pipe.write_irq_off(buf, len, guard)?;
+            return Some(FastCall::Done(Ok(len as isize)));
+        }
+        match pipe.read_irq_off(buf, len, guard) {
+            Ok(LocalRead::Wait(pin)) => Some(FastCall::Wait(super::ReadEndpoint::Pipe(pin))),
+            Ok(LocalRead::Copied(n)) => Some(FastCall::Done(Ok(n as isize))),
+            Err(e) => Some(FastCall::Done(Err(e))),
+            _ => None,
+        }
+    }) }?;
+    if let Some(socket) = socket {
+        return socket_io(&socket.downcast_arc().ok()?, uctx, guard, true);
+    }
+    if let Some(task) = reader { axtask::handoff_pipe_reader(task, guard); }
+    action
+}
+
+#[inline(never)]
+fn other_irq_off(
     uctx: &UserContext, thr: &crate::task::Thread, guard: &kernel_guard::NoPreemptIrqSave,
 ) -> Option<FastCall> {
     let nr = uctx.sysno();
@@ -38,43 +94,6 @@ pub(crate) fn try_irq_off(
             })
         }??;
         return socket_io(&file.downcast_arc().ok()?, uctx, guard, true);
-    }
-    if nr == Sysno::read as usize || nr == Sysno::write as usize {
-        let fd = uctx.arg0() as i32;
-        let buf = uctx.arg1() as *mut u8;
-        let len = uctx.arg2();
-        let mut reader = None;
-        let mut socket = None;
-        // SAFETY: UP only. No sleeping, wakeup or fault handling under the
-        // fd borrow. A suspended operation owns the original endpoint.
-        let action = unsafe { local_descriptor(fd, |file| {
-            if let DescriptorFile::Other(file) = file {
-                if let Some(regular) = file.downcast_ref::<File>() {
-                    return scalar_io(regular, nr == Sysno::write as usize, buf, len, guard);
-                }
-                if (1..=64).contains(&len) && file.is::<crate::file::Socket>() {
-                    socket = Some(file.clone());
-                }
-                return None;
-            }
-            let DescriptorFile::Pipe(pipe) = file else { return None };
-            if !(1..=8).contains(&len) { return None; }
-            if nr == Sysno::write as usize {
-                reader = pipe.write_irq_off(buf, len, guard)?;
-                return Some(FastCall::Done(Ok(len as isize)));
-            }
-            match pipe.read_irq_off(buf, len, guard) {
-                Ok(LocalRead::Wait(pin)) => Some(FastCall::Wait(super::ReadEndpoint::Pipe(pin))),
-                Ok(LocalRead::Copied(n)) => Some(FastCall::Done(Ok(n as isize))),
-                Err(e) => Some(FastCall::Done(Err(e))),
-                _ => None,
-            }
-        }) }?;
-        if let Some(socket) = socket {
-            return socket_io(&socket.downcast_arc().ok()?, uctx, guard, true);
-        }
-        if let Some(task) = reader { axtask::handoff_pipe_reader(task, guard); }
-        return action;
     }
     Some(FastCall::Done(if nr == Sysno::getppid as usize {
         sys_getppid()
@@ -227,7 +246,7 @@ fn overlaps(a: usize, n: usize, b: usize, m: usize) -> bool {
     a < b.saturating_add(m) && b < a.saturating_add(n)
 }
 
-#[inline]
+#[inline(never)]
 fn scalar_io(
     file: &File, write: bool, buf: *mut u8, len: usize, guard: &NoPreemptIrqSave,
 ) -> Option<FastCall> {
