@@ -379,8 +379,20 @@ pub fn poll_due_timers() {
 
 #[cold]
 fn poll_expired() {
-    let _guard = kernel_guard::NoPreemptIrqSave::new();
-    wake_due_timers(&_guard);
+    let guard = kernel_guard::NoPreemptIrqSave::new();
+    wake_due_timers(&guard);
+    // A hardware IRQ for a timer just consumed by polling may already be
+    // pending. Select a higher-priority waiter before restoring IRQs, but
+    // never cross a caller's nested preemption guard or cancel the alarm.
+    #[cfg(all(feature = "irq", feature = "preempt", not(feature = "smp")))]
+    {
+        let curr = crate::current();
+        if curr.is_need_resched() && curr.can_preempt(1) {
+            crate::current_run_queue::<kernel_guard::NoOp>().preempt_resched();
+            drop(guard);
+            crate::run_queue::reap_exited_tasks();
+        }
+    }
 }
 
 /// Yield to a newly runnable real-time task at a preemptible boundary.

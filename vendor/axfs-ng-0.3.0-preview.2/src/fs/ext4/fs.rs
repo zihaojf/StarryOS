@@ -33,7 +33,10 @@ const PAGES_PER_FILE: usize = 256;
 const PAGE_BYTES: usize = 4096;
 // Bound inode metadata separately: empty and sub-page files can exhaust
 // the inode slots well before the payload budget. Slots grow on demand.
-const MAX_DELAYED_FILES: usize = 65536;
+// The staged-name table grows on demand. Leave the separate retained
+// cache at its old ceiling and keep both page/byte budgets unchanged.
+const MAX_RETAINED_FILES: usize = 64 * 1024;
+const MAX_DELAYED_FILES: usize = 96 * 1024;
 const ACTIVE_SWEEP_INTERVAL: usize = 8192;
 const MAX_RETAINED_PAGES: usize = (128 << 20) / PAGE_BYTES;
 const MAX_DELAYED_PAGES: usize = (448 << 20) / PAGE_BYTES;
@@ -452,7 +455,9 @@ impl Ext4Filesystem {
             clean_pages_len: AtomicUsize::new(0),
             metadata_cache: Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
             metadata_absent: AtomicU32::new(0),
-            retained_files: Mutex::new(RetainedCache::new(file_limit, page_limit)),
+            retained_files: Mutex::new(RetainedCache::new(
+                file_limit.min(MAX_RETAINED_FILES), page_limit,
+            )),
             retained_io: Default::default(),
             #[cfg(feature = "times")]
             pending_closes: Default::default(),

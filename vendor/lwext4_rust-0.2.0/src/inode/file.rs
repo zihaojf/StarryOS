@@ -318,7 +318,10 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         let cur_len = self.size();
         if len < cur_len {
             self.truncate(len)?;
-        } else if len > cur_len {
+        } else if len == cur_len {
+            // Explicit reservation (including fallocate within EOF).
+            self.fill_small_hole(cur_len)?;
+        } else {
             self.fill_small_hole(cur_len)?;
             let block_size = get_block_size(self.superblock());
             let old_blocks = cur_len.div_ceil(block_size as u64) as u32;

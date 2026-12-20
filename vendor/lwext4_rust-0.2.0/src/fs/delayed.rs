@@ -688,10 +688,12 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     ) -> Ext4Result<Option<u64>> {
         let Some(slot) = self.delayed.nodes.position(id) else { return Ok(None) };
         let old = self.delayed.nodes.at(slot).attr.size;
-        if len == old || (len < old && grow_only) {
+        let hole = old != 0 && self.delayed.nodes.at(slot).attr.blocks == 0;
+        // An explicit equal-size set_len also implements mode-0 fallocate.
+        // In that case reserve real blocks even if EOF need not change.
+        if (len <= old && grow_only) || (len == old && !hole) {
             return Ok(Some(old));
         }
-        let hole = old != 0 && self.delayed.nodes.at(slot).attr.blocks == 0;
         if !hole || len > old {
             self.check_growth(if hole { 0 } else { old }, len)?;
         }
