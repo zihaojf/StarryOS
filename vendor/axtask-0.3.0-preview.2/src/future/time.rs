@@ -321,7 +321,7 @@ pub(crate) fn poll_idle_realtime() -> bool {
         if deadline == u64::MAX {
             return false;
         }
-        let window = if cpu_latency_us() <= 500 { 650_000 } else { DEFAULT_POLL_NS };
+        let window = if cpu_latency_us() <= 500 { 10_000_000 } else { DEFAULT_POLL_NS };
         let now = axhal::time::monotonic_time_nanos();
         if deadline.saturating_sub(now) > window {
             // Keep ordinary sleeps interrupt-driven until the polling tail.
@@ -446,40 +446,16 @@ fn try_short_sleep(task: &crate::TaskInner, deadline: TimeValue) -> bool {
     if target.saturating_sub(axhal::time::monotonic_time_nanos()) > 5_000_000 {
         return false;
     }
-    // Spend the long part of a lone low-latency wait in WFI. Reserve
-    // a polling tail for the interrupt delivery delay. Do not trade
-    // ready work for polling or displace any earlier comparator.
+    // Snapshot all eligibility checks together. Earlier or equal sleepers
+    // retain their place in the tree and their hardware fallback.
     let seq = {
-        #[cfg(feature = "preempt")]
-        if !task.can_preempt(0) || task.is_need_resched() {
-            return false;
-        }
-        let guard = kernel_guard::NoPreemptIrqSave::new();
+        let _guard = kernel_guard::NoPreemptIrqSave::new();
         if crate::current_run_queue::<kernel_guard::NoOp>().has_ready_tasks()
             || next_deadline().is_some_and(|other| other <= deadline)
         {
             return false;
         }
-        let seq = crate::run_queue::wake_seq();
-        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-        {
-            const TAIL: u64 = 550_000;
-            const MIN_IDLE: u64 = 160_000;
-            let now = axhal::time::monotonic_time_nanos();
-            if target.saturating_sub(now) > TAIL + MIN_IDLE && !task.is_interrupted_seqcst() {
-                let lead = target - TAIL;
-                // An earlier interrupt might already be pending. In that case
-                // drop the guard normally and recheck all wake conditions.
-                let armed = with_current(|r| {
-                    r.arm_earliest(lead);
-                    r.armed == lead
-                });
-                if armed {
-                    crate::api::idle_once(&guard);
-                }
-            }
-        }
-        seq
+        crate::run_queue::wake_seq()
     };
     loop {
         if crate::run_queue::wake_seq() != seq || task.is_interrupted_seqcst() {
