@@ -93,7 +93,14 @@ impl ProcessSignalManager {
     pub fn reset_actions_on_exec(&self) {
         let mut table = self.actions.lock();
         if let Some(owned) = Arc::get_mut(&mut *table) {
-            *owned.get_mut() = SignalActions::default();
+            for action in &mut owned.get_mut().0 {
+                if !matches!(
+                    action.disposition,
+                    SignalDisposition::Default | SignalDisposition::Ignore
+                ) {
+                    *action = SignalAction::default();
+                }
+            }
             return;
         }
         drop(table);
