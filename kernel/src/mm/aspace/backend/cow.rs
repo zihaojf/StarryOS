@@ -60,6 +60,7 @@ fn frame_counter(frame: PhysAddr) -> &'static AtomicU32 {
 
 #[inline]
 fn share_frame(frame: PhysAddr) -> AxResult {
+    if ZERO_FRAME.get() == Some(&frame) { return Ok(()); }
     let counter = frame_counter(frame);
     if axtask::SINGLE_CPU {
         let n = counter.load(Ordering::Relaxed);
@@ -75,6 +76,7 @@ fn share_frame(frame: PhysAddr) -> AxResult {
 
 #[inline]
 fn release_last_owner(frame: PhysAddr) -> bool {
+    if ZERO_FRAME.get() == Some(&frame) { return false; }
     let counter = frame_counter(frame);
     if axtask::SINGLE_CPU {
         let n = counter.load(Ordering::Relaxed);
@@ -247,12 +249,8 @@ impl AddrSpace {
         let mut pt = self.pt.cursor();
         let mut done = 0;
         for (i, &pa) in old[..count].iter().enumerate() {
-            if pa != zero {
-                if share_frame(zero).is_err() { break; }
-                if pt.remap(start + i * PAGE, zero, flags - MappingFlags::WRITE).is_err() {
-                    release_frame(zero, PageSize::Size4K);
-                    break;
-                }
+            if pa != zero && pt.remap(start + i * PAGE, zero, flags - MappingFlags::WRITE).is_err() {
+                break;
             }
             done += 1;
         }
@@ -269,9 +267,14 @@ impl AddrSpace {
 }
 
 fn acquire_zero_frame() -> AxResult<PhysAddr> {
-    let frame = *ZERO_FRAME.try_call_once(|| alloc_frame(true, PageSize::Size4K))?;
-    share_frame(frame)?;
-    Ok(frame)
+    // Pin once, before publication. A nonzero count makes COW and
+    // mprotect treat the page as shared even with only one PTE. No
+    // per-mapping counter updates are needed across address spaces.
+    ZERO_FRAME.try_call_once(|| {
+        let pa = alloc_frame(true, PageSize::Size4K)?;
+        frame_counter(pa).store(1, Ordering::Release);
+        Ok(pa)
+    }).copied()
 }
 
 /// One immutable entry-page image per hot static ELF. Its owner uses the
@@ -480,9 +483,8 @@ impl CowBackend {
         if count == 0 { return 0; }
         if access.contains(MappingFlags::READ) && !access.contains(MappingFlags::WRITE) {
             let Some(&zero) = ZERO_FRAME.get() else { return 0 };
-            return pt.map_4k_run(page, count, flags - MappingFlags::WRITE, || {
-                share_frame(zero).ok().map(|()| zero)
-            }).unwrap_or(0);
+            return pt.map_4k_run(page, count, flags - MappingFlags::WRITE, || Some(zero))
+                .unwrap_or(0);
         }
         let mut batch = AnonBatch::default();
         let block = cfg!(target_arch = "loongarch64") && page.is_aligned(16384usize) && count >= 4;
