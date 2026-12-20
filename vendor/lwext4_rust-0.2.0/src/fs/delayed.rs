@@ -583,6 +583,13 @@ impl<P: StagedPages> Delayed<P> {
         }
     }
 
+    #[inline]
+    fn available_bytes(&self) -> usize {
+        let extra = self.nodes.len.saturating_sub(DELAYED_BASE_FILES);
+        let meta = extra.saturating_mul(DELAYED_EXTRA_INODE_BYTES);
+        self.byte_limit.saturating_sub(self.bytes).saturating_sub(meta)
+    }
+
     pub(super) fn oldest(&self) -> Option<u32> {
         self.nodes.oldest(true).or_else(|| self.nodes.oldest(false))
             .map(|slot| self.nodes.at(slot).attr.ino)
@@ -889,7 +896,12 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if self.low_space(4) {
             return Ok(None);
         }
-        if self.delayed.nodes.len >= self.delayed.file_limit
+        // The extra record releases its byte allowance on removal. At the
+        // limit one eviction pays for one insertion, even for an empty file.
+        let live = self.delayed.nodes.len;
+        let low_budget = live >= DELAYED_BASE_FILES
+            && self.delayed.available_bytes() < DELAYED_EXTRA_INODE_BYTES;
+        if (live >= self.delayed.file_limit || low_budget)
             && let Some(id) = self.delayed.oldest() {
             self.materialize_for(id, MaterializeReason::FileLimit)?;
         }
@@ -1094,7 +1106,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     fn reclaim_for(&mut self, writer: u32, extra: usize) -> Ext4Result<bool> {
         let mut directory = None;
         for _ in 0..4 {
-            if extra <= self.delayed.byte_limit - self.delayed.bytes {
+            if extra <= self.delayed.available_bytes() {
                 return Ok(true);
             }
             let Some(slot) = self.delayed.nodes.oldest(true) else { break };
@@ -1102,7 +1114,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             if old == writer { break; }
             self.publish(old, MaterializeReason::ByteLimit, &mut directory)?;
         }
-        Ok(extra <= self.delayed.byte_limit - self.delayed.bytes)
+        Ok(extra <= self.delayed.available_bytes())
     }
 
     /// A cache may already have reserved the length. Validate capacity and
@@ -1125,7 +1137,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         {
             return false;
         }
-        if charge > self.delayed.byte_limit - self.delayed.bytes
+        if charge > self.delayed.available_bytes()
             && (!reclaim || !matches!(self.reclaim_for(id, charge), Ok(true)))
         {
             return false;
@@ -1166,7 +1178,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             return Err(data);
         }
         let p = self.delayed.nodes.at_mut(slot);
-        let budget = self.delayed.byte_limit - self.delayed.bytes;
+        let budget = self.delayed.available_bytes();
         let unit = H::Pages::GRANULARITY;
         let extra = match (&mut p.data, &mut data) {
             (Payload::Zero(len), Payload::Zero(_)) if *len == offset => {
@@ -1282,7 +1294,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let charge = p.data.charge();
         let new_charge = len.max(end as usize);
         let required = new_charge.saturating_sub(charge);
-        let available = self.delayed.byte_limit - self.delayed.bytes;
+        let available = self.delayed.available_bytes();
         if new_charge > self.delayed.byte_limit || required > available {
             if end > SMALL_BYTES as u64 || end > self.delayed.byte_limit as u64
                 || !self.reclaim_for(id, required)?

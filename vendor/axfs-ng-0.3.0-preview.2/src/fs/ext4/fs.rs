@@ -16,7 +16,9 @@ use axfs_ng_vfs::{
     path::MAX_NAME_LEN,
 };
 use kspin::{SpinNoPreempt as Mutex, SpinNoPreemptGuard as MutexGuard};
-use lwext4_rust::{FsConfig, ffi::EXT4_ROOT_INO};
+use lwext4_rust::{
+    DELAYED_BASE_FILES, DELAYED_EXTRA_INODE_BYTES, FsConfig, ffi::EXT4_ROOT_INO,
+};
 
 use super::{
     Ext4Disk, Inode,
@@ -36,11 +38,7 @@ const PAGE_BYTES: usize = 4096;
 // The staged-name table grows on demand. Leave the separate retained
 // cache at its old ceiling and keep both page/byte budgets unchanged.
 const MAX_RETAINED_FILES: usize = 64 * 1024;
-const BASE_DELAYED_FILES: usize = 96 * 1024;
 const MAX_DELAYED_FILES: usize = 256 * 1024;
-// Budget extra inode records, their slot maps and directory entries
-// separately from data. This is a planning allowance, not a preallocation.
-const EXTRA_INODE_BYTES: usize = 1024;
 const ACTIVE_SWEEP_INTERVAL: usize = 8192;
 const MAX_RETAINED_PAGES: usize = (128 << 20) / PAGE_BYTES;
 const MAX_DELAYED_PAGES: usize = (448 << 20) / PAGE_BYTES;
@@ -431,19 +429,16 @@ impl Ext4Filesystem {
         // Leave at least 192 MiB outside both budgets when growing them.
         let free_pages = axalloc::global_allocator().available_pages();
         let page_limit = (free_pages / 4).clamp(1, MAX_RETAINED_PAGES);
-        let base_files = (free_pages / 2).clamp(1, BASE_DELAYED_FILES);
-        // Keep the old budget on small mounts. With room to spare, keep
-        // bursts of small files from switching to synchronous per-inode
-        // publication while the payload cache is still almost empty.
-        // Never take more than a quarter of the space above both floors.
-        let spare = free_pages.saturating_sub(2 * page_limit + PAGE_RESERVE);
-        let extra_files = (spare / 4 * (PAGE_BYTES / EXTRA_INODE_BYTES))
-            .min(MAX_DELAYED_FILES - base_files);
-        let metadata_pages = (extra_files * EXTRA_INODE_BYTES).div_ceil(PAGE_BYTES);
         let delayed_pages = free_pages
-            .saturating_sub(page_limit + PAGE_RESERVE + metadata_pages)
+            .saturating_sub(page_limit + PAGE_RESERVE)
             .clamp(page_limit, MAX_DELAYED_PAGES);
-        let file_limit = base_files + extra_files;
+        // Share the existing byte budget between data and inode bursts.
+        // Leave the original data floor and at least half the byte budget
+        // for data even at the inode ceiling. Small mounts keep both limits.
+        let base = (free_pages / 2).clamp(1, DELAYED_BASE_FILES);
+        let lendable = (delayed_pages - page_limit).min(delayed_pages / 2);
+        let file_limit = (base + lendable * (PAGE_BYTES / DELAYED_EXTRA_INODE_BYTES))
+            .min(MAX_DELAYED_FILES);
         let ext4 = lwext4_rust::Ext4Filesystem::new_with_delayed_limits(
             Ext4Disk::new(dev), EXT4_CONFIG, file_limit, delayed_pages * PAGE_BYTES,
         ).map_err(into_vfs_err)?;

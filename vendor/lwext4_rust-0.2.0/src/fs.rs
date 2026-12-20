@@ -10,6 +10,12 @@ use crate::{
     util::get_block_size,
 };
 
+/// The original mount reserve covers the initial records. Larger bursts
+/// borrow a conservative KiB per live record from the data cache, including
+/// the name buckets, slot mapping and allocation overhead.
+pub const DELAYED_BASE_FILES: usize = 96 * 1024;
+pub const DELAYED_EXTRA_INODE_BYTES: usize = 1024;
+
 /// Trigger for successfully publishing a previously delayed inode.
 #[derive(Clone, Copy)]
 pub enum MaterializeReason {
