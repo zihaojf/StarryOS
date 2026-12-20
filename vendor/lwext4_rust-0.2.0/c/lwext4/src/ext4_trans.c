@@ -47,16 +47,6 @@
 int ext4_trans_set_block_dirty(struct ext4_buf *buf)
 {
 	int r = EOK;
-	buf->csum_fs = NULL;
-	buf->dirty_bg_mask = 0;
-	buf->dirty_bg_base = 0;
-	buf->dirty_inodes_mask = 0;
-	buf->dir_csum_dirty = false;
-	buf->verified_inodes_mask = 0;
-	buf->verified_group = 0;
-	buf->dir_ino = 0;
-	buf->dir_free_offset = 0;
-	buf->bitmap_bytes = 0;
 #if CONFIG_JOURNALING_ENABLE
 	struct ext4_fs *fs = buf->bc->bdev->fs;
 	struct ext4_block block = {

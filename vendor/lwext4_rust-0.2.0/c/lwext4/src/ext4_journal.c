@@ -1886,6 +1886,7 @@ static int jbd_journal_prepare(struct jbd_journal *journal,
 			ext4_free(jbd_buf);
 			continue;
 		}
+		ext4_fs_flush_buf_csums(jbd_buf->block.buf);
 		checksum = jbd_block_csum(journal->jbd_fs,
 					  jbd_buf->block.data,
 					  checksum,

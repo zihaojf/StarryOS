@@ -177,7 +177,7 @@ static void ext4_dir_publish_crc(struct ext4_inode_ref *parent, struct ext4_bloc
 
 static void ext4_dir_finish_block(struct ext4_inode_ref *parent, struct ext4_block *block)
 {
-	if (CONFIG_META_CSUM_ENABLE && !parent->fs->jbd_journal &&
+	if (CONFIG_META_CSUM_ENABLE &&
 	    ext4_sb_feature_ro_com(&parent->fs->sb, EXT4_FRO_COM_METADATA_CSUM) &&
 	    ext4_dir_get_tail(parent, (void *)block->data)) {
 		ext4_dir_publish_crc(parent, block);
@@ -653,7 +653,7 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 	struct ext4_block *block = &result->block;
 	struct ext4_dir_entry_tail *tail = NULL;
 	uint32_t size = ext4_sb_get_block_size(&parent->fs->sb);
-	bool defer_csum = CONFIG_META_CSUM_ENABLE && !parent->fs->jbd_journal &&
+	bool defer_csum = CONFIG_META_CSUM_ENABLE &&
 			  ext4_sb_feature_ro_com(&parent->fs->sb, EXT4_FRO_COM_METADATA_CSUM) &&
 			  ext4_dir_get_tail(parent, (void *)block->data) != NULL;
 	if (!defer_csum && CONFIG_META_CSUM_ENABLE && size <= 4096 && block->buf->dir_ino == parent->index &&
@@ -751,7 +751,7 @@ static void dir_insert(struct ext4_inode_ref *parent, struct ext4_block *block,
 	uint32_t bytes = size - sizeof(struct ext4_dir_entry_tail);
 	uint32_t off = (uint8_t *)entry - block->data;
 	uint32_t changed = sizeof(struct ext4_fake_dir_entry) + len;
-	bool defer_csum = CONFIG_META_CSUM_ENABLE && !parent->fs->jbd_journal &&
+	bool defer_csum = CONFIG_META_CSUM_ENABLE &&
 			  ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM) &&
 			  ext4_dir_get_tail(parent, (void *)block->data) != NULL;
 	if (defer_csum) {
@@ -810,7 +810,7 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 	if (hint && hint <= block_size - sizeof(struct ext4_fake_dir_entry) &&
 	    !(hint & 3) && dst_blk->buf->refctr == 1 &&
 	    !ext4_inode_has_flag(inode_ref->inode, EXT4_INODE_FLAG_INDEX) &&
-	    !inode_ref->fs->jbd_journal && dst_blk->buf->dir_ino == inode_ref->index &&
+	    dst_blk->buf->dir_ino == inode_ref->index &&
 	    dst_blk->buf->dir_generation == ext4_inode_get_generation(inode_ref->inode))
 		start = (void *)(dst_blk->data + hint);
 	else

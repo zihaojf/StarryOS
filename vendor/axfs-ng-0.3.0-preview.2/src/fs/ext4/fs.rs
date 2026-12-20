@@ -24,7 +24,7 @@ use super::{
 };
 use crate::highlevel::CachedFileShared;
 
-const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 2048 };
+const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 4096 };
 
 // Each mount retains at most 8 MiB
 // of clean file data in addition to its block-device cache.

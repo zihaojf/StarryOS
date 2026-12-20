@@ -655,7 +655,7 @@ int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref)
 				   ext4_sb_get_desc_size(&ref->fs->sb);
 		uint32_t slot = ref->index % dsc_cnt;
 		uint32_t base = ref->index - slot;
-		if (CONFIG_META_CSUM_ENABLE && !ref->fs->jbd_journal && slot < 64) {
+		if (CONFIG_META_CSUM_ENABLE && slot < 64) {
 			if (buf->dirty_bg_mask && buf->dirty_bg_base != base)
 				ext4_fs_flush_buf_csums(buf);
 			uint64_t prev_mask = buf->dirty_bg_mask;
@@ -851,7 +851,7 @@ int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
 		struct ext4_buf *buf = ref->block.buf;
 		uint32_t bit = inode_slot_bit(ref);
 		uint32_t siblings = buf->verified_inodes_mask & ~bit;
-		if (CONFIG_META_CSUM_ENABLE && !ref->fs->jbd_journal && bit != 0) {
+		if (CONFIG_META_CSUM_ENABLE && bit != 0) {
 			uint32_t prev_dirty = buf->dirty_inodes_mask;
 			int rc = ext4_trans_set_block_dirty(buf);
 			if (rc == EOK) {

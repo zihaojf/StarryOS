@@ -1382,7 +1382,7 @@ impl CachedFileShared {
             ext4_fs.ensure_len_raw(ino, len)?;
         }
 
-        const MAX_BATCH: usize = 16;
+        const MAX_BATCH: usize = 128;
         let mut buffer = Vec::new();
         let limit = dirty.len().min(MAX_BATCH);
         let batch = if limit > 1 && buffer.try_reserve_exact(limit * PAGE_SIZE).is_ok() {
@@ -2286,7 +2286,7 @@ impl CachedFile {
         if needs_extend {
             file.ensure_len(len)?;
         }
-        const MAX_BATCH: usize = 16;
+        const MAX_BATCH: usize = 128;
         let mut buffer = Vec::new();
         let limit = dirty.len().min(MAX_BATCH);
         let batch = if limit > 1 && buffer.try_reserve_exact(limit * PAGE_SIZE).is_ok() { limit } else { 1 };
@@ -2333,7 +2333,9 @@ impl CachedFile {
             file.ensure_len(len)?;
             max_written_end = len;
         }
-        file.sync(data_only)?;
+        if !_closing {
+            file.sync(data_only)?;
+        }
         for pn in dirty {
             guard.get_mut(pn).unwrap().dirty = false;
         }
