@@ -16,39 +16,6 @@ use crate::{
 pub(crate) enum FastCall {
     Done(axerrno::AxResult<isize>),
     Wait(super::ReadEndpoint),
-    Sleep(axhal::time::TimeValue),
-}
-
-// Copy only an already resident 64-bit absolute timeout. Relative waits,
-// clock errors and page faults keep their ordinary syscall handling.
-#[cfg(target_pointer_width = "64")]
-#[inline]
-fn prepare_sleep(uctx: &UserContext, guard: &NoPreemptIrqSave) -> Option<FastCall> {
-    use linux_raw_sys::general::{
-        CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME,
-    };
-
-    if uctx.arg1() as u32 != TIMER_ABSTIME {
-        return None;
-    }
-    let realtime = match uctx.arg0() as u32 {
-        CLOCK_REALTIME => true,
-        CLOCK_MONOTONIC | CLOCK_BOOTTIME => false,
-        _ => return None,
-    };
-    let mut stamp = [0u8; 16];
-    if !read_resident_guarded(uctx.arg2() as _, &mut stamp, guard) {
-        return None;
-    }
-    let Ok(value) = crate::time::decode_timespec(stamp) else {
-        return Some(FastCall::Done(Err(AxError::InvalidInput)));
-    };
-    let deadline = super::absolute_deadline(realtime, value);
-    if deadline <= axhal::time::wall_time() {
-        Some(FastCall::Done(Ok(0)))
-    } else {
-        Some(FastCall::Sleep(deadline))
-    }
 }
 
 /// Only bounded, nonblocking operations are permitted here. None means
@@ -127,10 +94,6 @@ fn other_irq_off(
             })
         }??;
         return socket_io(&file.downcast_arc().ok()?, uctx, guard, true);
-    }
-    #[cfg(target_pointer_width = "64")]
-    if nr == Sysno::clock_nanosleep as usize {
-        return prepare_sleep(uctx, guard);
     }
     Some(FastCall::Done(if nr == Sysno::getppid as usize {
         sys_getppid()

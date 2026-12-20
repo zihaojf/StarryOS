@@ -56,17 +56,6 @@ pub fn new_user_task_shared(
                             {
                                 crate::profile::record_syscall_entry(true);
                                 match action {
-                                    FastCall::Sleep(deadline) => {
-                                        drop(irq.take());
-                                        axtask::future::poll_rt_handoff(&curr);
-                                        axtask::check_preempt_pending();
-                                        let result = crate::syscall::sleep_absolute(deadline);
-                                        crate::syscall::set_result(&mut uctx, result);
-                                        #[cfg(feature = "profile")]
-                                        drop(accounting);
-                                        return_to_user(&curr, thr, &mut uctx);
-                                        continue;
-                                    }
                                     FastCall::Wait(endpoint) => {
                                         let read = PendingRead::new(endpoint, accounting);
                                         return Some(axtask::UserWait::new_irq_off(read, irq.take().unwrap()));
@@ -126,7 +115,7 @@ fn is_fast_irq_off_sysno(nr: usize) -> bool {
     const fn bit(s: Sysno) -> u64 { 1u64 << ((s as usize) & 63) }
     const W0: u64 = bit(Sysno::lseek) | bit(Sysno::read);
     const W1: u64 = bit(Sysno::write) | bit(Sysno::readv) | bit(Sysno::writev)
-        | bit(Sysno::futex) | bit(Sysno::clock_gettime) | bit(Sysno::clock_nanosleep);
+        | bit(Sysno::futex) | bit(Sysno::clock_gettime);
     const W3: u64 = bit(Sysno::sendto) | bit(Sysno::recvfrom)
         | bit(Sysno::brk) | bit(Sysno::munmap) | bit(Sysno::mmap) | bit(Sysno::madvise);
     const BITMAP: [u64; 4] = [W0, W1, 0, W3];
