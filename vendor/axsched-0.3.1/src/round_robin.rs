@@ -133,7 +133,7 @@ impl<T, const S: usize> BaseScheduler for RRScheduler<T, S> {
     }
 
     fn put_prev_task(&mut self, prev: Self::SchedItem, preempt: bool) {
-        if prev.time_slice() > 0 && preempt {
+        if preempt && prev.time_slice() > 0 {
             // A preempted task with budget goes in front of the reservation.
             if let Some(next) = self.reserved.take() {
                 self.ready_queue.push_front(next);

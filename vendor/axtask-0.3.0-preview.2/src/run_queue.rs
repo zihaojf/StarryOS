@@ -843,7 +843,11 @@ impl AxRunQueue {
                 // its peers. An explicit yield or a wakeup joins the tail.
                 self.rt_push(task, preempt && current_state == TaskState::Running);
             } else {
-                self.scheduler.lock().put_prev_task(task, preempt);
+                #[cfg(not(feature = "smp"))]
+                let scheduler = self.scheduler.get_mut();
+                #[cfg(feature = "smp")]
+                let mut scheduler = self.scheduler.lock();
+                scheduler.put_prev_task(task, preempt);
             }
             true
         } else {
