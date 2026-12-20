@@ -66,7 +66,72 @@ enum TimerWaiter {
     Sleeper { task: crate::AxTaskRef, realtime: bool },
 }
 
+// Deadline order for small sets of direct RT sleepers on one CPU.
+// The index vector is a permutation: a sorted live prefix followed by
+// free slots. Insertion moves byte-sized indices only. Expiry takes the
+// last live index, without allocation or moving another task reference.
+// Overflow and all ordinary timers stay in the original ordered tree.
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+struct RtSleepers {
+    slots: [Option<(TimerKey, crate::AxTaskRef)>; 16],
+    order: [u8; 16],
+    len: usize,
+}
+
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+impl RtSleepers {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; 16],
+            order: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn key(&self, index: usize) -> TimerKey {
+        self.slots[self.order[index] as usize].as_ref().unwrap().0
+    }
+
+    #[inline]
+    fn first(&self) -> Option<TimerKey> {
+        (self.len != 0).then(|| self.key(self.len - 1))
+    }
+
+    #[inline]
+    fn insert(&mut self, key: TimerKey, task: crate::AxTaskRef) {
+        let mut i = self.len;
+        let slot = self.order[i];
+        while i != 0 && key > self.key(i - 1) {
+            self.order[i] = self.order[i - 1];
+            i -= 1;
+        }
+        self.order[i] = slot;
+        self.slots[slot as usize] = Some((key, task));
+        self.len += 1;
+    }
+
+    #[inline]
+    fn remove(&mut self, i: usize) -> TimerWaiter {
+        let slot = self.order[i];
+        self.len -= 1;
+        if i != self.len {
+            self.order.copy_within(i + 1..=self.len, i);
+            self.order[self.len] = slot;
+        }
+        let (_, task) = self.slots[slot as usize].take().unwrap();
+        TimerWaiter::Sleeper { task, realtime: true }
+    }
+
+    fn find(&self, key: &TimerKey) -> Option<usize> {
+        // Only interrupted and spuriously woken tasks normally search.
+        (0..self.len).find(|&i| self.key(i) == *key)
+    }
+}
+
 struct TimerRuntime {
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    direct: RtSleepers,
     key: u64,
     wheel: BTreeMap<TimerKey, TimerWaiter>,
     #[cfg(all(feature = "irq", not(feature = "smp")))]
@@ -79,6 +144,8 @@ struct TimerRuntime {
 impl TimerRuntime {
     const fn new() -> Self {
         TimerRuntime {
+            #[cfg(all(feature = "irq", not(feature = "smp")))]
+            direct: RtSleepers::new(),
             key: 0,
             wheel: BTreeMap::new(),
             #[cfg(all(feature = "irq", not(feature = "smp")))]
@@ -131,7 +198,15 @@ impl TimerRuntime {
         if matches!(waiter, TimerWaiter::Sleeper { realtime: true, .. }) {
             self.rt_waiters += 1;
         }
-        self.wheel.insert(key, waiter);
+        match waiter {
+            #[cfg(all(feature = "irq", not(feature = "smp")))]
+            TimerWaiter::Sleeper { task, realtime: true }
+                if self.direct.len < self.direct.slots.len() =>
+            {
+                self.direct.insert(key, task);
+            }
+            other => { self.wheel.insert(key, other); }
+        }
         #[cfg(all(feature = "irq", not(feature = "smp")))]
         if self.rt_waiters != 0 {
             self.publish_deadline();
@@ -145,6 +220,16 @@ impl TimerRuntime {
         self.arm_wall_deadline(deadline);
 
         Some(key)
+    }
+
+    #[inline]
+    fn first_key(&self) -> Option<TimerKey> {
+        let tree = self.wheel.first_key_value().map(|(key, _)| *key);
+        #[cfg(all(feature = "irq", not(feature = "smp")))]
+        if let Some(head) = self.direct.first() {
+            return Some(tree.map_or(head, |other| head.min(other)));
+        }
+        tree
     }
 
     fn poll(&mut self, key: &TimerKey, cx: &mut Context<'_>) -> Poll<()> {
@@ -164,7 +249,7 @@ impl TimerRuntime {
         let next = if self.rt_waiters == 0 {
             u64::MAX
         } else {
-            Self::monotonic_ns(self.wheel.first_key_value().unwrap().0.deadline)
+            Self::monotonic_ns(self.first_key().unwrap().deadline)
         };
         POLL_DEADLINE_NS.store(next, Ordering::Relaxed);
     }
@@ -180,7 +265,14 @@ impl TimerRuntime {
     }
 
     fn cancel(&mut self, key: &TimerKey) {
-        if let Some(_waiter) = self.wheel.remove(key) {
+        #[cfg(all(feature = "irq", not(feature = "smp")))]
+        let removed = match self.direct.find(key) {
+            Some(i) => Some(self.direct.remove(i)),
+            None => self.wheel.remove(key),
+        };
+        #[cfg(not(all(feature = "irq", not(feature = "smp"))))]
+        let removed = self.wheel.remove(key);
+        if let Some(_waiter) = removed {
             #[cfg(all(feature = "irq", not(feature = "smp")))]
             {
                 self.removed(&_waiter);
@@ -192,6 +284,17 @@ impl TimerRuntime {
     }
 
     fn pop_due(&mut self, now: TimeValue) -> Option<TimerWaiter> {
+        #[cfg(all(feature = "irq", not(feature = "smp")))]
+        if let Some(head) = self.direct.first()
+            && self.wheel.first_key_value().is_none_or(|(key, _)| head < *key)
+        {
+            if head.deadline > now {
+                return None;
+            }
+            let waiter = self.direct.remove(self.direct.len - 1);
+            self.removed(&waiter);
+            return Some(waiter);
+        }
         let entry = self.wheel.first_entry()?;
         if entry.key().deadline > now {
             return None;
@@ -211,6 +314,8 @@ percpu_static! {
 pub(crate) fn check_timer_events() {
     let pending = with_current(|r| {
         r.armed = 0;
+        #[cfg(all(feature = "irq", not(feature = "smp")))]
+        if r.direct.len != 0 { return true; }
         !r.wheel.is_empty()
     });
     if pending {
@@ -280,7 +385,7 @@ fn with_current<R>(f: impl FnOnce(&mut TimerRuntime) -> R) -> R {
 /// epoch offset and must be rebased to monotonic time before it is handed to
 /// the hardware timer.
 pub fn next_deadline() -> Option<TimeValue> {
-    with_current(|r| r.wheel.keys().next().map(|k| k.deadline))
+    with_current(|r| r.first_key().map(|k| k.deadline))
 }
 
 /// Programs the hardware timer at `mono_ns`, overriding any earlier deadline.
@@ -562,7 +667,13 @@ pub fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), super::Inter
                 return Err(super::Interrupted);
             }
             // Only expiration removes this key. Ignore unrelated wakeups.
-            if !with_current(|r| r.wheel.contains_key(&key)) {
+            if !with_current(|r| {
+                // All direct keys precede or equal their own deadline.
+                // A wake after the queue has advanced past this key needs
+                // no search. Timer keys also order equal-deadline sleepers.
+                r.first_key().is_some_and(|first| first <= key)
+                    && (r.direct.find(&key).is_some() || r.wheel.contains_key(&key))
+            }) {
                 return Ok(());
             }
         }
