@@ -144,12 +144,13 @@ fn finish_turn(
     // An armed timer alone does not forbid a bounded operation. Charge the
     // kernel interval here too and recheck for a signal raised by that charge.
     if irq.is_some() && !return_pending(curr, thr) {
-        let armed = thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed);
-        set_timer_state(curr, thr, TimerState::User);
-        if armed && return_pending(curr, thr) {
-            set_timer_state(curr, thr, TimerState::Kernel);
-            drop(irq.take());
-            return_to_user(curr, thr, uctx);
+        if thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
+            set_timer_state(curr, thr, TimerState::User);
+            if return_pending(curr, thr) {
+                set_timer_state(curr, thr, TimerState::Kernel);
+                drop(irq.take());
+                return_to_user(curr, thr, uctx);
+            }
         }
     } else {
         drop(irq.take());
@@ -178,11 +179,9 @@ fn try_user_query_irq_off(
     {
         return false;
     }
-    set_timer_state(curr, thr, TimerState::Kernel);
     crate::profile::record_syscall_entry(true);
     let _prof = crate::profile::SyscallGuard::enter(nr);
     uctx.set_retval(val as usize);
-    set_timer_state(curr, thr, TimerState::User);
     true
 }
 

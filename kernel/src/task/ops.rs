@@ -190,9 +190,7 @@ pub(crate) fn account_timer_state(task: &TaskInner, thr: &Thread, state: TimerSt
 pub fn set_timer_state(task: &TaskInner, thr: &Thread, state: TimerState) {
     if thr.timers_armed.load(Ordering::Relaxed) {
         account_timer_state(task, thr, state);
-        return;
     }
-    thr.timer_state.store(state as u8, Ordering::Relaxed);
 }
 
 #[repr(C)]

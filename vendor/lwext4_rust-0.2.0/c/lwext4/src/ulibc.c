@@ -96,6 +96,18 @@ void *memset(void *s, int c, size_t n)
                 return s;
         volatile fill_word *words = (volatile fill_word *)p;
         const fill_word value = ONES * byte;
+        while (n >= 8 * sizeof(fill_word)) {
+                words[0] = value;
+                words[1] = value;
+                words[2] = value;
+                words[3] = value;
+                words[4] = value;
+                words[5] = value;
+                words[6] = value;
+                words[7] = value;
+                words += 8;
+                n -= 8 * sizeof(fill_word);
+        }
         while (n >= 4 * sizeof(fill_word)) {
                 words[0] = value;
                 words[1] = value;
