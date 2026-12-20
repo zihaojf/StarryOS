@@ -753,19 +753,6 @@ pub(crate) struct Release {
 impl Release {
     #[inline(always)]
     pub(crate) fn retire(&mut self, batch: &mut RetiredData, data: &mut InitialData, last: bool) {
-        // No heap or frame owner to transfer. Preserve the final flush
-        // even if the last entry in a mixed directory has no allocation.
-        if matches!(data, InitialData::Zero(_))
-            || matches!(data, InitialData::Bytes(buf) if buf.capacity() == 0)
-        {
-            if last { self.finish(batch); }
-            return;
-        }
-        self.retire_backed(batch, data, last);
-    }
-
-    #[inline(never)]
-    fn retire_backed(&mut self, batch: &mut RetiredData, data: &mut InitialData, last: bool) {
         match batch.collect(data) {
             Ok(false) if !last => {}
             Ok(_) => self.finish(batch),
