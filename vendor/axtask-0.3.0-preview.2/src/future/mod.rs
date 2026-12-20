@@ -73,11 +73,6 @@ pub fn block_on<F: IntoFuture>(f: F) -> F::Output {
         *woke.lock() = false;
         match fut.as_mut().poll(&mut cx) {
             Poll::Pending => {
-                // A poll may have crossed a deadline. Process it before
-                // borrowing the run queue, otherwise we may switch to a
-                // normal peer and switch straight back out. The woke
-                // latch below still handles wakeups during this check.
-                time::poll_rt_preempt();
                 let pending_yield = {
                     let mut rq = current_run_queue::<NoPreemptIrqSave>();
                     let woke = woke.lock();

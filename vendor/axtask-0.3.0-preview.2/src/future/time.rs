@@ -232,6 +232,17 @@ fn wake_due_timers() {
     // Retain the tree's root across interrupts. In particular, an early tick
     // with no due waiter should never allocate a second tree in IRQ context.
     let now = wall_time();
+    drain_due(now);
+    // Expiration runs with local IRQs masked. A wake callback or a pause
+    // of the virtual CPU may have crossed the next deadline. Take at most
+    // one more snapshot, so a busy producer cannot keep us here forever.
+    #[cfg(all(feature = "irq", not(feature = "smp")))]
+    if rt_timer_due() {
+        drain_due(wall_time());
+    }
+}
+
+fn drain_due(now: TimeValue) {
     while let Some(waiter) = with_current(|r| r.pop_due(now)) {
         // Enqueueing a task can itself rearm the scheduler tick. Release the
         // mutable runtime borrow before invoking either kind of wakeup.
@@ -467,6 +478,14 @@ pub fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), super::Inter
         let Some(key) = with_current(|r| r.add(deadline, waiter)) else {
             return Ok(());
         };
+        // The check in add() precedes tree insertion and programming the
+        // device. If the deadline passed there, do not park and switch
+        // away just to be put straight back on the run queue. The guard
+        // still serializes this cancellation with IRQ delivery.
+        if realtime && wall_time() >= deadline {
+            with_current(|r| r.cancel(&key));
+            return Ok(());
+        }
         loop {
             rq.block_local();
             if task.take_interrupt() {

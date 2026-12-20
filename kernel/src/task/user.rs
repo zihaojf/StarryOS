@@ -51,7 +51,12 @@ pub fn new_user_task_shared(
                             let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
                             if let Some(guard) = irq.as_ref()
                                 && is_fast_irq_off_sysno(uctx.sysno())
-                                && !return_pending(&curr, thr)
+                                && (!return_pending(&curr, thr)
+                                    || (uctx.sysno() == syscalls::Sysno::clock_gettime as usize
+                                        && curr.is_realtime()
+                                        && !curr.clock_query_pending()
+                                        && !thr.pending_exit()
+                                        && !thr.signal.has_signal_work()))
                                 && let Some(action) = crate::syscall::try_irq_off(&uctx, thr, guard)
                             {
                                 crate::profile::record_syscall_entry(true);

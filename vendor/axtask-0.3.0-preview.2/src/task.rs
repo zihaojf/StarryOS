@@ -404,6 +404,17 @@ impl TaskInner {
         self.interrupted.load(Ordering::Relaxed)
     }
 
+    /// Check for urgent work before a bounded, resident clock query.
+    /// A future alarm for a peer can stay armed through the query.
+    #[inline]
+    pub fn clock_query_pending(&self) -> bool {
+        #[cfg(feature = "preempt")]
+        if self.is_need_resched() {
+            return true;
+        }
+        self.interrupted.load(Ordering::Relaxed) || crate::future::rt_timer_due()
+    }
+
     /// Clears the interrupt state of the task.
     #[inline]
     pub fn clear_interrupt(&self) {
