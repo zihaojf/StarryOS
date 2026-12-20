@@ -64,7 +64,7 @@ pub fn new_user_task_shared(
                                         crate::syscall::set_result(&mut uctx, result);
                                         #[cfg(feature = "profile")]
                                         drop(accounting);
-                                        finish_turn(&curr, thr, &mut uctx, &mut irq);
+                                        finish_turn_fast(&curr, thr, &mut uctx, &mut irq);
                                         continue;
                                     }
                                 }
@@ -131,6 +131,29 @@ fn return_pending(curr: &axtask::CurrentTask, thr: &super::Thread) -> bool {
     curr.user_return_pending()
         || thr.pending_exit()
         || thr.signal.has_signal_work()
+}
+
+#[inline(always)]
+fn finish_turn_fast(
+    curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
+    irq: &mut Option<NoPreemptIrqSave>,
+) {
+    // Caller already verified `!return_pending(curr, thr)` before `try_irq_off`
+    // with IRQs disabled; only a wakeup-driven `need_resched` or an armed timer
+    // can require leaving the IRQ-off loop.
+    if curr.user_return_pending() {
+        drop(irq.take());
+        return_to_user(curr, thr, uctx);
+        return;
+    }
+    if thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
+        set_timer_state(curr, thr, TimerState::User);
+        if return_pending(curr, thr) {
+            set_timer_state(curr, thr, TimerState::Kernel);
+            drop(irq.take());
+            return_to_user(curr, thr, uctx);
+        }
+    }
 }
 
 #[inline]

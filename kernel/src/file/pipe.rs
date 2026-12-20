@@ -195,7 +195,6 @@ impl PipeDescriptor {
         // returns a pinned endpoint without resolving the fault here.
         unsafe { self.shared.tiny.with_irq_guard(guard, |tiny| {
             if !tiny.bulk_active && tiny.len != 0 {
-                if curr.take_interrupt() { return Err(AxError::Interrupted); }
                 let old_len = usize::from(tiny.len);
                 let n = len.min(old_len);
                 if !crate::mm::write_resident_guarded(buf, &tiny.buf[..n], guard) {
@@ -208,7 +207,6 @@ impl PipeDescriptor {
             if tiny.bulk_active || tiny.reader.is_some() || self.closed() || self.nonblocking() {
                 return Ok(LocalRead::SlowPipe(self.endpoint.clone()));
             }
-            if curr.take_interrupt() { return Err(AxError::Interrupted); }
             // Keep the original endpoint alive across a concurrent close or
             // dup2. Drop this reference directly without reopening the fd table.
             let pin = self.endpoint.clone();
