@@ -24,6 +24,50 @@ impl TimeValueLike for TimeValue {
     }
 }
 
+// Only the kernel buffer must be naturally aligned. Read the user ABI as
+// bytes so a mapped time value works at the same offsets on a resident
+// hit, after a page fault, or when there is pending signal work.
+#[cfg(target_pointer_width = "64")]
+#[inline]
+pub(crate) fn decode_timespec(bytes: [u8; 16]) -> AxResult<TimeValue> {
+    const { assert!(size_of::<timespec>() == 16) };
+    timespec {
+        tv_sec: i64::from_ne_bytes(bytes[..8].try_into().unwrap()) as _,
+        tv_nsec: i64::from_ne_bytes(bytes[8..].try_into().unwrap()) as _,
+    }
+    .try_into_time_value()
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+pub(crate) fn encode_timespec(tv: TimeValue) -> [u8; 16] {
+    const { assert!(size_of::<timespec>() == 16) };
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&tv.as_secs().to_ne_bytes());
+    bytes[8..].copy_from_slice(&u64::from(tv.subsec_nanos()).to_ne_bytes());
+    bytes
+}
+
+#[inline]
+pub(crate) fn read_timespec(src: *const timespec) -> AxResult<TimeValue> {
+    use starry_vm::VmPtr;
+    #[cfg(target_pointer_width = "64")]
+    return decode_timespec(src.cast::<[u8; 16]>().vm_read()?);
+    #[cfg(not(target_pointer_width = "64"))]
+    // SAFETY: this ABI structure consists solely of signed integers.
+    unsafe { src.vm_read_uninit()?.assume_init() }.try_into_time_value()
+}
+
+#[inline]
+pub(crate) fn write_timespec(dst: *mut timespec, tv: TimeValue) -> AxResult<()> {
+    use starry_vm::VmMutPtr;
+    #[cfg(target_pointer_width = "64")]
+    dst.cast::<[u8; 16]>().vm_write(encode_timespec(tv))?;
+    #[cfg(not(target_pointer_width = "64"))]
+    dst.vm_write(timespec::from_time_value(tv))?;
+    Ok(())
+}
+
 impl TimeValueLike for timespec {
     fn from_time_value(tv: TimeValue) -> Self {
         Self {

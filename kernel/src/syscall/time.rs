@@ -36,7 +36,7 @@ pub fn sys_clock_gettime(clock_id: __kernel_clockid_t, ts: *mut timespec) -> AxR
         }
         clock => system_clock(clock).ok_or(AxError::InvalidInput)?,
     };
-    ts.vm_write(timespec::from_time_value(now))?;
+    crate::time::write_timespec(ts, now)?;
     Ok(0)
 }
 
@@ -78,7 +78,7 @@ pub fn sys_clock_getres(clock_id: __kernel_clockid_t, res: *mut timespec) -> AxR
             CLOCK_REALTIME_COARSE | CLOCK_MONOTONIC_COARSE => TimeValue::from_millis(1),
             _ => TimeValue::from_nanos(1),
         };
-        res.vm_write(timespec::from_time_value(resolution))?;
+        crate::time::write_timespec(res, resolution)?;
     }
     Ok(0)
 }

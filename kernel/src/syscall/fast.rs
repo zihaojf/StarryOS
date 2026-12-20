@@ -25,9 +25,8 @@ pub(crate) enum FastCall {
 #[inline]
 fn prepare_sleep(uctx: &UserContext, guard: &NoPreemptIrqSave) -> Option<FastCall> {
     use linux_raw_sys::general::{
-        CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME, timespec,
+        CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME,
     };
-    use crate::time::TimeValueLike;
 
     if uctx.arg1() as u32 != TIMER_ABSTIME {
         return None;
@@ -41,11 +40,7 @@ fn prepare_sleep(uctx: &UserContext, guard: &NoPreemptIrqSave) -> Option<FastCal
     if !read_resident_guarded(uctx.arg2() as _, &mut stamp, guard) {
         return None;
     }
-    let request = timespec {
-        tv_sec: i64::from_ne_bytes(stamp[..8].try_into().unwrap()) as _,
-        tv_nsec: i64::from_ne_bytes(stamp[8..].try_into().unwrap()) as _,
-    };
-    let Ok(value) = request.try_into_time_value() else {
+    let Ok(value) = crate::time::decode_timespec(stamp) else {
         return Some(FastCall::Done(Err(AxError::InvalidInput)));
     };
     let deadline = super::absolute_deadline(realtime, value);
@@ -145,10 +140,16 @@ fn other_irq_off(
         sys_gettid()
     } else if nr == Sysno::clock_gettime as usize {
         let now = super::time::system_clock(uctx.arg0() as u32)?;
-        let mut bytes = [0u8; 16];
-        bytes[..8].copy_from_slice(&now.as_secs().to_ne_bytes());
-        bytes[8..].copy_from_slice(&u64::from(now.subsec_nanos()).to_ne_bytes());
-        write_resident_guarded(uctx.arg1() as _, &bytes, guard).then_some(Ok(0))?
+        #[cfg(target_pointer_width = "64")]
+        {
+            let bytes = crate::time::encode_timespec(now);
+            write_resident_guarded(uctx.arg1() as _, &bytes, guard).then_some(Ok(0))?
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let _ = now;
+            return None;
+        }
     } else if nr == Sysno::brk as usize || nr == Sysno::mmap as usize
         || nr == Sysno::munmap as usize || nr == Sysno::madvise as usize
     {

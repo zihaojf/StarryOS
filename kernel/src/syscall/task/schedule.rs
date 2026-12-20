@@ -9,7 +9,7 @@ use starry_vm::{VmMutPtr, VmPtr, vm_load, vm_write_slice};
 
 use crate::{
     task::{AsThread, TimerState, account_timer_state, get_process_data, get_process_group, get_task},
-    time::TimeValueLike,
+    time::{read_timespec, write_timespec},
 };
 
 pub fn sys_sched_yield() -> AxResult<isize> {
@@ -45,7 +45,7 @@ fn sleep_relative(req: TimeValue, rem: *mut timespec) -> AxResult<isize> {
         let remaining = deadline.saturating_sub(axhal::time::wall_time());
         if !remaining.is_zero() {
             if let Some(rem) = rem.nullable() {
-                rem.vm_write(timespec::from_time_value(remaining))?;
+                write_timespec(rem, remaining)?;
             }
             return Err(AxError::Interrupted);
         }
@@ -55,8 +55,7 @@ fn sleep_relative(req: TimeValue, rem: *mut timespec) -> AxResult<isize> {
 
 /// Sleep some nanoseconds.
 pub fn sys_nanosleep(req: *const timespec, rem: *mut timespec) -> AxResult<isize> {
-    // FIXME: AnyBitPattern
-    let req = unsafe { req.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
+    let req = read_timespec(req)?;
     sleep_relative(req, rem)
 }
 
@@ -72,8 +71,7 @@ pub fn sys_clock_nanosleep(
         CLOCK_MONOTONIC | CLOCK_BOOTTIME => false,
         _ => return Err(AxError::InvalidInput),
     };
-    // FIXME: AnyBitPattern
-    let req = unsafe { req.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
+    let req = read_timespec(req)?;
     if flags & TIMER_ABSTIME == 0 {
         return sleep_relative(req, rem);
     }
