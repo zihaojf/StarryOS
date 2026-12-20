@@ -184,6 +184,8 @@ static inline void ext4_dir_en_set_inode_type(struct ext4_sblock *sb,
  */
 bool ext4_dir_csum_verify(struct ext4_inode_ref *inode_ref,
 			  struct ext4_dir_en *dirent);
+bool ext4_dir_verify_leaf(struct ext4_inode_ref *parent,
+			  struct ext4_block *block);
 
 /**@brief Initialize directory iterator.
  * Set position to the first valid entry from the required position.

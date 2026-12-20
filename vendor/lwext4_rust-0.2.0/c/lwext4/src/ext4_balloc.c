@@ -331,8 +331,16 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 			ext4_balloc_change_bit(sb, bg, &blk, idx_in_bg_first, false);
 		} else {
 			ext4_bmap_bits_free(blk.data, idx_in_bg_first, free_cnt);
-			ext4_balloc_set_bitmap_csum(sb, bg, blk.data);
+			uint32_t bytes = 0;
+			uint32_t crc = 0;
+			if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
+				bytes = ext4_get32(sb, blocks_per_group) / 8;
+				crc = ext4_balloc_bitmap_csum(sb, blk.data);
+				ext4_balloc_store_bitmap_crc(sb, bg, crc);
+			}
 			ext4_trans_set_block_dirty(blk.buf);
+			blk.buf->bitmap_crc = crc;
+			blk.buf->bitmap_bytes = bytes;
 		}
 
 		count -= free_cnt;

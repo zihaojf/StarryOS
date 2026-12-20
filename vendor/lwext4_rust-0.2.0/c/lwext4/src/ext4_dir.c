@@ -124,7 +124,7 @@ bool ext4_dir_csum_verify(struct ext4_inode_ref *inode_ref,
 	return true;
 }
 
-static bool ext4_dir_verify_leaf(struct ext4_inode_ref *parent, struct ext4_block *block)
+bool ext4_dir_verify_leaf(struct ext4_inode_ref *parent, struct ext4_block *block)
 {
 	struct ext4_buf *buf = block->buf;
 	uint32_t generation = ext4_inode_get_generation(parent->inode);
