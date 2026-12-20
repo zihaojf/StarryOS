@@ -248,10 +248,12 @@ pub fn sys_link(old_path: *const c_char, new_path: *const c_char) -> AxResult<is
 /// flags: can be 0 or AT_REMOVEDIR
 /// return 0 when success, else return -1
 pub fn sys_unlinkat(dirfd: i32, path: *const c_char, flags: usize) -> AxResult<isize> {
-    crate::mm::with_vm_path_info::<true, _>(path, |path, separator| {
+    // Search backwards from the leaf only after validating the kernel
+    // snapshot. Directory lookups never need a second user-memory access.
+    crate::mm::with_vm_path(path, |path| {
         debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
         if dirfd == AT_FDCWD && flags == 0
-            && let Some(result) = FS_CONTEXT.unlink_sibling_at(path, separator)
+            && let Some(result) = FS_CONTEXT.unlink_sibling(path)
         {
             return result.map(|_| 0);
         }

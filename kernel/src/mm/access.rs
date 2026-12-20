@@ -379,16 +379,15 @@ unsafe fn copy_irq_off<const FROM_USER: bool>(dst: *mut u8, src: *const u8, len:
 /// fixup and cannot cross a page boundary. Stop before loading the next
 /// word if this one contains the terminator.
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-fn copy_path_words<const SPLIT: bool>(
+fn copy_path_words(
     start: usize,
     storage: &mut [MaybeUninit<u64>; 16],
-) -> AxResult<Option<(&str, Option<usize>)>> {
+) -> AxResult<Option<&str>> {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const ONES: u64 = 0x0101_0101_0101_0101;
 
     access_user_memory(|| {
         let mut high = 0;
-        let mut separator = None;
         for (i, slot) in storage.iter_mut().enumerate() {
             let offset = i * 8;
             let word: u64;
@@ -419,17 +418,6 @@ fn copy_path_words<const SPLIT: bool>(
             slot.write(word);
 
             let nul = word.wrapping_sub(ONES) & !word & HIGH;
-            if SPLIT {
-                // Test each byte exactly: the subtract-and-borrow NUL
-                // detector alone would give spurious trailing matches.
-                let x = word ^ (ONES * u64::from(b'/'));
-                let low = !HIGH;
-                let hits = !((x & low).wrapping_add(low) | x | low)
-                    & (nul.wrapping_sub(1) & !nul);
-                if hits != 0 {
-                    separator = Some(offset + 7 - hits.leading_zeros() as usize / 8);
-                }
-            }
             if nul == 0 {
                 high |= word;
                 continue;
@@ -454,7 +442,7 @@ fn copy_path_words<const SPLIT: bool>(
             } else {
                 str::from_utf8(bytes).map_err(|_| AxError::IllegalBytes)?
             };
-            return Ok(Some((path, separator)));
+            return Ok(Some(path));
         }
         Ok(None)
     })
@@ -465,23 +453,14 @@ pub(crate) fn with_vm_path<R>(
     ptr: *const c_char,
     f: impl FnOnce(&str) -> AxResult<R>,
 ) -> AxResult<R> {
-    with_vm_path_info::<false, _>(ptr, |path, _| f(path))
-}
-
-/// When requested, capture the last separator in the same aligned loads
-/// as the NUL terminator. The fallback scans the kernel snapshot only.
-pub(crate) fn with_vm_path_info<const SPLIT: bool, R>(
-    ptr: *const c_char,
-    f: impl FnOnce(&str, Option<usize>) -> AxResult<R>,
-) -> AxResult<R> {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     if ptr.addr() & 7 == 0 && check_access(ptr.addr(), 128).is_ok() {
         let mut words = [MaybeUninit::uninit(); 16];
-        if let Some((path, separator)) = copy_path_words::<SPLIT>(ptr.addr(), &mut words)? {
-            return f(path, separator);
+        if let Some(path) = copy_path_words(ptr.addr(), &mut words)? {
+            return f(path);
         }
     }
-    with_vm_string(ptr, |path| f(path, if SPLIT { path.rfind('/') } else { None }))
+    with_vm_string(ptr, f)
 }
 
 /// Load short paths on the stack, including paths straddling a page boundary.
