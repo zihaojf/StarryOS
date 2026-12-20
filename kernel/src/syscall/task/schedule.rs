@@ -78,11 +78,21 @@ pub fn sys_clock_nanosleep(
         return sleep_relative(req, rem);
     }
 
-    let deadline = timer_deadline(if realtime {
+    sleep_absolute(absolute_deadline(realtime, req))
+}
+
+#[inline]
+pub(crate) fn absolute_deadline(realtime: bool, req: TimeValue) -> TimeValue {
+    timer_deadline(if realtime {
         req
     } else {
         req.saturating_add(TimeValue::from_nanos(axhal::time::epochoffset_nanos()))
-    });
+    })
+}
+
+/// The deadline has already been copied and validated. Never enqueue it
+/// while the trap path still owns an interrupt or preemption guard.
+pub(crate) fn sleep_absolute(deadline: TimeValue) -> AxResult<isize> {
     // An already-reached absolute deadline requires no waiter or hardware IRQ.
     if deadline > axhal::time::wall_time()
         && sleep_interruptible_until(deadline).is_err()
