@@ -335,8 +335,8 @@ struct Reservations {
 }
 
 impl Reservations {
-    // The on-disk size extension allocates even the zero-filled prefix.
-    // Keep the reservation in the same 512-byte units as st_blocks.
+    // Dense files reserve their entire extent, in 512-byte st_blocks units.
+    // Small verified zero runs are represented by a logical EOF and no blocks.
     #[inline]
     fn resize(&mut self, attr: &mut FileAttr, size: u64) {
         let mask = attr.block_size - 1;
@@ -691,9 +691,16 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if len == old || (len < old && grow_only) {
             return Ok(Some(old));
         }
-        self.check_growth(old, len)?;
+        let hole = old != 0 && self.delayed.nodes.at(slot).attr.blocks == 0;
+        if !hole || len > old {
+            self.check_growth(if hole { 0 } else { old }, len)?;
+        }
         let p = self.delayed.nodes.at_mut(slot);
-        self.delayed.reserved.resize(&mut p.attr, len);
+        if hole && len < old {
+            p.attr.size = len;
+        } else {
+            self.delayed.reserved.resize(&mut p.attr, len);
+        }
         if len < p.data.len() as u64 {
             let charge = p.data.charge();
             p.data.truncate(len as usize);
@@ -994,15 +1001,23 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         };
         let disk = node.ino();
         let p = self.delayed.nodes.get(id).unwrap();
+        // A zero-only file needs a directory entry and an inode but no data
+        // blocks. Never discard an existing mapping on a publication retry.
+        let hole = attr.blocks == 0 && matches!(p.data, Payload::Zero(n) if n as u64 == attr.size)
+            && node.blocks_count() == 0;
         let mut offset = 0;
-        while offset < p.data.len() {
+        while !hole && offset < p.data.len() {
             let bytes = p.data.chunk(offset);
             if node.write_inner(bytes, offset as u64, Some(&mut self.delayed.tail))? != bytes.len() {
                 return Err((EIO as i32).into());
             }
             offset += bytes.len();
         }
-        node.set_len(attr.size)?;
+        if hole {
+            node.set_hole_len(attr.size);
+        } else {
+            node.set_len(attr.size)?;
+        }
         node.set_mode(attr.mode);
         node.set_owner(attr.uid as _, attr.gid as _);
         node.set_atime(&attr.atime);
@@ -1092,8 +1107,11 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         }
         let Some(slot) = self.delayed.nodes.position(id) else { return false };
         let p = self.delayed.nodes.at(slot);
+        // A nonempty initial payload can have zero charge only for
+        // Payload::Zero. Bound the cost of a later dense conversion.
+        let hole = charge == 0 && len <= SMALL_BYTES && p.attr.size == 0;
         if p.allocated || !p.data.is_empty() || p.attr.size > len as u64
-            || self.check_growth(p.attr.size, len as u64).is_err()
+            || (!hole && self.check_growth(p.attr.size, len as u64).is_err())
         {
             return false;
         }
@@ -1105,7 +1123,12 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let p = self.delayed.nodes.at_mut(slot);
         let Some(data) = take(p) else { return false };
         p.data = data;
-        self.delayed.reserved.resize(&mut p.attr, len as u64);
+        if hole {
+            debug_assert!(matches!(p.data, Payload::Zero(_)));
+            p.attr.size = len as u64;
+        } else {
+            self.delayed.reserved.resize(&mut p.attr, len as u64);
+        }
         self.delayed.bytes += charge;
         self.delayed.nodes.relink(slot, charge != 0);
         true
@@ -1123,9 +1146,12 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let Some(slot) = self.delayed.nodes.position(id) else { return Err(data) };
         let p = self.delayed.nodes.at(slot);
         let Some(end) = offset.checked_add(data.len()) else { return Err(data) };
+        let hole = p.attr.blocks == 0 && end <= SMALL_BYTES
+            && matches!((&p.data, &data), (Payload::Zero(_), Payload::Zero(_)));
+        let reserved = if p.attr.blocks == 0 { 0 } else { offset as u64 };
         if p.allocated || p.pins.creator.is_none() || p.pins.file.is_some()
             || p.attr.size != offset as u64 || data.is_empty()
-            || self.check_growth(offset as u64, end as u64).is_err()
+            || (!hole && self.check_growth(reserved, end as u64).is_err())
         {
             return Err(data);
         }
@@ -1158,7 +1184,11 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             _ => return Err(data),
         };
         self.delayed.bytes += extra;
-        self.delayed.reserved.resize(&mut p.attr, end as u64);
+        if hole {
+            p.attr.size = end as u64;
+        } else {
+            self.delayed.reserved.resize(&mut p.attr, end as u64);
+        }
         if let Some(now) = H::now() {
             p.attr.mtime = now;
             p.attr.ctime = now;
@@ -1231,7 +1261,11 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or(Ext4Error::new(EFBIG as _, None))?;
-        self.check_growth(p.attr.size, end)?;
+        // A partial overwrite inside a hole does not extend EOF, but the
+        // private representation will still need the entire dense prefix.
+        let final_size = p.attr.size.max(end);
+        let reserved = if p.attr.blocks == 0 { 0 } else { p.attr.size };
+        self.check_growth(reserved, final_size)?;
         // Mutation converts any representation to private bytes. Charge
         // the resulting allocation, including the previous zero prefix.
         let len = p.data.len();
@@ -1265,8 +1299,8 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             data[start..].copy_from_slice(&buf[..overlap]);
             data.extend_from_slice(&buf[overlap..]);
         }
-        if end > p.attr.size {
-            self.delayed.reserved.resize(&mut p.attr, end);
+        if final_size > reserved {
+            self.delayed.reserved.resize(&mut p.attr, final_size);
         }
         if charge == 0 && new_charge != 0 {
             self.delayed.nodes.relink(slot, true);

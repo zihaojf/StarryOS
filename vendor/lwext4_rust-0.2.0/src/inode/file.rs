@@ -151,11 +151,44 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         self.write_inner(buf, pos, None)
     }
 
+    // Only whole-file holes are created here. Reads already synthesize
+    // zeros for absent blocks. The first write converts a bounded small
+    // hole under the filesystem lock before exposing any allocated bytes.
+    pub(crate) fn set_hole_len(&mut self, size: u64) {
+        debug_assert_eq!(self.blocks_count(), 0);
+        // SAFETY: this regular inode has no mappings. Only EOF changes.
+        unsafe { ext4_inode_set_size(self.inner.inode, size) };
+        self.mark_dirty();
+    }
+
+    fn fill_small_hole(&mut self, old: u64) -> Ext4Result<()> {
+        if old == 0 || old > crate::fs::SMALL_BYTES as u64
+            || self.blocks_count() != 0 || self.inode_type() != InodeType::RegularFile
+        {
+            return Ok(());
+        }
+        self.set_hole_len(0);
+        // Grow from zero using the existing contiguous allocation, zeroing
+        // and rollback path. Restore the logical hole on allocation failure.
+        if let Err(e) = self.set_len(old) {
+            if self.blocks_count() != 0 || self.size() != 0 {
+                return Err((EIO as i32).into());
+            }
+            self.set_hole_len(old);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub(crate) fn write_inner(
         &mut self, mut buf: &[u8], pos: u64, tail: Option<&mut alloc::vec::Vec<u8>>,
     ) -> Ext4Result<usize> {
         unsafe {
+            if buf.is_empty() {
+                return Ok(0);
+            }
             let mut file_size = self.size();
+            self.fill_small_hole(file_size)?;
             if pos > file_size {
                 self.set_len(pos)?;
                 // If we extend the file, we need to update the file size.
@@ -166,9 +199,6 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             let block_count = file_size.div_ceil(block_size as u64) as u32;
             let bdev = (*self.inner.fs).bdev;
 
-            if buf.is_empty() {
-                return Ok(0);
-            }
             let to_be_written = buf.len();
 
             // TODO: symlink?
@@ -289,7 +319,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         if len < cur_len {
             self.truncate(len)?;
         } else if len > cur_len {
-            // TODO: correct implementation
+            self.fill_small_hole(cur_len)?;
             let block_size = get_block_size(self.superblock());
             let old_blocks = cur_len.div_ceil(block_size as u64) as u32;
             let new_blocks = len.div_ceil(block_size as u64) as u32;

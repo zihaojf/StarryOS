@@ -84,7 +84,7 @@ struct ZeroTail {
 
 // Only buffered growth of an empty regular inode enters this cache. A slot
 // collision, larger file or explicit flush writes the complete logical image.
-const SMALL_BYTES: usize = 16 * 1024;
+pub(crate) const SMALL_BYTES: usize = 16 * 1024;
 const SMALL_SLOTS: usize = 256;
 const SMALL_WAYS: usize = 4;
 
@@ -669,7 +669,11 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         if data.is_empty() || self.stage_write(ino,data,offset)? {return Ok(data.len());}
         let ino=self.disk_ino(ino);
 
-        if self.pending_slot(ino).is_some() || offset % 4096 != 0 {
+        // A published all-hole inode has no backing space to donate to the
+        // closed-page cache. Convert it through the checked write path.
+        if self.pending_slot(ino).is_some() || offset % 4096 != 0
+            || (offset < SMALL_BYTES as u64 && self.load_inode(ino)?.blocks_count() == 0)
+        {
             return self.write_at(ino, data, offset);
         }
         for (index, bytes) in data.chunks(4096).enumerate() {
@@ -702,7 +706,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             self.writeback(slot)?;
         }
         self.flush_closed_inode(ino)?;
-        self.make_space(end)?;
+        self.make_space(end.max(SMALL_BYTES as u64))?;
         self.inode_ref(ino)?.write_at(buf, offset)
     }
     pub fn ensure_len(&mut self, ino: u32, end: u64, on_growth: impl FnOnce()) -> Ext4Result<()> {
