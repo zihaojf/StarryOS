@@ -160,8 +160,42 @@ fn finish_io(uctx: &mut UserContext, sysno: Sysno, result: axerrno::AxResult<isi
     set_result(uctx, result);
 }
 
+// Preserve the original argument registers until signal delivery builds
+// the user frame. On sigreturn the instruction will be retried. Never
+// replay a positive (including partial) transfer or an EPIPE, and keep
+// timed waits such as poll and nanosleep interruptible.
+#[cold]
+#[inline(never)]
+fn restart_interrupted_io(uctx: &mut UserContext) -> bool {
+    if !matches!(
+        Sysno::new(uctx.sysno()),
+        Some(Sysno::read | Sysno::readv | Sysno::write | Sysno::writev | Sysno::wait4)
+    ) {
+        return false;
+    }
+    let curr = axtask::current();
+    let thr = curr.as_thread();
+    let Some(signo) = thr.signal.next_unblocked() else {
+        return false;
+    };
+    if !thr.proc_data.signal.can_restart(signo) && !thr.proc_data.signal.signal_ignored(signo) {
+        return false;
+    }
+    let instruction_size = if cfg!(target_arch = "x86_64") { 2 } else { 4 };
+    let Some(ip) = uctx.ip().checked_sub(instruction_size) else {
+        return false;
+    };
+    uctx.set_ip(ip);
+    true
+}
+
 #[inline(always)]
 pub(crate) fn set_result(uctx: &mut UserContext, result: axerrno::AxResult<isize>) {
+    if let Err(AxError::Interrupted) = result
+        && restart_interrupted_io(uctx)
+    {
+        return;
+    }
     uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
 }
 
@@ -782,24 +816,6 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
         }
     };
     debug!("Syscall {sysno} return {result:?}");
-
-    // wait4 must return to userspace to deliver an interrupting handler.
-    // With SA_RESTART, save a context that re-executes the syscall after the
-    // handler returns, keeping the original wait arguments intact.
-    if sysno == Sysno::wait4 && result == Err(AxError::Interrupted) {
-        let curr = axtask::current();
-        let thr = curr.as_thread();
-        let mut pending = thr.signal.pending();
-        if let Some(signo) = pending.dequeue(&!thr.signal.blocked())
-            && (thr.proc_data.signal.can_restart(signo)
-                || thr.proc_data.signal.signal_ignored(signo))
-        {
-            let instruction_size = if cfg!(target_arch = "x86_64") { 2 } else { 4 };
-            let syscall_ip = uctx.ip() - instruction_size;
-            uctx.set_ip(syscall_ip);
-            return;
-        }
-    }
 
     set_result(uctx, result);
 }

@@ -393,6 +393,14 @@ impl ThreadSignalManager {
         *self.stack.lock() = stack;
     }
 
+    /// Peek without consuming the signal. Match the local-before-process
+    /// order used when building the handler frame, including blocked bits.
+    pub fn next_unblocked(&self) -> Option<Signo> {
+        let mask = !self.blocked();
+        let mut local = self.pending.lock().set;
+        local.dequeue(&mask).or_else(|| self.proc.pending().dequeue(&mask))
+    }
+
     /// Gets current pending signals.
     pub fn pending(&self) -> SignalSet {
         self.pending.lock().set | self.proc.pending()
