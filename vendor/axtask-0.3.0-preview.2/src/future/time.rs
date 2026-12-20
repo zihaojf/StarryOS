@@ -446,16 +446,17 @@ fn try_short_sleep(task: &crate::TaskInner, deadline: TimeValue) -> bool {
     if target.saturating_sub(axhal::time::monotonic_time_nanos()) > 5_000_000 {
         return false;
     }
-    // Snapshot all eligibility checks together. Earlier or equal sleepers
-    // retain their place in the tree and their hardware fallback.
-    let seq = {
+    // If another timer is earlier, keep the current kernel stack only
+    // until that timer. This is the same polling interval that idle would
+    // cover, without switching to idle's page table and back. IRQs stay
+    // enabled throughout the wait. No waiter has been published for us.
+    let (seq, stop, peer_first) = {
         let _guard = kernel_guard::NoPreemptIrqSave::new();
-        if crate::current_run_queue::<kernel_guard::NoOp>().has_ready_tasks()
-            || next_deadline().is_some_and(|other| other <= deadline)
-        {
+        if crate::current_run_queue::<kernel_guard::NoOp>().has_ready_tasks() {
             return false;
         }
-        crate::run_queue::wake_seq()
+        let peer = next_deadline().filter(|d| *d <= deadline);
+        (crate::run_queue::wake_seq(), peer.map_or(target, TimerRuntime::monotonic_ns), peer.is_some())
     };
     loop {
         if crate::run_queue::wake_seq() != seq || task.is_interrupted_seqcst() {
@@ -466,7 +467,13 @@ fn try_short_sleep(task: &crate::TaskInner, deadline: TimeValue) -> bool {
             return false;
         }
         let now = axhal::time::monotonic_time_nanos();
-        if now >= target {
+        if now >= stop {
+            if peer_first {
+                // Leave ordering, priority and cancellation to the existing
+                // guarded timer queue. A concurrent IRQ may have done this.
+                poll_due_timers();
+                return false;
+            }
             if wall_time() < deadline {
                 return false;
             }

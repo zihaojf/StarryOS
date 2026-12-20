@@ -143,6 +143,17 @@ fn finish_turn(
     // The trap already charged the user interval before testing eligibility.
     // An armed timer alone does not forbid a bounded operation. Charge the
     // kernel interval here too and recheck for a signal raised by that charge.
+    // A future alarm for a peer need not force a full signal pass after
+    // a resident clock read. Recheck the deadline after sampling, and
+    // retain the normal return path for armed CPU timers or pending work.
+    if irq.is_some() && uctx.sysno() == syscalls::Sysno::clock_gettime as usize
+        && curr.is_realtime() && !curr.clock_query_pending()
+        && !thr.pending_exit() && !thr.signal.has_signal_work()
+        && !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        set_timer_state(curr, thr, TimerState::User);
+        return;
+    }
     if irq.is_some() && !return_pending(curr, thr) {
         let armed = thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed);
         set_timer_state(curr, thr, TimerState::User);
