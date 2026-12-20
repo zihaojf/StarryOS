@@ -1177,8 +1177,8 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         {
             return Err(data);
         }
-        let p = self.delayed.nodes.at_mut(slot);
         let budget = self.delayed.available_bytes();
+        let p = self.delayed.nodes.at_mut(slot);
         let unit = H::Pages::GRANULARITY;
         let extra = match (&mut p.data, &mut data) {
             (Payload::Zero(len), Payload::Zero(_)) if *len == offset => {
