@@ -79,7 +79,7 @@ fn metadata_socket(bound: IpListenEndpoint) -> smol::Socket<'static> {
 /// A TCP socket that provides POSIX-like APIs.
 pub struct TcpSocket {
     state: StateLock,
-    handle: SocketHandle,
+    handle: Option<SocketHandle>,
     local: spin::Once<Endpoint>,
 
     general: GeneralOptions,
@@ -95,7 +95,7 @@ impl TcpSocket {
     pub fn new() -> Self {
         Self {
             state: StateLock::new(State::Idle),
-            handle: SOCKET_SET.add(new_tcp_socket()),
+            handle: Some(SOCKET_SET.add(new_tcp_socket())),
 
             local: spin::Once::new(),
             general: GeneralOptions::new(),
@@ -165,7 +165,8 @@ impl TcpSocket {
         if sockets.iter().any(|(_, socket)| matches!(socket, smoltcp::socket::Socket::Raw(_))) {
             return false;
         }
-        let socket = sockets.get_mut::<smol::Socket>(self.handle);
+        let handle = self.handle.expect("local tcp socket cannot connect");
+        let socket = sockets.get_mut::<smol::Socket>(handle);
         if socket.state() != smol::State::Closed {
             return false;
         }
@@ -184,7 +185,7 @@ impl TcpSocket {
     fn new_connected(handle: SocketHandle) -> Self {
         let result = Self {
             state: StateLock::new(State::Connected),
-            handle,
+            handle: Some(handle),
 
             local: spin::Once::new(),
             general: GeneralOptions::new(),
@@ -197,6 +198,22 @@ impl TcpSocket {
                 .general
                 .set_device_mask(get_service().device_mask_for(&socket.get_bound_endpoint()));
         });
+        result
+    }
+
+    /// Creates a connected loopback TCP socket without allocating a smoltcp metadata slot.
+    fn new_local(local: Endpoint) -> Self {
+        let result = Self {
+            state: StateLock::new(State::Connected),
+            handle: None,
+
+            local: spin::Once::new(),
+            general: GeneralOptions::new(),
+            rx_closed: AtomicBool::new(false),
+            was_connected: AtomicBool::new(true),
+            poll_rx_closed: PollSet::new(),
+        };
+        result.local.call_once(|| local);
         result
     }
 }
@@ -219,16 +236,32 @@ impl TcpSocket {
     }
 
     fn with_smol_socket<R>(&self, f: impl FnOnce(&mut smol::Socket) -> R) -> R {
-        SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
+        let handle = self.handle.expect("local tcp socket has no smoltcp handle");
+        SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(handle, f)
     }
 
     /// Return transport measurements, including the wrapper's passive listener state.
     pub fn connection_info(&self) -> smol::ConnectionInfo {
-        let mut info = self.with_smol_socket(|socket| socket.connection_info());
         if let Some(local) = self.local.get() {
+            if let Some(handle) = self.handle {
+                let mut info = SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(handle, |socket| {
+                    socket.connection_info()
+                });
+                info.state = local.state();
+                info.mss = MSS;
+                return info;
+            }
+            let mut info = smol::Socket::new(
+                smol::SocketBuffer::new(Vec::new()),
+                smol::SocketBuffer::new(Vec::new()),
+            )
+            .connection_info();
             info.state = local.state();
             info.mss = MSS;
-        } else if self.is_listening() {
+            return info;
+        }
+        let mut info = self.with_smol_socket(|socket| socket.connection_info());
+        if self.is_listening() {
             info.state = smol::State::Listen;
         }
         info
@@ -250,7 +283,7 @@ impl TcpSocket {
                 self.was_connected.store(true, Ordering::Release);
                 self.state.set(State::Connected); // connected
                 debug!(
-                    "TCP socket {}: connected to {:?}",
+                    "TCP socket {:?}: connected to {:?}",
                     self.handle,
                     socket.remote_endpoint(),
                 );
@@ -298,10 +331,18 @@ impl Configurable for TcpSocket {
 
         match option {
             O::NoDelay(no_delay) => {
-                **no_delay = self.with_smol_socket(|socket| !socket.nagle_enabled());
+                **no_delay = if self.is_local() {
+                    true
+                } else {
+                    self.with_smol_socket(|socket| !socket.nagle_enabled())
+                };
             }
             O::KeepAlive(keep_alive) => {
-                **keep_alive = self.with_smol_socket(|socket| socket.keep_alive().is_some());
+                **keep_alive = if self.is_local() {
+                    false
+                } else {
+                    self.with_smol_socket(|socket| socket.keep_alive().is_some())
+                };
             }
             O::MaxSegment(max_segment) => {
                 **max_segment = if self.is_local() {
@@ -330,14 +371,18 @@ impl Configurable for TcpSocket {
 
         match option {
             O::NoDelay(no_delay) => {
-                self.with_smol_socket(|socket| {
-                    socket.set_nagle_enabled(!no_delay);
-                });
+                if !self.is_local() {
+                    self.with_smol_socket(|socket| {
+                        socket.set_nagle_enabled(!no_delay);
+                    });
+                }
             }
             O::KeepAlive(keep_alive) => {
-                self.with_smol_socket(|socket| {
-                    socket.set_keep_alive(keep_alive.then(|| Duration::from_secs(75)));
-                });
+                if !self.is_local() {
+                    self.with_smol_socket(|socket| {
+                        socket.set_keep_alive(keep_alive.then(|| Duration::from_secs(75)));
+                    });
+                }
             }
             _ => return Ok(false),
         }
@@ -376,7 +421,7 @@ impl SocketOps for TcpSocket {
                         .set_device_mask(get_service().device_mask_for(&endpoint));
                     Ok(())
                 })?;
-                debug!("TCP socket {}: binding to {}", self.handle, local_addr);
+                debug!("TCP socket {:?}: binding to {}", self.handle, local_addr);
                 Ok(())
             })
     }
@@ -479,15 +524,7 @@ impl SocketOps for TcpSocket {
         })?;
         let socket = match pending {
             Pending::Remote(handle) => TcpSocket::new_connected(handle),
-            Pending::Local(local) => {
-                let meta = metadata_socket(IpListenEndpoint {
-                    addr: Some(local.local.addr),
-                    port: local.local.port,
-                });
-                let connected = TcpSocket::new_connected(SOCKET_SET.add(meta));
-                connected.local.call_once(|| local);
-                connected
-            }
+            Pending::Local(local) => TcpSocket::new_local(local),
         };
         Ok(Socket::Tcp(socket))
     }
@@ -678,7 +715,7 @@ impl SocketOps for TcpSocket {
             guard.transit(State::Closed, || {
                 if how.has_write() {
                     self.with_smol_socket(|socket| {
-                        debug!("TCP socket {}: shutting down", self.handle);
+                        debug!("TCP socket {:?}: shutting down", self.handle);
                         socket.close();
                     });
                 }
@@ -775,14 +812,18 @@ impl Drop for TcpSocket {
         if self.is_local() {
             // Dropping the endpoint below publishes FIN and releases the pair
             // once the peer has also closed or left the accept queue.
-            remove_tcp_socket(self.handle);
+            if let Some(handle) = self.handle {
+                remove_tcp_socket(handle);
+            }
             return;
         }
         let was_active = matches!(self.state(), State::Connected | State::Listening);
         if let Err(err) = self.shutdown(Shutdown::Both) {
-            warn!("TCP socket {}: shutdown failed: {}", self.handle, err);
+            warn!("TCP socket {:?}: shutdown failed: {}", self.handle, err);
         }
-        remove_tcp_socket(self.handle);
+        if let Some(handle) = self.handle {
+            remove_tcp_socket(handle);
+        }
         if !was_active {
             // Shutdown already ran poll_interfaces() for Connected/Listening sockets.
             poll_interfaces();
