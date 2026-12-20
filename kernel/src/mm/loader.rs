@@ -286,7 +286,7 @@ impl ElfLoader {
 
         let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf, ldso.is_none())?;
         let ldso = ldso
-            .map(|elf| map_elf(uspace, crate::config::USER_INTERP_BASE, elf, false))
+            .map(|elf| map_elf(uspace, crate::config::USER_INTERP_BASE, elf, true))
             .transpose()?;
 
         let entry = VirtAddr::from_usize(

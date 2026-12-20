@@ -15,27 +15,38 @@ use crate::{
     SignalInfo, SignalSet, Signo, api::ThreadSignalManager,
 };
 
-/// Signal actions for a process.
-#[derive(Clone)]
-pub struct SignalActions(pub(crate) [SignalAction; 64]);
+static DEFAULT_ACTION: SignalAction = SignalAction {
+    flags: SignalActionFlags::empty(),
+    mask: SignalSet::from_u64(0),
+    disposition: SignalDisposition::Default,
+    restorer: None,
+};
 
-impl Default for SignalActions {
-    fn default() -> Self {
-        Self(array::from_fn(|_| SignalAction::default()))
-    }
-}
+/// Signal actions for a process.
+/// Stored behind `Option<Arc<_>>` so default and forked processes share the
+/// 2 KiB table copy-on-write without allocating or copying on `fork`/`execve`.
+#[derive(Clone, Default)]
+pub struct SignalActions(Option<Arc<[SignalAction; 64]>>);
 
 impl Index<Signo> for SignalActions {
     type Output = SignalAction;
 
+    #[inline]
     fn index(&self, signo: Signo) -> &SignalAction {
-        &self.0[signo as usize - 1]
+        match &self.0 {
+            Some(table) => &table[signo as usize - 1],
+            None => &DEFAULT_ACTION,
+        }
     }
 }
 
 impl IndexMut<Signo> for SignalActions {
+    #[inline]
     fn index_mut(&mut self, signo: Signo) -> &mut SignalAction {
-        &mut self.0[signo as usize - 1]
+        let table = self
+            .0
+            .get_or_insert_with(|| Arc::new(array::from_fn(|_| SignalAction::default())));
+        &mut Arc::make_mut(table)[signo as usize - 1]
     }
 }
 
@@ -93,12 +104,37 @@ impl ProcessSignalManager {
     pub fn reset_actions_on_exec(&self) {
         let mut table = self.actions.lock();
         if let Some(owned) = Arc::get_mut(&mut *table) {
-            for action in &mut owned.get_mut().0 {
-                if !matches!(
-                    action.disposition,
-                    SignalDisposition::Default | SignalDisposition::Ignore
-                ) {
-                    *action = SignalAction::default();
+            let actions = owned.get_mut();
+            let Some(arc) = &mut actions.0 else {
+                return;
+            };
+            if !arc
+                .iter()
+                .any(|a| matches!(a.disposition, SignalDisposition::Handler(_)))
+            {
+                return;
+            }
+            if let Some(arr) = Arc::get_mut(arc) {
+                for action in arr.iter_mut() {
+                    if matches!(action.disposition, SignalDisposition::Handler(_)) {
+                        *action = SignalAction::default();
+                    }
+                }
+            } else {
+                let mut has_ignore = false;
+                let arr = array::from_fn(|i| {
+                    let a = &arc[i];
+                    if matches!(a.disposition, SignalDisposition::Ignore) {
+                        has_ignore = true;
+                        a.clone()
+                    } else {
+                        SignalAction::default()
+                    }
+                });
+                if has_ignore {
+                    *arc = Arc::new(arr);
+                } else {
+                    actions.0 = None;
                 }
             }
             return;
