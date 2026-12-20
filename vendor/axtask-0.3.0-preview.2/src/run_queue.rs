@@ -527,6 +527,19 @@ impl AxRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
 
 #[cfg(not(feature = "smp"))]
 impl CurrentRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
+    /// A sleep that expires during enrollment would normally put the
+    /// waking task at the tail of its FIFO queue. Preserve earlier peers
+    /// without switching to idle or to a lower-priority task.
+    #[cfg(feature = "irq")]
+    pub(crate) fn yield_to_rt_peer(&mut self) {
+        let priority = self.current_task.rt_priority() as usize;
+        if self.current_task.is_realtime()
+            && self.inner.rt.get_mut().highest().is_some_and(|p| p >= priority)
+        {
+            self.yield_current();
+        }
+    }
+
     #[unsafe(link_section = ".text.switch.read.wait")]
     pub fn block_local(&mut self) {
         let curr = &self.current_task;

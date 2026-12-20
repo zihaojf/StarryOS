@@ -525,6 +525,15 @@ fn try_short_sleep(task: &crate::TaskInner, deadline: TimeValue) -> bool {
     }
 }
 
+// The caller has dropped its queue reference. Timer wakeups can borrow
+// the same queue, so finish the drain before taking another reference.
+#[cfg(all(feature = "irq", not(feature = "smp")))]
+#[cold]
+fn expired_rt_sleep() {
+    poll_due_timers();
+    crate::current_run_queue::<kernel_guard::NoPreemptIrqSave>().yield_to_rt_peer();
+}
+
 /// Sleep until an absolute wall-clock deadline or a pending signal.
 ///
 /// On one CPU the queue guard serializes timer enrollment, blocking and
@@ -545,6 +554,10 @@ pub fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), super::Inter
         }
         let waiter = TimerWaiter::Sleeper { task: task.clone(), realtime };
         let Some(key) = with_current(|r| r.add(deadline, waiter)) else {
+            if realtime {
+                drop(rq);
+                expired_rt_sleep();
+            }
             return Ok(());
         };
         // The check in add() precedes tree insertion and programming the
@@ -553,6 +566,8 @@ pub fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), super::Inter
         // still serializes this cancellation with IRQ delivery.
         if realtime && wall_time() >= deadline {
             with_current(|r| r.cancel(&key));
+            drop(rq);
+            expired_rt_sleep();
             return Ok(());
         }
         loop {
