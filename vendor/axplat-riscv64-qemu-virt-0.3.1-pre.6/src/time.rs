@@ -26,9 +26,15 @@ pub(super) fn init_early() {
     }
 }
 
+// A global capability is appropriate only on the uniprocessor build.
+#[cfg(all(feature = "irq", not(feature = "smp"), target_arch = "riscv64"))]
+static DIRECT_TIMER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 pub(super) fn init_percpu() {
     #[cfg(feature = "irq")]
     sbi_rt::set_timer(0);
+    #[cfg(all(feature = "irq", not(feature = "smp"), target_arch = "riscv64"))]
+    DIRECT_TIMER.store(axcpu::asm::has_stimecmp(), core::sync::atomic::Ordering::Relaxed);
 }
 
 struct TimeIfImpl;
@@ -66,6 +72,14 @@ impl TimeIf for TimeIfImpl {
     /// A timer interrupt will be triggered at the specified monotonic time deadline (in nanoseconds).
     #[cfg(feature = "irq")]
     fn set_oneshot_timer(deadline_ns: u64) {
-        sbi_rt::set_timer(Self::nanos_to_ticks(deadline_ns));
+        let ticks = Self::nanos_to_ticks(deadline_ns);
+        #[cfg(all(not(feature = "smp"), target_arch = "riscv64"))]
+        if DIRECT_TIMER.load(core::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: the platform probe confirmed supervisor timer access
+            // on this hart. All callers use the same monotonic tick domain.
+            unsafe { core::arch::asm!("csrw 0x14d, {}", in(reg) ticks, options(nostack)) };
+            return;
+        }
+        sbi_rt::set_timer(ticks);
     }
 }

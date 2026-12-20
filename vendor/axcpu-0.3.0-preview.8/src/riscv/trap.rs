@@ -41,6 +41,17 @@ fn handle_page_fault(tf: &mut TrapFrame, access_flags: PageFaultFlags) {
 fn riscv_trap_handler(tf: &mut TrapFrame) {
     let scause = scause::read();
     if let Ok(cause) = scause.cause().try_into::<I, E>() {
+        #[cfg(target_arch = "riscv64")]
+        if matches!(cause, Trap::Exception(E::IllegalInstruction)) {
+            unsafe extern "C" {
+                static ax_probe_stimecmp_read: u8;
+                static ax_probe_stimecmp_done: u8;
+            }
+            if tf.sepc == (&raw const ax_probe_stimecmp_read).addr() {
+                tf.sepc = (&raw const ax_probe_stimecmp_done).addr();
+                return;
+            }
+        }
         match cause {
             Trap::Exception(E::LoadPageFault) => handle_page_fault(tf, PageFaultFlags::READ),
             Trap::Exception(E::StorePageFault) => handle_page_fault(tf, PageFaultFlags::WRITE),

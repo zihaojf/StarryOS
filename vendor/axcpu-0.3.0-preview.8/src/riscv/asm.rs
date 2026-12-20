@@ -8,6 +8,37 @@ use riscv::register::{satp, sstatus, stvec};
 
 static KERNEL_PAGE_TABLE: AtomicUsize = AtomicUsize::new(0);
 
+// A single optional CSR read, after the supervisor trap vector is live.
+// Keep the two labels explicit: no dependence on compression or relaxation.
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".pushsection .text.ax_probe_stimecmp, \"ax\"",
+    ".balign 4",
+    ".global ax_probe_stimecmp",
+    "ax_probe_stimecmp:",
+    "li a0, 0",
+    ".global ax_probe_stimecmp_read",
+    "ax_probe_stimecmp_read:",
+    "csrr t0, 0x14d",
+    "li a0, 1",
+    ".global ax_probe_stimecmp_done",
+    "ax_probe_stimecmp_done:",
+    "ret",
+    ".popsection",
+);
+
+/// Reports whether S-mode may use the supervisor timer comparator.
+/// Call during platform initialization after setting up the trap vector.
+#[cfg(target_arch = "riscv64")]
+pub fn has_stimecmp() -> bool {
+    unsafe extern "C" {
+        fn ax_probe_stimecmp() -> usize;
+    }
+    // SAFETY: the probe only reads the CSR. Its illegal-instruction
+    // fixup returns zero on machines without Sstc or firmware delegation.
+    unsafe { ax_probe_stimecmp() != 0 }
+}
+
 /// Allows the current CPU to respond to interrupts.
 #[inline]
 pub fn enable_irqs() {
