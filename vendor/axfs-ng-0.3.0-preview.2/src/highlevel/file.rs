@@ -1245,7 +1245,7 @@ impl CachedFileShared {
             #[cfg(all(feature = "ext4", feature = "times"))]
             close_times: Default::default(),
             memory: None,
-            page_cache: Mutex::new(PageMap::new(256)),
+            page_cache: Mutex::new(PageMap::new(1024)),
             evict_listeners: Mutex::new(LinkedList::default()),
             cached_len: AtomicU64::new(LEN_UNKNOWN),
             on_disk_len: AtomicU64::new(LEN_UNKNOWN),

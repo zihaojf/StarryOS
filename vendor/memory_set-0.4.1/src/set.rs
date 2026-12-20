@@ -1,7 +1,7 @@
 use alloc::collections::BTreeMap;
 #[allow(unused_imports)] // this is a weird false alarm
 use alloc::vec::Vec;
-use core::fmt;
+use core::{cell::Cell, fmt};
 
 use memory_addr::{AddrRange, MemoryAddr};
 
@@ -10,6 +10,7 @@ use crate::{MappingBackend, MappingError, MappingResult, MemoryArea};
 /// A container that maintains memory mappings ([`MemoryArea`]).
 pub struct MemorySet<B: MappingBackend> {
     areas: BTreeMap<B::Addr, MemoryArea<B>>,
+    last_find: Cell<Option<(B::Addr, B::Addr, usize)>>,
 }
 
 impl<B: MappingBackend> MemorySet<B> {
@@ -17,6 +18,7 @@ impl<B: MappingBackend> MemorySet<B> {
     pub const fn new() -> Self {
         Self {
             areas: BTreeMap::new(),
+            last_find: Cell::new(None),
         }
     }
 
@@ -50,8 +52,16 @@ impl<B: MappingBackend> MemorySet<B> {
 
     /// Finds the memory area that contains the given address.
     pub fn find(&self, addr: B::Addr) -> Option<&MemoryArea<B>> {
+        if let Some((start, end, ptr)) = self.last_find.get() {
+            if addr >= start && addr < end {
+                return Some(unsafe { &*(ptr as *const MemoryArea<B>) });
+            }
+        }
         let candidate = self.areas.range(..=addr).next_back().map(|(_, a)| a);
-        candidate.filter(|a| a.va_range().contains(addr))
+        let found = candidate.filter(|a| a.va_range().contains(addr))?;
+        self.last_find
+            .set(Some((found.start(), found.end(), found as *const _ as usize)));
+        Some(found)
     }
 
     /// Finds a free area that can accommodate the given size.
@@ -110,6 +120,7 @@ impl<B: MappingBackend> MemorySet<B> {
         page_table: &mut B::PageTable,
         unmap_overlap: bool,
     ) -> MappingResult {
+        self.last_find.set(None);
         if area.va_range().is_empty() {
             return Err(MappingError::InvalidParam);
         }
@@ -131,6 +142,7 @@ impl<B: MappingBackend> MemorySet<B> {
     /// virtual address order. Used when cloning a populated address space:
     /// the backend must have installed any required PTEs before this call.
     pub fn append_mapped(&mut self, area: MemoryArea<B>) -> MappingResult {
+        self.last_find.set(None);
         if area.va_range().is_empty() {
             return Err(MappingError::InvalidParam);
         }
@@ -151,6 +163,7 @@ impl<B: MappingBackend> MemorySet<B> {
         size: usize,
         can_extend: impl FnOnce(&MemoryArea<B>) -> bool,
     ) -> MappingResult<bool> {
+        self.last_find.set(None);
         let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
         if size == 0 {
             return Err(MappingError::InvalidParam);
@@ -181,6 +194,7 @@ impl<B: MappingBackend> MemorySet<B> {
         size: usize,
         page_table: &mut B::PageTable,
     ) -> MappingResult {
+        self.last_find.set(None);
         let range =
             AddrRange::try_from_start_size(start, size).ok_or(MappingError::InvalidParam)?;
         if range.is_empty() {
@@ -246,6 +260,7 @@ impl<B: MappingBackend> MemorySet<B> {
 
     /// Remove all memory areas and the underlying mappings.
     pub fn clear(&mut self, page_table: &mut B::PageTable) -> MappingResult {
+        self.last_find.set(None);
         for (_, area) in self.areas.iter() {
             area.unmap_area(page_table)?;
         }
@@ -324,6 +339,7 @@ impl<B: MappingBackend> MemorySet<B> {
         update_flags: impl Fn(B::Flags) -> Option<B::Flags>,
         page_table: &mut B::PageTable,
     ) -> MappingResult {
+        self.last_find.set(None);
         let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
         if size == 0 {
             return Ok(());
