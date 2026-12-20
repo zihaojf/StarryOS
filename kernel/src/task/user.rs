@@ -72,7 +72,8 @@ pub fn new_user_task_shared(
                             // Fall back before blocking, resolving faults or
                             // running arbitrary file operations. Count only once.
                             drop(irq.take());
-                            axtask::future::poll_rt_preempt();
+                            axtask::future::poll_rt_handoff(&curr);
+                            axtask::check_preempt_pending();
                             if let Some(wait) = handle_syscall(&mut uctx, accounting) {
                                 return Some(wait);
                             }
@@ -218,7 +219,7 @@ fn return_to_user(curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut Us
     // or tick that set `need_resched` while returning through kernel mode.
     // Check `need_resched` before re-entering user space without extra
     // preempt-counter RMWs when no reschedule is pending.
-    axtask::future::poll_due_timers();
+    axtask::future::poll_rt_handoff(curr);
     axtask::check_preempt_pending();
 
     set_timer_state(curr, thr, TimerState::User);

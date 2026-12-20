@@ -412,7 +412,7 @@ impl TaskInner {
         if self.is_need_resched() {
             return true;
         }
-        self.interrupted.load(Ordering::Relaxed) || crate::future::rt_timer_due()
+        self.interrupted.load(Ordering::Relaxed) || crate::future::rt_return_urgent(self)
     }
 
     /// Clears the interrupt state of the task.

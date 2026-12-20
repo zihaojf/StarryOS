@@ -337,7 +337,7 @@ pub(crate) fn poll_idle_realtime() -> bool {
         if crate::run_queue::wake_seq() != seq {
             return true;
         }
-        core::hint::spin_loop();
+        // On one CPU only the clock or an interrupt can end this wait.
     }
     poll_due_timers();
     true
@@ -366,6 +366,54 @@ pub fn rt_timer_due() -> bool {
     }
     #[cfg(not(all(feature = "irq", not(feature = "smp"))))]
     false
+}
+
+// Do not start another ordinary syscall or user turn within the last
+// short handoff budget of a low-latency real-time wakeup. This hint
+// never expires a timer early. All other builds retain the usual checks.
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+const HANDOFF_NS: u64 = 55_000;
+
+/// True when an ordinary user task should leave the resident fast path.
+#[inline(always)]
+pub fn rt_return_urgent(task: &crate::TaskInner) -> bool {
+    #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    {
+        let target = POLL_DEADLINE_NS.load(Ordering::Relaxed);
+        if target == u64::MAX { return false; }
+        let now = axhal::time::monotonic_time_nanos();
+        return now >= target || (target - now <= HANDOFF_NS && !task.is_realtime()
+            && cpu_latency_us() <= 500);
+    }
+    #[allow(unreachable_code)]
+    { let _ = task; rt_timer_due() }
+}
+
+/// Check the next low-latency alarm outside any IRQ or scheduler guard.
+/// Wait only for this one deadline and stop on any wake or reschedule.
+#[inline]
+pub fn poll_rt_handoff(task: &crate::TaskInner) {
+    #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    if has_realtime_timer() && !task.is_realtime() && cpu_latency_us() <= 500
+        && axhal::asm::irqs_enabled()
+    {
+        let deadline = POLL_DEADLINE_NS.load(Ordering::Relaxed);
+        let now = axhal::time::monotonic_time_nanos();
+        if deadline > now && deadline - now <= HANDOFF_NS {
+            let seq = crate::run_queue::wake_seq();
+            while axhal::time::monotonic_time_nanos() < deadline {
+                if crate::run_queue::wake_seq() != seq || task.is_interrupted_seqcst()
+                    || POLL_DEADLINE_NS.load(Ordering::Relaxed) != deadline
+                {
+                    break;
+                }
+                #[cfg(feature = "preempt")]
+                if task.is_need_resched() || !task.can_preempt(0) { break; }
+            }
+        }
+    }
+    let _ = task;
+    poll_due_timers();
 }
 
 /// Catch a late timer interrupt at a scheduling boundary. Do not reset
@@ -473,7 +521,7 @@ fn try_short_sleep(task: &crate::TaskInner, deadline: TimeValue) -> bool {
             note_rt_wakeup(now);
             return true;
         }
-        core::hint::spin_loop();
+        // On one CPU only the clock or an interrupt can end this wait.
     }
 }
 
