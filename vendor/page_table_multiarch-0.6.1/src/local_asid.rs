@@ -29,7 +29,8 @@ static LA_BASE_FREE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU
 #[cfg(target_arch = "loongarch64")]
 pub unsafe fn enable_base_slots() {
     // Bit 31 distinguishes a full set of reservations from an unsupported TLB.
-    LA_BASE_FREE.store((1 << 31) | 0x1fff, Ordering::Release);
+    // Bits 0..6: STLB ways 0..6; bits 7..13: 7 eight-entry MTLB groups (2048..2103).
+    LA_BASE_FREE.store((1 << 31) | 0x3fff, Ordering::Release);
 }
 
 #[cfg(target_arch = "loongarch64")]

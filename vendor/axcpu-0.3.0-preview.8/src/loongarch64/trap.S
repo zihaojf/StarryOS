@@ -540,7 +540,7 @@ small_associative_fill:
     csrwr   $t4, 0x35
     la.pcrel $t4, LA_BASE_FREE
     ld.wu   $t2, $t4, 0
-    bstrpick.d $t1, $t2, 12, 0
+    bstrpick.d $t1, $t2, 13, 0
     beqz    $t1, .Lshared_way
     sub.w   $t1, $zero, $t2
     and     $t1, $t1, $t2
@@ -558,7 +558,9 @@ small_associative_fill:
     b       .Lplaced
 .Lshared_way:
     csrrd   $t4, 0x35
-    addi.d  $t2, $zero, 7
+    csrrd   $t2, 0x18
+    andi    $t2, $t2, 3
+    addi.d  $t2, $t2, 4
     b       .Lprivate_way
 
 .Llearn_set:
