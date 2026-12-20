@@ -15,27 +15,30 @@ use crate::{
     SignalInfo, SignalSet, Signo, api::ThreadSignalManager,
 };
 
-/// Signal actions for a process.
-#[derive(Clone)]
-pub struct SignalActions(pub(crate) [SignalAction; 64]);
-
-impl Default for SignalActions {
-    fn default() -> Self {
-        Self(array::from_fn(|_| SignalAction::default()))
-    }
+/// Fork gets a private table, with immutable blocks shared until a
+/// disposition is changed. CLONE_SIGHAND still shares the outer lock.
+/// No block is needed for an untouched group or after an exec reset.
+#[derive(Clone, Default)]
+pub struct SignalActions {
+    blocks: [Option<Arc<[SignalAction; 8]>>; 8],
+    default: SignalAction,
 }
 
 impl Index<Signo> for SignalActions {
     type Output = SignalAction;
 
     fn index(&self, signo: Signo) -> &SignalAction {
-        &self.0[signo as usize - 1]
+        let n = signo as usize - 1;
+        self.blocks[n / 8].as_ref().map_or(&self.default, |b| &b[n % 8])
     }
 }
 
 impl IndexMut<Signo> for SignalActions {
     fn index_mut(&mut self, signo: Signo) -> &mut SignalAction {
-        &mut self.0[signo as usize - 1]
+        let n = signo as usize - 1;
+        let block = self.blocks[n / 8]
+            .get_or_insert_with(|| Arc::new(array::from_fn(|_| SignalAction::default())));
+        &mut Arc::make_mut(block)[n % 8]
     }
 }
 

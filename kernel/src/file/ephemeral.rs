@@ -64,7 +64,14 @@ impl Drop for Ephemeral {
             let next = slot.generation.load(Ordering::Relaxed).wrapping_add(1);
             slot.generation.store(next, Ordering::Release);
             // Retire the creator ticket before dropping a promoted inode.
-            unsafe { *slot.state.data_ptr() = None };
+            // Drop in place, then initialize the empty state directly. A
+            // plain assignment can move the inactive payload through the
+            // stack. The free bit remains clear throughout this transition.
+            unsafe {
+                let state = slot.state.data_ptr();
+                core::ptr::drop_in_place(state);
+                state.write(None);
+            }
             FREE[self.0 / BITS].fetch_or(1 << (self.0 % BITS), Ordering::Release);
         }
     }

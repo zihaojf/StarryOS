@@ -190,6 +190,9 @@ impl Names {
     // A failed subsequent create can leave only the inline table empty.
     fn for_create(&mut self, parent: u32) -> Ext4Result<&mut DirectoryNames> {
         if parent != self.current.parent {
+            // A sequence of populated sibling directories often has a
+            // similar fanout. Size only a new table, never an existing one.
+            let expected = self.current.len.min(128);
             if self.current.len != 0 {
                 self.others.try_reserve(1, DirectoryNames::hash)
                     .map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
@@ -204,6 +207,11 @@ impl Names {
                 self.current = entry.remove().0;
             } else {
                 self.current.parent = parent;
+                if self.current.buckets.is_empty() && expected > 32 {
+                    // Bound speculative space to 256 buckets. A failed
+                    // reservation leaves vacant() free to try the small table.
+                    let _ = self.current.resize((expected * 2).next_power_of_two());
+                }
             }
         }
         Ok(&mut self.current)

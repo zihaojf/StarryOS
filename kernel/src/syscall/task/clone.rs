@@ -225,7 +225,8 @@ impl CloneArgs {
             } else if flags.contains(CloneFlags::CLEAR_SIGHAND) {
                 Arc::new(SpinNoIrq::new(Default::default()))
             } else {
-                Arc::new(SpinNoIrq::new(old_proc_data.signal.actions().lock().clone()))
+                let inherited = old_proc_data.signal.with_actions(Clone::clone);
+                Arc::new(SpinNoIrq::new(inherited))
             };
 
             let mut proc_data = ProcessData::new(
