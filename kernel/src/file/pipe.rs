@@ -197,11 +197,13 @@ impl PipeDescriptor {
             if !tiny.bulk_active && tiny.len != 0 {
                 let old_len = usize::from(tiny.len);
                 let n = len.min(old_len);
-                if !crate::mm::write_resident_guarded(buf, &tiny.buf[..n], guard) {
+                if !crate::mm::write_resident_top_level(buf, &tiny.buf[..n], guard) {
                     return Ok(LocalRead::SlowPipe(self.endpoint.clone()));
                 }
-                tiny.buf.copy_within(n..old_len, 0);
-                tiny.len -= n as u8;
+                if n < old_len {
+                    tiny.buf.copy_within(n..old_len, 0);
+                }
+                tiny.len = (old_len - n) as u8;
                 return Ok(LocalRead::Copied(n));
             }
             if tiny.bulk_active || tiny.reader.is_some() || self.closed() || self.nonblocking() {
@@ -225,7 +227,7 @@ impl PipeDescriptor {
         debug_assert!(axtask::USER_WAIT_SUPPORTED && (1..=8).contains(&len));
         if !self.is_write() || self.closed() { return None; }
         let mut bytes = [0u8; 8];
-        if !crate::mm::read_resident_guarded(buf, &mut bytes[..len], guard) { return None; }
+        if !crate::mm::read_resident_top_level(buf, &mut bytes[..len], guard) { return None; }
         // SAFETY: UP, no other access to tiny until this borrow ends.
         unsafe { self.shared.tiny.with_irq_guard(guard, |tiny| {
             if self.shared.read_generation.load(Ordering::Relaxed) & 1 != 0

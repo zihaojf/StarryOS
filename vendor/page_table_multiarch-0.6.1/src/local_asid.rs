@@ -175,7 +175,8 @@ static POOL: SpinNoIrq<Pool> = SpinNoIrq::new(Pool {
     free: 0, fresh: 0, limit: 0, victim: 0,
 });
 
-pub fn enabled() -> bool { ENABLED.load(Ordering::Acquire) }
+#[inline(always)]
+pub fn enabled() -> bool { ENABLED.load(Ordering::Relaxed) }
 
 /// # Safety
 /// Enable once, after flushing old translations on a single CPU. The mask

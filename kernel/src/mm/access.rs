@@ -298,6 +298,28 @@ pub(crate) fn try_write_resident(dst: *mut u8, src: &[u8]) -> bool {
         && unsafe { copy_without_faults::<false>(dst, src.as_ptr(), src.len()) }
 }
 
+/// Load from user memory on the top-level IRQ-off syscall fast path without
+/// resolving page faults or repeating the nested user-access check.
+#[inline(always)]
+pub(crate) fn read_resident_top_level(
+    src: *const u8, dst: &mut [u8], _guard: &kernel_guard::NoPreemptIrqSave,
+) -> bool {
+    debug_assert!(!current().as_thread().is_accessing_user_memory());
+    check_access(src.addr(), dst.len()).is_ok()
+        && unsafe { copy_irq_off::<true>(dst.as_mut_ptr(), src, dst.len()) }
+}
+
+/// Store to user memory on the top-level IRQ-off syscall fast path without
+/// resolving page faults or repeating the nested user-access check.
+#[inline(always)]
+pub(crate) fn write_resident_top_level(
+    dst: *mut u8, src: &[u8], _guard: &kernel_guard::NoPreemptIrqSave,
+) -> bool {
+    debug_assert!(!current().as_thread().is_accessing_user_memory());
+    check_access(dst.addr(), src.len()).is_ok()
+        && unsafe { copy_irq_off::<false>(dst, src.as_ptr(), src.len()) }
+}
+
 /// Copy inside an existing, non-sleeping local descriptor transaction.
 #[unsafe(link_section = ".text.switch.read.guarded")]
 pub(crate) fn read_resident_guarded(

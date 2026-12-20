@@ -180,7 +180,7 @@ pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
 #[inline]
 pub(crate) unsafe fn switch_user_root(root_paddr: PhysAddr) -> bool {
     let root = root_paddr.as_usize();
-    assert_eq!(root & 0xfff, 0);
+    debug_assert_eq!(root & 0xfff, 0);
     let tagged = local_asid::enabled();
     if tagged {
         let (tag, replace) = unsafe { local_asid::claim(root_paddr) };

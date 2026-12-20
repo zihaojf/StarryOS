@@ -265,6 +265,7 @@ impl RtReadyQueue {
         self.occupied |= 1u128 << p;
     }
 
+    #[inline(always)]
     fn pop(&mut self) -> Option<AxTaskRef> {
         let task = self.next.take()?;
         if let Some(p) = self.occupied.checked_ilog2() {
@@ -771,7 +772,7 @@ impl AxRunQueue {
         self.rt_occupied.store(true, Ordering::Release);
     }
 
-    #[inline]
+    #[inline(always)]
     fn rt_pop(&mut self) -> Option<AxTaskRef> {
         #[cfg(feature = "smp")]
         if !self.rt_occupied.load(Ordering::Acquire) {
@@ -781,6 +782,10 @@ impl AxRunQueue {
         let mut rt = self.rt.lock();
         #[cfg(not(feature = "smp"))]
         let rt = self.rt.get_mut();
+        #[cfg(not(feature = "smp"))]
+        if rt.next.is_none() {
+            return None;
+        }
         let task = rt.pop();
         #[cfg(feature = "smp")]
         if rt.next.is_none() {
