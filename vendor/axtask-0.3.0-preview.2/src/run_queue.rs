@@ -336,6 +336,15 @@ impl<G: BaseGuard> Drop for CurrentRunQueueRef<'_, G> {
 #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
 static DEFERRED_TICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+// Re-evaluate the deferred tick once after all IRQ wakeups. Otherwise the
+// first enqueue may program a stale tick (an SBI call on RV) only for the
+// IRQ tail to replace it immediately. Poll and non-timer wakes still rearm.
+#[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+#[inline]
+pub(crate) fn begin_tick_update() {
+    DEFERRED_TICK.store(0, Ordering::Relaxed);
+}
+
 // Only the local, IRQ-excluded scheduler publishes a newly ready peer.
 #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
 static WAKE_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -406,6 +415,17 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
 
         task.set_sched_param(policy, prio);
         task.set_sched_reset_on_fork(reset_on_fork);
+
+        // Allocate the first peer bucket on policy change, outside timer
+        // delivery. Keep VecDeque's ordinary growth/fallback semantics.
+        #[cfg(not(feature = "smp"))]
+        if task.is_realtime() {
+            let p = (task.rt_priority() as usize).min(RT_PRIO_LEVELS - 1);
+            let peers = &mut self.inner.rt.get_mut().buckets[p];
+            if peers.capacity() == 0 {
+                let _ = peers.try_reserve(8);
+            }
+        }
 
         if was_ready && removed && !task.is_idle() {
             if task.is_realtime() {
@@ -764,8 +784,12 @@ impl AxRunQueue {
     }
 
     #[inline]
-    fn rt_push(&self, task: AxTaskRef, front: bool) {
+    fn rt_push(&mut self, task: AxTaskRef, front: bool) {
+        #[cfg(feature = "smp")]
         let mut rt = self.rt.lock();
+        // Like rt_pop, all UP callers hold the local run queue guard.
+        #[cfg(not(feature = "smp"))]
+        let rt = self.rt.get_mut();
         rt.push(task, front);
         #[cfg(feature = "smp")]
         self.rt_occupied.store(true, Ordering::Release);

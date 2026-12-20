@@ -312,6 +312,16 @@ pub fn wake_expired_timers() {
     crate::timers::check_events();
 }
 
+/// Timer IRQ only. The caller recomputes the scheduler deadline and
+/// programs the hardware before leaving this interrupt.
+#[cfg(feature = "irq")]
+#[inline]
+pub fn wake_expired_before_rearm() {
+    #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    crate::run_queue::begin_tick_update();
+    wake_expired_timers();
+}
+
 /// Advances the scheduler time-slice accounting by one periodic tick.
 #[cfg(feature = "irq")]
 pub fn scheduler_tick() {

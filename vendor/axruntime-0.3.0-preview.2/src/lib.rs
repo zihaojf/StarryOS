@@ -378,7 +378,7 @@ fn init_interrupt() {
             // (e.g. 1 ms) sleep accuracy. The periodic tick below only drives
             // the scheduler's time-slice accounting, so a wake-up armed in
             // between two ticks does not count as an extra tick.
-            axtask::wake_expired_timers();
+            axtask::wake_expired_before_rearm();
             if is_tick {
                 axtask::scheduler_tick();
             }

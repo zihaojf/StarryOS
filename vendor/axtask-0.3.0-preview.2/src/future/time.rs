@@ -214,7 +214,8 @@ pub(crate) fn check_timer_events() {
         !r.wheel.is_empty()
     });
     if pending {
-        wake_due_timers();
+        let _guard = kernel_guard::NoPreemptIrqSave::new();
+        wake_due_timers(&_guard);
     }
     // The GC may have parked with a nonempty queue. Use the next timer
     // interrupt after the cooldown, without adding a new timer per wakeup.
@@ -228,22 +229,27 @@ pub(crate) fn check_timer_events() {
     }
 }
 
-fn wake_due_timers() {
+fn wake_due_timers(guard: &kernel_guard::NoPreemptIrqSave) {
     // Retain the tree's root across interrupts. In particular, an early tick
     // with no due waiter should never allocate a second tree in IRQ context.
     let now = wall_time();
-    drain_due(now);
+    drain_due(now, guard);
     // Expiration runs with local IRQs masked. A wake callback or a pause
     // of the virtual CPU may have crossed the next deadline. Take at most
     // one more snapshot, so a busy producer cannot keep us here forever.
     #[cfg(all(feature = "irq", not(feature = "smp")))]
     if rt_timer_due() {
-        drain_due(wall_time());
+        drain_due(wall_time(), guard);
     }
 }
 
-fn drain_due(now: TimeValue) {
-    while let Some(waiter) = with_current(|r| r.pop_due(now)) {
+fn drain_due(now: TimeValue, _guard: &kernel_guard::NoPreemptIrqSave) {
+    loop {
+        // SAFETY: the caller holds the local CPU guard throughout this
+        // drain. End the exclusive borrow before any potentially reentrant
+        // callback. Never hold a reference across a wakeup.
+        let waiter = unsafe { TIMER_RUNTIME.current_ref_mut_raw().pop_due(now) };
+        let Some(waiter) = waiter else { break };
         // Enqueueing a task can itself rearm the scheduler tick. Release the
         // mutable runtime borrow before invoking either kind of wakeup.
         match waiter {
@@ -253,7 +259,10 @@ fn drain_due(now: TimeValue) {
                 if realtime {
                     note_rt_wakeup(TimerRuntime::monotonic_ns(now));
                 }
-                crate::unblock_owned_task(task);
+                // TimerWaiter::Sleeper only exists on UP. Reuse this batch's
+                // IRQ guard, retaining the normal state and priority checks.
+                let mut rq = crate::select_run_queue::<kernel_guard::NoOp>(&task);
+                rq.unblock_task(task, false);
             }
         }
     }
@@ -371,7 +380,7 @@ pub fn poll_due_timers() {
 #[cold]
 fn poll_expired() {
     let _guard = kernel_guard::NoPreemptIrqSave::new();
-    wake_due_timers();
+    wake_due_timers(&_guard);
 }
 
 /// Yield to a newly runnable real-time task at a preemptible boundary.
