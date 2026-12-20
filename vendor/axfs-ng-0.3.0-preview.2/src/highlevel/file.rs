@@ -740,9 +740,15 @@ impl Drop for RetiredData {
 
 /// Normally empty. Disposes of both a partial batch and an oversized or
 /// unbatchable owner outside the filesystem and directory locks.
+/// Stored behind `Option<Box<_>>` so the common no-spill unlink path only
+/// initializes and drops a single nullable pointer.
 #[cfg(feature = "ext4")]
 #[derive(Default)]
-pub(crate) struct Release {
+pub(crate) struct Release(Option<alloc::boxed::Box<ReleaseInner>>);
+
+#[cfg(feature = "ext4")]
+#[derive(Default)]
+struct ReleaseInner {
     batch: Option<RetiredData>,
     single: Option<InitialData>,
 }
@@ -761,13 +767,16 @@ impl Release {
     #[cold]
     #[inline(never)]
     fn finish(&mut self, batch: &mut RetiredData) {
-        self.batch = Some(core::mem::take(batch));
+        let inner = self.0.get_or_insert_with(Default::default);
+        inner.batch = Some(core::mem::take(batch));
     }
 
     #[cold]
+    #[inline(never)]
     fn unbatchable(&mut self, batch: &mut RetiredData, data: &mut InitialData) {
-        self.single = Some(core::mem::replace(data, InitialData::Bytes(Vec::new())));
-        self.finish(batch);
+        let inner = self.0.get_or_insert_with(Default::default);
+        inner.single = Some(core::mem::replace(data, InitialData::Bytes(Vec::new())));
+        inner.batch = Some(core::mem::take(batch));
     }
 }
 
