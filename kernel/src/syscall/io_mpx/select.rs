@@ -116,9 +116,14 @@ where
     } else {
         let mut scan_ready = |allow_poll: bool| {
             let mut count = fixed_count;
+            let mut network_polled = false;
             for entry in &files.0 {
                 axtask::future::poll_rt_preempt();
-                let raw = entry.file.readiness();
+                let raw = if allow_poll {
+                    entry.file.poll_in_batch(&mut network_polled)
+                } else {
+                    entry.file.readiness()
+                };
                 if entry.interest.contains(IoEvents::IN)
                     && raw.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR)
                 {
@@ -141,38 +146,13 @@ where
             if count != 0 {
                 return Ok(count);
             }
-            if allow_poll && !files.0.is_empty() {
-                let mut network_polled = false;
-                for entry in &files.0 {
-                    axtask::future::poll_rt_preempt();
-                    let raw = entry.file.poll_in_batch(&mut network_polled);
-                    if entry.interest.contains(IoEvents::IN)
-                        && raw.intersects(IoEvents::IN | IoEvents::HUP | IoEvents::ERR)
-                    {
-                        ready[0].set(entry.index, true);
-                        count += 1;
-                    }
-                    if entry.interest.contains(IoEvents::OUT)
-                        && raw.intersects(IoEvents::OUT | IoEvents::ERR)
-                    {
-                        ready[1].set(entry.index, true);
-                        count += 1;
-                    }
-                    if entry.interest.contains(IoEvents::ERR)
-                        && raw.intersects(IoEvents::PRI | IoEvents::ERR)
-                    {
-                        ready[2].set(entry.index, true);
-                        count += 1;
-                    }
-                }
-                if count != 0 {
-                    return Ok(count);
-                }
-            }
             // An unsuccessful scan leaves all three output masks empty.
             Err(AxError::WouldBlock)
         };
-        match blocking_io(&files, IoEvents::empty(), true, || scan_ready(true)) {
+        if axtask::current().take_interrupt() {
+            return Err(AxError::Interrupted);
+        }
+        match scan_ready(true) {
             Err(AxError::WouldBlock) if timeout == Some(Duration::ZERO) => Ok(0),
             Err(AxError::WouldBlock) => {
                 // Only read the hardware clock when we actually need to sleep.
