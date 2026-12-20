@@ -365,7 +365,12 @@ impl Reservations {
 // require a map. Published directory cookies may still point at empty or
 // reused cells, so every external lookup checks the complete inode id.
 const SLOTS: usize = 16;
-const MAX_PRIMARY: usize = 8192;
+// Cover a full live population without going through the secondary map.
+// Only block descriptors and links are retained as the monotone ID advances.
+// Storage for actual records circulates between blocks; keep no more empty
+// cells than the old fixed primary table.
+const MAX_PRIMARY: usize = 256 * 1024;
+const MAX_IDLE_BLOCKS: usize = 8192 / SLOTS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Slot(u32);
@@ -386,7 +391,7 @@ struct Links {
 
 struct RecordBlock<P> {
     records: Vec<Option<Pending<P>>>,
-    // Only overflow blocks need a population count for trimming.
+    // A cookie can outlive an empty block. Never recycle its numeric index.
     live: usize,
 }
 
@@ -399,6 +404,7 @@ impl<P> RecordBlock<P> {
 pub(super) struct PendingNodes<P> {
     mask: u32,
     blocks: Vec<RecordBlock<P>>,
+    idle: Vec<Vec<Option<Pending<P>>>>,
     links: Vec<Links>,
     overflow: InoMap<Slot>,
     spare: Option<Slot>,
@@ -411,6 +417,7 @@ impl<P> PendingNodes<P> {
         Self {
             mask: primary as u32 - 1,
             blocks: Vec::new(),
+            idle: Vec::new(),
             links: alloc::vec![Links::default(), Links { prev: 1, next: 1 }],
             overflow: InoMap::new(),
             spare: None,
@@ -472,8 +479,32 @@ impl<P> PendingNodes<P> {
 
     #[cold]
     fn add_block(&mut self) {
-        self.blocks.push(RecordBlock::new());
+        self.blocks.push(RecordBlock { records: Vec::new(), live: 0 });
         self.links.resize(self.links.len() + SLOTS, Links::default());
+    }
+
+    #[cold]
+    fn refill(&mut self, pos: usize) {
+        let block = &mut self.blocks[pos];
+        debug_assert_eq!(block.live, 0);
+        debug_assert!(block.records.is_empty());
+        block.records = self.idle.pop().unwrap_or_else(|| RecordBlock::new().records);
+    }
+
+    #[inline]
+    fn release_slot(&mut self, slot: Slot, id: u32) {
+        if slot.0 > self.mask {
+            self.release_overflow(slot, id);
+        }
+        let block = &mut self.blocks[slot.0 as usize / SLOTS];
+        debug_assert!(block.records[slot.0 as usize % SLOTS].is_none());
+        block.live -= 1;
+        if block.live == 0 {
+            let empty = mem::take(&mut block.records);
+            if self.idle.len() < MAX_IDLE_BLOCKS {
+                self.idle.push(empty);
+            }
+        }
     }
 
     #[inline(never)]
@@ -490,11 +521,10 @@ impl<P> PendingNodes<P> {
         let slot = self.spare.unwrap();
         let next = self.links[slot.link()].next;
         self.spare = next.checked_sub(2).map(Slot);
-        let block = &mut self.blocks[slot.0 as usize / SLOTS];
-        if block.records.is_empty() {
-            block.records.resize_with(SLOTS, || None);
+        let pos = slot.0 as usize / SLOTS;
+        if self.blocks[pos].records.is_empty() {
+            self.refill(pos);
         }
-        block.live += 1;
         self.overflow.insert(id, slot);
         slot
     }
@@ -504,11 +534,17 @@ impl<P> PendingNodes<P> {
         let mut slot = Slot(id & self.mask);
         // Ids start at FIRST and increase by exactly one. A collision
         // therefore implies the entire primary prefix has been allocated.
-        if slot.0 as usize / SLOTS >= self.blocks.len() {
+        let pos = slot.0 as usize / SLOTS;
+        if pos >= self.blocks.len() {
+            debug_assert_eq!(pos, self.blocks.len());
             self.add_block();
+        }
+        if self.blocks[pos].records.is_empty() {
+            self.refill(pos);
         } else if self.cell(slot).is_some() {
             slot = self.reserve_overflow(id);
         }
+        self.blocks[slot.0 as usize / SLOTS].live += 1;
         self.len += 1;
         (slot, self.cell(slot))
     }
@@ -519,11 +555,6 @@ impl<P> PendingNodes<P> {
         debug_assert!(old == Some(slot));
         self.links[slot.link()].next = self.spare.map_or(0, |s| s.link() as u32);
         self.spare = Some(slot);
-        let block = &mut self.blocks[slot.0 as usize / SLOTS];
-        block.live -= 1;
-        if block.live == 0 {
-            block.records = Vec::new();
-        }
     }
 
     #[inline]
@@ -607,9 +638,7 @@ impl<P: StagedPages> Delayed<P> {
     #[inline(always)]
     fn retire(&mut self, slot: Slot, id: u32, bytes: usize, allocated: bool) {
         self.nodes.detach(slot);
-        if slot.0 > self.nodes.mask {
-            self.nodes.release_overflow(slot, id);
-        }
+        self.nodes.release_slot(slot, id);
         self.nodes.len -= 1;
         self.bytes -= bytes;
         if !allocated { self.unallocated -= 1; }
@@ -641,7 +670,7 @@ impl<P: StagedPages> Delayed<P> {
         let (index, entry) = dir.find(key)?;
         let (id, slot) = (entry.id, entry.slot);
         let pos = slot.0 as usize;
-        // A published cookie can refer to a trimmed overflow block.
+        // A published cookie can refer to a trimmed or reused block.
         let cell = self.nodes.blocks[pos / SLOTS].records.get_mut(pos % SLOTS)?;
         let node = cell.as_mut()?;
         if node.attr.ino != id { return None; }
