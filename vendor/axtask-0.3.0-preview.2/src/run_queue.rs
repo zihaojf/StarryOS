@@ -542,6 +542,19 @@ impl CurrentRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
 
     #[unsafe(link_section = ".text.switch.read.wait")]
     pub fn block_local(&mut self) {
+        self.block_local_inner::<false>();
+    }
+
+    // Only the synchronous timer waiter holds a live owner all the way
+    // through this park. No exiting task or detached user continuation.
+    #[cfg(feature = "irq")]
+    #[inline]
+    pub(crate) fn block_sleep(&mut self) {
+        self.block_local_inner::<true>();
+    }
+
+    #[inline(always)]
+    fn block_local_inner<const TIMED: bool>(&mut self) {
         let curr = &self.current_task;
         debug_assert!(curr.is_running() && !curr.is_idle());
         #[cfg(feature = "preempt")]
@@ -549,8 +562,23 @@ impl CurrentRunQueueRef<'_, kernel_guard::NoPreemptIrqSave> {
         if curr.begin_local_wait() {
             #[cfg(feature = "profile")]
             crate::profile::LOCAL_BLOCKS.fetch_add(1, Ordering::Relaxed);
-            // dispatch gives RT precedence, then takes the reserved slot
-            // before consulting the RR list. Keep one switch and scope path.
+            // Selection still checks real-time, reserved and ordinary
+            // work first. A waiter pins the root during idle on this CPU.
+            #[cfg(all(feature = "irq", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            if TIMED && curr.is_realtime() {
+                let next = self.inner.pick_next();
+                if next.is_idle() {
+                    let (prev, idle) = self.inner.activate(curr, next).expect("idle is distinct");
+                    // SAFETY: this method is UP-only. The synchronous sleep
+                    // holds its task across block_sleep, and idle never
+                    // reaches user mode or detached syscall continuations.
+                    unsafe { (*prev).switch_idle::<true>(&*idle) };
+                } else {
+                    self.inner.switch_to(curr, next);
+                }
+                curr.end_local_wait();
+                return;
+            }
             self.inner.dispatch(curr);
             curr.end_local_wait();
         }
@@ -922,7 +950,16 @@ impl AxRunQueue {
     }
 
     fn switch_to(&mut self, prev_task: &CurrentTask, next_task: AxTaskRef) {
+        #[cfg(all(feature = "irq", not(feature = "smp"), any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        let leaving_idle = prev_task.is_idle();
         if let Some((prev, next)) = self.activate(prev_task, next_task) {
+            #[cfg(all(feature = "irq", not(feature = "smp"), any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            if leaving_idle {
+                // SAFETY: the dedicated idle loop only uses scheduler
+                // switches. Resolve its root before running any other task.
+                unsafe { (*prev).switch_idle::<false>(&*next) };
+                return;
+            }
             // SAFETY: the scheduler pins both tasks throughout the transfer.
             unsafe { (*prev).switch_to(&*next) };
             #[cfg(feature = "smp")]

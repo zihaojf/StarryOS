@@ -471,8 +471,27 @@ impl TaskContext {
         unsafe { context_switch(self, next_ctx) }
     }
 
+    /// Lend the running root to the per-CPU idle thread, or depart from
+    /// idle using the actual hardware root rather than its saved default.
+    ///
+    /// # Safety
+    /// Uniprocessor only, with IRQs and preemption masked. On entry, the
+    /// sleeping task must pin its address space until idle switches out.
+    /// Idle must not access user addresses, and must always use this exit
+    /// path before another task runs. TLS and FP still switch normally.
+    #[inline]
+    pub unsafe fn switch_idle<const ENTER: bool>(&mut self, next_ctx: &Self) {
+        self.activate_inner::<true, ENTER>(next_ctx);
+        unsafe { context_switch(self, next_ctx) }
+    }
+
     #[inline]
     fn activate(&mut self, next_ctx: &Self) {
+        self.activate_inner::<false, false>(next_ctx);
+    }
+
+    #[inline(always)]
+    fn activate_inner<const IDLE: bool, const ENTER: bool>(&mut self, next_ctx: &Self) {
         #[cfg(feature = "tls")]
         {
             self.tp = crate::asm::read_thread_pointer();
@@ -482,7 +501,9 @@ impl TaskContext {
         #[cfg(any(feature = "uspace", feature = "fp-simd"))]
         let tagged = crate::asm::local_asids_enabled();
         #[cfg(feature = "uspace")]
-        if self.satp != next_ctx.satp {
+        if !(IDLE && ENTER)
+            && (if IDLE { crate::asm::read_user_page_table() } else { self.satp }) != next_ctx.satp
+        {
             #[cfg(feature = "profile")]
             crate::profile::inc_ctx_root_change();
             unsafe { crate::asm::switch_user_root(next_ctx.satp, tagged) };

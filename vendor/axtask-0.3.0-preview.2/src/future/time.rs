@@ -571,7 +571,7 @@ pub fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), super::Inter
             return Ok(());
         }
         loop {
-            rq.block_local();
+            rq.block_sleep();
             if task.take_interrupt() {
                 with_current(|r| r.cancel(&key));
                 return Err(super::Interrupted);
