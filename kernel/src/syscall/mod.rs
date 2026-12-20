@@ -120,8 +120,6 @@ pub(crate) fn handle_syscall(
         Some(Sysno::rt_sigreturn)
     } else if nr == Sysno::rt_sigaction as usize {
         Some(Sysno::rt_sigaction)
-    } else if nr == Sysno::clock_nanosleep as usize {
-        Some(Sysno::clock_nanosleep)
     } else if nr == Sysno::getppid as usize {
         Some(Sysno::getppid)
     } else if nr == Sysno::pselect6 as usize {
@@ -147,9 +145,6 @@ pub(crate) fn handle_syscall(
         },
         Sysno::write => sys_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::unlinkat => sys_unlinkat(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        Sysno::clock_nanosleep => sys_clock_nanosleep(
-            uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _, uctx.arg3() as _,
-        ),
         _ => {
             handle_other_syscall(uctx, sysno);
             return None;
