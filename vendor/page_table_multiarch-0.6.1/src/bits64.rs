@@ -5,7 +5,7 @@ use memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr};
 
 use crate::{
     GenericPTE, MappingFlags, PageSize, PagingError, PagingHandler, PagingMetaData, PagingResult,
-    TlbFlusher,
+    SMALL_FLUSH_THRESHOLD,
 };
 
 const ENTRY_COUNT: usize = 512;
@@ -180,6 +180,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     /// Gets a cursor to modify the page table.
     ///
     /// The TLB will be flushed automatically when the cursor is dropped.
+    #[inline(always)]
     pub fn cursor(&mut self) -> PageTable64Cursor<'_, M, PTE, H> {
         PageTable64Cursor::new(self)
     }
@@ -574,10 +575,18 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Drop for PageTable64<
     }
 }
 
+// The empty batch is the no-flush state. Keep the addresses in place
+// when a single address is queued or a batch is upgraded to a root fence.
+// In particular an empty cursor must not move an unused 32-entry payload.
+struct FlushBatch<M: PagingMetaData> {
+    addrs: ArrayVec<M::VirtAddr, SMALL_FLUSH_THRESHOLD>,
+    full: bool,
+}
+
 /// A cursor created by [`PageTable64::cursor`] to modify the page table.
 pub struct PageTable64Cursor<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     inner: &'a mut PageTable64<M, PTE, H>,
-    flusher: TlbFlusher<M>,
+    flusher: FlushBatch<M>,
 }
 
 impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Deref
@@ -591,10 +600,11 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Deref
 }
 
 impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor<'a, M, PTE, H> {
+    #[inline(always)]
     fn new(inner: &'a mut PageTable64<M, PTE, H>) -> Self {
         Self {
             inner,
-            flusher: TlbFlusher::None,
+            flusher: FlushBatch { addrs: ArrayVec::new(), full: false },
         }
     }
 
@@ -602,19 +612,10 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         Self::queue_flush(&mut self.flusher, vaddr);
     }
 
-    fn queue_flush(flusher: &mut TlbFlusher<M>, vaddr: M::VirtAddr) {
-        match flusher {
-            TlbFlusher::None => {
-                let mut arr = ArrayVec::new();
-                arr.push(vaddr);
-                *flusher = TlbFlusher::Array(arr);
-            }
-            TlbFlusher::Array(arr) => {
-                if arr.try_push(vaddr).is_err() {
-                    *flusher = TlbFlusher::Full;
-                }
-            }
-            TlbFlusher::Full => {}
+    #[inline]
+    fn queue_flush(flusher: &mut FlushBatch<M>, vaddr: M::VirtAddr) {
+        if !flusher.full && flusher.addrs.try_push(vaddr).is_err() {
+            flusher.full = true;
         }
     }
 
@@ -933,12 +934,12 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
     }
 
     fn clear_leaf(
-        flusher: &mut TlbFlusher<M>,
+        flusher: &mut FlushBatch<M>,
         base: usize,
         entries: &mut [PTE],
         on_unmap: &mut impl FnMut(PhysAddr),
     ) {
-        let mut need_push = !matches!(flusher, TlbFlusher::Full);
+        let mut need_push = !flusher.full;
         for (i, entry) in entries.iter_mut().enumerate() {
             if entry.is_present() {
                 let frame = entry.paddr();
@@ -946,7 +947,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                 on_unmap(frame);
                 if need_push {
                     Self::queue_flush(flusher, (base + i * PAGE_SIZE_4K).into());
-                    need_push = !matches!(flusher, TlbFlusher::Full);
+                    need_push = !flusher.full;
                 }
             } else if !entry.is_unused() {
                 entry.clear();
@@ -1169,27 +1170,24 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                 }
             }
         }
-        self.flusher = TlbFlusher::Full;
+        self.flusher.full = true;
     }
 
     /// Coalesce subsequent edits into one root-scoped fence at cursor drop.
     pub fn request_root_flush(&mut self) {
-        self.flusher = TlbFlusher::Full;
+        self.flusher.full = true;
     }
 
     /// Flushes the TLB according to the recorded flush requests.
     pub fn flush(&mut self) {
         #[cfg(not(docsrs))]
-        match &self.flusher {
-            TlbFlusher::None => {}
-            TlbFlusher::Array(addrs) => {
-                M::flush_root_batch(self.inner.root_paddr, addrs);
-            }
-            TlbFlusher::Full => {
-                M::flush_root(self.inner.root_paddr, None);
-            }
+        if self.flusher.full {
+            M::flush_root(self.inner.root_paddr, None);
+        } else if !self.flusher.addrs.is_empty() {
+            M::flush_root_batch(self.inner.root_paddr, &self.flusher.addrs);
         }
-        self.flusher = TlbFlusher::None;
+        self.flusher.addrs.clear();
+        self.flusher.full = false;
     }
 }
 

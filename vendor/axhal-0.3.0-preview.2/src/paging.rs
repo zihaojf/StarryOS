@@ -31,6 +31,19 @@ impl PagingHandler for PagingHandlerImpl {
 
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     unsafe fn recycle_table(paddr: PhysAddr, mut dirty: u32) {
+        if dirty != 0 {
+            let full = {
+                let _irq = kernel_guard::IrqSave::new();
+                // SAFETY: only this CPU may access its private pool, with IRQs masked.
+                unsafe { ZERO_TABLES.current_ref_mut_raw() }.is_full()
+            };
+            // Detached frames returned to the ordinary allocator have no
+            // zero-fill contract. Only the private pool promises zeroes.
+            // Treat a full snapshot as a hint and still handle push failure.
+            if full {
+                return Self::dealloc_frame(paddr);
+            }
+        }
         let page: *mut u8 = phys_to_virt(paddr).as_mut_ptr();
         // Clear before publication, with interrupts in the caller's state.
         // SAFETY: the page is detached and each set bit covers 128 bytes.
