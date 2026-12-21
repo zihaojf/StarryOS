@@ -188,15 +188,37 @@ impl ThreadSignalManager {
                 let aligned_sp = base & !(layout.align() - 1);
 
                 let frame_ptr = aligned_sp as *mut SignalFrame;
-                if frame_ptr
-                    .vm_write(SignalFrame {
+                #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                let write_res = if !action.flags.contains(SignalActionFlags::SIGINFO) {
+                    // When SA_SIGINFO is unset, handlers only receive `signo` in a0
+                    // and `sigreturn` only reads `[uc_sigmask .. mcontext.{pc, regs}]`.
+                    let mask_addr = aligned_sp + offset_of!(SignalFrame, ucontext) + offset_of!(UContext, sigmask);
+                    let mctx_addr = aligned_sp + offset_of!(SignalFrame, ucontext) + offset_of!(UContext, mcontext);
+                    #[repr(C)]
+                    struct CompactMContext {
+                        pc: usize,
+                        regs: axcpu::GeneralRegisters,
+                    }
+                    #[cfg(target_arch = "riscv64")]
+                    let compact = CompactMContext { pc: uctx.sepc, regs: uctx.regs };
+                    #[cfg(target_arch = "loongarch64")]
+                    let compact = CompactMContext { pc: uctx.era, regs: uctx.regs };
+                    (mask_addr as *mut SignalSet)
+                        .vm_write(restore_blocked)
+                        .and_then(|()| (mctx_addr as *mut CompactMContext).vm_write(compact))
+                } else {
+                    frame_ptr.vm_write(SignalFrame {
                         ucontext: UContext::new(uctx, restore_blocked),
                         siginfo: sig.clone(),
-                        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-                        uctx: *uctx,
                     })
-                    .is_err()
-                {
+                };
+                #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+                let write_res = frame_ptr.vm_write(SignalFrame {
+                    ucontext: UContext::new(uctx, restore_blocked),
+                    siginfo: sig.clone(),
+                    uctx: *uctx,
+                });
+                if write_res.is_err() {
                     return Some(SignalOSAction::CoreDump);
                 }
 

@@ -44,14 +44,53 @@ cfg_if! {
 
 cfg_if! {
     if #[cfg(block_dev = "virtio-blk")] {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        static VIRTIO_BLK_IRQ: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+        fn blk_irq_handler() {
+            let irq = VIRTIO_BLK_IRQ.load(Ordering::Relaxed);
+            if irq != usize::MAX {
+                axhal::irq::set_enable(irq, false);
+            }
+        }
+
+        fn blk_wait() {
+            let irq = VIRTIO_BLK_IRQ.load(Ordering::Relaxed);
+            if irq != usize::MAX && axhal::asm::irqs_enabled() {
+                axhal::asm::disable_irqs();
+                axhal::irq::set_enable(irq, true);
+                #[cfg(target_arch = "loongarch64")]
+                unsafe {
+                    axhal::asm::loongarch_idle_once();
+                }
+                #[cfg(not(target_arch = "loongarch64"))]
+                axhal::asm::wait_for_irqs();
+                axhal::irq::set_enable(irq, false);
+                axhal::asm::enable_irqs();
+                return;
+            }
+            core::hint::spin_loop();
+        }
+
         pub struct VirtIoBlk;
 
         impl VirtIoDevMeta for VirtIoBlk {
             const DEVICE_TYPE: DeviceType = DeviceType::Block;
             type Device = axdriver_virtio::VirtIoBlkDev<VirtIoHalImpl, VirtIoTransport>;
 
-            fn try_new(transport: VirtIoTransport, _irq: Option<usize>) -> DevResult<AxDeviceEnum> {
-                Ok(AxDeviceEnum::from_block(Self::Device::try_new(transport)?))
+            fn try_new(transport: VirtIoTransport, irq: Option<usize>) -> DevResult<AxDeviceEnum> {
+                let mut dev = Self::Device::try_new(transport)?;
+                if let Some(irq) = irq {
+                    if VIRTIO_BLK_IRQ
+                        .compare_exchange(usize::MAX, irq, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        axhal::irq::register(irq, blk_irq_handler);
+                    }
+                    dev = dev.with_wait_fn(blk_wait);
+                }
+                Ok(AxDeviceEnum::from_block(dev))
             }
         }
     }

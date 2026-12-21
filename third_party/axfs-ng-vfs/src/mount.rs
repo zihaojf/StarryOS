@@ -340,6 +340,10 @@ impl Location {
         self.entry.as_dir()?.unlink(name, is_dir)
     }
 
+    pub fn try_unlink_ephemeral(&self, name: &str) -> Option<VfsResult<()>> {
+        self.entry.as_dir().ok()?.try_unlink_ephemeral(name)
+    }
+
     pub fn open_file(&self, name: &str, options: &OpenOptions) -> VfsResult<Location> {
         self.entry
             .as_dir()?

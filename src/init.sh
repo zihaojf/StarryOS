@@ -163,6 +163,22 @@ calibrate_lmbench() {
     echo "#### StarryOS: lmbench calibration ENOUGH=$ENOUGH TIMING_O=$TIMING_O LOOP_O=$LOOP_O ####"
 }
 
+# With icount shift=3, CPU-bound libc cases can take ~10 guest seconds.
+# Set runtest's per-case deadline separately from the suite watchdog.
+# Expand the image's lists without changing their order or case arguments.
+libctest_script() {
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ./run-static.sh|./run-dynamic.sh)
+                printf '(\n'
+                "$BB" sed 's|^\./runtest\.exe -w |./runtest.exe -t 15 -w |' "$line" || return 1
+                printf '\n)\n'
+                ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done < "$1"
+}
+
 # Run a test point.  The working directory must be the directory containing
 # the script, because the scripts reference their tools with relative paths.
 run_testcode() {
@@ -224,7 +240,13 @@ run_testcode() {
             $BB timeout -s KILL "$limit" /bin/sh "./$script"
         )
     elif [ -n "$BB" ]; then
-        $BB timeout -s KILL "$limit" /bin/sh "./$script"
+        # The LA image's shell skips the body of an 'elif' with chained &&.
+        if [ "$script" = "libctest_testcode.sh" ] &&
+            libctest_cmd=$(libctest_script "./$script") && [ -n "$libctest_cmd" ]; then
+            $BB timeout -s KILL "$limit" /bin/sh -c "$libctest_cmd" "./$script"
+        else
+            $BB timeout -s KILL "$limit" /bin/sh "./$script"
+        fi
     else
         /bin/sh "./$script"
     fi

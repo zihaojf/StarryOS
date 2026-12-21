@@ -85,6 +85,43 @@ impl SharedFsContext {
         self.refill_sibling(prefix, leaf)
     }
 
+    /// Non-blocking `unlink_sibling_at` for IRQ-off ephemeral unlink fast paths.
+    pub fn try_unlink_sibling_irq_off(
+        &self, path: &str, separator: Option<usize>,
+    ) -> Option<VfsResult<()>> {
+        let Some(sep) = separator else {
+            if path.is_empty() || matches!(path, "." | "..") {
+                return None;
+            }
+            let dir = self.published.try_lock()?.fs.current_dir.clone();
+            return dir.try_unlink_ephemeral(path);
+        };
+        if path.as_bytes().get(sep) != Some(&b'/') {
+            return None;
+        }
+        let (prefix, leaf) = (&path[..sep], &path[sep + 1..]);
+        if leaf.is_empty() || matches!(leaf, "." | "..") {
+            return None;
+        }
+        let parent = self.published.try_lock()?.recent.upgrade()?;
+        if parent.epoch == axfs_ng_vfs::path_epoch() && parent.same_bytes(prefix.as_bytes()) {
+            return parent.dir.try_unlink_ephemeral(leaf);
+        }
+        None
+    }
+
+    /// Fast lookup of the recently cached parent directory for `openat(O_CREAT)`.
+    pub fn recent_parent_at(&self, path: &str, separator: Option<usize>) -> Option<Location> {
+        let sep = separator?;
+        if path.as_bytes().get(sep) != Some(&b'/') {
+            return None;
+        }
+        let prefix = &path[..sep];
+        let parent = self.published.lock().recent.upgrade()?;
+        (parent.epoch == axfs_ng_vfs::path_epoch() && parent.same_bytes(prefix.as_bytes()))
+            .then(|| parent.dir.clone())
+    }
+
     #[inline(never)]
     fn refill_sibling(&self, prefix: &str, leaf: &str) -> Option<VfsResult<()>> {
         if prefix.is_empty() {

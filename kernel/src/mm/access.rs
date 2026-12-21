@@ -746,7 +746,85 @@ impl IoBufMut for VmBytesMut {
 
     fn write_offset_mod8(&self) -> Option<usize> { Some(self.ptr.addr() & 7) }
 
+    fn direct_rx_target(&self) -> Option<(usize, usize)> {
+        (self.len >= 4096 && check_access(self.ptr.addr(), self.len).is_ok())
+            .then_some((self.ptr.addr(), self.len))
+    }
+
+    fn advance_direct_rx(&mut self, n: usize) {
+        self.ptr = self.ptr.wrapping_add(n);
+        self.len -= n;
+    }
+
     fn remaining_mut(&self) -> usize {
         self.len
+    }
+}
+
+/// Copies directly into `reader`'s resident writable user pages when `reader`
+/// belongs to a different address space from the current task.
+pub fn direct_rx_copy(
+    reader: &axtask::AxTaskRef,
+    va: usize,
+    len: usize,
+    read_src: &mut dyn FnMut(&mut [u8]) -> AxResult<usize>,
+) -> Option<AxResult<usize>> {
+    use crate::task::AsThread;
+
+    let rx_mem = reader.try_as_thread()?.proc_data.memory();
+    let curr_mem = axtask::current().try_as_thread()?.proc_data.memory();
+    if alloc::sync::Arc::ptr_eq(&rx_mem, &curr_mem) || check_access(va, len).is_err() {
+        return None;
+    }
+    let aspace = rx_mem.aspace.try_lock()?;
+    let mut copied = 0usize;
+    let mut err = None;
+    while copied < len {
+        let cur_va = memory_addr::VirtAddr::from(va + copied);
+        let Some((start_pa, mut run_len)) = aspace.query_user_writable(cur_va) else {
+            break;
+        };
+        run_len = run_len.min(len - copied);
+        let mut next_pa = start_pa.as_usize() + run_len;
+        while copied + run_len < len {
+            let next_va = memory_addr::VirtAddr::from(va + copied + run_len);
+            let Some((pa, avail)) = aspace.query_user_writable(next_va) else {
+                break;
+            };
+            if pa.as_usize() != next_pa {
+                break;
+            }
+            let take = avail.min(len - copied - run_len);
+            run_len += take;
+            next_pa += take;
+        }
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(
+                axhal::mem::phys_to_virt(start_pa).as_mut_ptr(),
+                run_len,
+            )
+        };
+        match read_src(dst) {
+            Ok(0) => break,
+            Ok(n) => {
+                copied += n;
+                if n < run_len {
+                    break;
+                }
+            }
+            Err(e) => {
+                if copied == 0 {
+                    err = Some(e);
+                }
+                break;
+            }
+        }
+    }
+    if let Some(e) = err {
+        Some(Err(e))
+    } else if copied > 0 {
+        Some(Ok(copied))
+    } else {
+        None
     }
 }

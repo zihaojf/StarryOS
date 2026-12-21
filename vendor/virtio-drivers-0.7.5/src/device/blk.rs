@@ -108,33 +108,53 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
 
     /// Sends the given request to the device and waits for a response, with no extra data.
     fn request(&mut self, request: BlkReq) -> Result {
+        self.request_with(request, core::hint::spin_loop)
+    }
+
+    fn request_with(&mut self, request: BlkReq, wait: impl FnMut()) -> Result {
         let mut resp = BlkResp::default();
-        self.queue.add_notify_wait_pop(
+        self.queue.add_notify_wait_pop_with(
             &[request.as_bytes()],
             &mut [resp.as_bytes_mut()],
             &mut self.transport,
+            wait,
         )?;
         resp.status.into()
     }
 
     /// Sends the given request to the device and waits for a response, including the given data.
     fn request_read(&mut self, request: BlkReq, data: &mut [u8]) -> Result {
+        self.request_read_with(request, data, core::hint::spin_loop)
+    }
+
+    fn request_read_with(
+        &mut self,
+        request: BlkReq,
+        data: &mut [u8],
+        wait: impl FnMut(),
+    ) -> Result {
         let mut resp = BlkResp::default();
-        self.queue.add_notify_wait_pop(
+        self.queue.add_notify_wait_pop_with(
             &[request.as_bytes()],
             &mut [data, resp.as_bytes_mut()],
             &mut self.transport,
+            wait,
         )?;
         resp.status.into()
     }
 
     /// Sends the given request and data to the device and waits for a response.
     fn request_write(&mut self, request: BlkReq, data: &[u8]) -> Result {
+        self.request_write_with(request, data, core::hint::spin_loop)
+    }
+
+    fn request_write_with(&mut self, request: BlkReq, data: &[u8], wait: impl FnMut()) -> Result {
         let mut resp = BlkResp::default();
-        self.queue.add_notify_wait_pop(
+        self.queue.add_notify_wait_pop_with(
             &[request.as_bytes(), data],
             &mut [resp.as_bytes_mut()],
             &mut self.transport,
+            wait,
         )?;
         resp.status.into()
     }
@@ -143,11 +163,19 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
     ///
     /// This will be ignored if the device doesn't support the `VIRTIO_BLK_F_FLUSH` feature.
     pub fn flush(&mut self) -> Result {
+        self.flush_with(core::hint::spin_loop)
+    }
+
+    /// Requests the device to flush any pending writes to storage, invoking `wait` between polls.
+    pub fn flush_with(&mut self, wait: impl FnMut()) -> Result {
         if self.negotiated_features.contains(BlkFeature::FLUSH) {
-            self.request(BlkReq {
-                type_: ReqType::Flush,
-                ..Default::default()
-            })
+            self.request_with(
+                BlkReq {
+                    type_: ReqType::Flush,
+                    ..Default::default()
+                },
+                wait,
+            )
         } else {
             Ok(())
         }
@@ -176,15 +204,26 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
     ///
     /// Blocks until the read completes or there is an error.
     pub fn read_blocks(&mut self, block_id: usize, buf: &mut [u8]) -> Result {
+        self.read_blocks_with(block_id, buf, core::hint::spin_loop)
+    }
+
+    /// Reads one or more blocks into the given buffer, invoking `wait` between polls.
+    pub fn read_blocks_with(
+        &mut self,
+        block_id: usize,
+        buf: &mut [u8],
+        wait: impl FnMut(),
+    ) -> Result {
         assert_ne!(buf.len(), 0);
         assert_eq!(buf.len() % SECTOR_SIZE, 0);
-        self.request_read(
+        self.request_read_with(
             BlkReq {
                 type_: ReqType::In,
                 reserved: 0,
                 sector: block_id as u64,
             },
             buf,
+            wait,
         )
     }
 
@@ -292,15 +331,26 @@ impl<H: Hal, T: Transport> VirtIOBlk<H, T> {
     ///
     /// Blocks until the write is complete or there is an error.
     pub fn write_blocks(&mut self, block_id: usize, buf: &[u8]) -> Result {
+        self.write_blocks_with(block_id, buf, core::hint::spin_loop)
+    }
+
+    /// Writes the contents of the given buffer to a block or blocks, invoking `wait` between polls.
+    pub fn write_blocks_with(
+        &mut self,
+        block_id: usize,
+        buf: &[u8],
+        wait: impl FnMut(),
+    ) -> Result {
         assert_ne!(buf.len(), 0);
         assert_eq!(buf.len() % SECTOR_SIZE, 0);
-        self.request_write(
+        self.request_write_with(
             BlkReq {
                 type_: ReqType::Out,
                 sector: block_id as u64,
                 ..Default::default()
             },
             buf,
+            wait,
         )
     }
 

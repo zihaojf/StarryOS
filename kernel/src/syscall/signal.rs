@@ -95,6 +95,89 @@ pub fn sys_rt_sigaction(
     Ok(0)
 }
 
+pub(crate) fn try_rt_sigprocmask_irq_off(
+    uctx: &axhal::uspace::UserContext,
+    thr: &crate::task::Thread,
+    guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<AxResult<isize>> {
+    if check_sigset_size(uctx.arg3()).is_err() {
+        return Some(Err(AxError::InvalidInput));
+    }
+    let sig = &thr.signal;
+    let old = sig.blocked();
+    let set_ptr = uctx.arg1() as *const SignalSet;
+    let new_set = if let Some(set_ptr) = set_ptr.nullable() {
+        let mut bytes = [0u8; core::mem::size_of::<SignalSet>()];
+        if !crate::mm::read_resident_guarded(set_ptr.cast(), &mut bytes, guard) {
+            return None;
+        }
+        let set: SignalSet = unsafe { core::mem::transmute(bytes) };
+        match uctx.arg0() as u32 {
+            SIG_BLOCK => Some(old | set),
+            SIG_UNBLOCK => Some(old & !set),
+            SIG_SETMASK => Some(set),
+            _ => return Some(Err(AxError::InvalidInput)),
+        }
+    } else {
+        None
+    };
+    let oldset_ptr = uctx.arg2() as *mut SignalSet;
+    if let Some(oldset_ptr) = oldset_ptr.nullable() {
+        let bytes: [u8; core::mem::size_of::<SignalSet>()] = unsafe { core::mem::transmute(old) };
+        if !crate::mm::write_resident_guarded(oldset_ptr.cast(), &bytes, guard) {
+            return None;
+        }
+    }
+    if let Some(set) = new_set
+        && set != old
+    {
+        sig.set_blocked(set);
+    }
+    Some(Ok(0))
+}
+
+pub(crate) fn try_rt_sigaction_irq_off(
+    uctx: &axhal::uspace::UserContext,
+    thr: &crate::task::Thread,
+    guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<AxResult<isize>> {
+    if check_sigset_size(uctx.arg3()).is_err() {
+        return Some(Err(AxError::InvalidInput));
+    }
+    let Ok(signo) = parse_signo(uctx.arg0() as u32) else {
+        return Some(Err(AxError::InvalidInput));
+    };
+    if matches!(signo, Signo::SIGKILL | Signo::SIGSTOP) {
+        return Some(Err(AxError::InvalidInput));
+    }
+    let act_ptr = uctx.arg1() as *const kernel_sigaction;
+    let new_act = if let Some(act_ptr) = act_ptr.nullable() {
+        let mut bytes = [0u8; core::mem::size_of::<kernel_sigaction>()];
+        if !crate::mm::read_resident_guarded(act_ptr.cast(), &mut bytes, guard) {
+            return None;
+        }
+        let kact: kernel_sigaction = unsafe { core::mem::transmute(bytes) };
+        Some(kact.into())
+    } else {
+        None
+    };
+    let table = thr.proc_data.signal.actions();
+    let mut actions = table.try_lock()?;
+    let oldact_ptr = uctx.arg2() as *mut kernel_sigaction;
+    if let Some(oldact_ptr) = oldact_ptr.nullable() {
+        let old_kact: kernel_sigaction = actions[signo].clone().into();
+        let bytes: [u8; core::mem::size_of::<kernel_sigaction>()] =
+            unsafe { core::mem::transmute(old_kact) };
+        if !crate::mm::write_resident_guarded(oldact_ptr.cast(), &bytes, guard) {
+            return None;
+        }
+    }
+    if let Some(act) = new_act {
+        actions[signo] = act;
+    }
+    Some(Ok(0))
+}
+
 pub fn sys_rt_sigpending(set: *mut SignalSet, sigsetsize: usize) -> AxResult<isize> {
     check_sigset_size(sigsetsize)?;
     set.vm_write(current().as_thread().signal.pending())?;

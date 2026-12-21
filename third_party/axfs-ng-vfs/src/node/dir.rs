@@ -204,6 +204,9 @@ pub trait DirNodeOps: NodeOps {
     /// the namespace intact for normal mount, type and pin checks.
     fn unlink_ephemeral(&self, _edit: &mut StagedUnlink<'_, '_>) {}
 
+    /// Non-blocking variant of [`unlink_ephemeral`] for IRQ-off fast paths.
+    fn try_unlink_ephemeral(&self, _edit: &mut StagedUnlink<'_, '_>) {}
+
     /// A namespace version shared by every alias of this directory. Opt-in
     /// filesystems increment it once under their lock before each namespace edit.
     fn namespace_epoch(&self) -> Option<usize> {
@@ -535,6 +538,24 @@ impl DirNode {
             return self.unlink_pinned(key, children, epoch, removed);
         }
         self.unlink_other(key, children, self.ops.namespace_epoch(), is_dir)
+    }
+
+    /// Non-blocking ephemeral-only unlink for IRQ-off fast paths.
+    pub fn try_unlink_ephemeral(&self, name: &str) -> Option<VfsResult<()>> {
+        if verify_entry_name(name).is_err() {
+            return Some(Err(VfsError::InvalidInput));
+        }
+        if !self.ops.dentry_pins_inode() {
+            return None;
+        }
+        let key = NameKey::new(name);
+        let children = self.cache.try_lock()?;
+        if !children.entries.is_empty() || children.backend_only == 0 {
+            return None;
+        }
+        let mut edit = StagedUnlink { children: Some(children), key };
+        self.ops.try_unlink_ephemeral(&mut edit);
+        edit.children.is_none().then_some(Ok(()))
     }
 
     #[inline(never)]

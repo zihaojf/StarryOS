@@ -245,7 +245,39 @@ impl BackendOps for FileBackend {
     }
 }
 
+impl FileBackend {
+    /// Maps already-resident pages in `range` without reading from disk.
+    pub fn prefault_resident(
+        &self,
+        range: VirtAddrRange,
+        flags: MappingFlags,
+        pt: &mut PageTableCursor,
+    ) {
+        let map_flags = flags - MappingFlags::WRITE;
+        let start_page = ((range.start - self.0.start) / PAGE_SIZE_4K) as u32 + self.0.offset_page;
+        let Ok(pages) = pages_in(range, PageSize::Size4K) else {
+            return;
+        };
+        for (i, addr) in pages.enumerate() {
+            if pt.query(addr).is_ok() {
+                continue;
+            }
+            let pn = start_page + i as u32;
+            let mapped = self.0.cache.with_page(pn, |page| {
+                let Some(page) = page else {
+                    return false;
+                };
+                pt.map(addr, page.mapping_paddr(), PageSize::Size4K, map_flags).is_ok()
+            });
+            if !mapped {
+                break;
+            }
+        }
+    }
+}
+
 impl Backend {
+
     pub fn new_file(
         start: VirtAddr,
         cache: CachedFile,

@@ -66,7 +66,6 @@ user_copy:
 .Laligned:
 	sltui	$t4, $a2, 256
 	bnez	$t4, .Laligned64
-	b	.Lbulk256
 	// Use LASX (256-bit) or LSX (128-bit) vector loads/stores when available
 	// to cut guest instructions and QEMU TCG softmmu TLB probes by 2x-4x.
 	// Only borrow the vector registers while IRQs are already masked.

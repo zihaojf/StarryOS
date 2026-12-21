@@ -152,7 +152,7 @@ pub fn sys_openat(
     flags: i32,
     mode: __kernel_mode_t,
 ) -> AxResult<isize> {
-    crate::mm::with_vm_path(path, |path| {
+    crate::mm::with_vm_path_info::<true, _>(path, |path, separator| {
         debug!("sys_openat <= {dirfd} {path:?} {flags:#o} {mode:#o}");
 
         let curr = current();
@@ -189,7 +189,39 @@ pub fn sys_openat(
         } else {
             dirfd
         };
-        let target = with_fs(base, |fs| {
+        let target = if create
+            && base == AT_FDCWD
+            && let Some(sep) = separator
+            && let Some(dir) = FS_CONTEXT.recent_parent_at(path, Some(sep))
+            && dir.is_dir()
+            && who.check_location(&dir, W_OK | X_OK).is_ok()
+        {
+            let name = &path[sep + 1..];
+            let opts = axfs_ng_vfs::OpenOptions {
+                create: true,
+                create_new: true,
+                node_type: NodeType::RegularFile,
+                permission: NodePermission::from_bits_truncate(
+                    (mode & !thread.proc_data.umask()) as u16,
+                ),
+                user: Some((uid, gid)),
+                supplementary_groups: groups,
+            };
+            match create_regular(dir, name, &opts, flags) {
+                Ok(target) => {
+                    created = true;
+                    Ok(target)
+                }
+                Err(e) if !exclusive && e.canonicalize() == AxError::AlreadyExists => {
+                    with_fs(base, |fs| {
+                        who.lookup(fs, path, flags & O_NOFOLLOW == 0, |_, _| Err(e))
+                            .map(OpenTarget::Location)
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            with_fs(base, |fs| {
             let cwd = fs.current_dir();
             let short = super::permission::short_relative(path);
             // Only the last ordinary component takes the fast path. A
@@ -311,7 +343,8 @@ pub fn sys_openat(
                     }
                 },
             ).map(OpenTarget::Location)
-        })?;
+        })
+        }?;
         let loc = match target {
             OpenTarget::Location(loc) => loc,
             OpenTarget::Ephemeral(handle) => {

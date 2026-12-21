@@ -18,7 +18,7 @@ pub struct PagingHandlerImpl;
 // general or anonymous frames. CPU-local storage is initialized before paging.
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[percpu::def_percpu]
-static ZERO_TABLES: heapless::Vec<PhysAddr, 64> = heapless::Vec::new();
+static ZERO_TABLES: heapless::Vec<PhysAddr, 128> = heapless::Vec::new();
 
 impl PagingHandler for PagingHandlerImpl {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]

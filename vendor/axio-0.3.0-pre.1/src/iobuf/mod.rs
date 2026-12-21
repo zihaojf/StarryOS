@@ -32,6 +32,12 @@ pub trait IoBufMut {
     /// Low three address bits of the next contiguous buffer, when known.
     fn write_offset_mod8(&self) -> Option<usize> { None }
 
+    /// Returns `(va, len)` if this buffer is a direct user-space destination.
+    fn direct_rx_target(&self) -> Option<(usize, usize)> { None }
+
+    /// Advances the buffer after an out-of-band direct write into its target.
+    fn advance_direct_rx(&mut self, _n: usize) {}
+
     /// Returns the number of bytes that can be written from the current position until the end of
     /// the buffer is reached.
     fn remaining_mut(&self) -> usize;

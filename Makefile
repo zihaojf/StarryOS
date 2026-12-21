@@ -169,15 +169,15 @@ run-rv: kernel-rv
 	@qemu-system-riscv64 -machine virt -kernel kernel-rv -m 1G -nographic -smp 1 \
 		-bios default -drive file=sdcard-rv.img,if=none,format=raw,id=x0 \
 		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 -no-reboot \
-		-device virtio-net-device,netdev=net -netdev user,id=net -rtc base=utc
+		-device virtio-net-device,netdev=net -netdev user,id=net \
+		-icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm
 
 run-la: kernel-la
 	@qemu-system-loongarch64 -kernel kernel-la -m 1G -nographic -smp 1 \
 		-drive file=sdcard-la.img,if=none,format=raw,id=x0 \
 		-device virtio-blk-pci,drive=x0 -no-reboot \
-		-device virtio-net-pci,netdev=net0 \
-		-netdev user,id=net0,hostfwd=tcp::5555-:5555,hostfwd=udp::5555-:5555 \
-		-rtc base=utc
+		-device virtio-net-pci,netdev=net0 -netdev user,id=net0 \
+		-icount shift=3,align=off,sleep=off -rtc base=utc,clock=vm
 
 clean:
 	@rm -rf kernel-rv kernel-la $(TARGET_DIR) .cargo

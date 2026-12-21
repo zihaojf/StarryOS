@@ -216,6 +216,32 @@ impl AddrSpace {
         Ok(())
     }
 
+    /// Pre-maps already-resident read-only file pages for a newly created COW or shared file area.
+    pub fn prefault_ro_file(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) {
+        let Some(area) = self.areas.find(start) else {
+            return;
+        };
+        if flags.contains(MappingFlags::WRITE) {
+            return;
+        }
+        let end = (start + size).min(area.end());
+        if end <= start {
+            return;
+        }
+        match area.backend() {
+            Backend::Cow(cow) if cow.has_snapshots() => {
+                let count = (end - start) / PAGE_SIZE_4K;
+                if count != 0 {
+                    cow.map_ro_file_followers::<true>(start, count, flags, &mut self.pt.cursor());
+                }
+            }
+            Backend::File(file) => {
+                file.prefault_resident(VirtAddrRange::new(start, end), flags, &mut self.pt.cursor());
+            }
+            _ => {}
+        }
+    }
+
     /// Expand an anonymous 4K heap mapping, extending the adjacent heap VMA
     /// in-place when flags match to avoid VMA fragmentation across `brk` calls.
     pub fn map_brk(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {

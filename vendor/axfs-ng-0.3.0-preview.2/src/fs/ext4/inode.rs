@@ -472,23 +472,11 @@ impl DirNodeOps for Inode {
     }
 
     fn unlink_ephemeral(&self, edit: &mut axfs_ng_vfs::StagedUnlink<'_, '_>) {
-        // An unobserved virtual id cannot have cached pages, retained
-        // writeback, a covering mount or metadata in the disk LRU.
-        // The mount serializes the handoff. Full and final batches drop
-        // after both locks, in the same syscall that detached them.
-        let mut release = crate::highlevel::Release::default();
-        let previous = {
-            let mut fs = self.fs.lock();
-            if !fs.retire_ephemeral(self.ino, edit.key(), |batch, data, last| {
-                release.retire(batch, data, last);
-            }) {
-                return;
-            }
-            self.fs.note_unlink(self.ino)
-        };
-        edit.commit(previous);
-        // Drop release in place here. Moving this owner into drop()
-        // also copies its inactive variants on strict-alignment CPUs.
+        self.fs.unlink_ephemeral_into(self.ino, edit, false);
+    }
+
+    fn try_unlink_ephemeral(&self, edit: &mut axfs_ng_vfs::StagedUnlink<'_, '_>) {
+        self.fs.unlink_ephemeral_into(self.ino, edit, true);
     }
 
     fn create_at_epoch(

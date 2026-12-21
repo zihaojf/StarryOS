@@ -120,9 +120,11 @@ fn is_fast_irq_off_sysno(nr: usize) -> bool {
     const W0: u64 = bit(Sysno::lseek) | bit(Sysno::read);
     const W1: u64 = bit(Sysno::write) | bit(Sysno::readv) | bit(Sysno::writev)
         | bit(Sysno::futex) | bit(Sysno::clock_gettime);
+    const W2: u64 = bit(Sysno::rt_sigaction) | bit(Sysno::rt_sigprocmask)
+        | bit(Sysno::getpid) | bit(Sysno::getppid) | bit(Sysno::gettid);
     const W3: u64 = bit(Sysno::sendto) | bit(Sysno::recvfrom)
-        | bit(Sysno::brk) | bit(Sysno::munmap) | bit(Sysno::mmap) | bit(Sysno::madvise);
-    const BITMAP: [u64; 4] = [W0, W1, 0, W3];
+        | bit(Sysno::brk) | bit(Sysno::munmap) | bit(Sysno::mmap) | bit(Sysno::mprotect) | bit(Sysno::madvise);
+    const BITMAP: [u64; 4] = [W0, W1, W2, W3];
     nr < 256 && ((BITMAP[nr >> 6] >> (nr & 63)) & 1) != 0
 }
 

@@ -302,6 +302,18 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         outputs: &'a mut [&'a mut [u8]],
         transport: &mut impl Transport,
     ) -> Result<u32> {
+        self.add_notify_wait_pop_with(inputs, outputs, transport, spin_loop)
+    }
+
+    /// Add the given buffers to the virtqueue, notifies the device, blocks until the device uses
+    /// them (calling `wait` between polls), and pops them.
+    pub fn add_notify_wait_pop_with<'a>(
+        &mut self,
+        inputs: &'a [&'a [u8]],
+        outputs: &'a mut [&'a mut [u8]],
+        transport: &mut impl Transport,
+        mut wait: impl FnMut(),
+    ) -> Result<u32> {
         // Safe because we don't return until the same token has been popped, so the buffers remain
         // valid and are not otherwise accessed until then.
         let token = unsafe { self.add(inputs, outputs) }?;
@@ -313,7 +325,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
 
         // Wait until there is at least one element in the used ring.
         while !self.can_pop() {
-            spin_loop();
+            wait();
         }
 
         // Safe because these are the same buffers as we passed to `add` above and they are still

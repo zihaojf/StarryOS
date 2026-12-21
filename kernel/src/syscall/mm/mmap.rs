@@ -146,6 +146,16 @@ pub(crate) fn try_anon_syscall(
             .map(|()| start.as_usize() as isize));
     }
     let start = VirtAddr::from(ctx.arg0());
+    if nr == Sysno::mprotect as usize {
+        let prot = MmapProt::from_bits(ctx.arg2() as u32)?;
+        if prot.intersects(MmapProt::GROWDOWN | MmapProt::GROWSUP) {
+            return Some(Err(AxError::InvalidInput));
+        }
+        if !space.simple_anon_edit(start, length, true) {
+            return None;
+        }
+        return Some(space.protect(start, length, prot.into()).map(|()| 0));
+    }
     let discard = nr == Sysno::madvise as usize && ctx.arg2() as i32 == MADV_DONTNEED as i32;
     if (!discard && nr != Sysno::munmap as usize) || !space.simple_anon_edit(start, length, discard) {
         return None;
@@ -313,8 +323,16 @@ pub fn sys_mmap(
         _ => return Err(AxError::InvalidInput),
     };
 
+    let ro_cached = matches!(map_type, MmapFlags::PRIVATE | MmapFlags::SHARED)
+        && fd > 0
+        && !permission_flags.contains(MmapProt::WRITE)
+        && length <= 2 * 1024 * 1024;
     let populate = map_flags.contains(MmapFlags::POPULATE);
-    aspace.map(start, length, permission_flags.into(), populate, backend)?;
+    let map_flags_eff: MappingFlags = permission_flags.into();
+    aspace.map(start, length, map_flags_eff, populate, backend)?;
+    if !populate && ro_cached {
+        aspace.prefault_ro_file(start, length, map_flags_eff);
+    }
 
     Ok(start.as_usize() as _)
 }

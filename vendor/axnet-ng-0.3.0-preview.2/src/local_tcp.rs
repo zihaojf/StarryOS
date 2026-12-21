@@ -1,13 +1,43 @@
 //! Connected IPv4 loopback streams. Each end reads one ring and writes the
 //! other. A pending accept owns the server end just like an accepted socket.
 use alloc::{sync::Arc, vec::Vec};
-use core::{mem, task::Waker};
+use core::{
+    mem,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    task::Waker,
+};
 
 use axerrno::{AxError, AxResult};
 use axio::prelude::*;
 use axpoll::{IoEvents, PollSet};
-use axsync::Mutex;
+use axsync::{Mutex, spin::SpinNoIrq};
 use smoltcp::{socket::tcp as smol, wire::IpEndpoint};
+
+pub type DirectRxCopyFn = fn(
+    &axtask::AxTaskRef,
+    usize,
+    usize,
+    &mut dyn FnMut(&mut [u8]) -> AxResult<usize>,
+) -> Option<AxResult<usize>>;
+
+static DIRECT_RX_COPY: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers the kernel direct-copy callback for single-copy loopback TCP handoff.
+pub fn register_direct_rx(f: DirectRxCopyFn) {
+    DIRECT_RX_COPY.store(f as usize, Ordering::Release);
+}
+
+#[inline]
+fn direct_rx_fn() -> Option<DirectRxCopyFn> {
+    let addr = DIRECT_RX_COPY.load(Ordering::Acquire);
+    (addr != 0).then(|| unsafe { core::mem::transmute::<usize, DirectRxCopyFn>(addr) })
+}
+
+struct DirectRx {
+    task: axtask::AxTaskRef,
+    va: usize,
+    len: usize,
+}
 
 use crate::{
     Shutdown,
@@ -28,6 +58,9 @@ struct Channel {
     readers: PollSet,
     short: ShortReader,
     writers: PollSet,
+    direct_rx: SpinNoIrq<Option<DirectRx>>,
+    direct_rx_busy: AtomicBool,
+    direct_rx_filled: AtomicUsize,
 }
 
 impl Channel {
@@ -41,6 +74,9 @@ impl Channel {
             readers: PollSet::new(),
             short: ShortReader::new(),
             writers: PollSet::new(),
+            direct_rx: SpinNoIrq::new(None),
+            direct_rx_busy: AtomicBool::new(false),
+            direct_rx_filled: AtomicUsize::new(0),
         }
     }
 
@@ -154,6 +190,37 @@ impl Endpoint {
         if stream.fin || stream.read_closed {
             return Err(AxError::BrokenPipe);
         }
+        if axtask::SINGLE_CPU
+            && src.remaining() >= 4096
+            && stream.bytes.is_empty()
+            && let Some(copy_fn) = direct_rx_fn()
+            && let Some(drx) = channel.direct_rx.lock().take()
+        {
+            channel.direct_rx_busy.store(true, Ordering::Release);
+            drop(stream);
+            let copy_res = copy_fn(&drx.task, drx.va, drx.len, &mut |dst| src.read(dst));
+            match copy_res {
+                Some(Ok(n)) if n > 0 => {
+                    channel.direct_rx_filled.store(n, Ordering::Release);
+                    channel.direct_rx_busy.store(false, Ordering::Release);
+                    channel.notify_readers();
+                    *sent += n;
+                    return Ok(());
+                }
+                Some(Err(err)) => {
+                    channel.direct_rx_busy.store(false, Ordering::Release);
+                    channel.notify_readers();
+                    return Err(err);
+                }
+                _ => {
+                    channel.direct_rx_busy.store(false, Ordering::Release);
+                    stream = channel.stream.lock();
+                    if stream.fin || stream.read_closed {
+                        return Err(AxError::BrokenPipe);
+                    }
+                }
+            }
+        }
         let start = *sent;
         let result = loop {
             if src.remaining() == 0 {
@@ -245,14 +312,52 @@ impl Endpoint {
 
     pub fn recv_short(&self, dst: &mut (impl Write + IoBufMut), peek: bool) -> AxResult<usize> {
         let rx = self.rx();
-        rx.short.recv(
+        let target = if !peek && axtask::SINGLE_CPU && direct_rx_fn().is_some() {
+            dst.direct_rx_target()
+        } else {
+            None
+        };
+        let res = rx.short.recv(
             || {
                 rx.stream.try_lock().is_some_and(|s| {
-                    !s.fin && !s.read_closed && s.bytes.is_empty()
+                    let empty = !s.fin && !s.read_closed && s.bytes.is_empty();
+                    if empty && let Some((va, len)) = target {
+                        rx.direct_rx_filled.store(0, Ordering::Release);
+                        *rx.direct_rx.lock() = Some(DirectRx {
+                            task: axtask::current().clone(),
+                            va,
+                            len,
+                        });
+                    }
+                    empty
                 })
             },
-            || self.recv(dst, peek),
-        )
+            || {
+                if target.is_some() {
+                    while rx.direct_rx_busy.load(Ordering::Acquire) {
+                        axtask::yield_now();
+                    }
+                    let filled = rx.direct_rx_filled.swap(0, Ordering::AcqRel);
+                    if filled > 0 {
+                        dst.advance_direct_rx(filled);
+                        return Ok(filled);
+                    }
+                }
+                self.recv(dst, peek)
+            },
+        );
+        if target.is_some() {
+            rx.direct_rx.lock().take();
+            while rx.direct_rx_busy.load(Ordering::Acquire) {
+                axtask::yield_now();
+            }
+            let filled = rx.direct_rx_filled.swap(0, Ordering::AcqRel);
+            if filled > 0 {
+                dst.advance_direct_rx(filled);
+                return Ok(filled);
+            }
+        }
+        res
     }
 
     pub fn recv(&self, dst: &mut (impl Write + IoBufMut), peek: bool) -> AxResult<usize> {

@@ -82,6 +82,10 @@ pub(crate) fn try_irq_off(
         sys_getpid()
     } else if nr == Sysno::gettid as usize {
         sys_gettid()
+    } else if nr == Sysno::rt_sigaction as usize {
+        super::signal::try_rt_sigaction_irq_off(uctx, thr, guard)?
+    } else if nr == Sysno::rt_sigprocmask as usize {
+        super::signal::try_rt_sigprocmask_irq_off(uctx, thr, guard)?
     } else if nr == Sysno::clock_gettime as usize {
         let now = super::time::system_clock(uctx.arg0() as u32)?;
         let mut bytes = [0u8; 16];
@@ -89,7 +93,7 @@ pub(crate) fn try_irq_off(
         bytes[8..].copy_from_slice(&u64::from(now.subsec_nanos()).to_ne_bytes());
         write_resident_guarded(uctx.arg1() as _, &bytes, guard).then_some(Ok(0))?
     } else if nr == Sysno::brk as usize || nr == Sysno::mmap as usize
-        || nr == Sysno::munmap as usize || nr == Sysno::madvise as usize
+        || nr == Sysno::munmap as usize || nr == Sysno::mprotect as usize || nr == Sysno::madvise as usize
     {
         super::mm::try_anon_syscall(uctx, &thr.proc_data, guard)?
     } else if nr == Sysno::futex as usize {

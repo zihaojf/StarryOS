@@ -745,6 +745,29 @@ impl Ext4Filesystem {
         previous
     }
 
+    pub(super) fn unlink_ephemeral_into(
+        &self,
+        parent_ino: u32,
+        edit: &mut axfs_ng_vfs::StagedUnlink<'_, '_>,
+        try_only: bool,
+    ) {
+        let mut fs = if try_only {
+            let Some(guard) = self.inner.try_lock() else { return };
+            guard
+        } else {
+            self.inner.lock()
+        };
+        let mut release = crate::highlevel::Release::default();
+        if !fs.retire_ephemeral(parent_ino, edit.key(), |batch, data, last| {
+            release.retire(batch, data, last);
+        }) {
+            return;
+        }
+        let previous = self.note_unlink(parent_ino);
+        drop(fs);
+        edit.commit(previous);
+    }
+
     pub(super) fn lock_for_namespace_update(
         &self, parent: u32, destination: Option<u32>,
     ) -> MutexGuard<'_, LwExt4Filesystem> {

@@ -28,6 +28,7 @@ pub fn init(args: &[String], envs: &[String]) {
         unsafe { axhal::asm::enable_large_refill(axhal::mem::virt_to_phys) };
     }
     pseudofs::mount_all().expect("Failed to mount pseudofs");
+    axnet::register_direct_rx(crate::mm::direct_rx_copy);
     spawn_alarm_task();
 
     let loc = FS_CONTEXT
