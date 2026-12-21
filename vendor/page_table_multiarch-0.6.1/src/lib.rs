@@ -13,6 +13,19 @@ mod bits64;
 #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64", doc, docsrs))]
 pub mod local_asid;
 
+#[cfg(target_arch = "riscv64")]
+static CBO_ZERO_64: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Enable clearing complete pages with 64-byte CBO.ZERO operations.
+///
+/// # Safety
+/// Every hart that may clear a page must support 64-byte Zicboz in
+/// supervisor mode for the lifetime of the kernel.
+#[cfg(target_arch = "riscv64")]
+pub unsafe fn enable_cbo_zero_64() {
+    CBO_ZERO_64.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(feature = "profile")]
 pub mod profile {
     use core::sync::atomic::{AtomicU64, Ordering};

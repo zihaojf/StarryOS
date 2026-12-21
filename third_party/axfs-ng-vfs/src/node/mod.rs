@@ -396,6 +396,11 @@ impl DirEntry {
         }
     }
 
+    /// Whether another owner would keep this entry alive across a local drop.
+    pub fn has_other_owner(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

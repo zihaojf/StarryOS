@@ -817,6 +817,12 @@ impl EphemeralFile {
         parent.entry().as_dir().unwrap().downcast_ref().unwrap()
     }
 
+    /// Under a UP interrupt guard, releasing this description cannot run
+    /// the final directory or mount destructor if both have other owners.
+    pub fn parent_is_shared(&self) -> bool {
+        Arc::strong_count(self.parent.mountpoint()) > 1 && self.parent.entry().has_other_owner()
+    }
+
     pub fn write_room(&self) -> usize {
         if self.flags.contains(FileFlags::WRITE) { INITIAL_LIMIT - self.offset } else { 0 }
     }
@@ -1167,7 +1173,7 @@ pub(crate) struct CachedFileShared {
 // The first chunk is one page so tiny files cost one frame. Further
 // sequential I/O uses naturally aligned 64 KiB extents. All allocations
 // are splittable into ordinary page-cache frames without copying bytes.
-const MEM_CHUNK: usize = 16 * PAGE_SIZE;
+const MEM_CHUNK: usize = 4 * PAGE_SIZE;
 
 struct MemRun {
     base: usize,
@@ -2397,8 +2403,6 @@ impl CachedFile {
         }
         const MAX_BATCH: usize = 128;
         let mut buffer = Vec::new();
-        let limit = dirty.len().min(MAX_BATCH);
-        let batch = if limit > 1 && buffer.try_reserve_exact(limit * PAGE_SIZE).is_ok() { limit } else { 1 };
         let mut max_written_end = if needs_extend {
             len
         } else if on_disk_len == LEN_UNKNOWN {
@@ -2409,28 +2413,63 @@ impl CachedFile {
         let mut pending = dirty.as_slice();
         while let Some((&first, _)) = pending.split_first() {
             let mut count = 1;
-            while count < pending.len() && count < batch && pending[count] - first == count as u32 {
+            while count < pending.len() && count < MAX_BATCH && pending[count] - first == count as u32 {
                 count += 1;
             }
             let offset = u64::from(first) * PAGE_SIZE as u64;
             let bytes = len.saturating_sub(offset).min((count * PAGE_SIZE) as u64) as usize;
             if bytes != 0 {
-                let source = if count == 1 {
-                    guard.get_mut(first).unwrap().data()
+                #[cfg(feature = "ext4")]
+                let is_closing_ext4 = _closing
+                    && self.inner.entry().downcast::<crate::fs::ext4::Inode>().is_ok();
+                #[cfg(not(feature = "ext4"))]
+                let is_closing_ext4 = false;
+
+                let written = if count == 1 {
+                    let source = guard.get_mut(first).unwrap().data();
+                    #[cfg(feature = "ext4")]
+                    if is_closing_ext4 {
+                        self.inner
+                            .entry()
+                            .downcast::<crate::fs::ext4::Inode>()
+                            .unwrap()
+                            .write_on_close(&source[..bytes], offset)?
+                    } else {
+                        file.write_at(&source[..bytes], offset)?
+                    }
+                    #[cfg(not(feature = "ext4"))]
+                    file.write_at(&source[..bytes], offset)?
+                } else if !is_closing_ext4 {
+                    let mut slices: [&[u8]; MAX_BATCH] = [&[]; MAX_BATCH];
+                    let map = &*guard;
+                    for (idx, &pn) in pending[..count].iter().enumerate() {
+                        let page = if (pn as usize) < map.direct.len() {
+                            map.direct[pn as usize].as_ref().unwrap()
+                        } else {
+                            map.overflow.get(&pn).unwrap()
+                        };
+                        slices[idx] = page.bytes();
+                    }
+                    file.write_pages_at(&slices[..count], bytes, offset)?
                 } else {
+                    if buffer.capacity() < count * PAGE_SIZE {
+                        let _ = buffer.try_reserve_exact(count * PAGE_SIZE - buffer.capacity());
+                    }
                     buffer.clear();
                     for &pn in &pending[..count] {
                         buffer.extend_from_slice(guard.get_mut(pn).unwrap().data());
                     }
-                    buffer.as_slice()
+                    #[cfg(feature = "ext4")]
+                    {
+                        self.inner
+                            .entry()
+                            .downcast::<crate::fs::ext4::Inode>()
+                            .unwrap()
+                            .write_on_close(&buffer[..bytes], offset)?
+                    }
+                    #[cfg(not(feature = "ext4"))]
+                    unreachable!()
                 };
-                let write = || file.write_at(&source[..bytes], offset);
-                #[cfg(feature = "ext4")]
-                let written = if _closing && let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
-                    inode.write_on_close(&source[..bytes], offset)?
-                } else { write()? };
-                #[cfg(not(feature = "ext4"))]
-                let written = write()?;
                 if written != bytes {
                     return Err(VfsError::Io);
                 }
@@ -2795,6 +2834,97 @@ impl File {
         }
     }
 
+    fn ready_cached(&self, need: FileFlags) -> Option<&CachedFile> {
+        if self.is_path() || !self.flags.contains(need) { return None; }
+        let backend = match &self.inner {
+            OpenBackend::Ready(f) => f,
+            OpenBackend::Lazy(_, once) => once.get()?,
+        };
+        match backend {
+            FileBackend::Cached(file) if !file.in_memory && file.shared.memory.is_none() => Some(file),
+            _ => None,
+        }
+    }
+
+    /// Seek without lazy initialization or sleeping for cached files whose
+    /// length is already known.
+    pub fn try_cached_seek(&self, pos: SeekFrom) -> Option<u64> {
+        let cache = self.ready_cached(FileFlags::empty())?;
+        let mut position = self.position.as_ref()?.try_lock()?;
+        let next = match pos {
+            SeekFrom::Start(p) => p,
+            SeekFrom::Current(delta) => position.checked_add_signed(delta)?,
+            SeekFrom::End(delta) => {
+                let len = cache.shared.cached_len.load(Ordering::Acquire);
+                if len == LEN_UNKNOWN { return None; }
+                len.checked_add_signed(delta)?
+            }
+        };
+        *position = next;
+        Some(next)
+    }
+
+    /// Nonblocking resident-page I/O for cached files (e.g. ext4). Never
+    /// allocates, extends the file, or blocks on disk I/O.
+    pub fn try_resident_cached_io(
+        &self, write: bool, len: usize, at: Option<u64>,
+        mut copy: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<usize> {
+        if len == 0 || len > 4 * PAGE_SIZE || self.sync_writes { return None; }
+        if write && self.flags.contains(FileFlags::APPEND) { return None; }
+        let need = if write { FileFlags::WRITE } else { FileFlags::READ };
+        let cache = self.ready_cached(need)?;
+        let cached_len = cache.shared.cached_len.load(Ordering::Acquire);
+        if cached_len == LEN_UNKNOWN { return None; }
+        let mut position = if at.is_none() {
+            Some(self.position.as_ref()?.try_lock()?)
+        } else {
+            None
+        };
+        let offset = at.or_else(|| position.as_deref().copied())?;
+        let count = if write {
+            let end = offset.checked_add(len as u64)?;
+            if end > cached_len { return None; }
+            len
+        } else {
+            let c = len.min(cached_len.saturating_sub(offset) as usize);
+            if c == 0 { return Some(0); }
+            c
+        };
+        let first_pn = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
+        let last_pn = u32::try_from((offset + count as u64 - 1) / PAGE_SIZE as u64).ok()?;
+        let mut guard = cache.shared.page_cache.try_lock()?;
+        for pn in first_pn..=last_pn {
+            if guard.get_mut(pn).is_none() {
+                return None;
+            }
+        }
+        let mut copied = 0usize;
+        for pn in first_pn..=last_pn {
+            let within = if pn == first_pn { (offset % PAGE_SIZE as u64) as usize } else { 0 };
+            let chunk = (count - copied).min(PAGE_SIZE - within);
+            let page = guard.get_mut(pn).unwrap();
+            let ok = copy(copied, &mut page.data()[within..within + chunk]);
+            if !ok {
+                if write && copied > 0 {
+                    if let Some(ref mut pos) = position {
+                        **pos = offset + copied as u64;
+                    }
+                    return Some(copied);
+                }
+                return None;
+            }
+            if write {
+                page.dirty = true;
+            }
+            copied += chunk;
+        }
+        if let Some(ref mut pos) = position {
+            **pos = offset + copied as u64;
+        }
+        Some(copied)
+    }
+
     /// Seek without lazy initialization or sleeping. SEEK_END must
     /// observe the same published length as an append.
     pub fn try_memory_seek(&self, pos: SeekFrom) -> Option<u64> {
@@ -2819,6 +2949,14 @@ impl File {
     ) -> Option<usize> {
         if len > 4 * PAGE_SIZE { return None; }
         self.memory_io::<true>(write, len, None, copy)
+    }
+
+    /// Positioned variant of [`Self::try_resident_memory_io`].
+    pub fn try_resident_memory_io_at(
+        &self, write: bool, len: usize, at: u64, copy: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<usize> {
+        if len > 4 * PAGE_SIZE { return None; }
+        self.memory_io::<true>(write, len, Some(at), copy)
     }
 
     /// Direct streaming I/O on a memory inode. Callbacks must not fault,

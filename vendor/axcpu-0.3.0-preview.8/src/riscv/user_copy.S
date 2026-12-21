@@ -148,47 +148,17 @@ user_copy:
     .endm
 
     sub     t1, t0, a0
-    li      t2, 64*XLENB
-    bltu    t1, t2, .Lword_copy256_check
-    addi    t1, t0, -(64*XLENB)
-.Lword_copy512:
-    copy_four 0, 1, 2, 3
-    copy_four 4, 5, 6, 7
-    copy_four 8, 9, 10, 11
-    copy_four 12, 13, 14, 15
-    copy_four 16, 17, 18, 19
-    copy_four 20, 21, 22, 23
-    copy_four 24, 25, 26, 27
-    copy_four 28, 29, 30, 31
-    copy_four 32, 33, 34, 35
-    copy_four 36, 37, 38, 39
-    copy_four 40, 41, 42, 43
-    copy_four 44, 45, 46, 47
-    copy_four 48, 49, 50, 51
-    copy_four 52, 53, 54, 55
-    copy_four 56, 57, 58, 59
-    copy_four 60, 61, 62, 63
-    addi    a0, a0, 64*XLENB
-    addi    a1, a1, 64*XLENB
-    bleu    a0, t1, .Lword_copy512
-
-.Lword_copy256_check:
-    sub     t1, t0, a0
-    li      t2, 32*XLENB
+    li      t2, 16*XLENB
     bltu    t1, t2, .Lword_copy64
-    addi    t1, t0, -(32*XLENB)
-.Lword_copy256:
+    addi    t1, t0, -(16*XLENB)
+.Lword_copy128:
     copy_four 0, 1, 2, 3
     copy_four 4, 5, 6, 7
     copy_four 8, 9, 10, 11
     copy_four 12, 13, 14, 15
-    copy_four 16, 17, 18, 19
-    copy_four 20, 21, 22, 23
-    copy_four 24, 25, 26, 27
-    copy_four 28, 29, 30, 31
-    addi    a0, a0, 32*XLENB
-    addi    a1, a1, 32*XLENB
-    bleu    a0, t1, .Lword_copy256
+    addi    a0, a0, 16*XLENB
+    addi    a1, a1, 16*XLENB
+    bleu    a0, t1, .Lword_copy128
 
 .Lword_copy64:
     sub     t1, t0, a0
@@ -306,7 +276,7 @@ user_copy:
 .Lout_copy_user:
     li  a0, 0
     ret
-    .irp grp,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60
+    .irp grp,4,8,12
 .Lretry_group\grp:
     addi a0, a0, \grp*XLENB
     addi a1, a1, \grp*XLENB
@@ -320,7 +290,7 @@ user_copy:
 .Lerr_copy_user:
     sub a0, t5, a0
     ret
-    .irp word,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
+    .irp word,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 .Lword_fault\word:
     addi a0, a0, \word*XLENB
     j .Lerr_copy_user

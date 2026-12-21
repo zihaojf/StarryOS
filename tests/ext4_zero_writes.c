@@ -111,6 +111,18 @@ int main(void)
     }
     for (size_t i = 0; i < 64; i++)
         snapshot(src, 2 * PAGE, PAGE + i);
+    /* Exercise all word-aligned, vector-unaligned starts. For a page
+     * write the last partial vector is on the next page. Check both
+     * scalar edges and the last vector before the tail. */
+    for (size_t off = 8; off < 32; off += 8) {
+        snapshot(src + off, PAGE, PAGE);
+        snapshot(src + off, PAGE, 0);
+        snapshot(src + off, PAGE, 32 - off - 1);
+        snapshot(src + off, PAGE, PAGE - off - 1);
+        snapshot(src + off, PAGE, PAGE - off);
+        snapshot(src + off, PAGE, PAGE - 1);
+        snapshot(src + off, 576, 576 - off - 1);
+    }
     update(src);
     fault(src);
     assert(!munmap(src, CAP + PAGE));

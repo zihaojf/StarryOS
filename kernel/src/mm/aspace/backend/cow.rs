@@ -185,6 +185,26 @@ fn acquire_zero_frame() -> AxResult<PhysAddr> {
     Ok(frame)
 }
 
+/// Copy resident kernel bytes into a newly allocated private frame.
+///
+/// # Safety
+/// Both ranges must be resident, valid for the given length, and disjoint.
+#[inline]
+unsafe fn copy_private_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if len == PAGE_SIZE_4K && (src.addr() | dst.addr()) & 7 == 0 {
+        // The architecture memcpy accepts kernel addresses on both sides.
+        // Only mask IRQs for one page while LoongArch borrows vector registers.
+        #[cfg(target_arch = "loongarch64")]
+        let _irq = kernel_guard::IrqSave::new();
+        if unsafe { axhal::asm::user_copy(dst, src, len) } == 0 {
+            return;
+        }
+    }
+    // Also overwrite any partial result before the frame can be published.
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
 /// One immutable entry-page image per hot static ELF. Its owner uses the
 /// same frame reference accounting as fork and mprotect.
 pub(crate) struct ElfEntryPage {
@@ -216,7 +236,7 @@ impl ElfEntryPage {
         if slot.as_ref().is_none_or(|old| old.snapshot != snapshot) {
             let frame = allocate()?;
             unsafe {
-                core::ptr::copy_nonoverlapping(
+                copy_private_bytes(
                     bytes.as_ptr(),
                     phys_to_virt(frame).as_mut_ptr().add(within_page),
                     bytes.len(),
@@ -298,7 +318,7 @@ fn acquire_elf_page(
     let frame = block.base + lane * 4096;
     if block.snapshots[lane].is_none() {
         unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), phys_to_virt(frame).as_mut_ptr(), 4096);
+            copy_private_bytes(bytes.as_ptr(), phys_to_virt(frame).as_mut_ptr(), 4096);
         }
         block.snapshots[lane] = Some(id);
     }
@@ -785,7 +805,7 @@ impl CowBackend {
             } else {
                 let mut allocate = allocate;
                 allocate().inspect(|&frame| {
-                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), phys_to_virt(frame).as_mut_ptr(), 4096) };
+                    unsafe { copy_private_bytes(bytes.as_ptr(), phys_to_virt(frame).as_mut_ptr(), 4096) };
                 })
             };
             let Ok(frame) = result else { return false; };
@@ -872,7 +892,7 @@ impl CowBackend {
                 if ZERO_FRAME.get() == Some(&pa) {
                     unsafe { super::zero_page_4k(dst) };
                 } else {
-                    unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(pa).as_ptr(), dst, 4096) };
+                    unsafe { copy_private_bytes(phys_to_virt(pa).as_ptr(), dst, 4096) };
                 }
                 pt.remap(va, frame, flags).map(|_| ())
             } else {
@@ -922,7 +942,7 @@ impl CowBackend {
         let new_frame = alloc_frame(from_zero, self.size)?;
         if !from_zero {
             unsafe {
-                core::ptr::copy_nonoverlapping(
+                copy_private_bytes(
                     phys_to_virt(paddr).as_ptr(),
                     phys_to_virt(new_frame).as_mut_ptr(),
                     self.size as usize,

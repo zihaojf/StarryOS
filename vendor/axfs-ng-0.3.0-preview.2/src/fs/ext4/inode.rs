@@ -315,6 +315,14 @@ impl NodeOps for Inode {
 
 impl FileNodeOps for Inode {
     fn try_metadata(&self) -> Option<Metadata> {
+        // Unpublished inodes keep authoritative attributes in the delayed
+        // table, never in the disk LRU. Their ID survives publication.
+        if self.has_delayed_id() {
+            let mut fs = self.fs.try_lock()?;
+            if let Some(attr) = fs.staged_attr(self.ino) {
+                return Some(Self::metadata_from_attr(attr));
+            }
+        }
         self.fs.cached_metadata(self.ino)
     }
 
@@ -332,6 +340,28 @@ impl FileNodeOps for Inode {
         self.fs.invalidate_pages(self.ino);
         fs.write_at(self.ino, buf, offset)
             .map_err(into_vfs_err)
+    }
+
+    fn write_pages_at(&self, pages: &[&[u8]], total_bytes: usize, offset: u64) -> VfsResult<usize> {
+        self.initially_empty.store(false, Ordering::Release);
+        let mut fs = self.fs.lock_for_update();
+        self.fs.invalidate_metadata_inode(self.ino);
+        self.fs.invalidate_pages(self.ino);
+        let mut written = 0usize;
+        for &page in pages {
+            let left = total_bytes.saturating_sub(written);
+            if left == 0 {
+                break;
+            }
+            let chunk = &page[..page.len().min(left)];
+            let n = fs.write_at(self.ino, chunk, offset + written as u64)
+                .map_err(into_vfs_err)?;
+            written += n;
+            if n != chunk.len() {
+                break;
+            }
+        }
+        Ok(written)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {

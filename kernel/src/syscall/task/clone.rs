@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
 use axhal::uspace::UserContext;
-use axtask::{AxTaskExt, current, spawn_registered_task};
+use axtask::{AxTaskExt, PreparedTask, current, spawn_registered_task};
 use bitflags::bitflags;
 use kspin::SpinNoIrq;
 use linux_raw_sys::general::*;
@@ -176,7 +176,12 @@ impl CloneArgs {
         let curr = current();
         let old_proc_data = &curr.as_thread().proc_data;
 
-        let mut new_task = new_user_task_shared(curr.clone_name(), new_uctx, set_child_tid);
+        let mut prepared = PreparedTask::from(new_user_task_shared(
+            curr.clone_name(),
+            new_uctx,
+            set_child_tid,
+        ));
+        let new_task = prepared.task_mut();
         #[cfg(target_arch = "riscv64")]
         {
             let _irq = kernel_guard::IrqSave::new();
@@ -287,7 +292,7 @@ impl CloneArgs {
         }
         *new_task.task_ext_mut() = Some(AxTaskExt::from_impl(thr));
 
-        spawn_registered_task(new_task, |task| {
+        spawn_registered_task(prepared, |task| {
             if flags.contains(CloneFlags::THREAD) {
                 add_thread_to_table(task);
             } else {

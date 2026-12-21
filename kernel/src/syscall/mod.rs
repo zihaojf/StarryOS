@@ -144,6 +144,13 @@ pub(crate) fn handle_syscall(
             }
         },
         Sysno::write => sys_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::openat => sys_openat(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        Sysno::close => sys_close(uctx.arg0() as _),
         Sysno::unlinkat => sys_unlinkat(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         _ => {
             handle_other_syscall(uctx, sysno);
@@ -257,13 +264,6 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
         // fd ops
         #[cfg(target_arch = "x86_64")]
         Sysno::open => sys_open(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        Sysno::openat => sys_openat(
-            uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2() as _,
-            uctx.arg3() as _,
-        ),
-        Sysno::close => sys_close(uctx.arg0() as _),
         Sysno::close_range => sys_close_range(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::dup => sys_dup(uctx.arg0() as _),
         #[cfg(target_arch = "x86_64")]

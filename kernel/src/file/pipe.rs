@@ -1064,6 +1064,9 @@ impl Pipe {
                             }
                             total_written.set(total_written.get() + n);
                             if total_written.get() == size || self.nonblocking() {
+                                if total_written.get() == size && axtask::SINGLE_CPU && !self.nonblocking() {
+                                    axtask::yield_now();
+                                }
                                 return Ok(total_written.get());
                             }
                             return Err(AxError::WouldBlock);

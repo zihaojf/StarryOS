@@ -66,6 +66,33 @@ fn restore_frame_with(
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline]
+fn write_compact_frame(
+    uctx: &UserContext,
+    aligned_sp: usize,
+    restore_blocked: SignalSet,
+    mut write: impl FnMut(*mut u8, &[u8]) -> bool,
+) -> bool {
+    let mask_addr = aligned_sp + offset_of!(SignalFrame, ucontext) + offset_of!(UContext, sigmask);
+    let mctx_addr = aligned_sp + offset_of!(SignalFrame, ucontext) + offset_of!(UContext, mcontext);
+    // The two architecture modules assert PC and GPR offsets. Copy the
+    // live integer registers directly, excluding supervisor return state.
+    let mask = restore_blocked.as_u64().to_ne_bytes();
+    let pc = uctx.ip().to_ne_bytes();
+    const _: () = assert!(size_of::<axcpu::GeneralRegisters>() == 32 * size_of::<usize>());
+    // SAFETY: both architectures use 32 contiguous integer registers.
+    let regs = unsafe {
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(uctx.regs).cast::<u8>(),
+            size_of::<axcpu::GeneralRegisters>(),
+        )
+    };
+    write(mask_addr as *mut u8, &mask)
+        && write(mctx_addr as *mut u8, &pc)
+        && write((mctx_addr + size_of::<usize>()) as *mut u8, regs)
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 fn restore_frame(uctx: &mut UserContext) -> starry_vm::VmResult<u64> {
     use starry_vm::{VmError, vm_read_slice};
 
@@ -119,7 +146,7 @@ impl ThreadSignalManager {
         {
             let mut children = this.proc.children.lock();
             if let Some(i) = children.iter().rposition(|(_, w)| w.as_ptr() == Arc::as_ptr(&this)) {
-                children.remove(i);
+                children.swap_remove(i);
             }
         }
         Arc::get_mut(&mut this)?;
@@ -220,20 +247,17 @@ impl ThreadSignalManager {
                 let write_res = if !action.flags.contains(SignalActionFlags::SIGINFO) {
                     // When SA_SIGINFO is unset, handlers only receive `signo` in a0
                     // and `sigreturn` only reads `[uc_sigmask .. mcontext.{pc, regs}]`.
-                    let mask_addr = aligned_sp + offset_of!(SignalFrame, ucontext) + offset_of!(UContext, sigmask);
-                    let mctx_addr = aligned_sp + offset_of!(SignalFrame, ucontext) + offset_of!(UContext, mcontext);
-                    #[repr(C)]
-                    struct CompactMContext {
-                        pc: usize,
-                        regs: axcpu::GeneralRegisters,
-                    }
-                    #[cfg(target_arch = "riscv64")]
-                    let compact = CompactMContext { pc: uctx.sepc, regs: uctx.regs };
-                    #[cfg(target_arch = "loongarch64")]
-                    let compact = CompactMContext { pc: uctx.era, regs: uctx.regs };
-                    (mask_addr as *mut SignalSet)
-                        .vm_write(restore_blocked)
-                        .and_then(|()| (mctx_addr as *mut CompactMContext).vm_write(compact))
+                    let mut err = None;
+                    let ok = write_compact_frame(uctx, aligned_sp, restore_blocked, |dst, src| {
+                        match starry_vm::vm_write_slice(dst, src) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                err = Some(e);
+                                false
+                            }
+                        }
+                    });
+                    if ok { Ok(()) } else { Err(err.unwrap()) }
                 } else {
                     frame_ptr.vm_write(SignalFrame {
                         ucontext: UContext::new(uctx, restore_blocked),
@@ -378,6 +402,60 @@ impl ThreadSignalManager {
         }
         let mask = restore_frame_with(uctx, read)?;
         self.blocked.store(mask, Ordering::Release);
+        Some(())
+    }
+
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub fn try_deliver_user_irq_off(
+        &self,
+        uctx: &mut UserContext,
+        signo: Signo,
+        write: impl FnMut(*mut u8, &[u8]) -> bool,
+    ) -> Option<()> {
+        if self.possibly_has_signal.load(Ordering::Acquire)
+            || self.proc.possibly_has_signal.load(Ordering::Acquire)
+            || self.signal_blocked(signo)
+        {
+            return None;
+        }
+        let action = self.proc.try_action(signo)?;
+        let SignalDisposition::Handler(handler) = action.disposition else {
+            return None;
+        };
+        if action.flags.intersects(
+            SignalActionFlags::SIGINFO | SignalActionFlags::ONSTACK | SignalActionFlags::RESETHAND,
+        ) {
+            return None;
+        }
+        let layout = Layout::new::<SignalFrame>();
+        let base = uctx.sp().checked_sub(layout.size())?;
+        let aligned_sp = base & !(layout.align() - 1);
+        let restore_blocked = SignalSet::from_u64(self.blocked.load(Ordering::Relaxed));
+
+        // The saved result is zero. On a miss restore the only modified
+        // register before the caller retries via normal signal delivery.
+        let original = uctx.retval();
+        uctx.set_retval(0);
+        if !write_compact_frame(uctx, aligned_sp, restore_blocked, write) {
+            uctx.set_retval(original);
+            return None;
+        }
+
+        uctx.set_ip(handler as usize);
+        uctx.set_sp(aligned_sp);
+        uctx.set_arg0(signo as _);
+        uctx.set_arg1(aligned_sp + offset_of!(SignalFrame, siginfo));
+        uctx.set_arg2(aligned_sp + offset_of!(SignalFrame, ucontext));
+        let restorer = action
+            .restorer
+            .map_or(self.proc.default_restorer, |f| f as _);
+        uctx.set_ra(restorer);
+
+        let mut add_blocked = action.mask;
+        if !action.flags.contains(SignalActionFlags::NODEFER) {
+            add_blocked.add(signo);
+        }
+        self.blocked.fetch_or(add_blocked.as_u64(), Ordering::AcqRel);
         Some(())
     }
 

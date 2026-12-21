@@ -31,6 +31,25 @@ pub trait FileNodeOps: NodeOps + Pollable {
     /// Writes a number of bytes starting from a given offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
 
+    /// Writes a sequence of page-sized slices starting from `offset`,
+    /// stopping at `total_bytes` across all slices.
+    fn write_pages_at(&self, pages: &[&[u8]], total_bytes: usize, offset: u64) -> VfsResult<usize> {
+        let mut written = 0usize;
+        for &page in pages {
+            let left = total_bytes.saturating_sub(written);
+            if left == 0 {
+                break;
+            }
+            let chunk = &page[..page.len().min(left)];
+            let n = self.write_at(chunk, offset + written as u64)?;
+            written += n;
+            if n != chunk.len() {
+                break;
+            }
+        }
+        Ok(written)
+    }
+
     /// Appends data to the file.
     ///
     /// Returns `(written, offset)` where `written` is the number of bytes

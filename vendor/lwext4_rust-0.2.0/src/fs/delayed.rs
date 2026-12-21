@@ -300,7 +300,7 @@ impl<P: StagedPages> Payload<P> {
     // leave the original frames and their byte charge intact.
     fn writable(&mut self, extra: usize) -> Ext4Result<&mut Vec<u8>> {
         if let Self::Bytes(data) = self {
-            data.try_reserve_exact(extra)
+            data.try_reserve(extra)
                 .map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
             return Ok(data);
         }

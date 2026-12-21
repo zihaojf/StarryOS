@@ -203,18 +203,23 @@ impl<B: MappingBackend> MemorySet<B> {
 
         let end = range.end;
 
-        // A complete mmap/munmap pair requires just one tree descent.
-        // Leave the mapping in place if its backend rejects the unmap.
-        if let alloc::collections::btree_map::Entry::Occupied(entry) = self.areas.entry(start) {
-            if entry.get().end() == end {
-                entry.get().unmap_area(page_table)?;
-                entry.remove();
+        // A stack and its protection guard are commonly adjacent VMAs.
+        // Use the occupied entry for both lookup and removal until a gap
+        // or a partial area requires the general splitting path.
+        let mut cursor = start;
+        while let alloc::collections::btree_map::Entry::Occupied(entry) = self.areas.entry(cursor) {
+            let next = entry.get().end();
+            if next > end {
+                break;
+            }
+            entry.get().unmap_area(page_table)?;
+            entry.remove();
+            if next == end {
                 return Ok(());
             }
+            cursor = next;
         }
 
-        // Unmap entire areas contained in [start, end) in O(log N + k).
-        let mut cursor = start;
         while let Some((&area_start, area)) = self.areas.range(cursor..end).next() {
             let area_end = area.end();
             if area_end <= end {
@@ -344,32 +349,25 @@ impl<B: MappingBackend> MemorySet<B> {
         if size == 0 {
             return Ok(());
         }
+        // Include an exact start in the predecessor lookup. A protection
+        // change contained in one VMA needs no second range search.
         let mut to_insert = Vec::new();
-        if let Some((&area_start, area)) = self.areas.range_mut(..start).next_back() {
+        let mut covered = false;
+        if let Some((&area_start, area)) = self.areas.range_mut(..=start).next_back() {
             if area.end() > start {
+                covered = area.end() >= end;
                 Self::protect_area_entry(
-                    area_start,
-                    area,
-                    start,
-                    end,
-                    size,
-                    &update_flags,
-                    page_table,
-                    &mut to_insert,
+                    area_start, area, start, end, size, &update_flags, page_table, &mut to_insert,
                 )?;
             }
         }
-        for (&area_start, area) in self.areas.range_mut(start..end) {
-            Self::protect_area_entry(
-                area_start,
-                area,
-                start,
-                end,
-                size,
-                &update_flags,
-                page_table,
-                &mut to_insert,
-            )?;
+        if !covered {
+            use core::ops::Bound::Excluded;
+            for (&area_start, area) in self.areas.range_mut((Excluded(start), Excluded(end))) {
+                Self::protect_area_entry(
+                    area_start, area, start, end, size, &update_flags, page_table, &mut to_insert,
+                )?;
+            }
         }
         if !to_insert.is_empty() {
             self.areas.extend(to_insert);

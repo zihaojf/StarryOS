@@ -42,6 +42,14 @@ fn riscv_trap_handler(tf: &mut TrapFrame) {
     let scause = scause::read();
     if let Ok(cause) = scause.cause().try_into::<I, E>() {
         match cause {
+            #[cfg(target_arch = "riscv64")]
+            Trap::Exception(E::IllegalInstruction | E::StoreFault | E::StorePageFault)
+                if tf.sepc == super::asm::probe_cbo_zero as *const () as usize =>
+            {
+                // Only skip the fixed-width probe. The page retains its
+                // sentinel and the caller keeps the integer-store fallback.
+                tf.sepc += 4;
+            }
             Trap::Exception(E::LoadPageFault) => handle_page_fault(tf, PageFaultFlags::READ),
             Trap::Exception(E::StorePageFault) => handle_page_fault(tf, PageFaultFlags::WRITE),
             Trap::Exception(E::InstructionPageFault) => {

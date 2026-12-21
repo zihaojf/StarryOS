@@ -289,6 +289,39 @@ pub(crate) unsafe fn local_descriptor<T>(
     unsafe { &*inner.as_mut_ptr() }.get(fd as usize).map(|entry| op(&entry.inner))
 }
 
+#[inline]
+pub(crate) unsafe fn with_local_files<T>(op: impl FnOnce(&FileTable) -> T) -> Option<T> {
+    debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+    use core::sync::atomic::Ordering;
+    let curr = current();
+    let outer = &curr.as_thread().file_table;
+    if outer.writer_count() != 0 { return None; }
+    core::sync::atomic::compiler_fence(Ordering::Acquire);
+    let inner = unsafe { &*outer.as_mut_ptr() };
+    if inner.writer_count() != 0 { return None; }
+    core::sync::atomic::compiler_fence(Ordering::Acquire);
+    Some(op(unsafe { &*inner.as_mut_ptr() }))
+}
+
+#[inline]
+pub(crate) unsafe fn try_close_ephemeral_irq_off(fd: i32) -> Option<AxResult<isize>> {
+    debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+    let curr = current();
+    let handle = curr.as_thread().file_table.try_write()?;
+    let mut inner = handle.try_write()?;
+    let Some(entry) = inner.get(fd as usize) else {
+        return Some(Err(AxError::BadFileDescriptor));
+    };
+    if !matches!(&entry.inner, DescriptorFile::Ephemeral(file) if file.can_close_local()) {
+        return None;
+    }
+    let removed = inner.remove(fd as usize);
+    drop(inner);
+    drop(handle);
+    drop(removed);
+    Some(Ok(0))
+}
+
 pub fn current_files() -> SharedFileTable {
     current().as_thread().file_table.read().clone()
 }

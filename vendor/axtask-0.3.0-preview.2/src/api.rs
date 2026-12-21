@@ -17,7 +17,7 @@ pub use crate::task::{AxTaskExt, TaskExt};
 pub use crate::timers::{register_timer_callback, register_timer_irq_callback};
 #[doc(cfg(feature = "multitask"))]
 pub use crate::{
-    task::{CurrentTask, SCHED_FIFO, SCHED_OTHER, SCHED_RR, TaskId, TaskInner, TaskState},
+    task::{CurrentTask, PreparedTask, SCHED_FIFO, SCHED_OTHER, SCHED_RR, TaskId, TaskInner, TaskState},
     wait_queue::WaitQueue,
 };
 
@@ -344,8 +344,9 @@ pub fn spawn_task(task: TaskInner) -> AxTaskRef {
 /// strong reference to the run queue. The callback can publish weak handles
 /// without racing a short-lived child's exit.
 #[inline(always)]
-pub fn spawn_registered_task(task: TaskInner, register: impl FnOnce(&AxTaskRef)) {
-    let task = task.into_arc();
+pub fn spawn_registered_task(task: impl Into<PreparedTask>, register: impl FnOnce(&AxTaskRef)) {
+    let prepared: PreparedTask = task.into();
+    let task = prepared.finish();
     register(&task);
     select_run_queue::<NoPreemptIrqSave>(&task).add_task(task);
 }

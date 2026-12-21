@@ -16,6 +16,38 @@ use crate::{
     task::{ProcessData, ProcessMemory, Thread, add_task_to_table, new_user_task, spawn_alarm_task},
 };
 
+/// Check both the firmware description and access from supervisor mode.
+/// Only a single hart may run while the fast path is enabled.
+#[cfg(target_arch = "riscv64")]
+fn init_page_zero() {
+    let Some(cpu) = axhal::dtb::get_fdt().and_then(|dt| dt.get_node_by_name("cpu@0")) else {
+        return;
+    };
+    let advertised = cpu
+        .find_property("riscv,isa-extensions")
+        .is_some_and(|prop| prop.str_list().any(|ext| ext == "zicboz"))
+        || cpu.find_property("riscv,isa").is_some_and(|prop| {
+            prop.str_list().any(|isa| isa.split('_').any(|ext| ext == "zicboz"))
+        });
+    if !advertised
+        || cpu.find_property("riscv,cboz-block-size").and_then(|p| p.u32_list().next()) != Some(64)
+    {
+        return;
+    }
+
+    // The ISA alone does not imply that menvcfg.CBZE permits S-mode use.
+    let Ok(mut page) = axalloc::GlobalPage::alloc() else { return };
+    page.fill(0xa5);
+    // SAFETY: private, page-aligned RAM with a full page of scratch space.
+    unsafe { axhal::asm::probe_cbo_zero(page.as_mut_ptr()) };
+    let (block, tail) = page.as_slice().split_at(64);
+    if block.iter().all(|&b| b == 0) && tail.iter().all(|&b| b == 0xa5) {
+        // SAFETY: the only hart executed the instruction and the write
+        // covered exactly one 64-byte block.
+        unsafe { page_table_multiarch::enable_cbo_zero_64() };
+    }
+}
+
 /// Initialize and run initproc.
 pub fn init(args: &[String], envs: &[String]) {
     crate::profile::init();
@@ -23,6 +55,8 @@ pub fn init(args: &[String], envs: &[String]) {
     if axconfig::plat::MAX_CPU_NUM == 1 {
         // This platform cannot start a second CPU while the local tags are in use.
         unsafe { axhal::asm::enable_local_asids() };
+        #[cfg(target_arch = "riscv64")]
+        init_page_zero();
         // Coalesce eligible user PTEs in the MTLB; base pages still use the STLB.
         #[cfg(target_arch = "loongarch64")]
         unsafe { axhal::asm::enable_large_refill(axhal::mem::virt_to_phys) };

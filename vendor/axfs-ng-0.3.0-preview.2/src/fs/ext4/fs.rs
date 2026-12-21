@@ -460,6 +460,11 @@ impl Ext4Filesystem {
         self.inner.lock()
     }
 
+    #[inline]
+    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, LwExt4Filesystem>> {
+        self.inner.try_lock()
+    }
+
     /// Data and attribute mutations do not change the directory namespace.
     #[inline]
     pub(crate) fn lock_for_update(&self) -> MutexGuard<'_, LwExt4Filesystem> {

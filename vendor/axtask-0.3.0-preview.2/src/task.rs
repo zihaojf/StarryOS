@@ -120,6 +120,51 @@ pub struct TaskInner {
     tls: TlsArea,
 }
 
+/// A task that can still be configured before it is visible to other tasks.
+/// Dropping it on a failed clone releases everything without registration.
+pub struct PreparedTask {
+    #[cfg(feature = "sched-rr")]
+    task: AxTaskRef,
+    #[cfg(not(feature = "sched-rr"))]
+    task: TaskInner,
+}
+
+impl From<TaskInner> for PreparedTask {
+    #[inline(always)]
+    fn from(task: TaskInner) -> Self {
+        #[cfg(feature = "sched-rr")]
+        let task = task.into_private_arc();
+        Self { task }
+    }
+}
+
+impl PreparedTask {
+    /// Get exclusive access to the new task until registration.
+    #[inline(always)]
+    pub fn task_mut(&mut self) -> &mut TaskInner {
+        #[cfg(feature = "sched-rr")]
+        {
+            Arc::get_mut(&mut self.task).unwrap().inner_mut()
+        }
+        #[cfg(not(feature = "sched-rr"))]
+        {
+            &mut self.task
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn finish(self) -> AxTaskRef {
+        #[cfg(feature = "sched-rr")]
+        {
+            TaskInner::install_self_weak(self.task)
+        }
+        #[cfg(not(feature = "sched-rr"))]
+        {
+            self.task.into_arc()
+        }
+    }
+}
+
 impl TaskId {
     fn new() -> Self {
         static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -164,17 +209,20 @@ impl TaskInner {
     where
         F: FnOnce() + Send + 'static,
     {
-        let mut t = Self::new_common(TaskId::new(), name);
-        debug!("new task: {}", t.id_name());
+        let id = TaskId::new();
         crate::run_queue::reap_exited_tasks();
         let kstack = TaskStack::alloc(align_up_4k(stack_size));
+        let entry = Box::new(entry);
+        // Avoid carrying a freshly zeroed CPU context across allocations.
+        let mut t = Self::new_common(id, name);
+        debug!("new task: {}", t.id_name());
 
         #[cfg(feature = "tls")]
         let tls = VirtAddr::from(t.tls.tls_ptr() as usize);
         #[cfg(not(feature = "tls"))]
         let tls = VirtAddr::from(0);
 
-        t.entry = Cell::new(Some(Box::new(entry)));
+        t.entry = Cell::new(Some(entry));
         t.ctx_mut()
             .init(task_entry as *const () as usize, kstack.top(), tls);
         t.kstack = Some(kstack);
@@ -493,22 +541,34 @@ impl TaskInner {
 
     #[inline(always)]
     pub(crate) fn into_arc(self) -> AxTaskRef {
-        // Build the scheduler object without capturing the entire CPU context
-        // in a new_cyclic closure. Install the back-reference before publication.
+        Self::install_self_weak(self.into_private_arc())
+    }
+
+    // Build the scheduler object with no weak handles. The caller can still
+    // obtain exclusive access until install_self_weak publishes the backlink.
+    #[inline(always)]
+    fn into_private_arc(self) -> AxTaskRef {
         #[cfg(not(feature = "smp"))]
         let empty = TASK_SLOTS.lock().iter_mut().find_map(Option::take);
         #[cfg(not(feature = "smp"))]
-        let task = if let Some(mut slot) = empty {
-            Arc::get_mut(&mut slot).unwrap().write(AxTask::new(self));
+        {
             #[cfg(feature = "profile")]
-            crate::profile::TASK_REUSED.fetch_add(1, Ordering::Relaxed);
+            if empty.is_some() {
+                crate::profile::TASK_REUSED.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut slot = empty.unwrap_or_else(Arc::<AxTask>::new_uninit);
+            Arc::get_mut(&mut slot).unwrap().write(AxTask::new(self));
             // SAFETY: written above with a fresh context and a new TaskId.
             unsafe { slot.assume_init() }
-        } else {
-            Arc::new(AxTask::new(self))
-        };
+        }
         #[cfg(feature = "smp")]
-        let task = Arc::new(AxTask::new(self));
+        {
+            Arc::new(AxTask::new(self))
+        }
+    }
+
+    #[inline(always)]
+    fn install_self_weak(task: AxTaskRef) -> AxTaskRef {
         // SAFETY: this is the only handle to the new task. The cell is written
         // exactly once and only read after this function returns.
         unsafe {

@@ -36,6 +36,11 @@ impl<T, const S: usize> RRTask<T, S> {
         self.time_slice.store(S as isize, Ordering::Release);
     }
 
+    /// Mutates the payload under exclusive ownership before scheduling.
+    pub fn inner_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+
     /// Returns a reference to the inner task struct.
     pub const fn inner(&self) -> &T {
         &self.inner

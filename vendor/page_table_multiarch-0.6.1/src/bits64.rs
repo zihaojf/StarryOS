@@ -185,13 +185,31 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     }
 }
 
-/// Clear a private base page using integer stores only. A 256-byte loop
-/// body needs 16 branches per page and never touches task FP/vector state.
+/// Clear a private base page, using block zeroing when available.
 ///
 /// # Safety
 /// `ptr` must point to a writable, exclusively owned 4 KiB page.
 #[inline(never)]
 pub unsafe fn zero_page_4k(ptr: *mut u8) {
+    #[cfg(target_arch = "riscv64")]
+    if crate::CBO_ZERO_64.load(core::sync::atomic::Ordering::Relaxed) && (ptr as usize).is_multiple_of(64) {
+        // SAFETY: only complete, aligned blocks in an exclusively owned
+        // page. The boot probe verified the exact granule and permissions.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                ".rept 8",
+                ".word 0x0045200f", // cbo.zero (a0)
+                "addi a0, a0, 64",
+                ".endr",
+                "bne a0, {end}, 2b",
+                end = in(reg) ptr.add(PAGE_SIZE_4K),
+                inout("a0") ptr => _,
+                options(nostack),
+            );
+        }
+        return;
+    }
     unsafe { zero_page_prefix(ptr, PAGE_SIZE_4K) };
 }
 
@@ -223,13 +241,43 @@ pub unsafe fn zero_page_prefix(ptr: *mut u8, len: usize) {
         #[cfg(target_arch = "loongarch64")]
         unsafe {
             core::arch::asm!(
+                "csrrd {crmd}, 0x0",
+                "ori {tmp}, {crmd}, 0x4",
+                "xori {tmp}, {tmp}, 0x4",
+                "beq {crmd}, {tmp}, 9f",
+                "csrwr {tmp}, 0x0",
+                "9:",
+                "csrrd {euen}, 0x2",
+                "ori {tmp}, {euen}, 0x7",
+                "beq {euen}, {tmp}, 10f",
+                "csrwr {tmp}, 0x2",
+                "10:",
+                "addi.d $sp, $sp, -32",
+                "xvst $xr0, $sp, 0",
+                "xvxor.v $xr0, $xr0, $xr0",
                 "2:",
-                ".irp ofs,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248",
-                "st.d $r0, {p}, \\ofs",
+                ".irp ofs,0,32,64,96,128,160,192,224",
+                "xvst $xr0, {p}, \\ofs",
                 ".endr",
                 "addi.d {p}, {p}, 256",
                 "bltu {p}, {end}, 2b",
-                p = inout(reg) p => _, end = in(reg) end, options(nostack),
+                "xvld $xr0, $sp, 0",
+                "addi.d $sp, $sp, 32",
+                "ori {tmp}, {euen}, 0x7",
+                "beq {euen}, {tmp}, 11f",
+                "csrwr {euen}, 0x2",
+                "11:",
+                "ori {tmp}, {crmd}, 0x4",
+                "xori {tmp}, {tmp}, 0x4",
+                "beq {crmd}, {tmp}, 12f",
+                "csrwr {crmd}, 0x0",
+                "12:",
+                p = inout(reg) p => _,
+                end = in(reg) end,
+                crmd = out(reg) _,
+                euen = out(reg) _,
+                tmp = out(reg) _,
+                options(nostack),
             );
         }
         if bulk < len {

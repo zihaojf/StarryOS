@@ -134,7 +134,8 @@ fn map_elf<'a>(
         )?;
 
         let pc = elf_parser.entry();
-        if static_exec && (!cfg!(target_arch = "loongarch64")
+        if (!cfg!(target_arch = "loongarch64")
+            || !static_exec
             || (pc & !0x3fff) < vaddr
             || ((pc & !0x3fff) - vaddr).saturating_add(16384) > ph.file_size as usize)
             && ph.flags.is_execute()

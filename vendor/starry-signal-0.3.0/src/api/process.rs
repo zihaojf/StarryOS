@@ -85,11 +85,26 @@ impl ProcessSignalManager {
         self.actions.lock().clone()
     }
 
+    pub(super) fn try_action(&self, signo: Signo) -> Option<SignalAction> {
+        let table = self.actions.try_lock()?;
+        let actions = table.try_lock()?;
+        Some(actions[signo].clone())
+    }
+
     #[inline]
     pub fn with_actions<R>(&self, f: impl FnOnce(&SignalActions) -> R) -> R {
         let table = self.actions.lock();
         let actions = table.lock();
         f(&actions)
+    }
+
+    /// Borrow the current table for a nonblocking edit. Keep the outer
+    /// lock pinned across the edit so exec cannot detach it halfway.
+    #[inline]
+    pub fn try_with_actions_mut<R>(&self, f: impl FnOnce(&mut SignalActions) -> R) -> Option<R> {
+        let table = self.actions.try_lock()?;
+        let mut actions = table.try_lock()?;
+        Some(f(&mut actions))
     }
 
     #[inline]

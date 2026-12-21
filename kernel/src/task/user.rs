@@ -123,10 +123,14 @@ pub fn new_user_task_shared(
 #[inline(always)]
 fn is_fast_irq_off_sysno(nr: usize) -> bool {
     use syscalls::Sysno;
-    // Bitset covering only syscalls handled in `try_irq_off` (all <= 255).
+    // The bitmap contains the hot calls below 256. statx sits above it.
     const fn bit(s: Sysno) -> u64 { 1u64 << ((s as usize) & 63) }
-    const W0: u64 = bit(Sysno::unlinkat) | bit(Sysno::lseek) | bit(Sysno::read);
-    const W1: u64 = bit(Sysno::write) | bit(Sysno::readv) | bit(Sysno::writev)
+    const W0: u64 = bit(Sysno::unlinkat) | bit(Sysno::close) | bit(Sysno::lseek) | bit(Sysno::read);
+    #[cfg(any(target_arch = "riscv64", target_arch = "x86_64"))]
+    const STAT_AT: Sysno = Sysno::newfstatat;
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "x86_64")))]
+    const STAT_AT: Sysno = Sysno::fstatat;
+    const W1: u64 = bit(Sysno::fstat) | bit(STAT_AT) | bit(Sysno::pselect6) | bit(Sysno::write) | bit(Sysno::readv) | bit(Sysno::writev)
         | bit(Sysno::futex) | bit(Sysno::clock_gettime);
     const W2: u64 = bit(Sysno::kill) | bit(Sysno::tkill) | bit(Sysno::tgkill)
         | bit(Sysno::rt_sigaction) | bit(Sysno::rt_sigprocmask) | bit(Sysno::rt_sigreturn)
@@ -134,7 +138,7 @@ fn is_fast_irq_off_sysno(nr: usize) -> bool {
     const W3: u64 = bit(Sysno::sendto) | bit(Sysno::recvfrom)
         | bit(Sysno::brk) | bit(Sysno::munmap) | bit(Sysno::mmap) | bit(Sysno::mprotect) | bit(Sysno::madvise);
     const BITMAP: [u64; 4] = [W0, W1, W2, W3];
-    nr < 256 && ((BITMAP[nr >> 6] >> (nr & 63)) & 1) != 0
+    nr == Sysno::statx as usize || (nr < 256 && ((BITMAP[nr >> 6] >> (nr & 63)) & 1) != 0)
 }
 
 #[inline(always)]
@@ -196,9 +200,36 @@ fn finish_turn(
 #[inline(always)]
 fn try_user_query_irq_off(
     curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
+    guard: &NoPreemptIrqSave,
 ) -> bool {
     use syscalls::Sysno;
     let nr = uctx.sysno();
+    // Stream devices require neither a file position nor a page-cache
+    // lookup. Keep short nonblocking operations inside the user loop.
+    if (nr == Sysno::read as usize || nr == Sysno::write as usize) && uctx.arg2() <= 64 {
+        use crate::file::{DescriptorFile, File, local_descriptor};
+        if return_pending(curr, thr) || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        // SAFETY: UP with interrupts disabled. Device identity and flags
+        // are immutable. A missing destination page takes the normal path.
+        let result = unsafe {
+            local_descriptor(uctx.arg0() as i32, |entry| {
+                let DescriptorFile::Other(file) = entry else { return None };
+                let file = file.downcast_ref::<File>()?;
+                if nr == Sysno::write as usize {
+                    file.discard(uctx.arg1() as _, uctx.arg2())
+                } else {
+                    file.read_device(uctx.arg1() as _, uctx.arg2(), guard)
+                }
+            })
+        };
+        let Some(Some(done)) = result else { return false };
+        crate::profile::record_syscall_entry(true);
+        let _prof = crate::profile::SyscallGuard::enter(nr);
+        crate::syscall::set_result(uctx, done.map(|n| n as isize));
+        return true;
+    }
     let val = if nr == Sysno::getppid as usize {
         thr.proc_data.proc.parent().map_or(0, |p| p.pid()) as isize
     } else if nr == Sysno::getpid as usize {
@@ -235,7 +266,7 @@ fn run_user(
                 unsafe { uctx.run_irq_off() }
             };
             if !matches!(reason, ReturnReason::Syscall)
-                || !try_user_query_irq_off(curr, thr, uctx)
+                || !try_user_query_irq_off(curr, thr, uctx, irq.as_ref().unwrap())
             {
                 return reason;
             }

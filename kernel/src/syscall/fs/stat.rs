@@ -16,6 +16,87 @@ use crate::{
     task::AsThread,
 };
 
+/// Complete only descriptor queries with an immediately available snapshot.
+/// Misses retry the ordinary syscall with all its arguments intact.
+pub(crate) fn try_fstat_irq_off(
+    uctx: &axhal::uspace::UserContext,
+    guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<AxResult<isize>> {
+    use crate::{
+        file::{DescriptorFile, local_descriptor},
+        mm::{read_resident_top_level, write_resident_top_level},
+    };
+    use linux_raw_sys::general::{AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW, STATX__RESERVED};
+    use memory_addr::PAGE_SIZE_4K;
+    use syscalls::Sysno;
+
+    let fd = uctx.arg0() as i32;
+    if !axtask::SINGLE_CPU || fd < 0
+        || !cfg!(any(target_arch = "riscv64", target_arch = "loongarch64"))
+    {
+        return None;
+    }
+    let nr = uctx.sysno();
+    let extended = nr == Sysno::statx as usize;
+    let dst = if nr == Sysno::fstat as usize {
+        uctx.arg1()
+    } else {
+        #[cfg(any(target_arch = "riscv64", target_arch = "x86_64"))]
+        let at = Sysno::newfstatat;
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "x86_64")))]
+        let at = Sysno::fstatat;
+        let (flags, dst) = if extended {
+            if uctx.arg3() as u32 & STATX__RESERVED != 0 { return None; }
+            (uctx.arg2() as u32, uctx.arg4())
+        } else if nr == at as usize {
+            (uctx.arg3() as u32, uctx.arg2())
+        } else {
+            return None;
+        };
+        // Explicit statx sync modes and all pathname walks go to stat_at.
+        if flags & !(AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW) != AT_EMPTY_PATH {
+            return None;
+        }
+        let path = uctx.arg1() as *const u8;
+        let mut first = [0u8];
+        if !path.is_null() && (!read_resident_top_level(path, &mut first, guard) || first[0] != 0) {
+            return None;
+        }
+        dst
+    };
+
+    // Match vm_write's alignment rule. Do not partially overwrite an aliased
+    // pathname before a fault on a second page could force a retry.
+    let len = if extended { core::mem::size_of::<statx>() } else { core::mem::size_of::<stat>() };
+    if dst & 7 != 0 || (dst & (PAGE_SIZE_4K - 1)) > PAGE_SIZE_4K - len {
+        return None;
+    }
+
+    // SAFETY: UP with IRQs and preemption disabled. try_metadata never sleeps,
+    // promotes a lazy file, or performs I/O. Only owned fields leave the borrow.
+    let snapshot = unsafe {
+        local_descriptor(fd, |entry| {
+            let DescriptorFile::Other(file) = entry else { return None };
+            let metadata = file.downcast_ref::<File>()?.inner().try_metadata()?;
+            Some(metadata_to_kstat(&metadata))
+        })
+    }??;
+
+    macro_rules! write_snapshot {
+        ($ty:ty) => {{
+            let value = <$ty>::from(snapshot);
+            // SAFETY: RV64/LA64 stat and statx have explicit padding fields.
+            // The same conversions as the slow path zero all reserved fields.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(core::ptr::from_ref(&value).cast::<u8>(), len)
+            };
+            write_resident_top_level(dst as *mut u8, bytes, guard)
+        }};
+    }
+    let written = if extended { write_snapshot!(statx) } else { write_snapshot!(stat) };
+    written.then_some(Ok(0))
+}
+
 fn stat_at(dirfd: i32, path: *const c_char, flags: u32) -> AxResult<Kstat> {
     use linux_raw_sys::general::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 

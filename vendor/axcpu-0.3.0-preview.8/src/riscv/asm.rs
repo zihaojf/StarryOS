@@ -20,6 +20,20 @@ pub fn disable_irqs() {
     unsafe { sstatus::clear_sie() }
 }
 
+/// Attempt one CBO.ZERO on a scratch page. If rejected by the CPU or
+/// firmware the supervisor trap handler resumes at the return instruction.
+///
+/// # Safety
+/// Run after installing the supervisor trap vector. The caller must own a
+/// writable page at a page-aligned address and check the resulting bytes.
+#[cfg(target_arch = "riscv64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn probe_cbo_zero(_page: *mut u8) {
+    // Keep the probe at the exact entry PC. The base ISA build does not
+    // require Zicboz. 0x0045200f encodes cbo.zero (a0).
+    core::arch::naked_asm!(".word 0x0045200f", "ret")
+}
+
 /// Probe Sv39 ASID support with the current root retained.
 ///
 /// # Safety

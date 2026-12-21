@@ -350,6 +350,14 @@ impl AddrSpace {
         }
         for edge in [start, start + size] {
             let Some(area) = self.areas.find(edge) else { continue };
+            // Neither boundary needs splitting in a small base-page VMA.
+            // Avoid displacing the cached VMA with its exclusive neighbour.
+            if edge == start && size <= area.end() - start
+                && area.size() < PageSize::Size2M as usize
+                && area.backend().page_size() == PageSize::Size4K
+            {
+                return Ok(());
+            }
             if area.start() == edge || new == Some(area.flags()) {
                 continue;
             }
@@ -608,6 +616,24 @@ impl AddrSpace {
         };
     }
 
+    // Return the huge leaf base and the last page in the direction of travel.
+    // The IRQ-off path must leave eligible faults for regular THP handling.
+    #[inline]
+    fn thp_plan(&self, page: VirtAddr, area: &MemoryArea<Backend>) -> Option<(VirtAddr, VirtAddr)> {
+        const THP: usize = PageSize::Size2M as usize;
+        let base = page.align_down(THP);
+        if base < area.start() || area.end() - base < THP {
+            return None;
+        }
+        let last = self.last_anon_fault;
+        let crossing = last >= area.start() && last < area.end()
+            && last.align_down(THP) != base
+            && last.as_usize().abs_diff(page.as_usize()) <= 16 * PAGE_SIZE_4K;
+        let aligned_start = page == area.start() && area.size().is_multiple_of(THP);
+        let tail = if crossing && last > page { base } else { base + THP - PAGE_SIZE_4K };
+        (area.size() <= 2 * THP || aligned_start || crossing).then_some((base, tail))
+    }
+
     /// The caller holds the address space via try_lock and has not
     /// re-enabled interrupts since returning from the user trap.
     pub(crate) fn try_fault_irq_off(
@@ -623,8 +649,14 @@ impl AddrSpace {
             let write = access.contains(MappingFlags::WRITE);
             let stack = area.end().as_usize() == crate::config::USER_STACK_TOP;
             // Preserve huge-page admission and splitting on the regular path.
-            if write && !stack && area.size() >= PageSize::Size2M as usize { return false; }
+            if write && !stack && area.size() >= PageSize::Size2M as usize
+                && (!cfg!(target_arch = "riscv64") || self.thp_plan(page, area).is_some())
+            {
+                return false;
+            }
             let (sequential, limit) = self.anon_window(page, area.start(), area.end());
+            // Only LoongArch benefits from grouping a first write into a
+            // 16 KiB translation. Keep isolated writes lazy on RISC-V.
             #[cfg(target_arch = "loongarch64")]
             let limit = if write {
                 let base = page.align_down(16384usize);
@@ -632,8 +664,6 @@ impl AddrSpace {
                     && (area.size() <= 256 * 1024 || stack
                         || area.start().as_usize() == crate::config::USER_HEAP_BASE)
                 {
-                    // The ordinary path also groups unaligned first writes and
-                    // partially mapped blocks. Do not fracture those here.
                     if page != base || self.scattered_writes >= 2 { return false; }
                     limit.max(4)
                 } else if page != base {
@@ -680,31 +710,15 @@ impl AddrSpace {
                         crate::profile::anon_write_fault(area.size());
                     }
                     let (sequential, max_pages) = self.anon_window(fault_page, area.start(), area.end());
-                    // Keep isolated writes in sparse reservations lazy. Besides
-                    // compact VMAs, accept a naturally aligned first write or
-                    // a short stride crossing a leaf boundary in either direction.
                     const THP: usize = PageSize::Size2M as usize;
                     if area.size() >= THP && access_flags.contains(MappingFlags::WRITE)
                         && area.end().as_usize() != crate::config::USER_STACK_TOP
+                        && let Some((base, tail)) = self.thp_plan(fault_page, area)
+                        && cow.try_thp(base, flags, &mut self.pt.cursor())
                     {
-                        let base = fault_page.align_down(THP);
-                        let last = self.last_anon_fault;
-                        let crossing = last >= area.start() && last < area.end()
-                            && last.align_down(THP) != base
-                            && last.as_usize().abs_diff(fault_page.as_usize()) <= 16 * PAGE_SIZE_4K;
-                        let aligned_start = fault_page == area.start() && area.size().is_multiple_of(THP);
-                        if base >= area.start() && base + THP <= area.end()
-                            && (area.size() <= 2 * THP || aligned_start || crossing)
-                            && cow.try_thp(base, flags, &mut self.pt.cursor())
-                        {
-                            self.last_anon_fault = if crossing && last > fault_page {
-                                base
-                            } else {
-                                base + THP - PAGE_SIZE_4K
-                            };
-                            self.anon_fault_streak = 2;
-                            return true;
-                        }
+                        self.last_anon_fault = tail;
+                        self.anon_fault_streak = 2;
+                        return true;
                     }
                     #[cfg(target_arch = "loongarch64")]
                     let max_pages = if access_flags.contains(MappingFlags::WRITE) {
@@ -789,7 +803,7 @@ impl AddrSpace {
                         Ok(n) => {
                             let replenish = axtask::SINGLE_CPU
                                 && access_flags.contains(MappingFlags::WRITE)
-                                && area.size() < THP
+                                && (cfg!(target_arch = "riscv64") || area.size() < THP)
                                 && axhal::asm::irqs_enabled()
                                 && !axtask::future::has_realtime_timer();
                             self.note_anon_run(fault_page, n, sequential);

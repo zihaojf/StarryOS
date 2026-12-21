@@ -71,6 +71,16 @@ impl Drop for Ephemeral {
 }
 
 impl Ephemeral {
+    pub(super) fn can_close_local(&self) -> bool {
+        let slot = &SLOTS[self.0];
+        if slot.refs.load(Ordering::Relaxed) > 1 {
+            return true;
+        }
+        // Only one reference remains, held by the UP descriptor table.
+        // Never drop a promoted inode or the final parent under this guard.
+        matches!(unsafe { &*slot.state.data_ptr() }, Some(State::Pending(file)) if file.parent_is_shared())
+    }
+
     fn reserve() -> Option<Self> {
         for (word, free) in FREE.iter().enumerate() {
             let mut mask = free.load(Ordering::Relaxed);

@@ -108,7 +108,7 @@ pub(crate) fn try_rt_sigprocmask_irq_off(
     let set_ptr = uctx.arg1() as *const SignalSet;
     let new_set = if let Some(set_ptr) = set_ptr.nullable() {
         let mut bytes = [0u8; core::mem::size_of::<SignalSet>()];
-        if !crate::mm::read_resident_guarded(set_ptr.cast(), &mut bytes, guard) {
+        if !crate::mm::read_resident_words(set_ptr.cast(), &mut bytes, guard) {
             return None;
         }
         let set: SignalSet = unsafe { core::mem::transmute(bytes) };
@@ -124,7 +124,7 @@ pub(crate) fn try_rt_sigprocmask_irq_off(
     let oldset_ptr = uctx.arg2() as *mut SignalSet;
     if let Some(oldset_ptr) = oldset_ptr.nullable() {
         let bytes: [u8; core::mem::size_of::<SignalSet>()] = unsafe { core::mem::transmute(old) };
-        if !crate::mm::write_resident_guarded(oldset_ptr.cast(), &bytes, guard) {
+        if !crate::mm::write_resident_words(oldset_ptr.cast(), &bytes, guard) {
             return None;
         }
     }
@@ -150,32 +150,38 @@ pub(crate) fn try_rt_sigaction_irq_off(
     if matches!(signo, Signo::SIGKILL | Signo::SIGSTOP) {
         return Some(Err(AxError::InvalidInput));
     }
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    const _: () = assert!(size_of::<kernel_sigaction>() == 3 * size_of::<usize>());
     let act_ptr = uctx.arg1() as *const kernel_sigaction;
     let new_act = if let Some(act_ptr) = act_ptr.nullable() {
-        let mut bytes = [0u8; core::mem::size_of::<kernel_sigaction>()];
-        if !crate::mm::read_resident_guarded(act_ptr.cast(), &mut bytes, guard) {
+        let mut bytes = [0u8; size_of::<kernel_sigaction>()];
+        if !crate::mm::read_resident_words(act_ptr.cast(), &mut bytes, guard) {
             return None;
         }
-        let kact: kernel_sigaction = unsafe { core::mem::transmute(bytes) };
-        Some(kact.into())
+        Some(bytes)
     } else {
         None
     };
-    let table = thr.proc_data.signal.actions();
-    let mut actions = table.try_lock()?;
-    let oldact_ptr = uctx.arg2() as *mut kernel_sigaction;
-    if let Some(oldact_ptr) = oldact_ptr.nullable() {
-        let old_kact: kernel_sigaction = actions[signo].clone().into();
-        let bytes: [u8; core::mem::size_of::<kernel_sigaction>()] =
-            unsafe { core::mem::transmute(old_kact) };
-        if !crate::mm::write_resident_guarded(oldact_ptr.cast(), &bytes, guard) {
+    thr.proc_data.signal.try_with_actions_mut(|actions| {
+        // RV64 and LA64 expose three complete words without padding.
+        // Compare the actual ABI image, never user pointers or a cached
+        // address. A changed action still takes the usual COW path.
+        let old: kernel_sigaction = actions[signo].clone().into();
+        let previous: [u8; size_of::<kernel_sigaction>()] = unsafe { core::mem::transmute(old) };
+        let oldact_ptr = uctx.arg2() as *mut kernel_sigaction;
+        if let Some(dst) = oldact_ptr.nullable()
+            && !crate::mm::write_resident_words(dst.cast(), &previous, guard)
+        {
             return None;
         }
-    }
-    if let Some(act) = new_act {
-        actions[signo] = act;
-    }
-    Some(Ok(0))
+        if let Some(bytes) = new_act
+            && bytes != previous
+        {
+            let act: kernel_sigaction = unsafe { core::mem::transmute(bytes) };
+            actions[signo] = act.into();
+        }
+        Some(Ok(0))
+    })?
 }
 
 pub fn sys_rt_sigpending(set: *mut SignalSet, sigsetsize: usize) -> AxResult<isize> {
