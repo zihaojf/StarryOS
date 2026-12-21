@@ -163,25 +163,33 @@ impl<'a, H> PacketBuffer<'a, H> {
         Ok(size)
     }
 
+    fn contiguous_padding(&self, size: usize) -> Option<usize> {
+        if self.metadata_ring.is_full() || size > self.payload_ring.window() {
+            return None;
+        }
+        let tail = self.payload_ring.contiguous_window();
+        if size <= tail || self.payload_ring.is_empty() {
+            Some(0)
+        } else if self.metadata_ring.window() >= 2 && size <= self.payload_ring.window() - tail {
+            Some(tail)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn can_enqueue_contiguous(&self, size: usize) -> bool {
+        self.contiguous_padding(size).is_some()
+    }
+
     /// Fill a contiguous receive slot and publish it only after the copy succeeds.
     /// If the packet needs to wrap, publish the padding and payload together.
     pub(crate) fn try_enqueue_contiguous<E>(
         &mut self, size: usize, header: H, fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
     ) -> Option<Result<(), E>> {
-        if self.metadata_ring.is_full() || size > self.payload_ring.window() {
-            return None;
-        }
-        if size > self.payload_ring.contiguous_window() && self.payload_ring.is_empty() {
+        let padding = self.contiguous_padding(size)?;
+        if self.payload_ring.is_empty() && size > self.payload_ring.contiguous_window() {
             self.payload_ring.clear();
         }
-        let tail = self.payload_ring.contiguous_window();
-        let padding = if size <= tail {
-            0
-        } else if self.metadata_ring.window() >= 2 && size <= self.payload_ring.window() - tail {
-            tail
-        } else {
-            return None;
-        };
         let slot = self.payload_ring.get_unallocated(padding, size);
         debug_assert_eq!(slot.len(), size);
         if let Err(e) = fill(slot) {

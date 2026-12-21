@@ -1,12 +1,13 @@
 use alloc::{sync::Arc, vec};
 use core::{
+    cell::Cell,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     task::{Context, Waker},
 };
 
 use axerrno::{AxError, AxResult, ax_bail, ax_err_type};
 use axio::prelude::*;
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, PollSet, Pollable};
 use axsync::Mutex;
 use smoltcp::{
     iface::SocketHandle,
@@ -41,12 +42,51 @@ fn source_address_for(addr: &IpAddress) -> IpAddress {
     }
 }
 
+// Writers must retry demultiplexing after a dequeue or peer change.
+// poll_io registers first and then retries, so a racing drain cannot be lost.
+pub(crate) static LOCAL_SPACE: PollSet = PollSet::new();
+
+// Space in a local peer queue is independent of NIC transmit readiness.
+// Keep this per operation, since another thread may send to a different peer.
+struct SendWait<'a> {
+    socket: &'a UdpSocket,
+    local_full: Cell<bool>,
+}
+
+impl Pollable for SendWait<'_> {
+    fn poll(&self) -> IoEvents {
+        self.socket.readiness()
+    }
+
+    fn register(&self, context: &mut Context<'_>, _: IoEvents) {
+        if self.local_full.get() {
+            LOCAL_SPACE.register(context.waker());
+        } else {
+            self.socket.general.register_waker(context.waker());
+        }
+    }
+}
+
+struct LocalPeer {
+    generation: u64,
+    source: IpEndpoint,
+    dest: IpEndpoint,
+    handle: SocketHandle,
+    blocked_size: Option<usize>,
+}
+
+impl LocalPeer {
+    fn matches(&self, generation: u64, src: IpEndpoint, dst: IpEndpoint) -> bool {
+        (self.generation, self.source, self.dest) == (generation, src, dst)
+    }
+}
+
 /// A UDP socket that provides POSIX-like APIs.
 pub struct UdpSocket {
     handle: SocketHandle,
     local_addr: RwLock<Option<IpEndpoint>>,
     peer_addr: RwLock<Option<(IpEndpoint, IpAddress)>>,
-    local_peer: spin::Mutex<Option<(u64, IpEndpoint, IpEndpoint, SocketHandle)>>,
+    local_peer: spin::Mutex<Option<LocalPeer>>,
 
     general: GeneralOptions,
     reader: Arc<ShortReader>,
@@ -119,12 +159,10 @@ impl UdpSocket {
             return None;
         }
         let src = IpEndpoint::new(lo, sender.endpoint().port);
-        let (_, _, _, handle) = self.local_peer.try_lock()?
-            .filter(|&(g, s, d, _)| (g, s, d) == (generation, src, dst))?;
+        let handle = self.local_peer.try_lock()?.as_ref()
+            .filter(|peer| peer.matches(generation, src, dst) && peer.blocked_size.is_none())?
+            .handle;
         let receiver = sockets.get_mut::<smol::Socket>(handle);
-        if receiver.recv_queue() + data.len() >= receiver.payload_recv_capacity() / 2 {
-            return None;
-        }
         if !receiver.can_recv() && crate::device::LOOPBACK_POLL.has_waiters() {
             return None;
         }
@@ -159,6 +197,10 @@ impl UdpSocket {
             return (local && (self.general.nonblocking() || flags.contains(RecvFlags::DONTWAIT)))
                 .then_some(Err(AxError::WouldBlock));
         }
+        // Arbitrary wake callbacks must run outside the IRQ-off fast path.
+        if !flags.contains(RecvFlags::PEEK) && LOCAL_SPACE.has_waiters() {
+            return None;
+        }
         let (data, meta) = socket.peek().ok()?;
         if meta.endpoint.addr != lo || peer.is_some_and(|(p, _)| p != meta.endpoint) {
             return None;
@@ -177,7 +219,6 @@ impl UdpSocket {
 
     fn try_local_send(
         &self, src: &mut (impl Read + IoBuf), dest: IpEndpoint, source_addr: IpAddress,
-        connected: bool,
     ) -> Option<AxResult<usize>> {
         // Only the configured loopback source addressed to itself, in one IPv4 datagram.
         let size = src.remaining();
@@ -192,16 +233,17 @@ impl UdpSocket {
             return None;
         }
         let source = IpEndpoint::new(source_addr, sender.endpoint().port);
-        let _ = connected;
         let generation = SOCKET_SET.udp_generation();
         let cached = if generation != u64::MAX {
             self.local_peer
                 .lock()
-                .filter(|&(g, s, d, _)| (g, s, d) == (generation, source, dest))
+                .as_ref()
+                .filter(|peer| peer.matches(generation, source, dest))
+                .map(|peer| (peer.handle, peer.blocked_size.is_some()))
         } else {
             None
         };
-        let handle = if let Some((_, _, _, handle)) = cached {
+        let handle = if let Some((handle, _)) = cached {
             handle
         } else {
             let mut receiver = None;
@@ -218,13 +260,14 @@ impl UdpSocket {
             }
             let handle = receiver?;
             if generation != u64::MAX {
-                *self.local_peer.lock() = Some((generation, source, dest, handle));
+                *self.local_peer.lock() = Some(LocalPeer {
+                    generation, source, dest, handle, blocked_size: None,
+                });
             }
             handle
         };
         let receiver = sockets.get_mut::<smol::Socket>(handle);
         let was_empty = !receiver.can_recv();
-        let high_water = (receiver.payload_recv_capacity() / 4) * 3;
         let metadata = UdpMetadata {
             endpoint: source, local_address: Some(dest.addr), meta: PacketMeta::default(),
         };
@@ -237,22 +280,25 @@ impl UdpSocket {
         }) {
             Some(res) => res,
             None => {
-                drop(sockets);
-                crate::device::LOOPBACK_POLL.wake();
-                axtask::yield_now();
-                return None;
+                // No bytes have been consumed. Do not route a later datagram
+                // around this queue through the separate smoltcp TX ring.
+                if let Some(peer) = self.local_peer.lock().as_mut() {
+                    peer.blocked_size = Some(size);
+                }
+                return Some(Err(AxError::WouldBlock));
             }
         };
         if let Err(err) = copied {
             return Some(Err(err));
         }
-        let pressure = receiver.recv_queue() >= high_water;
+        if let Some((_, true)) = cached {
+            if let Some(peer) = self.local_peer.lock().as_mut() {
+                peer.blocked_size = None;
+            }
+        }
         drop(sockets);
         if was_empty {
             crate::device::LOOPBACK_POLL.wake();
-        }
-        if pressure {
-            axtask::yield_now();
         }
         Some(Ok(size))
     }
@@ -347,16 +393,19 @@ impl SocketOps for UdpSocket {
         }
 
         self.with_smol_socket(|socket| {
-            SOCKET_SET.invalidate_udp_peers();
             socket.bind(endpoint).map_err(|e| match e {
                 smol::BindError::InvalidState => ax_err_type!(InvalidInput, "already bound"),
                 smol::BindError::Unaddressable => ax_err_type!(ConnectionRefused, "unaddressable"),
-            })
+            })?;
+            SOCKET_SET.invalidate_udp_peers();
+            Ok::<(), AxError>(())
         })?;
         self.general
             .set_device_mask(get_service().device_mask_for(&endpoint));
 
         *guard = Some(local_endpoint);
+        drop(guard);
+        LOCAL_SPACE.wake();
         info!("UDP socket {}: bound on {}", self.handle, endpoint);
         Ok(())
     }
@@ -378,39 +427,44 @@ impl SocketOps for UdpSocket {
             socket.set_connected_peer(remote_addr);
         });
         *guard = Some((remote_addr, src));
+        drop(guard);
+        LOCAL_SPACE.wake();
         debug!("UDP socket {}: connected to {}", self.handle, remote_addr);
         Ok(())
     }
 
     fn send(&self, mut src: impl Read + IoBuf, options: SendOptions) -> AxResult<usize> {
-        let ((remote_addr, source_addr), connected) = match options.to {
+        let (remote_addr, source_addr) = match options.to {
             Some(addr) => {
                 let addr = IpEndpoint::from(addr.into_ip()?);
                 let src = source_address_for(&addr.addr);
-                ((addr, src), false)
+                (addr, src)
             }
-            None => (self.remote_endpoint()?, true),
+            None => self.remote_endpoint()?,
         };
         if remote_addr.port == 0 || remote_addr.addr.is_unspecified() {
             ax_bail!(InvalidInput, "invalid address");
         }
 
-        if self.local_addr.read().is_none() {
+        let bound = *self.local_addr.read();
+        if bound.is_none() {
             self.bind(SocketAddrEx::Ip(SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                 0,
             )))?;
         }
         let local = IpAddr::from(remote_addr.addr).is_loopback();
-        let connected = local && connected;
         let short = src.remaining() <= crate::consts::STANDARD_MTU;
-        let result = self.general.send_poller(self, || {
+        let wait = SendWait { socket: self, local_full: Cell::new(false) };
+        let mut send = || {
             if local {
                 if let Some(result) =
-                    self.try_local_send(&mut src, remote_addr, source_addr, connected)
+                    self.try_local_send(&mut src, remote_addr, source_addr)
                 {
+                    wait.local_full.set(matches!(result, Err(AxError::WouldBlock)));
                     return result;
                 }
+                wait.local_full.set(false);
             }
             let result = crate::try_io(|| {
                 self.with_smol_socket(|socket| {
@@ -446,7 +500,22 @@ impl SocketOps for UdpSocket {
                 axtask::yield_now();
             }
             result
+        };
+        // Waiting for our own receive queue with no timeout can deadlock a
+        // single-threaded self-sender. Report backpressure to it directly.
+        let self_send = local && bound.is_some_and(|a| {
+            a.port == remote_addr.port && (a.addr.is_unspecified() || a.addr == remote_addr.addr)
         });
+        let result = if options.flags.contains(crate::SendFlags::DONTWAIT)
+            || (self_send && self.general.send_timeout().is_none())
+        {
+            send()
+        } else {
+            match self.general.send_poller(&wait, send) {
+                Err(AxError::TimedOut) => Err(AxError::WouldBlock),
+                result => result,
+            }
+        };
         if short && local && result.is_ok() {
             self.general.note_local_send();
         }
@@ -465,7 +534,8 @@ impl SocketOps for UdpSocket {
 
         let capacity = dst.remaining_mut();
         let mut read = || {
-            self.with_smol_socket(|socket| {
+            let mut dequeued = false;
+            let result = self.with_smol_socket(|socket| {
                 if !socket.is_open() {
                     // not bound
                     Err(ax_err_type!(NotConnected))
@@ -475,7 +545,9 @@ impl SocketOps for UdpSocket {
                     let result = if options.flags.contains(RecvFlags::PEEK) {
                         socket.peek().map(|(data, meta)| (data, *meta))
                     } else {
-                        socket.recv()
+                        let result = socket.recv();
+                        dequeued = result.is_ok();
+                        result
                     };
                     match result {
                         Ok((src, meta)) => {
@@ -506,7 +578,13 @@ impl SocketOps for UdpSocket {
                         }
                     }
                 }
-            })
+            });
+            // A wake can immediately schedule a sender. Release SOCKET_SET
+            // first, including after a truncated packet or user-copy error.
+            if dequeued {
+                LOCAL_SPACE.wake();
+            }
+            result
         };
         if options.flags.contains(RecvFlags::DONTWAIT) {
             return crate::try_io(read);
@@ -515,7 +593,7 @@ impl SocketOps for UdpSocket {
             let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
             let loopback_only = self.local_addr.read().is_some_and(|addr| addr.addr == lo)
                 || self.remote_endpoint().is_ok_and(|(addr, _)| addr.addr == lo);
-            let recent_local = self.local_peer.lock().is_some_and(|(_, _, dst, _)| dst.addr == lo);
+            let recent_local = self.local_peer.lock().as_ref().is_some_and(|peer| peer.dest.addr == lo);
             if loopback_only || recent_local {
                 // A wildcard receiver cannot rely solely on the loopback
                 // queue. Let a just-reserved peer run before starting a
@@ -560,6 +638,7 @@ impl SocketOps for UdpSocket {
             SOCKET_SET.invalidate_udp_peers();
             socket.close();
         });
+        LOCAL_SPACE.wake();
         Ok(())
     }
 }
@@ -571,10 +650,16 @@ impl UdpSocket {
         }
 
         let mut events = IoEvents::empty();
-        self.with_smol_socket(|socket| {
-            events.set(IoEvents::IN, socket.can_recv());
-            events.set(IoEvents::OUT, socket.can_send());
+        let sockets = SOCKET_SET.inner.lock();
+        let socket = sockets.get::<smol::Socket>(self.handle);
+        events.set(IoEvents::IN, socket.can_recv());
+        let local_ready = self.local_peer.lock().as_ref().is_none_or(|peer| {
+            peer.generation != SOCKET_SET.udp_generation()
+                || peer.blocked_size.is_none_or(|size| {
+                    sockets.get::<smol::Socket>(peer.handle).can_receive_local(size)
+                })
         });
+        events.set(IoEvents::OUT, socket.can_send() && local_ready);
         events
     }
     pub(crate) fn register_in_batch(
@@ -583,6 +668,9 @@ impl UdpSocket {
         events: IoEvents,
         registered_mask: &mut u64,
     ) {
+        if events.contains(IoEvents::OUT) && self.local_peer.lock().is_some() {
+            LOCAL_SPACE.register(context.waker());
+        }
         if events.intersects(IoEvents::IN | IoEvents::OUT) {
             let mask = self.general.device_mask();
             let key = (mask as u64) | (1u64 << 32);
@@ -601,9 +689,7 @@ impl Pollable for UdpSocket {
     }
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
-        if events.intersects(IoEvents::IN | IoEvents::OUT) {
-            self.general.register_waker(context.waker());
-        }
+        self.register_in_batch(context, events, &mut 0);
     }
 }
 

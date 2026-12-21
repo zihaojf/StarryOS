@@ -42,18 +42,17 @@ pub struct GeneralRegisters {
     pub s8: usize,
 }
 
-/// Floating-point registers of LoongArch64
-#[repr(C)]
+/// Scheduler-private FP image. Each scalar FPR aliases the low lane of its
+/// LSX register. This is separate from the user signal-frame ABI.
+#[repr(C, align(16))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FpuState {
-    /// Floating-point registers (f0-f31)
-    pub fp: [u64; 32],
+    /// LSX registers (vr0-vr31), low lane first.
+    pub vr: [[u64; 2]; 32],
     /// Floating-point Condition Code register
     pub fcc: [u8; 8],
     /// Floating-point Control and Status register
     pub fcsr: u32,
-    /// Upper halves of LSX registers on LSX-capable CPUs.
-    pub lsx_upper: [u64; 32],
 }
 
 #[cfg(feature = "fp-simd")]
@@ -61,7 +60,7 @@ impl FpuState {
     /// Save the current FPU states from CPU to this structure.
     #[inline]
     pub fn save(&mut self) {
-        unsafe { save_fp_registers(self) }
+        unsafe { save_fp_registers(self, loongArch64::register::euen::read().sxe()) }
     }
 
     /// Restore FPU states from this structure to CPU.
@@ -312,16 +311,14 @@ impl TaskContext {
         #[cfg(feature = "fp-simd")]
         {
             use loongArch64::register::euen;
-            let fpe_enabled = euen::read().fpe();
-            if fpe_enabled {
-                self.fpu.save();
-            }
+            let units = euen::read();
             // The scheduler pins the incoming context while it is running.
             // KS1 is CPU-local; a migrated task consumes its own saved image.
             // Skip writing EUEN when FPE/SXE are already disabled to avoid a
             // QEMU TCG CSR helper exit on every non-FP context switch.
-            if fpe_enabled {
+            if units.fpe() {
                 unsafe {
+                    save_fp_registers(&mut self.fpu, units.sxe());
                     core::arch::asm!(
                         "csrwr {image}, 0x31",
                         "csrxchg $zero, {mask}, 0x2",
@@ -423,27 +420,16 @@ impl TaskContext {
 
 #[cfg(feature = "fp-simd")]
 #[unsafe(naked)]
-unsafe extern "C" fn save_fp_registers(fpu: &mut FpuState) {
+unsafe extern "C" fn save_fp_registers(fpu: &mut FpuState, lsx_enabled: bool) {
     naked_asm!(
         include_fp_asm_macros!(),
         "
-        SAVE_FP $a0
-        li.w $t0, 2
-        cpucfg $t0, $t0
-        andi $t0, $t0, 0x40
-        beqz $t0, 2f
-        addi.d $t8, $a0, {upper}
-        .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-            vpickve2gr.d $t0, $vr\\n, 1
-            st.d $t0, $t8, (\\n * 8)
-        .endr
-        2:
+        PUSH_POP_FLOAT_REGS vst, fst.d, $a0, $a1
         addi.d $t8, $a0, {fcc_offset}
         SAVE_FCC $t8
         addi.d $t8, $a0, {fcsr_offset}
         SAVE_FCSR $t8
         ret",
-        upper = const offset_of!(FpuState, lsx_upper),
         fcc_offset = const offset_of!(FpuState, fcc),
         fcsr_offset = const offset_of!(FpuState, fcsr),
     )
@@ -456,23 +442,14 @@ pub(super) unsafe extern "C" fn restore_fp_registers(fpu: &FpuState) {
     naked_asm!(
         include_fp_asm_macros!(),
         "
-        RESTORE_FP $a0
-        li.w $t0, 2
-        cpucfg $t0, $t0
-        andi $t0, $t0, 0x40
-        beqz $t0, 2f
-        addi.d $t8, $a0, {upper}
-        .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-            ld.d $t0, $t8, (\\n * 8)
-            vinsgr2vr.d $vr\\n, $t0, 1
-        .endr
-        2:
+        csrrd $t0, 0x2
+        andi $t0, $t0, 2
+        PUSH_POP_FLOAT_REGS vld, fld.d, $a0, $t0
         addi.d $t8, $a0, {fcc_offset}
         RESTORE_FCC $t8
         addi.d $t8, $a0, {fcsr_offset}
         RESTORE_FCSR $t8
         ret",
-        upper = const offset_of!(FpuState, lsx_upper),
         fcc_offset = const offset_of!(FpuState, fcc),
         fcsr_offset = const offset_of!(FpuState, fcsr),
     )

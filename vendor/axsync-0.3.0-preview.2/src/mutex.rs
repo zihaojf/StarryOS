@@ -2,14 +2,15 @@
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
-use axtask::{current, future::block_on, yield_now};
+#[cfg(debug_assertions)]
+use axtask::current;
+use axtask::future::block_on;
 use event_listener::{Event, listener};
 
 /// A [`lock_api::RawMutex`] implementation.
 ///
 /// When the mutex is locked, the current task will block and be put into the
-/// wait queue. When the mutex is unlocked, all tasks waiting on the queue
-/// will be woken up.
+/// wait queue. Unlocking notifies one waiting task.
 pub struct RawMutex {
     event: Event,
     owner_id: AtomicU64,
@@ -51,26 +52,6 @@ impl Default for RawMutex {
     }
 }
 
-struct Spin(u32);
-
-impl Spin {
-    #[inline]
-    fn spin(&mut self) -> bool {
-        if self.0 >= 10 {
-            return false;
-        }
-        self.0 += 1;
-        if self.0 <= 3 {
-            for _ in 0..(1 << self.0) {
-                core::hint::spin_loop();
-            }
-        } else {
-            yield_now();
-        }
-        true
-    }
-}
-
 unsafe impl lock_api::RawMutex for RawMutex {
     type GuardMarker = lock_api::GuardSend;
 
@@ -84,11 +65,22 @@ unsafe impl lock_api::RawMutex for RawMutex {
 
     #[inline(always)]
     fn lock(&self) {
+        #[cfg(debug_assertions)]
         let current_id = current().id().as_u64();
-        let mut spin = Spin(0);
-        let mut owner_id = self.owner_id.load(Ordering::Relaxed);
+        #[cfg(not(debug_assertions))]
+        let current_id = 1u64;
 
+        if self
+            .owner_id
+            .compare_exchange(0, current_id, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+
+        let mut owner_id = self.owner_id.load(Ordering::Relaxed);
         loop {
+            #[cfg(debug_assertions)]
             assert_ne!(
                 owner_id,
                 current_id,
@@ -109,17 +101,15 @@ unsafe impl lock_api::RawMutex for RawMutex {
                 continue;
             }
 
-            if spin.spin() {
-                owner_id = self.owner_id.load(Ordering::Relaxed);
-                continue;
-            }
-
+            // The owner cannot progress while a uniprocessor spins.
+            // Subscribe before retrying so an intervening unlock either
+            // makes this acquisition succeed or notifies our listener.
             listener!(self.event => listener);
             let _waiter = WaiterGuard::enter(&self.waiters);
-
-            owner_id = self.owner_id.load(Ordering::Acquire);
-            if owner_id == 0 {
-                continue;
+            if self.owner_id.compare_exchange(
+                0, current_id, Ordering::Acquire, Ordering::Relaxed,
+            ).is_ok() {
+                return;
             }
 
             block_on(listener);
@@ -130,7 +120,10 @@ unsafe impl lock_api::RawMutex for RawMutex {
 
     #[inline(always)]
     fn try_lock(&self) -> bool {
+        #[cfg(debug_assertions)]
         let current_id = current().id().as_u64();
+        #[cfg(not(debug_assertions))]
+        let current_id = 1u64;
         // The reason for using a strong compare_exchange is explained here:
         // https://github.com/Amanieu/parking_lot/pull/207#issuecomment-575869107
         self.owner_id
@@ -140,13 +133,18 @@ unsafe impl lock_api::RawMutex for RawMutex {
 
     #[inline(always)]
     unsafe fn unlock(&self) {
-        let owner_id = self.owner_id.swap(0, Ordering::Release);
-        assert_eq!(
-            owner_id,
-            current().id().as_u64(),
-            "{} tried to release mutex it doesn't own",
-            current().id_name()
-        );
+        #[cfg(debug_assertions)]
+        {
+            let owner_id = self.owner_id.swap(0, Ordering::Release);
+            assert_eq!(
+                owner_id,
+                current().id().as_u64(),
+                "{} tried to release mutex it doesn't own",
+                current().id_name()
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        self.owner_id.store(0, Ordering::Release);
         // Ensure the unlocked store is visible before reading `waiters`, paired
         // with `waiters.fetch_add(1, SeqCst)` before `owner_id.load(Acquire)`.
         fence(Ordering::SeqCst);

@@ -1,6 +1,6 @@
 //! Connected IPv4 loopback streams. Each end reads one ring and writes the
 //! other. A pending accept owns the server end just like an accepted socket.
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     mem,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -33,6 +33,59 @@ fn direct_rx_fn() -> Option<DirectRxCopyFn> {
     (addr != 0).then(|| unsafe { core::mem::transmute::<usize, DirectRxCopyFn>(addr) })
 }
 
+pub type StageTxFn = fn(usize, usize, &mut Vec<usize>) -> usize;
+pub type ReleaseTxFn = fn(&[usize]);
+pub type PhysToVirtFn = fn(usize) -> *const u8;
+
+static STAGE_TX: AtomicUsize = AtomicUsize::new(0);
+static RELEASE_TX: AtomicUsize = AtomicUsize::new(0);
+static PHYS_TO_VIRT: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers kernel callbacks for COW-staged zero-copy loopback TCP sends.
+pub fn register_staged_tx(stage: StageTxFn, release: ReleaseTxFn, phys_to_virt: PhysToVirtFn) {
+    STAGE_TX.store(stage as usize, Ordering::Release);
+    RELEASE_TX.store(release as usize, Ordering::Release);
+    PHYS_TO_VIRT.store(phys_to_virt as usize, Ordering::Release);
+}
+
+#[inline]
+fn staged_tx_fns() -> Option<(StageTxFn, PhysToVirtFn)> {
+    let s = STAGE_TX.load(Ordering::Acquire);
+    let p = PHYS_TO_VIRT.load(Ordering::Acquire);
+    (s != 0 && p != 0).then(|| unsafe {
+        (
+            core::mem::transmute::<usize, StageTxFn>(s),
+            core::mem::transmute::<usize, PhysToVirtFn>(p),
+        )
+    })
+}
+
+struct CowFrames(Vec<usize>);
+
+impl Drop for CowFrames {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let r = RELEASE_TX.load(Ordering::Acquire);
+            if r != 0 {
+                let release = unsafe { core::mem::transmute::<usize, ReleaseTxFn>(r) };
+                release(&self.0);
+            }
+        }
+    }
+}
+
+enum StagedItem {
+    Cow {
+        frames: CowFrames,
+        offset: usize,
+        len: usize,
+    },
+    Inline {
+        data: Vec<u8>,
+        offset: usize,
+    },
+}
+
 struct DirectRx {
     task: axtask::AxTaskRef,
     va: usize,
@@ -49,6 +102,8 @@ pub(crate) const MSS: usize = crate::consts::LOOPBACK_MTU - 40;
 
 struct Stream {
     bytes: smol::SocketBuffer<'static>,
+    staged: VecDeque<StagedItem>,
+    staged_bytes: usize,
     fin: bool,
     read_closed: bool,
 }
@@ -68,6 +123,8 @@ impl Channel {
         Self {
             stream: Mutex::new(Stream {
                 bytes,
+                staged: VecDeque::new(),
+                staged_bytes: 0,
                 fin: false,
                 read_closed: false,
             }),
@@ -86,10 +143,10 @@ impl Channel {
     }
 
     fn detach(&mut self) -> smol::SocketBuffer<'static> {
-        let mut buf = mem::replace(
-            &mut self.stream.get_mut().bytes,
-            smol::SocketBuffer::new(Vec::new()),
-        );
+        let stream = self.stream.get_mut();
+        stream.staged.clear();
+        stream.staged_bytes = 0;
+        let mut buf = mem::replace(&mut stream.bytes, smol::SocketBuffer::new(Vec::new()));
         buf.clear();
         buf
     }
@@ -166,11 +223,12 @@ impl Endpoint {
         let mut events = IoEvents::empty();
         let rx = self.rx().stream.lock();
         let eof = rx.fin || rx.read_closed;
-        events.set(IoEvents::IN, eof || !rx.bytes.is_empty());
+        events.set(IoEvents::IN, eof || !rx.bytes.is_empty() || rx.staged_bytes != 0);
         events.set(IoEvents::RDHUP, eof);
         drop(rx);
         let tx = self.tx().stream.lock();
-        events.set(IoEvents::OUT, tx.fin || tx.read_closed || !tx.bytes.is_full());
+        let tx_full = tx.bytes.is_full() || tx.bytes.len() + tx.staged_bytes >= tx.bytes.capacity();
+        events.set(IoEvents::OUT, tx.fin || tx.read_closed || !tx_full);
         events.set(IoEvents::HUP, eof && (tx.fin || tx.read_closed));
         events
     }
@@ -193,6 +251,7 @@ impl Endpoint {
         if axtask::SINGLE_CPU
             && src.remaining() >= 4096
             && stream.bytes.is_empty()
+            && stream.staged_bytes == 0
             && let Some(copy_fn) = direct_rx_fn()
             && let Some(drx) = channel.direct_rx.lock().take()
         {
@@ -222,12 +281,70 @@ impl Endpoint {
             }
         }
         let start = *sent;
+        let mut stage_result = Ok(());
+        if stream.bytes.is_empty()
+            && let Some((stage_fn, _)) = staged_tx_fns()
+        {
+            while src.remaining() >= 16384
+                && let Some((va, len)) = src.user_slice()
+            {
+                let avail = stream.bytes.capacity().saturating_sub(stream.staged_bytes);
+                if avail < 16384 {
+                    break;
+                }
+                let cap_len = len.min(avail);
+                drop(stream);
+                let mut raw_frames = Vec::new();
+                let n = stage_fn(va, cap_len, &mut raw_frames);
+                let frames = CowFrames(raw_frames);
+                stream = channel.stream.lock();
+                if stream.fin || stream.read_closed {
+                    drop(frames);
+                    drop(stream);
+                    return Err(AxError::BrokenPipe);
+                }
+                if n == 0 || !stream.bytes.is_empty() {
+                    drop(frames);
+                    break;
+                }
+                stream.staged.push_back(StagedItem::Cow {
+                    frames,
+                    offset: va & 4095,
+                    len: n,
+                });
+                stream.staged_bytes += n;
+                src.advance_user(n);
+                *sent += n;
+            }
+        }
         let result = loop {
             if src.remaining() == 0 {
-                break Ok(());
+                break stage_result;
             }
-            if stream.bytes.is_full() {
-                break Err(AxError::WouldBlock);
+            if stream.bytes.len() + stream.staged_bytes >= stream.bytes.capacity()
+                || (stream.staged.is_empty() && stream.bytes.is_full())
+            {
+                break if *sent != start { Ok(()) } else { Err(AxError::WouldBlock) };
+            }
+            if !stream.staged.is_empty() {
+                let avail = stream.bytes.capacity().saturating_sub(stream.staged_bytes);
+                let want = src.remaining().min(avail);
+                let mut data = alloc::vec![0u8; want];
+                let res = src.read(&mut data);
+                match res {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => {
+                        data.truncate(n);
+                        stream.staged_bytes += n;
+                        stream.staged.push_back(StagedItem::Inline { data, offset: 0 });
+                        *sent += n;
+                    }
+                    Err(err) => {
+                        stage_result = Err(err);
+                        break if *sent != start { Ok(()) } else { stage_result };
+                    }
+                }
+                continue;
             }
             let (_, result) = stream.bytes.enqueue_many_with(|buf| {
                 let result = src.read(buf);
@@ -236,7 +353,7 @@ impl Endpoint {
             match result {
                 Ok(0) => break Ok(()),
                 Ok(n) => *sent += n,
-                Err(err) => break Err(err),
+                Err(err) => break if *sent != start { Ok(()) } else { Err(err) },
             }
         };
         drop(stream);
@@ -249,7 +366,7 @@ impl Endpoint {
     pub fn reserve_read(&self) -> bool {
         let rx = self.rx();
         rx.stream.try_lock().is_some_and(|s| {
-            !s.fin && !s.read_closed && s.bytes.is_empty() && rx.short.reserve()
+            !s.fin && !s.read_closed && s.bytes.is_empty() && s.staged_bytes == 0 && rx.short.reserve()
         })
     }
 
@@ -262,6 +379,9 @@ impl Endpoint {
         let mut stream = channel.stream.try_lock()?;
         if stream.fin || stream.read_closed {
             return Some(Err(AxError::BrokenPipe));
+        }
+        if stream.staged_bytes != 0 {
+            return None;
         }
         if stream.bytes.window() < data.len() {
             if !nonblock {
@@ -291,6 +411,9 @@ impl Endpoint {
     ) -> Option<AxResult<usize>> {
         let channel = self.rx();
         let mut stream = channel.stream.try_lock()?;
+        if stream.staged_bytes != 0 {
+            return None;
+        }
         if stream.bytes.is_empty() && !(stream.fin || stream.read_closed) {
             return nonblock.then_some(Err(AxError::WouldBlock));
         }
@@ -320,7 +443,7 @@ impl Endpoint {
         let res = rx.short.recv(
             || {
                 rx.stream.try_lock().is_some_and(|s| {
-                    let empty = !s.fin && !s.read_closed && s.bytes.is_empty();
+                    let empty = !s.fin && !s.read_closed && s.bytes.is_empty() && s.staged_bytes == 0;
                     if empty && let Some((va, len)) = target {
                         rx.direct_rx_filled.store(0, Ordering::Release);
                         *rx.direct_rx.lock() = Some(DirectRx {
@@ -360,13 +483,78 @@ impl Endpoint {
         res
     }
 
+    pub fn recv_blocking(
+        &self,
+        dst: &mut (impl Write + IoBufMut),
+        peek: bool,
+        poller: impl FnOnce(&mut dyn FnMut() -> AxResult<usize>) -> AxResult<usize>,
+    ) -> AxResult<usize> {
+        let rx = self.rx();
+        let target = if !peek && axtask::SINGLE_CPU && direct_rx_fn().is_some() {
+            dst.direct_rx_target()
+        } else {
+            None
+        };
+        if target.is_none() {
+            return poller(&mut || self.recv(dst, peek));
+        }
+        struct ClearGuard<'a>(&'a Channel);
+        impl Drop for ClearGuard<'_> {
+            fn drop(&mut self) {
+                self.0.direct_rx.lock().take();
+                while self.0.direct_rx_busy.load(Ordering::Acquire) {
+                    axtask::yield_now();
+                }
+            }
+        }
+        let guard = ClearGuard(rx);
+        let res = poller(&mut || {
+            while rx.direct_rx_busy.load(Ordering::Acquire) {
+                axtask::yield_now();
+            }
+            let filled = rx.direct_rx_filled.swap(0, Ordering::AcqRel);
+            if filled > 0 {
+                dst.advance_direct_rx(filled);
+                return Ok(filled);
+            }
+            match self.recv(dst, peek) {
+                Err(AxError::WouldBlock) => {
+                    if let Some((va, len)) = target
+                        && let Some(s) = rx.stream.try_lock()
+                    {
+                        if !s.fin && !s.read_closed && s.bytes.is_empty() && s.staged_bytes == 0 {
+                            rx.direct_rx_filled.store(0, Ordering::Release);
+                            *rx.direct_rx.lock() = Some(DirectRx {
+                                task: axtask::current().clone(),
+                                va,
+                                len,
+                            });
+                        } else {
+                            drop(s);
+                            return self.recv(dst, peek);
+                        }
+                    }
+                    Err(AxError::WouldBlock)
+                }
+                other => other,
+            }
+        });
+        drop(guard);
+        let filled = rx.direct_rx_filled.swap(0, Ordering::AcqRel);
+        if filled > 0 {
+            dst.advance_direct_rx(filled);
+            return Ok(filled);
+        }
+        res
+    }
+
     pub fn recv(&self, dst: &mut (impl Write + IoBufMut), peek: bool) -> AxResult<usize> {
         let channel = self.rx();
         let mut stream = channel.stream.lock();
         if dst.remaining_mut() == 0 {
             return Ok(0);
         }
-        if stream.bytes.is_empty() {
+        if stream.bytes.is_empty() && stream.staged.is_empty() {
             return if stream.fin || stream.read_closed {
                 Ok(0)
             } else {
@@ -396,8 +584,147 @@ impl Endpoint {
                 break;
             }
         }
+        let mut retired: Vec<CowFrames> = Vec::new();
+        if dst.remaining_mut() != 0 && stream.bytes.is_empty() && !stream.staged.is_empty() {
+            let p2v = staged_tx_fns().map(|(_, p)| p);
+            let mut peek_idx = 0usize;
+            let mut consumed_staged = 0usize;
+            while dst.remaining_mut() != 0 {
+                let item = if peek {
+                    match stream.staged.get_mut(peek_idx) {
+                        Some(item) => item,
+                        None => break,
+                    }
+                } else {
+                    match stream.staged.front_mut() {
+                        Some(item) => item,
+                        None => break,
+                    }
+                };
+                match item {
+                    StagedItem::Cow { frames, offset, len } => {
+                        let Some(p2v) = p2v else { break };
+                        let mut item_off = *offset;
+                        let mut item_rem = *len;
+                        let mut slices: [&[u8]; 33] = [&[]; 33];
+                        let mut count = 0usize;
+                        let mut batch_rem = item_rem.min(dst.remaining_mut());
+                        let mut scan_off = item_off;
+                        while batch_rem > 0 && count < slices.len() {
+                            let page_idx = scan_off >> 12;
+                            let in_page = scan_off & 4095;
+                            let chunk_len = batch_rem.min(4096 - in_page);
+                            let ptr = unsafe { p2v(frames.0[page_idx]).add(in_page) };
+                            slices[count] = unsafe { core::slice::from_raw_parts(ptr, chunk_len) };
+                            count += 1;
+                            scan_off += chunk_len;
+                            batch_rem -= chunk_len;
+                        }
+                        let mut batch_done = false;
+                        if count > 1
+                            && let Some(Ok(n)) = dst.write_page_batch(&slices[..count])
+                            && n > 0
+                        {
+                            total += n;
+                            item_off += n;
+                            item_rem -= n;
+                            if !peek {
+                                consumed_staged += n;
+                            }
+                            batch_done = true;
+                        }
+                        if !batch_done {
+                            while item_rem > 0 && dst.remaining_mut() > 0 {
+                                let page_idx = item_off >> 12;
+                                let in_page = item_off & 4095;
+                                let chunk_len =
+                                    item_rem.min(4096 - in_page).min(dst.remaining_mut());
+                                let ptr = unsafe { p2v(frames.0[page_idx]).add(in_page) };
+                                let slice = unsafe { core::slice::from_raw_parts(ptr, chunk_len) };
+                                let n = match dst.write(slice) {
+                                    Ok(n) => n,
+                                    Err(_) if total != 0 => {
+                                        if !peek {
+                                            *offset = item_off;
+                                            *len = item_rem;
+                                            stream.staged_bytes -= consumed_staged;
+                                        }
+                                        drop(stream);
+                                        drop(retired);
+                                        if !peek && total != 0 {
+                                            channel.writers.wake();
+                                        }
+                                        return Ok(total);
+                                    }
+                                    Err(err) => return Err(err),
+                                };
+                                if n == 0 {
+                                    break;
+                                }
+                                total += n;
+                                item_off += n;
+                                item_rem -= n;
+                                if !peek {
+                                    consumed_staged += n;
+                                }
+                                if n < chunk_len {
+                                    break;
+                                }
+                            }
+                        }
+                        if !peek {
+                            if item_rem == 0 {
+                                if let Some(StagedItem::Cow { frames, .. }) = stream.staged.pop_front() {
+                                    retired.push(frames);
+                                }
+                            } else {
+                                *offset = item_off;
+                                *len = item_rem;
+                                break;
+                            }
+                        } else {
+                            peek_idx += 1;
+                            if item_rem != 0 {
+                                break;
+                            }
+                        }
+                    }
+                    StagedItem::Inline { data, offset } => {
+                        let rem = data.len() - *offset;
+                        let want = rem.min(dst.remaining_mut());
+                        let n = match dst.write(&data[*offset..*offset + want]) {
+                            Ok(n) => n,
+                            Err(_) if total != 0 => break,
+                            Err(err) => return Err(err),
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                        if !peek {
+                            *offset += n;
+                            consumed_staged += n;
+                            if *offset == data.len() {
+                                stream.staged.pop_front();
+                            } else {
+                                break;
+                            }
+                        } else {
+                            peek_idx += 1;
+                            if n < want {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !peek {
+                stream.staged_bytes -= consumed_staged;
+            }
+        }
         if !peek && total != 0 {
             drop(stream);
+            drop(retired);
             channel.writers.wake();
         }
         Ok(total)

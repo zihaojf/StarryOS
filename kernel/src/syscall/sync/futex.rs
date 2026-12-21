@@ -126,10 +126,8 @@ pub fn sys_futex(
                     .get(&key)
                     .map_or(0, |futex| futex.wq.wake(value as _, bitset))
             };
-            // Only a successful wake has a peer to hand the CPU to.
-            if count != 0 {
-                axtask::yield_now();
-            }
+            // The wake path requests preemption for higher-priority tasks.
+            // The common syscall return honors that request.
             Ok(count as _)
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {

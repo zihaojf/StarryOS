@@ -357,6 +357,7 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
         #[cfg(target_arch = "x86_64")]
         Sysno::poll => sys_poll(uctx.arg0().into(), uctx.arg1() as _, uctx.arg2() as _),
         Sysno::ppoll => sys_ppoll(
+            uctx,
             uctx.arg0().into(),
             uctx.arg1() as _,
             uctx.arg2().into(),
@@ -388,6 +389,7 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
             uctx.arg3().into(),
         ),
         Sysno::epoll_pwait => sys_epoll_pwait(
+            uctx,
             uctx.arg0() as _,
             uctx.arg1().into(),
             uctx.arg2() as _,
@@ -396,6 +398,7 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
             uctx.arg5() as _,
         ),
         Sysno::epoll_pwait2 => sys_epoll_pwait2(
+            uctx,
             uctx.arg0() as _,
             uctx.arg1().into(),
             uctx.arg2() as _,

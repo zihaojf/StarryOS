@@ -340,6 +340,11 @@ impl Location {
         self.entry.as_dir()?.unlink(name, is_dir)
     }
 
+    #[inline]
+    pub fn try_unlink_ephemeral_leaf(&self, name: &str) -> Option<VfsResult<()>> {
+        self.entry.as_dir().ok()?.try_unlink_ephemeral_leaf(name)
+    }
+
     pub fn try_unlink_ephemeral(&self, name: &str) -> Option<VfsResult<()>> {
         self.entry.as_dir().ok()?.try_unlink_ephemeral(name)
     }

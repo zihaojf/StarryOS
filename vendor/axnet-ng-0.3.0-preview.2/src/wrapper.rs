@@ -41,6 +41,7 @@ impl<'a> SocketSetWrapper<'a> {
         let handle = set.add(socket);
         self.invalidate_udp_peers();
         drop(set);
+        crate::udp::LOCAL_SPACE.wake();
         debug!("socket {}: created", handle);
         self.new_socket.notify(1);
         handle
@@ -94,6 +95,8 @@ impl<'a> SocketSetWrapper<'a> {
         let mut set = self.inner.lock();
         set.remove(handle);
         self.invalidate_udp_peers();
+        drop(set);
+        crate::udp::LOCAL_SPACE.wake();
         debug!("socket {}: destroyed", handle);
     }
 }

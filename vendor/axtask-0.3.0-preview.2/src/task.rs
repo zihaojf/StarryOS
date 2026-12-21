@@ -109,6 +109,7 @@ pub struct TaskInner {
     /// CPU affinity mask.
     cpumask: SpinNoIrq<AxCpuMask>,
     interrupt_waker: AtomicWaker,
+    pub(crate) block_waker: SpinNoIrq<Option<Arc<crate::future::AxWaker>>>,
     self_weak: UnsafeCell<Option<Weak<crate::AxTask>>>,
     wait_for_exit: AtomicWaker,
     kstack: Option<TaskStack>,
@@ -452,6 +453,7 @@ impl TaskInner {
             preempt_disable_count: AtomicUsize::new(0),
             interrupted: AtomicBool::new(false),
             interrupt_waker: AtomicWaker::new(),
+            block_waker: SpinNoIrq::new(None),
             direct_parked: AtomicBool::new(false),
             park_state: AtomicU64::new(0),
             self_weak: UnsafeCell::new(None),

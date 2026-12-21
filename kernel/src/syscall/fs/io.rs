@@ -47,10 +47,13 @@ pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
 // Use the existing pinned descriptor across a failed resident copy. A
 // retry may resolve user faults only after dropping all direct-I/O guards.
 fn memory_io(file: &dyn FileLike, write: bool, vecs: &[IoVec]) -> Option<isize> {
-    let file = file.downcast_ref::<File>()?;
+    memory_io_at(file.downcast_ref::<File>()?, write, vecs, None)
+}
+
+fn memory_io_at(file: &File, write: bool, vecs: &[IoVec], at: Option<u64>) -> Option<isize> {
     if !file.direct_memory() { return None; }
     let len = vecs.iter().try_fold(0usize, |n, v| n.checked_add(v.iov_len.try_into().ok()?))?;
-    let result = file.inner().try_memory_io(write, len, |mut skip, mut bytes| {
+    let result = file.inner().try_memory_io(write, len, at, |mut skip, mut bytes| {
         for v in vecs {
             let size = v.iov_len as usize;
             if skip >= size { skip -= size; continue; }
@@ -183,21 +186,22 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> AxResult<i
 }
 
 pub fn sys_truncate(path: *const c_char, length: __kernel_off_t) -> AxResult<isize> {
-    let path = crate::mm::vm_load_string(path)?;
-    debug!("sys_truncate <= {path:?} {length}");
-    if length < 0 {
-        return Err(AxError::InvalidInput);
-    }
-    let cred = current().as_thread().credentials.read().clone();
-    let who = AccessIdentity::new(&cred, true);
-    let loc = who.lookup_at(AT_FDCWD, path, true)?;
-    if loc.is_dir() {
-        return Err(AxError::IsADirectory);
-    }
-    who.check_location(&loc, W_OK)?;
-    let file = OpenOptions::new().write(true).open_loc(loc)?.into_file()?;
-    file.access(FileFlags::WRITE)?.set_len(length as _)?;
-    Ok(0)
+    crate::mm::with_vm_path(path, |path| {
+        debug!("sys_truncate <= {path:?} {length}");
+        if length < 0 {
+            return Err(AxError::InvalidInput);
+        }
+        let cred = current().as_thread().credentials.read().clone();
+        let who = AccessIdentity::new(&cred, true);
+        let loc = who.lookup_at(AT_FDCWD, path, true)?;
+        if loc.is_dir() {
+            return Err(AxError::IsADirectory);
+        }
+        who.check_location(&loc, W_OK)?;
+        let file = OpenOptions::new().write(true).open_loc(loc)?.into_file()?;
+        file.access(FileFlags::WRITE)?.set_len(length as _)?;
+        Ok(0)
+    })
 }
 
 pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> AxResult<isize> {
@@ -289,6 +293,10 @@ pub fn sys_pread64(fd: c_int, buf: *mut u8, len: usize, offset: __kernel_off_t) 
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
+    let vec = IoVec { iov_base: buf, iov_len: len as _ };
+    if let Some(n) = memory_io_at(&f, false, &[vec], Some(offset as u64)) {
+        return Ok(n);
+    }
     let read = f.inner().read_at(VmBytesMut::new(buf, len), offset as _)?;
     Ok(read as _)
 }
@@ -303,6 +311,10 @@ pub fn sys_pwrite64(
         return Err(AxError::InvalidInput);
     }
     let file = positional_file(fd)?;
+    let vec = IoVec { iov_base: buf.cast_mut(), iov_len: len as _ };
+    if let Some(n) = memory_io_at(&file, true, &[vec], Some(offset as u64)) {
+        return Ok(n);
+    }
     let write = positioned_write(&file, VmBytes::new(buf, len), offset)?;
     Ok(write as _)
 }
@@ -317,8 +329,14 @@ pub fn sys_preadv(
         return Err(AxError::InvalidInput);
     }
     let file = positional_file(fd)?;
+    let buf = IoVectorBuf::new(iov, iovcnt)?;
+    if let Some(vecs) = buf.inline_vecs()
+        && let Some(n) = memory_io_at(&file, false, vecs, Some(offset as u64))
+    {
+        return Ok(n);
+    }
     file.inner()
-        .read_at(IoVectorBuf::new(iov, iovcnt)?.into_io(), offset as u64)
+        .read_at(buf.into_io(), offset as u64)
         .map(|n| n as _)
 }
 
@@ -332,7 +350,13 @@ pub fn sys_pwritev(
         return Err(AxError::InvalidInput);
     }
     let file = positional_file(fd)?;
-    positioned_write(&file, IoVectorBuf::new(iov, iovcnt)?.into_io(), offset).map(|n| n as _)
+    let buf = IoVectorBuf::new(iov, iovcnt)?;
+    if let Some(vecs) = buf.inline_vecs()
+        && let Some(n) = memory_io_at(&file, true, vecs, Some(offset as u64))
+    {
+        return Ok(n);
+    }
+    positioned_write(&file, buf.into_io(), offset).map(|n| n as _)
 }
 
 pub fn sys_preadv2(

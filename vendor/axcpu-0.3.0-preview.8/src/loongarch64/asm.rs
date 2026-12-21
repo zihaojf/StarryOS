@@ -226,11 +226,13 @@ pub unsafe fn write_kernel_page_table(root_paddr: PhysAddr) {
 /// Flushes the TLB.
 ///
 /// If `vaddr` is [`None`], flushes the entire TLB. Otherwise, flushes the TLB
-/// entry that maps the given virtual address.
+/// entry for the current address space. Changes to noncurrent user page
+/// tables must go through the root-aware page-table cursor.
 #[inline]
 pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     unsafe {
-        if let Some(vaddr) = vaddr.filter(|_| !local_asid::enabled()) {
+        let tagged = local_asid::enabled();
+        if let Some(vaddr) = vaddr.filter(|va| !tagged || va.as_usize() < (1usize << 47)) {
             #[cfg(feature = "profile")]
             crate::profile::inc_tlb_flush_page();
             // <https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html#_dbar>
@@ -244,9 +246,15 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
             //
             // formats: invtlb op, asid, addr
             //
-            // Without user ASIDs, a VA can match an ASID-zero entry or
-            // a global translation from the shared kernel page table.
-            asm!("dbar 0; invtlb 0x06, $r0, {reg}", reg = in(reg) vaddr.as_usize());
+            // Invalidate the matching global entry or current ASID pair.
+            // Shared kernel VAs can be cached under multiple non-global
+            // tags and still require a full flush when tagging is enabled.
+            let tag = if tagged {
+                loongArch64::register::asid::read().asid()
+            } else {
+                0
+            };
+            asm!("dbar 0; invtlb 0x06, {tag}, {va}", tag = in(reg) tag, va = in(reg) vaddr.as_usize());
         } else {
             #[cfg(feature = "profile")]
             crate::profile::inc_tlb_flush_all();

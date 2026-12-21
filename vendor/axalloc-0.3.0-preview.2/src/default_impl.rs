@@ -398,27 +398,23 @@ impl GlobalAllocator {
                 } else {
                     drop(cache);
                     let mut palloc = self.palloc.lock();
-                    let first = palloc.alloc_pages(1, align_pow2)?;
-                    let mut batch = [0usize; PAGE_CACHE_REFILL - 1];
-                    let mut got = 0;
-                    for slot in &mut batch {
-                        if let Ok(p) = palloc.alloc_pages(1, PAGE_SIZE) {
-                            *slot = p;
-                            got += 1;
-                        } else {
-                            break;
-                        }
-                    }
+                    // The bitmap supports splitting a contiguous allocation.
+                    // Under fragmentation a single frame still suffices.
+                    // Matching the alignment to the run lets the bitmap
+                    // descend by subtree instead of probing individual bits.
+                    let batch_align = PAGE_CACHE_REFILL * PAGE_SIZE;
+                    let (first, count) = match palloc.alloc_pages(PAGE_CACHE_REFILL, batch_align) {
+                        Ok(base) => (base, PAGE_CACHE_REFILL),
+                        Err(_) => (palloc.alloc_pages(1, align_pow2)?, 1),
+                    };
                     drop(palloc);
-                    if got > 0 {
+                    if count > 1 {
                         let mut cache = self.page_cache_4k.lock();
-                        for (idx, &p) in batch[..got].iter().enumerate() {
-                            if !cache.try_push(p, kind) {
+                        for i in 1..count {
+                            let frame = first + i * PAGE_SIZE;
+                            if !cache.try_push(frame, kind) {
                                 drop(cache);
-                                let mut palloc = self.palloc.lock();
-                                for &rem in &batch[idx..got] {
-                                    palloc.dealloc_pages(rem, 1);
-                                }
+                                self.palloc.lock().dealloc_pages(frame, count - i);
                                 break;
                             }
                         }
@@ -552,6 +548,9 @@ impl GlobalAllocator {
             if n == 0 { return; }
             for &addr in &batch[..n] {
                 // SAFETY: the frames are detached from all allocation lists.
+                #[cfg(target_pointer_width = "64")]
+                unsafe { page_table_multiarch::zero_page_4k(addr as *mut u8) };
+                #[cfg(not(target_pointer_width = "64"))]
                 unsafe { core::ptr::write_bytes(addr as *mut u8, 0, PAGE_SIZE) };
             }
             let mut cache = self.page_cache_4k.lock();

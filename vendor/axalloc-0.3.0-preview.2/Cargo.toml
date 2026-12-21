@@ -101,6 +101,9 @@ version = "0.4"
 [dependencies.memory_addr]
 version = "0.4"
 
+[target.'cfg(target_pointer_width = "64")'.dependencies.page_table_multiarch]
+version = "0.6.1"
+
 [dependencies.percpu]
 version = "0.2.3-preview.1"
 optional = true

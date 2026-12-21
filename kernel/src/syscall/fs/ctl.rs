@@ -18,7 +18,7 @@ use starry_vm::{VmPtr, vm_write_slice};
 
 use crate::{
     file::{Directory, FileLike, get_file_like, resolve_at, with_fs},
-    mm::vm_load_string,
+    mm::{vm_load_string, with_vm_path},
     task::AsThread,
     time::TimeValueLike,
 };
@@ -87,39 +87,39 @@ pub fn sys_chroot(path: *const c_char) -> AxResult<isize> {
 }
 
 pub fn sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> AxResult<isize> {
-    let path = vm_load_string(path)?;
-    debug!("sys_mkdirat <= dirfd: {dirfd}, path: {path}, mode: {mode}");
-
-    let curr = current();
-    let thread = curr.as_thread();
-    let mode = mode & !thread.proc_data.umask() & 0o1777;
-    let mode = NodePermission::from_bits_truncate(mode as u16);
-    let cred = thread.credentials.read().clone();
-
-    let base = if path.starts_with('/') {
-        AT_FDCWD
-    } else {
-        dirfd
-    };
-    with_fs(base, |fs| {
-        // Linux returns EEXIST when the target already exists (including "/"),
-        // which `mkdir -p` relies on.
-        if fs.resolve(&path).is_ok() {
-            return Err(AxError::AlreadyExists);
+    with_vm_path(path, |path| {
+        debug!("sys_mkdirat <= dirfd: {dirfd}, path: {path}, mode: {mode}");
+        if path.is_empty() {
+            return Err(AxError::NotFound);
         }
-        let (parent, name) = fs.resolve_nonexistent(Path::new(&path))?;
-        parent.open_file(
-            name,
-            &axfs_ng_vfs::OpenOptions {
-                create: true,
-                create_new: true,
-                node_type: NodeType::Directory,
-                permission: mode,
-                user: Some((cred.uid.effective, cred.gid.effective)),
-                supplementary_groups: &cred.groups,
-            },
-        )?;
-        Ok(0)
+        let curr = current();
+        let thread = curr.as_thread();
+        let mode = mode & !thread.proc_data.umask() & 0o1777;
+        let permission = NodePermission::from_bits_truncate(mode as u16);
+        let cred = thread.credentials.read().clone();
+        let base = if path.starts_with('/') { AT_FDCWD } else { dirfd };
+        with_fs(base, |fs| {
+            // Root, "." and ".." name existing directories, with no leaf
+            // to create. Preserve failures when resolving their ancestors.
+            let path = Path::new(path);
+            if path.file_name().is_none() {
+                fs.resolve(path)?;
+                return Err(AxError::AlreadyExists);
+            }
+            let (parent, name) = fs.resolve_nonexistent(path)?;
+            parent.open_file(
+                name,
+                &axfs_ng_vfs::OpenOptions {
+                    create: true,
+                    create_new: true,
+                    node_type: NodeType::Directory,
+                    permission,
+                    user: Some((cred.uid.effective, cred.gid.effective)),
+                    supplementary_groups: &cred.groups,
+                },
+            )?;
+            Ok(0)
+        })
     })
 }
 
@@ -295,7 +295,7 @@ pub fn sys_unlink(path: *const c_char) -> AxResult<isize> {
 pub fn sys_getcwd(buf: *mut u8, size: isize) -> AxResult<isize> {
     let size: usize = size.try_into().map_err(|_| AxError::BadAddress)?;
 
-    let cwd = FS_CONTEXT.lock().current_dir().absolute_path()?;
+    let cwd = FS_CONTEXT.snapshot().current_dir().absolute_path()?;
     debug!("sys_getcwd => cwd: {cwd}");
 
     let cwd = CString::new(cwd.as_str()).map_err(|_| AxError::InvalidInput)?;
@@ -340,33 +340,33 @@ pub fn sys_readlinkat(
     buf: *mut u8,
     size: usize,
 ) -> AxResult<isize> {
-    let path = vm_load_string(path)?;
+    with_vm_path(path, |path| {
+        debug!("sys_readlinkat <= dirfd: {dirfd}, path: {path:?}");
 
-    debug!("sys_readlinkat <= dirfd: {dirfd}, path: {path:?}");
-
-    if size == 0 || size > i32::MAX as usize {
-        return Err(AxError::InvalidInput);
-    }
-    let entry = if path.is_empty() {
-        if dirfd == AT_FDCWD {
-            return Err(AxError::NotFound);
+        if size == 0 || size > i32::MAX as usize {
+            return Err(AxError::InvalidInput);
         }
-        let file = get_file_like(dirfd)?;
-        let file = file
-            .downcast_ref::<crate::file::File>()
-            .ok_or(AxError::NotFound)?;
-        if file.inner().location().node_type() != NodeType::Symlink {
-            return Err(AxError::NotFound);
-        }
-        file.inner().location().clone()
-    } else {
-        let cred = current().as_thread().credentials.read().clone();
-        super::permission::AccessIdentity::new(&cred, true).lookup_at(dirfd, path, false)?
-    };
-    let link = entry.read_link()?;
-    let read = size.min(link.len());
-    vm_write_slice(buf, &link.as_bytes()[..read])?;
-    Ok(read as isize)
+        let entry = if path.is_empty() {
+            if dirfd == AT_FDCWD {
+                return Err(AxError::NotFound);
+            }
+            let file = get_file_like(dirfd)?;
+            let file = file
+                .downcast_ref::<crate::file::File>()
+                .ok_or(AxError::NotFound)?;
+            if file.inner().location().node_type() != NodeType::Symlink {
+                return Err(AxError::NotFound);
+            }
+            file.inner().location().clone()
+        } else {
+            let cred = current().as_thread().credentials.read().clone();
+            super::permission::AccessIdentity::new(&cred, true).lookup_at(dirfd, path, false)?
+        };
+        let link = entry.read_link()?;
+        let read = size.min(link.len());
+        vm_write_slice(buf, &link.as_bytes()[..read])?;
+        Ok(read as isize)
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -384,6 +384,15 @@ pub fn sys_fchown(fd: i32, uid: i32, gid: i32) -> AxResult<isize> {
     sys_fchownat(fd, core::ptr::null(), uid, gid, AT_EMPTY_PATH)
 }
 
+fn metadata_target(dirfd: i32, path: *const c_char, flags: u32) -> AxResult<axfs_ng_vfs::Location> {
+    let target = if let Some(path) = path.nullable() {
+        with_vm_path(path, |path| resolve_at(dirfd, Some(path), flags))?
+    } else {
+        resolve_at(dirfd, None, flags)?
+    };
+    target.into_file().ok_or(AxError::BadFileDescriptor)
+}
+
 pub fn sys_fchownat(
     dirfd: i32,
     path: *const c_char,
@@ -391,10 +400,7 @@ pub fn sys_fchownat(
     gid: i32,
     flags: u32,
 ) -> AxResult<isize> {
-    let path = path.nullable().map(vm_load_string).transpose()?;
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?
-        .into_file()
-        .ok_or(AxError::BadFileDescriptor)?;
+    let loc = metadata_target(dirfd, path, flags)?;
     let meta = loc.metadata()?;
 
     let mut mode = meta.mode;
@@ -425,11 +431,7 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> AxResult<isize> {
 }
 
 pub fn sys_fchmodat(dirfd: i32, path: *const c_char, mode: u32, flags: u32) -> AxResult<isize> {
-    let path = path.nullable().map(vm_load_string).transpose()?;
-    resolve_at(dirfd, path.as_deref(), flags)?
-        .into_file()
-        .ok_or(AxError::BadFileDescriptor)?
-        .update_metadata(MetadataUpdate {
+    metadata_target(dirfd, path, flags)?.update_metadata(MetadataUpdate {
             mode: Some(NodePermission::from_bits_truncate(mode as u16)),
             ..Default::default()
         })?;
@@ -443,11 +445,7 @@ fn update_times(
     mtime: Option<Duration>,
     flags: u32,
 ) -> AxResult<()> {
-    let path = path.nullable().map(vm_load_string).transpose()?;
-    resolve_at(dirfd, path.as_deref(), flags)?
-        .into_file()
-        .ok_or(AxError::BadFileDescriptor)?
-        .update_metadata(MetadataUpdate {
+    metadata_target(dirfd, path, flags)?.update_metadata(MetadataUpdate {
             atime,
             mtime,
             ..Default::default()
@@ -571,7 +569,7 @@ pub fn sys_renameat2(
 }
 
 pub fn sys_sync() -> AxResult<isize> {
-    let root = FS_CONTEXT.lock().root_dir().clone();
+    let root = FS_CONTEXT.snapshot().root_dir().clone();
     root.flush_tree()?;
     Ok(0)
 }

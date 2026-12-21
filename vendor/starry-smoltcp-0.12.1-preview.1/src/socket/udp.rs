@@ -500,7 +500,12 @@ impl<'a> Socket<'a> {
         !self.tx_buffer.is_empty()
     }
 
-    /// Fill a local datagram atomically, falling back to normal dispatch on queue wrap/full.
+    /// Whether a direct datagram of this size fits, including any ring padding.
+    pub fn can_receive_local(&self, size: usize) -> bool {
+        self.rx_buffer.can_enqueue_contiguous(size)
+    }
+
+    /// Fill a local datagram atomically, returning None if no slot is available.
     pub fn receive_local_with<E>(
         &mut self, size: usize, metadata: UdpMetadata, fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
     ) -> Option<Result<(), E>> {

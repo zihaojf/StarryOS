@@ -86,9 +86,16 @@ cfg_if! {
                         .compare_exchange(usize::MAX, irq, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
-                        axhal::irq::register(irq, blk_irq_handler);
+                        if axhal::irq::register(irq, blk_irq_handler) {
+                            // Only arm the level-triggered source inside blk_wait.
+                            // An unregistered or additional disk must never wait
+                            // for a different device's interrupt.
+                            axhal::irq::set_enable(irq, false);
+                            dev = dev.with_wait_fn(blk_wait);
+                        } else {
+                            VIRTIO_BLK_IRQ.store(usize::MAX, Ordering::Release);
+                        }
                     }
-                    dev = dev.with_wait_fn(blk_wait);
                 }
                 Ok(AxDeviceEnum::from_block(dev))
             }

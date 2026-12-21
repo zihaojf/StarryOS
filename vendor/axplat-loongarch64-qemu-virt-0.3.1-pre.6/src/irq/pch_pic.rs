@@ -4,6 +4,7 @@ use crate::config::{devices::PCH_PIC_PADDR, plat::PHYS_VIRT_OFFSET};
 
 const PIC_COUNT_PER_REG: usize = 32;
 const PIC_REG_COUNT: usize = 2;
+pub(super) const IRQ_COUNT: usize = PIC_REG_COUNT * PIC_COUNT_PER_REG;
 
 const PCH_PIC_MASK: usize = 0x20;
 const PCH_PIC_EDGE: usize = 0x60;
@@ -24,9 +25,16 @@ fn write_w(addr: usize, val: u32) {
 
 pub fn init() {
     // High level triggered
-    for _ in 0..PIC_REG_COUNT {
-        write_w(PCH_PIC_EDGE, 0);
-        write_w(PCH_PIC_POL, 0);
+    for i in 0..PIC_REG_COUNT {
+        write_w(PCH_PIC_MASK + 4 * i, u32::MAX);
+        write_w(PCH_PIC_EDGE + 4 * i, 0);
+        write_w(PCH_PIC_POL + 4 * i, 0);
+    }
+    // Program the route before the first unmask, including when the PCI
+    // device has already asserted its level-triggered completion interrupt.
+    for irq in 0..IRQ_COUNT {
+        let addr = MMIO_BASE + PCH_INT_HTVEC + irq;
+        unsafe { (addr as *mut u8).write_volatile(irq as u8) };
     }
 }
 
@@ -39,11 +47,6 @@ pub fn enable_irq(irq: usize) {
 
     let addr = PCH_PIC_MASK + offset;
     write_w(addr, read_w(addr) & !bit);
-
-    let addr = PCH_INT_HTVEC + irq;
-    unsafe {
-        ((MMIO_BASE + addr) as *mut u8).write_volatile(irq as _);
-    }
 }
 
 pub fn disable_irq(irq: usize) {

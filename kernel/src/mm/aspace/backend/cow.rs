@@ -14,7 +14,7 @@ use axhal::{
 use axsync::Mutex;
 use smallvec::SmallVec;
 use spin::Once;
-use memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange};
+use memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 
 use super::{
     AddrSpace, Backend, BackendOps, PopulateCallback, alloc_frame, dealloc_frame,
@@ -59,7 +59,7 @@ fn frame_counter(frame: PhysAddr) -> &'static AtomicU32 {
 }
 
 #[inline]
-fn share_frame(frame: PhysAddr) -> AxResult {
+pub(in crate::mm::aspace) fn share_frame(frame: PhysAddr) -> AxResult {
     let counter = frame_counter(frame);
     if axtask::SINGLE_CPU {
         let n = counter.load(Ordering::Relaxed);
@@ -89,7 +89,7 @@ fn release_last_owner(frame: PhysAddr) -> bool {
         .is_err()
 }
 
-fn release_frame(frame: PhysAddr, size: PageSize) {
+pub(in crate::mm::aspace) fn release_frame(frame: PhysAddr, size: PageSize) {
     if release_last_owner(frame) {
         dealloc_frame(frame, size);
     }
@@ -307,7 +307,7 @@ fn acquire_elf_page(
 }
 
 const SHARED_RO_FILE_LIMIT: usize = 16;
-const RO_PREFAULT_PAGES: usize = 32;
+const RO_PREFAULT_PAGES: usize = 64;
 const ELF_PAGES_SLOTS: usize = 256;
 
 static RO_FILE_PAGES: Mutex<BTreeMap<u64, ElfPages>> = Mutex::new(BTreeMap::new());
@@ -371,7 +371,9 @@ impl CowBackend {
                 return None;
             }
             // SAFETY: a private contiguous run, not yet published in any PTE.
-            unsafe { core::ptr::write_bytes(va.as_mut_ptr(), 0, THP) };
+            for off in (0..THP).step_by(PAGE_SIZE_4K) {
+                unsafe { super::zero_page_4k((va + off).as_mut_ptr()) };
+            }
             Some(pa)
         }).is_ok();
         if mapped {
@@ -1001,24 +1003,31 @@ impl BackendOps for CowBackend {
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> AxResult {
-        if !flags.contains(MappingFlags::WRITE) {
-            return Ok(pt.protect_region(range.start, range.size(), flags)?);
+        // Explicit huge mappings can include 1 GiB entries. Keep the
+        // generic walker there; base-page VMAs can only contain 2 MiB THPs.
+        if self.size != PageSize::Size4K {
+            if !flags.contains(MappingFlags::WRITE) {
+                return Ok(pt.protect_region(range.start, range.size(), flags)?);
+            }
+            return self.visit_allocated(range, pt, |addr, pt| {
+                let (frame, _, _) = pt.query(addr)?;
+                let shared = frame_counter(frame).load(Ordering::Acquire) != 0;
+                pt.protect(addr, if shared { flags - MappingFlags::WRITE } else { flags })?;
+                Ok(())
+            });
         }
-        self.visit_allocated(range, pt, |addr, pt| {
-            let (frame, _, page_size) = pt.query(addr)?;
-            let writable = if page_size != self.size {
+        pt.protect_mixed_range(range.start, range.end, |frame, size| {
+            if !flags.contains(MappingFlags::WRITE) {
+                return flags;
+            }
+            let writable = if size.is_huge() {
                 private_thp(frame)
             } else {
                 frame_counter(frame).load(Ordering::Acquire) == 0
             };
-            let pte_flags = if writable {
-                flags
-            } else {
-                flags - MappingFlags::WRITE
-            };
-            pt.protect(addr, pte_flags)?;
-            Ok(())
-        })
+            if writable { flags } else { flags - MappingFlags::WRITE }
+        })?;
+        Ok(())
     }
 
     fn populate(

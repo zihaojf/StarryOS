@@ -14,7 +14,7 @@ use kspin::SpinNoIrq;
 use starry_signal::Signo;
 use strum::FromRepr;
 
-use crate::task::poll_timer;
+use crate::task::{AsThread, poll_timer};
 
 fn time_value_from_nanos(nanos: usize) -> TimeValue {
     let secs = nanos as u64 / NANOS_PER_SEC;
@@ -294,7 +294,14 @@ async fn alarm_task() {
 pub fn spawn_alarm_task() {
     info!("Initialize alarm...");
     axtask::register_timer_irq_callback(|_| {
-        poll_timer(&axtask::current());
+        // Context switches and explicit CPU-time queries still charge the
+        // whole interval. Only armed timers need a deadline check on ticks.
+        let task = axtask::current();
+        if let Some(thr) = task.try_as_thread()
+            && thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            poll_timer(&task);
+        }
     });
     axtask::spawn_raw(
         || block_on(alarm_task()),

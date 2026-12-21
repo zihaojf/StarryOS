@@ -872,6 +872,33 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         Ok(size)
     }
 
+    /// Update present leaves in a sparse range in place. The callback can
+    /// withhold write access for shared COW frames. Like unmap_mixed_range,
+    /// callers must split partial huge pages before entering this walk.
+    pub fn protect_mixed_range(
+        &mut self,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
+        mut flags_for: impl FnMut(PhysAddr, PageSize) -> MappingFlags,
+    ) -> PagingResult {
+        let mut addr = start.into();
+        let limit = end.into();
+        if !PageSize::Size4K.is_aligned(addr) || !PageSize::Size4K.is_aligned(limit) {
+            return Err(PagingError::NotAligned);
+        }
+        while let Some((base, entries, size)) = self.inner.next_leaf_mut(addr, limit)? {
+            for (i, entry) in entries.iter_mut().enumerate() {
+                if entry.is_present() {
+                    let flags = flags_for(entry.paddr(), size);
+                    entry.set_flags(flags, size.is_huge());
+                    Self::queue_flush(&mut self.flusher, (base + i * size as usize).into());
+                }
+            }
+            addr = base + entries.len() * size as usize;
+        }
+        Ok(())
+    }
+
     /// Clear a possibly sparse range of base pages. Visit an existing leaf
     /// just once, even when occupied slots alternate with holes. On a missing
     /// level, skip the entire gap using the sparse page-table walk.

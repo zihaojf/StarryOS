@@ -318,10 +318,6 @@ impl FileNodeOps for Inode {
         self.fs.cached_metadata(self.ino)
     }
 
-    fn read_page(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.fs.read_page(self.ino, buf, offset)
-    }
-
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.fs
             .lock()

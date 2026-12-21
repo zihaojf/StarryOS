@@ -94,7 +94,7 @@ impl SharedFsContext {
                 return None;
             }
             let dir = self.published.try_lock()?.fs.current_dir.clone();
-            return dir.try_unlink_ephemeral(path);
+            return dir.try_unlink_ephemeral_leaf(path);
         };
         if path.as_bytes().get(sep) != Some(&b'/') {
             return None;
@@ -105,21 +105,54 @@ impl SharedFsContext {
         }
         let parent = self.published.try_lock()?.recent.upgrade()?;
         if parent.epoch == axfs_ng_vfs::path_epoch() && parent.same_bytes(prefix.as_bytes()) {
-            return parent.dir.try_unlink_ephemeral(leaf);
+            return parent.dir.try_unlink_ephemeral_leaf(leaf);
         }
         None
     }
 
     /// Fast lookup of the recently cached parent directory for `openat(O_CREAT)`.
+    /// On a miss for `uid == 0` (`check_ancestors == false`), refills `recent` so
+    /// subsequent creates and unlinks in the same directory hit in O(1).
     pub fn recent_parent_at(&self, path: &str, separator: Option<usize>) -> Option<Location> {
         let sep = separator?;
         if path.as_bytes().get(sep) != Some(&b'/') {
             return None;
         }
         let prefix = &path[..sep];
-        let parent = self.published.lock().recent.upgrade()?;
-        (parent.epoch == axfs_ng_vfs::path_epoch() && parent.same_bytes(prefix.as_bytes()))
-            .then(|| parent.dir.clone())
+        if prefix.is_empty() {
+            return None;
+        }
+        let (fs, base, epoch) = {
+            let mut published = self.published.lock();
+            if let Some(parent) = published.recent.upgrade()
+                && parent.epoch == axfs_ng_vfs::path_epoch()
+                && parent.same_bytes(prefix.as_bytes())
+            {
+                return Some(parent.dir.clone());
+            }
+            let fs = &published.fs;
+            let base = fs.prefix_base(prefix);
+            let epoch = axfs_ng_vfs::path_epoch();
+            let found = fs.prefixes.lock().find(base, prefix, epoch);
+            if let Some(parent) = found {
+                let old = core::mem::replace(&mut published.recent, Arc::downgrade(&parent));
+                drop(published);
+                drop(old);
+                return (parent.epoch == axfs_ng_vfs::path_epoch()).then(|| parent.dir.clone());
+            }
+            (fs.clone(), base.clone(), epoch)
+        };
+        let parent = fs.walk_prefix_arc(&base, prefix, epoch, None)?;
+        let old = {
+            let mut published = self.published.lock();
+            if Arc::ptr_eq(&published.fs, &fs) {
+                core::mem::replace(&mut published.recent, Arc::downgrade(&parent))
+            } else {
+                Weak::new()
+            }
+        };
+        drop(old);
+        (parent.epoch == axfs_ng_vfs::path_epoch()).then(|| parent.dir.clone())
     }
 
     #[inline(never)]

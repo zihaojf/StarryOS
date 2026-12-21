@@ -60,7 +60,7 @@ fn check_region(start: VirtAddr, layout: Layout, access_flags: MappingFlags) -> 
     Ok(())
 }
 
-fn check_null_terminated<T: PartialEq + Default>(
+fn check_null_terminated<T: PartialEq + Default + 'static>(
     start: VirtAddr,
     access_flags: MappingFlags,
 ) -> AxResult<usize> {
@@ -69,47 +69,44 @@ fn check_null_terminated<T: PartialEq + Default>(
         return Err(AxError::BadAddress);
     }
 
+    let curr = current();
+    let memory = curr.as_thread().proc_data.memory();
+    let mut page = start.align_down_4k();
+    let mut addr = start.as_usize();
     let zero = T::default();
 
-    let mut page = start.align_down_4k();
-
-    let start = start.as_ptr_of::<T>();
-    let mut len = 0;
-
-    access_user_memory(|| {
-        loop {
-            // SAFETY: This won't overflow the address space since we'll check
-            // it below.
-            let ptr = unsafe { start.add(len) };
-            while ptr as usize >= page.as_ptr() as usize {
-                // We cannot prepare `aspace` outside of the loop, since holding
-                // aspace requires a mutex which would be required on page
-                // fault, and page faults can trigger inside the loop.
-
-                // TODO: this is inefficient, but we have to do this instead of
-                // querying the page table since the page might has not been
-                // allocated yet.
-                let curr = current();
-                let memory = curr.as_thread().proc_data.memory();
-                let aspace = memory.aspace.lock();
-                if !aspace.can_access_range(page, PAGE_SIZE_4K, access_flags) {
-                    return Err(AxError::BadAddress);
-                }
-
-                page += PAGE_SIZE_4K;
-            }
-
-            // This might trigger a page fault
-            // SAFETY: The pointer is valid and points to a valid memory region.
-            if unsafe { ptr.read_volatile() } == zero {
-                break;
-            }
-            len += 1;
+    access_user_memory(|| loop {
+        // Release the lock before any faultable load. The fault handler
+        // may need the same address space to populate the page.
+        if !memory.aspace.lock().can_access_range(page, PAGE_SIZE_4K, access_flags) {
+            return Err(AxError::BadAddress);
         }
-        Ok(())
-    })?;
-
-    Ok(len)
+        page += PAGE_SIZE_4K;
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        if core::any::TypeId::of::<T>() == core::any::TypeId::of::<c_char>() {
+            // The first word may include bytes before the string, but lies
+            // wholly within this checked page. Mask out those leading bytes.
+            let mut skip = addr & 7;
+            addr &= !7;
+            while addr < page.as_usize() {
+                let word = unsafe { load_user_word(addr)? } | ((1u64 << (skip * 8)) - 1);
+                let nul = word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080;
+                if nul != 0 {
+                    return Ok(addr + nul.trailing_zeros() as usize / 8 - start.as_usize());
+                }
+                addr += 8;
+                skip = 0;
+            }
+            continue;
+        }
+        while addr < page.as_usize() {
+            // Preserve the element-specific terminator for non-byte arrays.
+            if unsafe { (addr as *const T).read_volatile() } == zero {
+                return Ok((addr - start.as_usize()) / size_of::<T>());
+            }
+            addr += size_of::<T>();
+        }
+    })
 }
 
 /// A pointer to user space memory.
@@ -166,7 +163,7 @@ impl<T> UserPtr<T> {
 
     pub fn get_as_mut_null_terminated(self) -> AxResult<&'static mut [T]>
     where
-        T: PartialEq + Default,
+        T: PartialEq + Default + 'static,
     {
         let len = check_null_terminated::<T>(self.address(), Self::ACCESS_FLAGS)?;
         Ok(unsafe { slice::from_raw_parts_mut(self.0, len) })
@@ -227,7 +224,7 @@ impl<T> UserConstPtr<T> {
 
     pub fn get_as_null_terminated(self) -> AxResult<&'static [T]>
     where
-        T: PartialEq + Default,
+        T: PartialEq + Default + 'static,
     {
         let len = check_null_terminated::<T>(self.address(), Self::ACCESS_FLAGS)?;
         Ok(unsafe { slice::from_raw_parts(self.0, len) })
@@ -330,6 +327,36 @@ pub(crate) fn read_resident_guarded(
         && unsafe { copy_irq_off::<true>(dst.as_mut_ptr(), src, dst.len()) }
 }
 
+/// Copy a NUL-terminated resident user string up to `buf.len()` bytes without sleeping.
+/// Returns `Some((len, last_slash))` where `len` excludes the NUL byte.
+pub(crate) fn read_resident_cstr_guarded(
+    src: *const core::ffi::c_char,
+    buf: &mut [u8],
+    _guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<(usize, Option<usize>)> {
+    let addr = src.addr();
+    if buf.is_empty()
+        || check_access(addr, 1).is_err()
+        || current().as_thread().is_accessing_user_memory()
+    {
+        return None;
+    }
+    let max_len = buf.len().min(4096 - (addr & 4095));
+    if !unsafe { copy_irq_off::<true>(buf.as_mut_ptr(), src.cast(), max_len) } {
+        return None;
+    }
+    let mut sep = None;
+    for (i, &b) in buf[..max_len].iter().enumerate() {
+        if b == 0 {
+            return Some((i, sep));
+        }
+        if b == b'/' {
+            sep = Some(i);
+        }
+    }
+    None
+}
+
 /// Store without resolving faults or changing the IRQ state. On a miss,
 /// the caller may retry the same bytes only after releasing the local guard.
 #[inline]
@@ -396,14 +423,47 @@ unsafe fn copy_irq_off<const FROM_USER: bool>(dst: *mut u8, src: *const u8, len:
     unsafe { user_copy(dst, src, len) == 0 }
 }
 
+/// The caller must validate a naturally aligned user word and enter the
+/// user access scope. Each architecture provides a fault-table fixup.
+#[inline(always)]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+unsafe fn load_user_word(addr: usize) -> AxResult<u64> {
+    let word: u64;
+    let ok: usize;
+    macro_rules! load {
+        ($op:literal, $success:literal, $jump:literal, $fault:literal) => {
+            // SAFETY: The caller checked alignment and the entire
+            // user address range. A fault not handled by the VM
+            // resumes at 3 and never consumes the failed load.
+            unsafe {
+                core::arch::asm!(
+                    $op, $success, $jump, $fault, "4:",
+                    ".pushsection __ex_table, \"a\"", ".balign 8",
+                    ".quad 2b, 3b", ".popsection",
+                    addr = in(reg) addr, word = out(reg) word,
+                    ok = lateout(reg) ok, options(nostack),
+                );
+            }
+        };
+    }
+    #[cfg(target_arch = "riscv64")]
+    load!("2: ld {word}, 0({addr})", "li {ok}, 1", "j 4f", "3: li {ok}, 0");
+    #[cfg(target_arch = "loongarch64")]
+    load!("2: ld.d {word}, {addr}, 0", "addi.d {ok}, $zero, 1", "b 4f", "3: addi.d {ok}, $zero, 0");
+    if unlikely(ok == 0) {
+        return Err(AxError::BadAddress);
+    }
+    Ok(word)
+}
+
 /// Load a short, naturally aligned pathname a word at a time. A valid
 /// user range can still contain holes. Each load has its own exception
 /// fixup and cannot cross a page boundary. Stop before loading the next
 /// word if this one contains the terminator.
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-fn copy_path_words<const SPLIT: bool>(
+fn copy_path_words<const SPLIT: bool, const N: usize>(
     start: usize,
-    storage: &mut [MaybeUninit<u64>; 16],
+    storage: &mut [MaybeUninit<u64>; N],
 ) -> AxResult<Option<(&str, Option<usize>)>> {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const ONES: u64 = 0x0101_0101_0101_0101;
@@ -413,31 +473,7 @@ fn copy_path_words<const SPLIT: bool>(
         let mut separator = None;
         for (i, slot) in storage.iter_mut().enumerate() {
             let offset = i * 8;
-            let word: u64;
-            let ok: usize;
-            macro_rules! load {
-                ($op:literal, $success:literal, $jump:literal, $fault:literal) => {
-                    // SAFETY: with_vm_path checked alignment and the entire
-                    // user address range. A fault not handled by the VM
-                    // resumes at 3 and never consumes the failed load.
-                    unsafe {
-                        core::arch::asm!(
-                            $op, $success, $jump, $fault, "4:",
-                            ".pushsection __ex_table, \"a\"", ".balign 8",
-                            ".quad 2b, 3b", ".popsection",
-                            addr = in(reg) start + offset, word = out(reg) word,
-                            ok = lateout(reg) ok, options(nostack),
-                        );
-                    }
-                };
-            }
-            #[cfg(target_arch = "riscv64")]
-            load!("2: ld {word}, 0({addr})", "li {ok}, 1", "j 4f", "3: li {ok}, 0");
-            #[cfg(target_arch = "loongarch64")]
-            load!("2: ld.d {word}, {addr}, 0", "addi.d {ok}, $zero, 1", "b 4f", "3: addi.d {ok}, $zero, 0");
-            if unlikely(ok == 0) {
-                return Err(AxError::BadAddress);
-            }
+            let word = unsafe { load_user_word(start + offset)? };
             slot.write(word);
 
             let nul = word.wrapping_sub(ONES) & !word & HIGH;
@@ -449,7 +485,26 @@ fn copy_path_words<const SPLIT: bool>(
                 let hits = !((x & low).wrapping_add(low) | x | low)
                     & (nul.wrapping_sub(1) & !nul);
                 if hits != 0 {
-                    separator = Some(offset + 7 - hits.leading_zeros() as usize / 8);
+                    #[cfg(target_arch = "riscv64")]
+                    let byte_idx = {
+                        let mut v = hits;
+                        let mut b = 0usize;
+                        if (v >> 32) != 0 {
+                            v >>= 32;
+                            b += 4;
+                        }
+                        if (v >> 16) != 0 {
+                            v >>= 16;
+                            b += 2;
+                        }
+                        if (v >> 8) != 0 {
+                            b += 1;
+                        }
+                        b
+                    };
+                    #[cfg(not(target_arch = "riscv64"))]
+                    let byte_idx = 7 - hits.leading_zeros() as usize / 8;
+                    separator = Some(offset + byte_idx);
                 }
             }
             if nul == 0 {
@@ -490,6 +545,22 @@ pub(crate) fn with_vm_path<R>(
     with_vm_path_info::<false, _>(ptr, |path, _| f(path))
 }
 
+/// Fast aligned path reader for nonblocking `try_irq_off` syscalls.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) fn with_resident_path_words<R>(
+    ptr: *const c_char,
+    _guard: &kernel_guard::NoPreemptIrqSave,
+    f: impl FnOnce(&str, Option<usize>) -> Option<R>,
+) -> Option<R> {
+    debug_assert!(!current().as_thread().is_accessing_user_memory());
+    if ptr.addr() & 7 != 0 || check_access(ptr.addr(), 64).is_err() {
+        return None;
+    }
+    let mut words = [MaybeUninit::uninit(); 8];
+    let (path, sep) = copy_path_words::<true, 8>(ptr.addr(), &mut words).ok()??;
+    f(path, sep)
+}
+
 /// When requested, capture the last separator in the same aligned loads
 /// as the NUL terminator. The fallback scans the kernel snapshot only.
 pub(crate) fn with_vm_path_info<const SPLIT: bool, R>(
@@ -499,7 +570,7 @@ pub(crate) fn with_vm_path_info<const SPLIT: bool, R>(
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     if ptr.addr() & 7 == 0 && check_access(ptr.addr(), 128).is_ok() {
         let mut words = [MaybeUninit::uninit(); 16];
-        if let Some((path, separator)) = copy_path_words::<SPLIT>(ptr.addr(), &mut words)? {
+        if let Some((path, separator)) = copy_path_words::<SPLIT, 16>(ptr.addr(), &mut words)? {
             return f(path, separator);
         }
     }
@@ -602,6 +673,132 @@ impl VmBytes {
                 return None;
             }
             check_access(start, len).ok()?;
+            #[cfg(target_arch = "loongarch64")]
+            if start & 31 == 0 && len & 127 == 0 {
+                let mut has_lasx: usize;
+                unsafe {
+                    core::arch::asm!(
+                        "li.w {tmp}, 2",
+                        "cpucfg {tmp}, {tmp}",
+                        "andi {tmp}, {tmp}, 0x80",
+                        tmp = out(reg) has_lasx,
+                        options(nomem, nostack),
+                    );
+                }
+                if has_lasx != 0 {
+                    let _irq = kernel_guard::NoPreemptIrqSave::new();
+                    let zero = access_user_memory(|| {
+                        let bits: usize;
+                        // SAFETY: IRQs/preemption are disabled; we save/restore
+                        // $xr0..$xr4 and EUEN, and every xvld has an __ex_table entry.
+                        unsafe {
+                            core::arch::asm!(
+                                "csrrd {euen}, 0x2",
+                                "ori {tmp}, {euen}, 0x7",
+                                "beq {euen}, {tmp}, 10f",
+                                "csrwr {tmp}, 0x2",
+                                "10:",
+                                "addi.d $sp, $sp, -160",
+                                "xvst $xr0, $sp, 0",
+                                "xvst $xr1, $sp, 32",
+                                "xvst $xr2, $sp, 64",
+                                "xvst $xr3, $sp, 96",
+                                "xvst $xr4, $sp, 128",
+                                "xvxor.v $xr4, $xr4, $xr4",
+                                "2:",
+                                "3: xvld $xr0, {addr}, 0",
+                                "4: xvld $xr1, {addr}, 32",
+                                "5: xvld $xr2, {addr}, 64",
+                                "6: xvld $xr3, {addr}, 96",
+                                "xvor.v $xr0, $xr0, $xr1",
+                                "xvor.v $xr2, $xr2, $xr3",
+                                "xvor.v $xr0, $xr0, $xr2",
+                                "xvor.v $xr4, $xr4, $xr0",
+                                "addi.d {addr}, {addr}, 128",
+                                "bne {addr}, {end}, 2b",
+                                "xvpickve2gr.d {bits}, $xr4, 0",
+                                "xvpickve2gr.d {tmp}, $xr4, 1",
+                                "or {bits}, {bits}, {tmp}",
+                                "xvpickve2gr.d {tmp}, $xr4, 2",
+                                "or {bits}, {bits}, {tmp}",
+                                "xvpickve2gr.d {tmp}, $xr4, 3",
+                                "or {bits}, {bits}, {tmp}",
+                                "b 8f",
+                                "7: addi.d {bits}, $zero, 1",
+                                "8:",
+                                "xvld $xr0, $sp, 0",
+                                "xvld $xr1, $sp, 32",
+                                "xvld $xr2, $sp, 64",
+                                "xvld $xr3, $sp, 96",
+                                "xvld $xr4, $sp, 128",
+                                "addi.d $sp, $sp, 160",
+                                "ori {tmp}, {euen}, 0x7",
+                                "beq {euen}, {tmp}, 11f",
+                                "csrwr {euen}, 0x2",
+                                "11:",
+                                ".pushsection __ex_table, \"a\"",
+                                ".balign 8",
+                                ".quad 3b, 7b",
+                                ".quad 4b, 7b",
+                                ".quad 5b, 7b",
+                                ".quad 6b, 7b",
+                                ".popsection",
+                                addr = inout(reg) start => _,
+                                end = in(reg) start + len,
+                                bits = out(reg) bits,
+                                tmp = out(reg) _,
+                                euen = out(reg) _,
+                            );
+                        }
+                        bits == 0
+                    });
+                    if zero {
+                        self.ptr = self.ptr.wrapping_add(len);
+                        self.len = 0;
+                        return Some(len);
+                    }
+                    return None;
+                }
+            }
+            #[cfg(target_arch = "riscv64")]
+            if len & 127 == 0 {
+                let zero = access_user_memory(|| {
+                    let bits: usize;
+                    // SAFETY: each iteration consumes 128 aligned bytes with
+                    // __ex_table protection on every load; a fault sets bits = 1.
+                    unsafe {
+                        core::arch::asm!(
+                            "2:",
+                            ".irp off, 0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120",
+                            "3: ld {word}, \\off({addr})",
+                            "or {bits}, {bits}, {word}",
+                            ".pushsection __ex_table, \"a\"",
+                            ".balign 8",
+                            ".quad 3b, 4f",
+                            ".popsection",
+                            ".endr",
+                            "bnez {bits}, 5f",
+                            "addi {addr}, {addr}, 128",
+                            "bne {addr}, {end}, 2b",
+                            "j 5f",
+                            "4: li {bits}, 1",
+                            "5:",
+                            bits = inout(reg) 0usize => bits,
+                            word = out(reg) _,
+                            addr = inout(reg) start => _,
+                            end = in(reg) start + len,
+                            options(nostack),
+                        );
+                    }
+                    bits == 0
+                });
+                if zero {
+                    self.ptr = self.ptr.wrapping_add(len);
+                    self.len = 0;
+                    return Some(len);
+                }
+                return None;
+            }
             let zero = access_user_memory(|| {
                 let bits: usize;
                 macro_rules! scan {
@@ -669,6 +866,15 @@ impl Read for VmBytes {
 
 impl IoBuf for VmBytes {
     fn read_offset_mod8(&self) -> Option<usize> { Some(self.ptr.addr() & 7) }
+
+    fn user_slice(&self) -> Option<(usize, usize)> {
+        Some((self.ptr.addr(), self.len))
+    }
+
+    fn advance_user(&mut self, n: usize) {
+        self.ptr = self.ptr.wrapping_add(n);
+        self.len -= n;
+    }
 
     fn remaining(&self) -> usize {
         self.len
@@ -759,6 +965,31 @@ impl IoBufMut for VmBytesMut {
     fn remaining_mut(&self) -> usize {
         self.len
     }
+}
+
+/// Stages resident private 4K COW pages from the current task for zero-copy loopback TX.
+pub fn stage_tx_pages(va: usize, len: usize, out: &mut alloc::vec::Vec<usize>) -> usize {
+    if len < 16384 || check_access(va, len).is_err() {
+        return 0;
+    }
+    let curr = current();
+    let mem = curr.as_thread().proc_data.memory();
+    let Some(mut aspace) = mem.aspace.try_lock() else {
+        return 0;
+    };
+    aspace.stage_tx_pages(va, len, out)
+}
+
+/// Releases staged COW frames when consumed or dropped.
+pub fn release_tx_pages(frames: &[usize]) {
+    for &pa in frames {
+        crate::mm::aspace::AddrSpace::release_tx_frame(memory_addr::PhysAddr::from(pa));
+    }
+}
+
+/// Translates a physical frame address to a kernel linear-map read pointer.
+pub fn phys_frame_ptr(pa: usize) -> *const u8 {
+    axhal::mem::phys_to_virt(memory_addr::PhysAddr::from(pa)).as_ptr()
 }
 
 /// Copies directly into `reader`'s resident writable user pages when `reader`

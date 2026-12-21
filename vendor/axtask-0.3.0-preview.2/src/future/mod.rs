@@ -20,7 +20,7 @@ pub use poll::*;
 mod time;
 pub use time::*;
 
-struct AxWaker {
+pub(crate) struct AxWaker {
     task: WeakAxTaskRef,
     woke: SpinNoIrq<bool>,
 }
@@ -64,9 +64,15 @@ pub fn block_on<F: IntoFuture>(f: F) -> F::Output {
     // to prevent it from being dropped while blocking.
     let task = curr.clone();
 
-    let waker = AxWaker::new(&task);
-    let woke = &waker.woke;
-    let waker = Waker::from(waker.clone());
+    // Check out the task's slot, leaving it empty for nested block_on.
+    // Wakers retained by a poll set or timer must keep their own wake flag.
+    let cached = task.block_waker.lock().take();
+    let mut owner = cached.unwrap_or_else(|| AxWaker::new(&task));
+    if Arc::get_mut(&mut owner).is_none() {
+        owner = AxWaker::new(&task);
+    }
+    let woke = &owner.woke;
+    let waker = Waker::from(owner.clone());
     let mut cx = Context::from_waker(&waker);
 
     loop {
@@ -89,7 +95,11 @@ pub fn block_on<F: IntoFuture>(f: F) -> F::Output {
                     crate::run_queue::reap_exited_tasks();
                 }
             }
-            Poll::Ready(output) => break output,
+            Poll::Ready(output) => {
+                drop(waker);
+                *task.block_waker.lock() = Some(owner);
+                return output;
+            }
         }
     }
 }

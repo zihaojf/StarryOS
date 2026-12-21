@@ -29,12 +29,17 @@ impl<R: IoBuf + ?Sized> IoBuf for &mut R {
         (**self).remaining()
     }
     fn read_offset_mod8(&self) -> Option<usize> { (**self).read_offset_mod8() }
+    fn user_slice(&self) -> Option<(usize, usize)> { (**self).user_slice() }
+    fn advance_user(&mut self, n: usize) { (**self).advance_user(n); }
 }
 
 impl<W: IoBufMut + ?Sized> IoBufMut for &mut W {
     fn write_page_batch(&mut self, pages: &[&[u8]]) -> Option<crate::Result<usize>> {
         (**self).write_page_batch(pages)
     }
+
+    fn direct_rx_target(&self) -> Option<(usize, usize)> { (**self).direct_rx_target() }
+    fn advance_direct_rx(&mut self, n: usize) { (**self).advance_direct_rx(n); }
 
     #[inline]
     fn remaining_mut(&self) -> usize {

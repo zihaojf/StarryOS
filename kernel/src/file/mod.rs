@@ -299,6 +299,14 @@ pub fn get_file_like(fd: c_int) -> AxResult<Arc<dyn FileLike>> {
 }
 
 pub(crate) fn get_descriptor(fd: c_int) -> AxResult<DescriptorFile> {
+    if axtask::SINGLE_CPU {
+        let _guard = kernel_guard::NoPreemptIrqSave::new();
+        // SAFETY: UP with interrupts and preemption disabled. Pinning only
+        // acquires a reference. Promotion happens after leaving the guard.
+        if let Some(file) = unsafe { local_descriptor(fd, DescriptorFile::pin) } {
+            return Ok(file);
+        }
+    }
     current()
         .as_thread()
         .file_table

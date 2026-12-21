@@ -1,11 +1,9 @@
-use alloc::boxed::Box;
-use core::{
-    pin::Pin,
-    task::{Context, Waker},
-};
+use alloc::sync::Arc;
+use core::task::Waker;
 
 use axhal::time::{NANOS_PER_MICROS, TimeValue, wall_time_nanos};
-use axtask::future::sleep_until;
+use axpoll::PollSet;
+use axtask::future::{TimerFuture, arm_timer};
 use smoltcp::{
     iface::{Interface, SocketSet},
     time::Instant,
@@ -21,9 +19,8 @@ fn now() -> Instant {
 pub struct Service {
     pub iface: Interface,
     router: Router,
-    timeout: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    timeout_deadline: Option<TimeValue>,
-    timeout_waker: Option<Waker>,
+    timeout: Option<(TimeValue, TimerFuture)>,
+    timer_waiters: Arc<PollSet>,
 }
 impl Service {
     pub fn new(mut router: Router) -> Self {
@@ -34,8 +31,7 @@ impl Service {
             iface,
             router,
             timeout: None,
-            timeout_deadline: None,
-            timeout_waker: None,
+            timer_waiters: Arc::new(PollSet::new()),
         }
     }
 
@@ -77,26 +73,18 @@ impl Service {
             if next <= now_val {
                 wake_now = true;
             } else {
-                let keep_existing = self.timeout.is_some()
-                    && self
-                        .timeout_deadline
-                        .is_some_and(|d| d > now_val && d <= next);
-
+                // The service shares a single timer across sockets. Moving its
+                // deadline forward must not lose the other sockets' wakeups.
+                self.timer_waiters.register(waker);
+                let keep_existing = self.timeout.as_ref()
+                    .is_some_and(|(d, _)| *d > now_val && *d <= next);
                 if !keep_existing {
-                    // drop old timeout future
                     self.timeout = None;
-                    self.timeout_deadline = Some(next);
-                    self.timeout_waker = Some(waker.clone());
-
-                    let mut fut = Box::pin(sleep_until(next));
-                    let mut cx = Context::from_waker(waker);
-
-                    if fut.as_mut().poll(&mut cx).is_ready() {
-                        self.timeout_deadline = None;
-                        self.timeout_waker = None;
-                        wake_now = true;
+                    let notify = Waker::from(self.timer_waiters.clone());
+                    if let Some(timer) = arm_timer(next, &notify) {
+                        self.timeout = Some((next, timer));
                     } else {
-                        self.timeout = Some(fut);
+                        notify.wake();
                     }
                 }
             }

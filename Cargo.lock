@@ -262,6 +262,7 @@ dependencies = [
  "kspin",
  "log",
  "memory_addr",
+ "page_table_multiarch",
  "percpu",
  "strum 0.27.2",
 ]
@@ -807,8 +808,6 @@ dependencies = [
 [[package]]
 name = "axplat-loongarch64-qemu-virt"
 version = "0.3.1-pre.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bb9c67d904ccf30561a6239b67411058b215cb6d6a8d3ac737e7a51230b40bf"
 dependencies = [
  "axconfig-macros",
  "axcpu",
@@ -901,8 +900,8 @@ name = "axpoll"
 version = "0.1.2"
 dependencies = [
  "bitflags 2.11.0",
+ "kspin",
  "linux-raw-sys",
- "spin 0.10.0",
 ]
 
 [[package]]
@@ -943,8 +942,6 @@ dependencies = [
 [[package]]
 name = "axsync"
 version = "0.3.0-preview.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fb8e90184332ae787f483a256561c6c4eecc4b5b41e06d3850fbd524a8c6a98"
 dependencies = [
  "axtask",
  "event-listener",

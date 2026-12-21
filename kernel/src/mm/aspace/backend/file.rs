@@ -91,19 +91,30 @@ impl FileBackend {
     pub(crate) fn map_resident_followers(
         &self, first: VirtAddr, count: usize, flags: MappingFlags, pt: &mut PageTableCursor,
     ) -> usize {
+        if count == 0 {
+            return 0;
+        }
         let flags = if self.0.cache.in_memory() { flags } else { flags - MappingFlags::WRITE };
         let Some(base) = u32::try_from((first - self.0.start) / PAGE_SIZE_4K)
             .ok().and_then(|index| self.0.offset_page.checked_add(index)) else { return 0 };
-        for index in 0..count {
-            let Some(pn) = base.checked_add(index as u32) else { return index };
-            let addr = first + index * PAGE_SIZE_4K;
-            if !self.0.cache.with_page(pn, |page| page.is_some_and(|page| {
-                pt.map(addr, page.mapping_paddr(), PageSize::Size4K, flags).is_ok()
-            })) {
-                return index;
+        self.0.cache.with_resident_frames(base, |next| {
+            let mut mapped = 0;
+            while mapped < count {
+                let addr = first + mapped * PAGE_SIZE_4K;
+                let mut cold = false;
+                let result = pt.map_4k_run(addr, count - mapped, flags, || {
+                    let frame = next();
+                    cold = frame.is_none();
+                    frame
+                });
+                let Ok(n) = result else { break };
+                mapped += n;
+                if cold || n == 0 {
+                    break;
+                }
             }
-        }
-        count
+            mapped
+        })
     }
 
     fn check_flags(&self, flags: MappingFlags) -> AxResult {
@@ -165,8 +176,11 @@ impl BackendOps for FileBackend {
         let mut pages = 0;
         let mut to_be_evicted = Vec::new();
         let start_page = ((range.start - self.0.start) / PAGE_SIZE_4K) as u32 + self.0.offset_page;
-        for (i, addr) in pages_in(range, PageSize::Size4K)?.enumerate() {
-            let pn = start_page + i as u32;
+        let _ = pages_in(range, PageSize::Size4K)?;
+        let mut addr = range.start;
+        while addr < range.end {
+            let index = (addr - range.start) / PAGE_SIZE_4K;
+            let pn = start_page.checked_add(index as u32).ok_or(AxError::BadAddress)?;
             match pt.query(addr) {
                 Ok((paddr, page_flags, _)) => {
                     if access_flags.contains(MappingFlags::WRITE)
@@ -188,6 +202,19 @@ impl BackendOps for FileBackend {
                 }
                 // If the page is not mapped, try map it.
                 Err(PagingError::NotMapped) => {
+                    let left = (range.end - addr) / PAGE_SIZE_4K;
+                    if left > 1 {
+                        let mapped = self.map_resident_followers(addr, left.min(128), flags, pt);
+                        if mapped != 0 {
+                            #[cfg(feature = "profile")]
+                            for _ in 0..mapped {
+                                crate::profile::inc_pf_file();
+                            }
+                            pages += mapped;
+                            addr += mapped * PAGE_SIZE_4K;
+                            continue;
+                        }
+                    }
                     let map_flags = if self.0.cache.in_memory() {
                         // For in memory files, we don't need to (and also
                         // musn't) mark them dirty, so we can use the original
@@ -208,6 +235,7 @@ impl BackendOps for FileBackend {
                 }
                 Err(_) => return Err(AxError::BadAddress),
             }
+            addr += PAGE_SIZE_4K;
         }
         Ok((
             pages,
@@ -253,23 +281,18 @@ impl FileBackend {
         flags: MappingFlags,
         pt: &mut PageTableCursor,
     ) {
-        let map_flags = flags - MappingFlags::WRITE;
-        let start_page = ((range.start - self.0.start) / PAGE_SIZE_4K) as u32 + self.0.offset_page;
-        let Ok(pages) = pages_in(range, PageSize::Size4K) else {
+        if pages_in(range, PageSize::Size4K).is_err() {
             return;
-        };
-        for (i, addr) in pages.enumerate() {
-            if pt.query(addr).is_ok() {
-                continue;
-            }
-            let pn = start_page + i as u32;
-            let mapped = self.0.cache.with_page(pn, |page| {
-                let Some(page) = page else {
-                    return false;
-                };
-                pt.map(addr, page.mapping_paddr(), PageSize::Size4K, map_flags).is_ok()
-            });
-            if !mapped {
+        }
+        let mut addr = range.start;
+        while addr < range.end {
+            let left = (range.end - addr) / PAGE_SIZE_4K;
+            let n = self.map_resident_followers(addr, left.min(128), flags - MappingFlags::WRITE, pt);
+            if n != 0 {
+                addr += n * PAGE_SIZE_4K;
+            } else if pt.query(addr).is_ok() {
+                addr += PAGE_SIZE_4K;
+            } else {
                 break;
             }
         }

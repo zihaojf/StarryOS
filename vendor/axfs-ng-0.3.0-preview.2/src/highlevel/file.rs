@@ -1731,6 +1731,7 @@ impl CachedFile {
         file: &FileNode,
         cache: &mut PageMap,
         pn: u32,
+        readahead: bool,
         f: impl FnOnce(&mut PageCache, Option<(u32, PageCache)>) -> VfsResult<R>,
     ) -> VfsResult<R> {
         if let Some(page) = cache.get_mut(pn) {
@@ -1738,8 +1739,49 @@ impl CachedFile {
             crate::profile::inc_page_cache_hit();
             return f(page, None);
         }
-        let (page, evicted) = self.load_missing_page(file, cache, pn)?;
+        let (page, evicted) = self.load_missing_page(file, cache, pn, readahead)?;
         f(page, evicted)
+    }
+
+    // The requested page is absent and the caller holds the page-map lock.
+    // Only prefetch complete disk pages after a sequential access. Do not
+    // evict, replace dirty data, or publish a short or failed speculative read.
+    fn try_readahead(&self, file: &FileNode, cache: &mut PageMap, pn: u32) -> bool {
+        const WINDOW: usize = 8;
+        let start = u64::from(pn) * PAGE_SIZE as u64;
+        let disk = self.shared.on_disk_len.load(Ordering::Acquire);
+        if disk == LEN_UNKNOWN || pn == 0 || cache.get_mut(pn - 1).is_none()
+            || file.filesystem().name() != "ext4"
+        {
+            return false;
+        }
+        let room = cache.cap.map_or(WINDOW, |cap| cap.saturating_sub(cache.len()));
+        let limit = WINDOW.min(room)
+            .min((disk.saturating_sub(start) / PAGE_SIZE as u64) as usize)
+            .min((u32::MAX - pn) as usize + 1);
+        let mut count = 1;
+        while count < limit && cache.get_mut(pn + count as u32).is_none() {
+            count += 1;
+        }
+        if count < 2 {
+            return false;
+        }
+        let count = 1usize << count.ilog2();
+        let Some(base) = global_allocator().alloc_splittable_pages(count, UsageKind::PageCache)
+            else { return false };
+        let size = count * PAGE_SIZE;
+        // SAFETY: these frames belong exclusively to this unpublished run.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, size) };
+        if file.read_at(bytes, start) != Ok(size) {
+            global_allocator().dealloc_pages(base, count, UsageKind::PageCache);
+            return false;
+        }
+        for i in 0..count {
+            // SAFETY: each independently releasable page is handed off once.
+            let page = unsafe { PageCache::from_raw(base + i * PAGE_SIZE, false) };
+            cache.put(pn + i as u32, page);
+        }
+        true
     }
 
     fn load_missing_page<'a>(
@@ -1747,9 +1789,13 @@ impl CachedFile {
         file: &FileNode,
         cache: &'a mut PageMap,
         pn: u32,
+        readahead: bool,
     ) -> VfsResult<(&'a mut PageCache, Option<(u32, PageCache)>)> {
         #[cfg(feature = "profile")]
         crate::profile::inc_page_cache_miss();
+        if readahead && !self.in_memory && self.try_readahead(file, cache, pn) {
+            return Ok((cache.get_mut(pn).unwrap(), None));
+        }
         let evicted = self.make_room(file, cache)?;
 
         // Page not in cache, read it
@@ -1863,6 +1909,34 @@ impl CachedFile {
         }
     }
 
+    /// Supply resident frames on demand under a single cache guard. The
+    /// callback must install mappings synchronously and never reenter the
+    /// file cache. Only pages actually consumed by the leaf walk are marked
+    /// mapped, even if a hole or an occupied PTE cuts the run short.
+    pub fn with_resident_frames<R>(
+        &self,
+        first: u32,
+        map: impl FnOnce(&mut dyn FnMut() -> Option<PhysAddr>) -> R,
+    ) -> R {
+        if self.in_memory {
+            self.materialize_memory();
+        }
+        let mut guard = self.shared.page_cache.lock();
+        let mut next = Some(first);
+        map(&mut || {
+            let pn = next?;
+            next = pn.checked_add(1);
+            let page = guard.get_mut(pn);
+            #[cfg(feature = "profile")]
+            if page.is_some() {
+                crate::profile::inc_page_cache_hit();
+            } else {
+                crate::profile::inc_page_cache_miss();
+            }
+            page.map(PageCache::mapping_paddr)
+        })
+    }
+
     /// Invokes `f` with the cached page at `pn`, or `None` if it is not cached.
     pub fn with_page<R>(&self, pn: u32, f: impl FnOnce(Option<&mut PageCache>) -> R) -> R {
         if self.in_memory { self.materialize_memory(); }
@@ -1888,7 +1962,7 @@ impl CachedFile {
     ) -> VfsResult<R> {
         if self.in_memory { self.materialize_memory(); }
         let mut guard = self.shared.page_cache.lock();
-        self.visit_page(self.inner.entry().as_file()?, &mut guard, pn, f)
+        self.visit_page(self.inner.entry().as_file()?, &mut guard, pn, false, f)
     }
 
     /// Reads data from the file at `offset` into `dst`.
@@ -2019,7 +2093,7 @@ impl CachedFile {
                 }
             }
             let count = remaining.min(PAGE_SIZE - within);
-            let copied = match self.visit_page(file, &mut guard, pn, |page, _| {
+            let copied = match self.visit_page(file, &mut guard, pn, true, |page, _| {
                 dst.write(&page.bytes()[within..within + count])
             }) {
                 Err(_) if pos != offset => break,
@@ -2096,8 +2170,34 @@ impl CachedFile {
                     written += total_bytes;
                     let new_len = offset + written as u64;
                     if new_len > cached_len {
+                        if let Err(err) = file.ensure_len(new_len) {
+                            for i in 0..contiguous {
+                                let p = pn + i as u32;
+                                let p_start = p as u64 * PAGE_SIZE as u64;
+                                if p_start >= cached_len {
+                                    cache.pop(p);
+                                } else if p_start + PAGE_SIZE as u64 > cached_len
+                                    && let Some(page) = cache.get_mut(p)
+                                {
+                                    page.data()[(cached_len - p_start) as usize..].fill(0);
+                                }
+                            }
+                            let done = (written - total_bytes)
+                                + total_bytes.min(cached_len.saturating_sub(pos) as usize);
+                            return if done == 0 {
+                                Err(err)
+                            } else {
+                                Ok((done, offset + done as u64))
+                            };
+                        }
+                        self.shared.cached_len.store(new_len, Ordering::Release);
                         cached_len = new_len;
-                        self.shared.cached_len.store(cached_len, Ordering::Release);
+                        #[cfg(feature = "ext4")]
+                        if !self.shared.indexed {
+                            self.shared.on_disk_len.store(new_len, Ordering::Release);
+                        }
+                        #[cfg(not(feature = "ext4"))]
+                        self.shared.on_disk_len.store(new_len, Ordering::Release);
                     }
                     continue;
                 }
@@ -2135,7 +2235,7 @@ impl CachedFile {
                 cache.put(pn, page);
                 n
             } else {
-                let page = self.load_missing_page(file, &mut cache, pn)?.0;
+                let page = self.load_missing_page(file, &mut cache, pn, false)?.0;
                 overwrite(page)?
             };
             if n == 0 {
@@ -2718,19 +2818,21 @@ impl File {
         &self, write: bool, len: usize, copy: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Option<usize> {
         if len > 4 * PAGE_SIZE { return None; }
-        self.memory_io::<true>(write, len, copy)
+        self.memory_io::<true>(write, len, None, copy)
     }
 
     /// Direct streaming I/O on a memory inode. Callbacks must not fault,
     /// block, or re-enter the filesystem. None requests a normal retry.
     pub fn try_memory_io(
-        &self, write: bool, len: usize, copy: impl FnMut(usize, &mut [u8]) -> bool,
+        &self, write: bool, len: usize, at: Option<u64>,
+        copy: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Option<usize> {
-        self.memory_io::<false>(write, len, copy)
+        self.memory_io::<false>(write, len, at, copy)
     }
 
     fn memory_io<const RESIDENT: bool>(
-        &self, write: bool, len: usize, copy: impl FnMut(usize, &mut [u8]) -> bool,
+        &self, write: bool, len: usize, at: Option<u64>,
+        copy: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Option<usize> {
         if len == 0 || len > MEM_CHUNK || self.sync_writes { return None; }
         let need = if write { FileFlags::WRITE } else { FileFlags::READ };
@@ -2741,14 +2843,19 @@ impl File {
             file
         };
         let memory = cache.shared.memory.as_ref()?;
-        let pos = self.position.as_ref()?;
-        let mut position = if RESIDENT { pos.try_lock()? } else { pos.lock() };
+        // Positioned I/O must leave the shared open-file cursor untouched.
+        let mut position = if at.is_none() {
+            let pos = self.position.as_ref()?;
+            Some(if RESIDENT { pos.try_lock()? } else { pos.lock() })
+        } else {
+            None
+        };
         let mut state = if RESIDENT { memory.try_lock()? } else { memory.lock() };
         let data = state.as_mut()?;
         let offset = if write && self.flags.contains(FileFlags::APPEND) {
             data.len
         } else {
-            usize::try_from(*position).ok()?
+            usize::try_from(at.or_else(|| position.as_deref().copied())?).ok()?
         };
         if write && offset != data.len { return None; }
         let count = if write { len } else { len.min(data.len.saturating_sub(offset)) };
@@ -2771,7 +2878,9 @@ impl File {
             cache.shared.cached_len.store(end as u64, Ordering::Release);
             cache.shared.on_disk_len.store(end as u64, Ordering::Release);
         }
-        *position = end as u64;
+        if let Some(pos) = position.as_mut() {
+            **pos = end as u64;
+        }
         #[cfg(feature = "times")]
         self.mark_access(if write { 3 } else { 1 });
         Some(count)

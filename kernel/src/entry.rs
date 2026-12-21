@@ -29,6 +29,11 @@ pub fn init(args: &[String], envs: &[String]) {
     }
     pseudofs::mount_all().expect("Failed to mount pseudofs");
     axnet::register_direct_rx(crate::mm::direct_rx_copy);
+    axnet::register_staged_tx(
+        crate::mm::stage_tx_pages,
+        crate::mm::release_tx_pages,
+        crate::mm::phys_frame_ptr,
+    );
     spawn_alarm_task();
 
     let loc = FS_CONTEXT

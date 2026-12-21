@@ -26,10 +26,6 @@ use crate::highlevel::CachedFileShared;
 
 const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 4096 };
 
-// Each mount retains at most 8 MiB
-// of clean file data in addition to its block-device cache.
-const CACHED_FILES: usize = 8;
-const PAGES_PER_FILE: usize = 256;
 const PAGE_BYTES: usize = 4096;
 // Bound inode metadata separately: empty and sub-page files can exhaust
 // the inode slots well before the payload budget. Slots grow on demand.
@@ -192,8 +188,6 @@ struct Retention {
     newer: u32,
 }
 
-type FilePages = lru::LruCache<u64, Vec<u8>>;
-
 // Only ENOENT observations made under the filesystem lock are remembered.
 // A miss and a VFS directory snapshot use the same parent generation.
 struct MissingName {
@@ -213,8 +207,6 @@ pub struct Ext4Filesystem {
     // One recently mapped file per mount, at most 256 additional 4 KiB frames.
     closed_mapping: Mutex<Option<(u32, Arc<crate::highlevel::ClosedMapping>)>>,
     closed_mapping_ino: AtomicU32,
-    clean_pages: Mutex<lru::LruCache<u32, FilePages>>,
-    clean_pages_len: AtomicUsize,
     metadata_cache: Mutex<lru::LruCache<u32, Metadata>>,
     // One inode known to be absent from the metadata LRU (zero means none).
     // Both publishers and invalidators hold inner. Cache readers can change
@@ -448,8 +440,6 @@ impl Ext4Filesystem {
             namespace_epochs: [const { AtomicUsize::new(0) }; 256],
             closed_mapping: Mutex::new(None),
             closed_mapping_ino: AtomicU32::new(0),
-            clean_pages: Mutex::new(lru::LruCache::new(NonZeroUsize::new(CACHED_FILES).unwrap())),
-            clean_pages_len: AtomicUsize::new(0),
             metadata_cache: Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
             metadata_absent: AtomicU32::new(0),
             retained_files: Mutex::new(RetainedCache::new(file_limit, page_limit)),
@@ -799,38 +789,8 @@ impl Ext4Filesystem {
         (fs, absent)
     }
 
-    pub(super) fn read_page(&self, ino: u32, dst: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let mut fs = self.lock();
-        if dst.len() != PAGE_BYTES || offset % PAGE_BYTES as u64 != 0 {
-            return fs.read_at(ino, dst, offset).map_err(into_vfs_err);
-        }
-        let mut cache = self.clean_pages.lock();
-        if let Some(data) = cache.get_mut(&ino).and_then(|pages| pages.get(&offset)) {
-            dst.copy_from_slice(data);
-            return Ok(PAGE_BYTES);
-        }
-        drop(cache);
-        let n = fs.read_at(ino, dst, offset).map_err(into_vfs_err)?;
-        if n == PAGE_BYTES {
-            let mut cache = self.clean_pages.lock();
-            let pages = cache.get_or_insert_mut(ino, || {
-                lru::LruCache::new(NonZeroUsize::new(PAGES_PER_FILE).unwrap())
-            });
-            let mut data = if pages.len() == PAGES_PER_FILE {
-                pages.pop_lru().unwrap().1
-            } else {
-                Vec::new()
-            };
-            data.clear();
-            if data.try_reserve_exact(n).is_ok() {
-                data.extend_from_slice(dst);
-                pages.put(offset, data);
-                self.clean_pages_len.store(cache.len(), Ordering::Release);
-            }
-        }
-        Ok(n)
-    }
-
+    // CachedFile owns clean frames, including across reopen via RetainedCache.
+    // Only detached read-only mappings need separate invalidation.
     pub(super) fn mapping_slot(&self, ino: u32) -> Arc<crate::highlevel::ClosedMapping> {
         let mut current = self.closed_mapping.lock();
         if let Some((owner, slot)) = &*current && *owner == ino {
@@ -851,12 +811,6 @@ impl Ext4Filesystem {
                 self.closed_mapping_ino.store(0, Ordering::Release);
             }
         }
-        if self.clean_pages_len.load(Ordering::Acquire) != 0 {
-            let mut cache = self.clean_pages.lock();
-            if cache.pop(&ino).is_some() {
-                self.clean_pages_len.store(cache.len(), Ordering::Release);
-            }
-        }
     }
 
     // A failed unlink or rename can already have reclaimed a destination inode.
@@ -864,8 +818,6 @@ impl Ext4Filesystem {
     pub(super) fn invalidate_namespace_pages(&self) {
         self.closed_mapping.lock().take();
         self.closed_mapping_ino.store(0, Ordering::Release);
-        self.clean_pages.lock().clear();
-        self.clean_pages_len.store(0, Ordering::Release);
     }
 
     /// Cached by inode number so metadata survives transient pathname lookups.

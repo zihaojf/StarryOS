@@ -218,6 +218,65 @@ impl IoBuf for IoVectorBufIo {
 }
 
 impl IoBufMut for IoVectorBufIo {
+    fn write_page_batch(&mut self, pages: &[&[u8]]) -> Option<AxResult<usize>> {
+        // Batch complete pages fitting the current iovec under one user-copy
+        // guard. A split page uses the ordinary write path to cross iovecs.
+        let mut done = 0;
+        let mut rest = pages;
+        while !rest.is_empty() {
+            if self.skip_empty().is_err() || self.start >= self.inner.iovcnt {
+                return (done != 0).then_some(Ok(done));
+            }
+            let Ok(iov) = self.inner.get(self.start) else {
+                return (done != 0).then_some(Ok(done));
+            };
+            if iov.iov_len <= 0 {
+                return (done != 0).then_some(Ok(done));
+            }
+            let left = (iov.iov_len as usize).saturating_sub(self.offset).min(self.inner.len);
+            if left == 0 {
+                break;
+            }
+            let mut bytes = 0;
+            let mut count = 0;
+            for page in rest {
+                if page.len() > left - bytes {
+                    break;
+                }
+                bytes += page.len();
+                count += 1;
+            }
+            let mut dst = super::VmBytesMut::new(iov.iov_base.wrapping_add(self.offset), left);
+            let result = if count == 0 {
+                count = 1;
+                bytes = rest[0].len();
+                self.write(rest[0])
+            } else if let Some(res) = dst.write_page_batch(&rest[..count]) {
+                if let Ok(n) = res {
+                    self.offset += n;
+                    self.inner.len -= n;
+                }
+                res
+            } else if done == 0 {
+                return None;
+            } else {
+                break;
+            };
+            match result {
+                Ok(n) => {
+                    done += n;
+                    if n < bytes {
+                        break;
+                    }
+                }
+                Err(e) if done == 0 => return Some(Err(e)),
+                Err(_) => break,
+            }
+            rest = &rest[count..];
+        }
+        Some(Ok(done))
+    }
+
     fn remaining_mut(&self) -> usize {
         self.inner.len
     }

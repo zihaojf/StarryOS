@@ -1,6 +1,7 @@
 use core::time::Duration;
 
 use axerrno::{AxError, AxResult};
+use axhal::uspace::UserContext;
 use axpoll::IoEvents;
 use axtask::future::{self, block_on, poll_io};
 use bitflags::bitflags;
@@ -76,6 +77,7 @@ pub fn sys_epoll_ctl(
 }
 
 fn do_epoll_wait(
+    uctx: &mut UserContext,
     epfd: i32,
     events: UserPtr<epoll_event>,
     maxevents: i32,
@@ -94,6 +96,7 @@ fn do_epoll_wait(
     let events = events.get_as_mut_slice(maxevents as usize)?;
 
     with_blocked_signals(
+        uctx,
         nullable!(sigmask.get_as_ref())?.copied(),
         || match block_on(future::timeout(
             timeout,
@@ -108,6 +111,7 @@ fn do_epoll_wait(
 }
 
 pub fn sys_epoll_pwait(
+    uctx: &mut UserContext,
     epfd: i32,
     events: UserPtr<epoll_event>,
     maxevents: i32,
@@ -120,10 +124,11 @@ pub fn sys_epoll_pwait(
         t if t >= 0 => Some(Duration::from_millis(t as u64)),
         _ => return Err(AxError::InvalidInput),
     };
-    do_epoll_wait(epfd, events, maxevents, timeout, sigmask, sigsetsize)
+    do_epoll_wait(uctx, epfd, events, maxevents, timeout, sigmask, sigsetsize)
 }
 
 pub fn sys_epoll_pwait2(
+    uctx: &mut UserContext,
     epfd: i32,
     events: UserPtr<epoll_event>,
     maxevents: i32,
@@ -134,5 +139,5 @@ pub fn sys_epoll_pwait2(
     let timeout = nullable!(timeout.get_as_ref())?
         .map(|ts| ts.try_into_time_value())
         .transpose()?;
-    do_epoll_wait(epfd, events, maxevents, timeout, sigmask, sigsetsize)
+    do_epoll_wait(uctx, epfd, events, maxevents, timeout, sigmask, sigsetsize)
 }

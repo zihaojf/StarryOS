@@ -12,7 +12,7 @@ use enum_dispatch::enum_dispatch;
 use memory_addr::{DynPageIter, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 use memory_set::MappingBackend;
 
-mod cow;
+pub(in crate::mm::aspace) mod cow;
 pub(super) use self::cow::init_frame_counters;
 mod file;
 mod linear;
@@ -91,10 +91,8 @@ fn alloc_frame(zeroed: bool, size: PageSize) -> AxResult<PhysAddr> {
     let vaddr =
         VirtAddr::from(global_allocator().alloc_pages(num_pages, page_size, UsageKind::VirtMem)?);
     if zeroed {
-        if page_size == PAGE_SIZE_4K {
-            unsafe { zero_page_4k(vaddr.as_mut_ptr()) };
-        } else {
-            unsafe { core::ptr::write_bytes(vaddr.as_mut_ptr(), 0, page_size) };
+        for off in (0..page_size).step_by(PAGE_SIZE_4K) {
+            unsafe { zero_page_4k((vaddr + off).as_mut_ptr()) };
         }
     }
     let paddr = virt_to_phys(vaddr);

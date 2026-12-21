@@ -1,4 +1,4 @@
-use axerrno::{AxError, AxResult};
+use axerrno::{AxError, AxResult, LinuxError};
 use axhal::uspace::UserContext;
 use axtask::{TaskInner, current};
 use starry_process::Pid;
@@ -41,19 +41,30 @@ pub fn check_signals(
     true
 }
 
-pub fn with_blocked_signals<R>(
+pub fn with_blocked_signals(
+    uctx: &mut UserContext,
     blocked: Option<SignalSet>,
-    f: impl FnOnce() -> AxResult<R>,
-) -> AxResult<R> {
+    wait: impl FnOnce() -> AxResult<isize>,
+) -> AxResult<isize> {
+    let Some(mask) = blocked else {
+        return wait();
+    };
     let curr = current();
-    let sig = &curr.as_thread().signal;
-
-    let old_blocked = blocked.map(|set| sig.set_blocked(set));
-    f().inspect(|_| {
-        if let Some(old) = old_blocked {
-            sig.set_blocked(old);
-        }
-    })
+    let thr = curr.as_thread();
+    let previous = thr.signal.set_blocked(mask);
+    // A signal queued while blocked may already be deliverable with this mask.
+    // Save the caller's EINTR and original mask in the signal frame, exactly
+    // as sigsuspend does. The live context then holds the handler's argument.
+    uctx.set_retval(-LinuxError::EINTR.code() as usize);
+    if check_signals(thr, uctx, Some(previous)) {
+        return Ok(uctx.retval() as isize);
+    }
+    let result = wait();
+    if matches!(result, Err(AxError::Interrupted)) && check_signals(thr, uctx, Some(previous)) {
+        return Ok(uctx.retval() as isize);
+    }
+    thr.signal.set_blocked(previous);
+    result
 }
 
 pub(super) fn send_signal_thread_inner(task: &TaskInner, thr: &Thread, sig: SignalInfo) {

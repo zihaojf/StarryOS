@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 use core::{task::Context, time::Duration};
 
-use axerrno::{AxError, AxResult, LinuxError};
+use axerrno::{AxError, AxResult};
 use axhal::uspace::UserContext;
 use axio::Read;
 use axpoll::{IoEvents, Pollable};
@@ -16,7 +16,7 @@ use crate::{
     file::{FileLike, current_files},
     mm::{UserConstPtr, UserPtr, VmBytes, nullable},
     syscall::signal::check_sigset_size,
-    task::{AsThread, check_signals},
+    task::with_blocked_signals,
     time::TimeValueLike,
 };
 
@@ -278,20 +278,5 @@ pub fn sys_pselect6(
         return select();
     };
 
-    let curr = axtask::current();
-    let thr = curr.as_thread();
-    let previous = thr.signal.set_blocked(mask);
-    // A signal queued while blocked may already be deliverable with this mask.
-    // Save the caller's EINTR and original mask in the signal frame, exactly
-    // as sigsuspend does. The live context then holds the handler's argument.
-    uctx.set_retval(-LinuxError::EINTR.code() as usize);
-    if check_signals(thr, uctx, Some(previous)) {
-        return Ok(uctx.retval() as isize);
-    }
-    let result = select();
-    if matches!(result, Err(AxError::Interrupted)) && check_signals(thr, uctx, Some(previous)) {
-        return Ok(uctx.retval() as isize);
-    }
-    thr.signal.set_blocked(previous);
-    result
+    with_blocked_signals(uctx, Some(mask), select)
 }

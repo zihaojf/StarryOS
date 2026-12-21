@@ -51,42 +51,24 @@ impl<H: Hal, T: Transport> BlockDriverOps for VirtIoBlkDev<H, T> {
         virtio_drivers::device::blk::SECTOR_SIZE
     }
 
+    // A completion can be visible on the first ring check. Acknowledge
+    // even that case after popping, so a stale asserted INTx cannot
+    // repeatedly wake the next request before its own completion.
     fn read_block(&mut self, block_id: u64, buf: &mut [u8]) -> DevResult {
-        let mut waited = false;
-        let wait_fn = self.wait_fn;
-        let res = self.inner.read_blocks_with(block_id as _, buf, || {
-            waited = true;
-            wait_fn();
-        });
-        if waited {
-            self.inner.ack_interrupt();
-        }
+        let res = self.inner.read_blocks_with(block_id as _, buf, self.wait_fn);
+        self.inner.ack_interrupt();
         res.map_err(as_dev_err)
     }
 
     fn write_block(&mut self, block_id: u64, buf: &[u8]) -> DevResult {
-        let mut waited = false;
-        let wait_fn = self.wait_fn;
-        let res = self.inner.write_blocks_with(block_id as _, buf, || {
-            waited = true;
-            wait_fn();
-        });
-        if waited {
-            self.inner.ack_interrupt();
-        }
+        let res = self.inner.write_blocks_with(block_id as _, buf, self.wait_fn);
+        self.inner.ack_interrupt();
         res.map_err(as_dev_err)
     }
 
     fn flush(&mut self) -> DevResult {
-        let mut waited = false;
-        let wait_fn = self.wait_fn;
-        let res = self.inner.flush_with(|| {
-            waited = true;
-            wait_fn();
-        });
-        if waited {
-            self.inner.ack_interrupt();
-        }
+        let res = self.inner.flush_with(self.wait_fn);
+        self.inner.ack_interrupt();
         res.map_err(as_dev_err)
     }
 }

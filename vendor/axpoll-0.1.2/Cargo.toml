@@ -57,13 +57,8 @@ features = [
 ]
 default-features = false
 
-[dependencies.spin]
-version = "0.10"
-features = [
-    "lazy",
-    "spin_mutex",
-]
-default-features = false
+[dependencies.kspin]
+version = "0.1.1"
 
 [dev-dependencies.futures]
 version = "0.3"

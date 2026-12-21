@@ -26,9 +26,10 @@ struct SignalFrame {
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-fn restore_frame(uctx: &mut UserContext) -> starry_vm::VmResult<u64> {
-    use starry_vm::{VmError, vm_read_slice};
-
+fn restore_frame_with(
+    uctx: &mut UserContext,
+    read: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> Option<u64> {
     // One checked read, from uc_sigmask through the last GPR. The reserved
     // FP area is not part of the task's lazy FP save/restore protocol.
     const MASK: usize = offset_of!(UContext, sigmask);
@@ -45,19 +46,46 @@ fn restore_frame(uctx: &mut UserContext) -> starry_vm::VmResult<u64> {
 
     let sp = uctx.sp();
     if sp & (align_of::<SignalFrame>() - 1) != 0 {
-        return Err(VmError::BadAddress);
+        return None;
     }
-    let addr = sp.checked_add(offset_of!(SignalFrame, ucontext) + MASK)
-        .ok_or(VmError::BadAddress)?;
+    let addr = sp.checked_add(offset_of!(SignalFrame, ucontext) + MASK)?;
     let mut block = core::mem::MaybeUninit::<Restore>::uninit();
-    vm_read_slice(addr as *const Restore, core::slice::from_mut(&mut block))?;
+    let dst = unsafe {
+        core::slice::from_raw_parts_mut(block.as_mut_ptr().cast::<u8>(), size_of::<Restore>())
+    };
+    if !read(addr as *const u8, dst) {
+        return None;
+    }
     // SAFETY: all fields contain only integer words or bytes, and the read
     // initialized the entire block before any trap-frame fields are changed.
     let saved = unsafe { block.assume_init_ref() };
     let trap: &mut axcpu::TrapFrame = uctx;
     trap.set_ip(saved.pc);
     trap.regs.clone_from(&saved.regs);
-    Ok(saved.mask.as_u64())
+    Some(saved.mask.as_u64())
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+fn restore_frame(uctx: &mut UserContext) -> starry_vm::VmResult<u64> {
+    use starry_vm::{VmError, vm_read_slice};
+
+    let mut err = None;
+    let mask = restore_frame_with(uctx, |addr, dst| {
+        let dst_uninit = unsafe {
+            core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(), dst.len())
+        };
+        if let Err(e) = vm_read_slice(addr, dst_uninit) {
+            err = Some(e);
+            false
+        } else {
+            true
+        }
+    });
+    match (mask, err) {
+        (Some(m), _) => Ok(m),
+        (None, Some(e)) => Err(e),
+        (None, None) => Err(VmError::BadAddress),
+    }
 }
 
 /// Thread-level signal manager.
@@ -256,7 +284,6 @@ impl ThreadSignalManager {
         }
     }
 
-    #[cold]
     fn check_signals_slow(
         &self,
         uctx: &mut UserContext,
@@ -336,6 +363,22 @@ impl ThreadSignalManager {
             self.possibly_has_signal.store(true, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Nonblocking `sigreturn` fast path for resident frames with no newly
+    /// unblocked pending signals.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub fn restore_irq_off(
+        &self,
+        uctx: &mut UserContext,
+        read: impl FnOnce(*const u8, &mut [u8]) -> bool,
+    ) -> Option<()> {
+        if self.has_pending_local.load(Ordering::Acquire) {
+            return None;
+        }
+        let mask = restore_frame_with(uctx, read)?;
+        self.blocked.store(mask, Ordering::Release);
+        Some(())
     }
 
     /// Sends a signal to the thread.

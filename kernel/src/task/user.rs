@@ -52,7 +52,7 @@ pub fn new_user_task_shared(
                             if let Some(guard) = irq.as_ref()
                                 && is_fast_irq_off_sysno(uctx.sysno())
                                 && !return_pending(&curr, thr)
-                                && let Some(action) = crate::syscall::try_irq_off(&uctx, thr, guard)
+                                && let Some(action) = crate::syscall::try_irq_off(&mut uctx, thr, guard)
                             {
                                 crate::profile::record_syscall_entry(true);
                                 match action {
@@ -65,6 +65,14 @@ pub fn new_user_task_shared(
                                         #[cfg(feature = "profile")]
                                         drop(accounting);
                                         finish_turn_fast(&curr, thr, &mut uctx, &mut irq);
+                                        continue;
+                                    }
+                                    FastCall::DeliverSignal(result) => {
+                                        crate::syscall::set_result(&mut uctx, result);
+                                        #[cfg(feature = "profile")]
+                                        drop(accounting);
+                                        drop(irq.take());
+                                        return_to_user(&curr, thr, &mut uctx);
                                         continue;
                                     }
                                 }
@@ -117,10 +125,11 @@ fn is_fast_irq_off_sysno(nr: usize) -> bool {
     use syscalls::Sysno;
     // Bitset covering only syscalls handled in `try_irq_off` (all <= 255).
     const fn bit(s: Sysno) -> u64 { 1u64 << ((s as usize) & 63) }
-    const W0: u64 = bit(Sysno::lseek) | bit(Sysno::read);
+    const W0: u64 = bit(Sysno::unlinkat) | bit(Sysno::lseek) | bit(Sysno::read);
     const W1: u64 = bit(Sysno::write) | bit(Sysno::readv) | bit(Sysno::writev)
         | bit(Sysno::futex) | bit(Sysno::clock_gettime);
-    const W2: u64 = bit(Sysno::rt_sigaction) | bit(Sysno::rt_sigprocmask)
+    const W2: u64 = bit(Sysno::kill) | bit(Sysno::tkill) | bit(Sysno::tgkill)
+        | bit(Sysno::rt_sigaction) | bit(Sysno::rt_sigprocmask) | bit(Sysno::rt_sigreturn)
         | bit(Sysno::getpid) | bit(Sysno::getppid) | bit(Sysno::gettid);
     const W3: u64 = bit(Sysno::sendto) | bit(Sysno::recvfrom)
         | bit(Sysno::brk) | bit(Sysno::munmap) | bit(Sysno::mmap) | bit(Sysno::mprotect) | bit(Sysno::madvise);

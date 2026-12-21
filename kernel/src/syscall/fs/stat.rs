@@ -12,39 +12,31 @@ use starry_vm::{VmMutPtr, VmPtr};
 use super::permission::AccessIdentity;
 use crate::{
     file::{File, FileLike, Kstat, get_file_like, metadata_to_kstat},
-    mm::vm_load_string,
+    mm::with_vm_path,
     task::AsThread,
 };
 
-fn load_stat_path(path: *const c_char, flags: u32) -> AxResult<Option<alloc::string::String>> {
-    let Some(ptr) = path.nullable() else {
-        return if flags & AT_EMPTY_PATH != 0 {
-            Ok(None)
-        } else {
-            Err(AxError::BadAddress)
-        };
-    };
-    // libc implements fstat with an empty pathname on some ABIs.
-    if flags & AT_EMPTY_PATH != 0 && ptr.vm_read()? == 0 {
-        return Ok(None);
-    }
-    vm_load_string(ptr).map(Some)
-}
-
-fn stat_at(dirfd: i32, path: Option<alloc::string::String>, flags: u32) -> AxResult<Kstat> {
+fn stat_at(dirfd: i32, path: *const c_char, flags: u32) -> AxResult<Kstat> {
     use linux_raw_sys::general::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
-    if let Some(path) = path {
-        let cred = current().as_thread().credentials.read().clone();
-        let loc = AccessIdentity::new(&cred, true).lookup_at(
-            dirfd,
-            path,
-            flags & AT_SYMLINK_NOFOLLOW == 0,
-        )?;
-        Ok(metadata_to_kstat(&loc.metadata()?))
-    } else if dirfd == AT_FDCWD {
-        Ok(metadata_to_kstat(
-            &FS_CONTEXT.lock().current_dir().metadata()?,
-        ))
+
+    if let Some(ptr) = path.nullable() {
+        // Some ABIs use fstatat(fd, "", ..., AT_EMPTY_PATH) for fstat.
+        if flags & AT_EMPTY_PATH == 0 || ptr.vm_read()? != 0 {
+            return with_vm_path(ptr, |path| {
+                let cred = current().as_thread().credentials.read().clone();
+                let loc = AccessIdentity::new(&cred, true).lookup_at(
+                    dirfd,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                )?;
+                Ok(metadata_to_kstat(&loc.metadata()?))
+            });
+        }
+    } else if flags & AT_EMPTY_PATH == 0 {
+        return Err(AxError::BadAddress);
+    }
+    if dirfd == AT_FDCWD {
+        Ok(metadata_to_kstat(&FS_CONTEXT.snapshot().current_dir().metadata()?))
     } else {
         get_file_like(dirfd)?.stat()
     }
@@ -90,7 +82,6 @@ pub fn sys_fstatat(
     if flags & !(AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW) != 0 {
         return Err(AxError::InvalidInput);
     }
-    let path = load_stat_path(path, flags)?;
 
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
@@ -141,7 +132,6 @@ pub fn sys_statx(
     {
         return Err(AxError::InvalidInput);
     }
-    let path = load_stat_path(path, flags)?;
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
     let metadata = stat_at(dirfd, path, flags)?;
@@ -164,42 +154,43 @@ pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) 
     {
         return Err(AxError::InvalidInput);
     }
-    let cred = current().as_thread().credentials.read().clone();
-    let who = AccessIdentity::new(&cred, flags & AT_EACCESS != 0);
-    let path = vm_load_string(path)?;
-    if path.is_empty() {
-        if flags & AT_EMPTY_PATH == 0 {
-            return Err(AxError::NotFound);
-        }
-        if dirfd == AT_FDCWD {
-            who.check_location(FS_CONTEXT.lock().current_dir(), mode)?;
+    with_vm_path(path, |path| {
+        let cred = current().as_thread().credentials.read().clone();
+        let who = AccessIdentity::new(&cred, flags & AT_EACCESS != 0);
+        if path.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(AxError::NotFound);
+            }
+            if dirfd == AT_FDCWD {
+                who.check_location(FS_CONTEXT.snapshot().current_dir(), mode)?;
+            } else {
+                let stat = get_file_like(dirfd)?.stat()?;
+                who.check(
+                    stat.uid,
+                    stat.gid,
+                    stat.mode,
+                    stat.mode & S_IFMT == S_IFDIR,
+                    mode,
+                )?;
+            }
         } else {
-            let stat = get_file_like(dirfd)?.stat()?;
-            who.check(
-                stat.uid,
-                stat.gid,
-                stat.mode,
-                stat.mode & S_IFMT == S_IFDIR,
-                mode,
-            )?;
+            let base = if path.starts_with('/') {
+                AT_FDCWD
+            } else {
+                dirfd
+            };
+            let loc = crate::file::with_fs(base, |fs| {
+                who.lookup(
+                    fs,
+                    path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                    Location::lookup_no_follow,
+                )
+            })?;
+            who.check_location(&loc, mode)?;
         }
-    } else {
-        let base = if path.starts_with('/') {
-            AT_FDCWD
-        } else {
-            dirfd
-        };
-        let loc = crate::file::with_fs(base, |fs| {
-            who.lookup(
-                fs,
-                &path,
-                flags & AT_SYMLINK_NOFOLLOW == 0,
-                Location::lookup_no_follow,
-            )
-        })?;
-        who.check_location(&loc, mode)?;
-    }
-    Ok(0)
+        Ok(0)
+    })
 }
 
 fn statfs(loc: &Location) -> AxResult<statfs> {
@@ -224,16 +215,11 @@ fn statfs(loc: &Location) -> AxResult<statfs> {
 }
 
 pub fn sys_statfs(path: *const c_char, buf: *mut statfs) -> AxResult<isize> {
-    let path = vm_load_string(path)?;
-    debug!("sys_statfs <= path: {path:?}");
-
-    buf.vm_write(statfs(
-        &FS_CONTEXT
-            .lock()
-            .resolve(path)?
-            .mountpoint()
-            .root_location(),
-    )?)?;
+    let stats = with_vm_path(path, |path| {
+        debug!("sys_statfs <= path: {path:?}");
+        statfs(&FS_CONTEXT.snapshot().resolve(path)?.mountpoint().root_location())
+    })?;
+    buf.vm_write(stats)?;
     Ok(0)
 }
 

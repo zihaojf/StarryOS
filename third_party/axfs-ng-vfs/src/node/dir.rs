@@ -545,12 +545,18 @@ impl DirNode {
         if verify_entry_name(name).is_err() {
             return Some(Err(VfsError::InvalidInput));
         }
-        if !self.ops.dentry_pins_inode() {
+        self.try_unlink_ephemeral_leaf(name)
+    }
+
+    /// Non-blocking ephemeral-only unlink for a pre-validated leaf component.
+    #[inline]
+    pub fn try_unlink_ephemeral_leaf(&self, name: &str) -> Option<VfsResult<()>> {
+        let children = self.cache.try_lock()?;
+        if children.backend_only == 0 || !self.ops.dentry_pins_inode() {
             return None;
         }
         let key = NameKey::new(name);
-        let children = self.cache.try_lock()?;
-        if !children.entries.is_empty() || children.backend_only == 0 {
+        if children.get(key).is_some() {
             return None;
         }
         let mut edit = StagedUnlink { children: Some(children), key };

@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use alloc::{collections::VecDeque, sync::Arc, task::Wake};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
-use spin::Mutex;
+use kspin::SpinNoIrq;
 
 bitflags! {
     /// I/O events.
@@ -91,7 +91,7 @@ impl Inner {
 }
 
 /// A data structure for waking up tasks that are waiting for I/O events.
-pub struct PollSet(Mutex<Inner>, AtomicBool);
+pub struct PollSet(SpinNoIrq<Inner>, AtomicBool);
 
 impl Default for PollSet {
     fn default() -> Self {
@@ -102,7 +102,7 @@ impl Default for PollSet {
 impl PollSet {
     /// Creates a new empty [`PollSet`].
     pub const fn new() -> Self {
-        Self(Mutex::new(Inner {
+        Self(SpinNoIrq::new(Inner {
             first: None,
             others: VecDeque::new(),
         }), AtomicBool::new(false))

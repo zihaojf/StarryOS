@@ -89,7 +89,7 @@ impl<'a> AccessIdentity<'a> {
     pub(super) fn lookup_at(
         &self,
         dirfd: i32,
-        path: alloc::string::String,
+        path: &str,
         follow: bool,
     ) -> AxResult<Location> {
         let base = if path.starts_with('/') {
@@ -98,7 +98,7 @@ impl<'a> AccessIdentity<'a> {
             dirfd
         };
         crate::file::with_fs(base, |fs| {
-            self.lookup(fs, &path, follow, Location::lookup_no_follow)
+            self.lookup(fs, path, follow, Location::lookup_no_follow)
         })
     }
 

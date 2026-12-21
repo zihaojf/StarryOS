@@ -488,10 +488,12 @@ impl SocketOps for TcpSocket {
             return Ok(());
         }
 
-        // Only yield when no listener is registered on the target port yet
-        // (preserves compatibility with racy fork+connect tests without taxing
-        // steady-state TCP_CRR where the server is already listening).
-        if LISTEN_TABLE.can_listen(remote_addr.port()) {
+        // A blocking loopback connect can race a just-forked listener.
+        // A remote peer cannot make progress by scheduling a local task.
+        if remote_addr.ip().is_loopback()
+            && !self.general.nonblocking()
+            && LISTEN_TABLE.can_listen(remote_addr.port())
+        {
             axtask::yield_now();
         }
 
@@ -614,9 +616,9 @@ impl SocketOps for TcpSocket {
                 Err(AxError::WouldBlock)
             };
             let n = match result {
-                Err(AxError::WouldBlock) if !nonblock => {
-                    self.general.recv_poller(self, || local.recv(&mut dst, peek))?
-                }
+                Err(AxError::WouldBlock) if !nonblock => local.recv_blocking(&mut dst, peek, |f| {
+                    self.general.recv_poller(self, f)
+                })?,
                 result => result?,
             };
             if let Some(from) = options.from {

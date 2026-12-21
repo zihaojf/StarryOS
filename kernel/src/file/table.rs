@@ -176,13 +176,31 @@ impl FileTable {
         if self.cloexec_count == 0 {
             return;
         }
-        let len = self.slots.len();
-        for fd in 0..len {
-            if self.slots.get(fd).and_then(Option::as_ref).is_some_and(|e| e.cloexec) {
+        let occupied = self.occupied;
+        for fd in FdBitsIter::new(&occupied) {
+            if self.get(fd).is_some_and(|e| e.cloexec) {
                 self.remove(fd);
                 if self.cloexec_count == 0 {
                     break;
                 }
+            }
+        }
+    }
+
+    pub(crate) fn close_range(&mut self, first: usize, last: usize, cloexec: bool) {
+        if first >= self.slots.len() {
+            return;
+        }
+        // Snapshot the bitmap because each removal clears a bit.
+        let occupied = self.occupied;
+        let mut ids = FdBitsIter::new(&occupied);
+        ids.front_word = first >> 6;
+        ids.front_cur = occupied.0[ids.front_word] & (!0u64 << (first & 63));
+        for fd in ids.take_while(|&fd| fd <= last) {
+            if cloexec {
+                let _ = self.set_cloexec(fd, true);
+            } else {
+                self.remove(fd);
             }
         }
     }

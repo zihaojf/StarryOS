@@ -93,6 +93,8 @@ all-features = true
 [patch.crates-io]
 kspin = { path = "vendor/kspin-0.1.1" }
 # Track vendored kernel changes in Cargo incremental builds.
+axsync = { path = "vendor/axsync-0.3.0-preview.2" }
+axplat-loongarch64-qemu-virt = { path = "vendor/axplat-loongarch64-qemu-virt-0.3.1-pre.6" }
 axdriver = { path = "vendor/axdriver-0.3.0-preview.2" }
 axdriver_virtio = { path = "vendor/axdriver_virtio-0.1.4-preview.3" }
 virtio-drivers = { path = "vendor/virtio-drivers-0.7.5" }

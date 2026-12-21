@@ -58,6 +58,10 @@ pub(crate) fn is_rt_busy() -> bool {
 struct TimerKey {
     deadline: TimeValue,
     key: u64,
+    // A shared network service may replace its timer from a different CPU.
+    // Never cancel an unrelated timer with the same local sequence number.
+    #[cfg(feature = "smp")]
+    cpu: usize,
 }
 
 enum TimerWaiter {
@@ -126,6 +130,8 @@ impl TimerRuntime {
         let key = TimerKey {
             deadline,
             key: self.key,
+            #[cfg(feature = "smp")]
+            cpu: axhal::percpu::this_cpu_id(),
         };
         #[cfg(all(feature = "irq", not(feature = "smp")))]
         if matches!(waiter, TimerWaiter::Sleeper { realtime: true, .. }) {
@@ -375,6 +381,13 @@ pub fn poll_rt_preempt() {
 /// Future returned by `sleep` and `sleep_until`.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct TimerFuture(TimerKey);
+
+/// Register a wakeup directly, returning a cancellation handle or `None`
+/// if the deadline has already passed. A cross-CPU drop leaves the original
+/// wakeup pending, so consumers must tolerate spurious wakes.
+pub fn arm_timer(deadline: TimeValue, waker: &Waker) -> Option<TimerFuture> {
+    with_current(|r| r.add(deadline, TimerWaiter::Future(waker.clone()))).map(TimerFuture)
+}
 
 impl Future for TimerFuture {
     type Output = ();

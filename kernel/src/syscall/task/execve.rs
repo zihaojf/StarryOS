@@ -109,7 +109,14 @@ pub fn sys_execve(
 
     *uctx = UserContext::new(entry_point.as_usize(), user_stack_base, 0);
     #[cfg(target_arch = "loongarch64")]
-    uctx.reset_fp_on_exec();
+    {
+        let irq = kernel_guard::NoPreemptIrqSave::new();
+        // SAFETY: the running task stays pinned while its saved FP image
+        // and the CPU's pending lazy-restore pointer are updated together.
+        unsafe {
+            axtask::update_current_context(&irq, |ctx| uctx.reset_fp_on_exec(ctx));
+        }
+    }
     curr.as_thread().complete_vfork();
     Ok(0)
 }

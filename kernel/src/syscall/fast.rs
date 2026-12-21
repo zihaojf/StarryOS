@@ -15,6 +15,7 @@ use crate::{
 
 pub(crate) enum FastCall {
     Done(axerrno::AxResult<isize>),
+    DeliverSignal(axerrno::AxResult<isize>),
     Wait(super::ReadEndpoint),
 }
 
@@ -22,7 +23,7 @@ pub(crate) enum FastCall {
 /// retry with IRQs enabled and no outstanding descriptor or waiter.
 #[inline(never)]
 pub(crate) fn try_irq_off(
-    uctx: &UserContext, thr: &crate::task::Thread, guard: &kernel_guard::NoPreemptIrqSave,
+    uctx: &mut UserContext, thr: &crate::task::Thread, guard: &kernel_guard::NoPreemptIrqSave,
 ) -> Option<FastCall> {
     let nr = uctx.sysno();
     if nr == Sysno::sendto as usize || nr == Sysno::recvfrom as usize {
@@ -82,6 +83,53 @@ pub(crate) fn try_irq_off(
         sys_getpid()
     } else if nr == Sysno::gettid as usize {
         sys_gettid()
+    } else if nr == Sysno::unlinkat as usize {
+        if uctx.arg0() as i32 != linux_raw_sys::general::AT_FDCWD || uctx.arg2() != 0 {
+            return None;
+        }
+        crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
+            axfs::FS_CONTEXT.try_unlink_sibling_irq_off(path, sep)
+        })?
+        .map(|_| 0)
+    } else if nr == Sysno::kill as usize {
+        let pid = uctx.arg0() as i32;
+        let signo = uctx.arg1() as u32;
+        let sender = thr.proc_data.proc.pid();
+        if pid <= 0 || pid as u32 != sender || signo == 0 {
+            return None;
+        }
+        let sig = starry_signal::Signo::from_repr(signo as u8)?;
+        if thr.signal.signal_blocked(sig) {
+            return None;
+        }
+        thr.signal.send_user_to_own_process(sig, sender);
+        return Some(FastCall::DeliverSignal(Ok(0)));
+    } else if nr == Sysno::tkill as usize || nr == Sysno::tgkill as usize {
+        let (tgid, tid, signo) = if nr == Sysno::tkill as usize {
+            (None, uctx.arg0() as i32, uctx.arg1() as u32)
+        } else {
+            (Some(uctx.arg0() as i32), uctx.arg1() as i32, uctx.arg2() as u32)
+        };
+        let sender = thr.proc_data.proc.pid();
+        let curr_tid = axtask::current().id().as_u64() as i32;
+        if tid != curr_tid || tgid.is_some_and(|p| p <= 0 || p as u32 != sender) || signo == 0 {
+            return None;
+        }
+        let sig = starry_signal::Signo::from_repr(signo as u8)?;
+        let info = starry_signal::SignalInfo::new_user(
+            sig,
+            linux_raw_sys::general::SI_TKILL,
+            sender,
+        );
+        return Some(if thr.signal.send_signal(info) {
+            FastCall::DeliverSignal(Ok(0))
+        } else {
+            FastCall::Done(Ok(0))
+        });
+    } else if nr == Sysno::rt_sigreturn as usize {
+        thr.signal
+            .restore_irq_off(uctx, |src, dst| read_resident_guarded(src, dst, guard))?;
+        Ok(uctx.retval() as isize)
     } else if nr == Sysno::rt_sigaction as usize {
         super::signal::try_rt_sigaction_irq_off(uctx, thr, guard)?
     } else if nr == Sysno::rt_sigprocmask as usize {

@@ -190,6 +190,7 @@ pub fn sys_openat(
             dirfd
         };
         let target = if create
+            && uid == 0
             && base == AT_FDCWD
             && let Some(sep) = separator
             && let Some(dir) = FS_CONTEXT.recent_parent_at(path, Some(sep))
@@ -214,7 +215,7 @@ pub fn sys_openat(
                 }
                 Err(e) if !exclusive && e.canonicalize() == AxError::AlreadyExists => {
                     with_fs(base, |fs| {
-                        who.lookup(fs, path, flags & O_NOFOLLOW == 0, |_, _| Err(e))
+                        who.lookup(fs, path, flags & O_NOFOLLOW == 0, Location::lookup_no_follow)
                             .map(OpenTarget::Location)
                     })
                 }
@@ -414,8 +415,8 @@ bitflags! {
     }
 }
 
-pub fn sys_close_range(first: i32, last: i32, flags: u32) -> AxResult<isize> {
-    if first < 0 || last < first {
+pub fn sys_close_range(first: u32, last: u32, flags: u32) -> AxResult<isize> {
+    if last < first {
         return Err(AxError::InvalidInput);
     }
     let flags = CloseRangeFlags::from_bits(flags).ok_or(AxError::InvalidInput)?;
@@ -425,19 +426,7 @@ pub fn sys_close_range(first: i32, last: i32, flags: u32) -> AxResult<isize> {
     }
 
     let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
-    let files = current_files();
-    let mut fd_table = files.write();
-    let max_index = fd_table.ids().next_back();
-    if let Some(max_index) = max_index {
-        for fd in first..=last.min(max_index as i32) {
-            if cloexec {
-                let _ = fd_table.set_cloexec(fd as _, true);
-            } else {
-                fd_table.remove(fd as _);
-            }
-        }
-    }
-
+    current_files().write().close_range(first as usize, last as usize, cloexec);
     Ok(0)
 }
 

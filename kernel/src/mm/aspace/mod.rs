@@ -242,6 +242,55 @@ impl AddrSpace {
         }
     }
 
+    /// Stage resident private 4K COW pages in `[va, va + len)` as read-only
+    /// shared frames for zero-copy loopback transmission. Returns covered bytes.
+    pub fn stage_tx_pages(&mut self, va: usize, len: usize, out: &mut alloc::vec::Vec<usize>) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let page_start = VirtAddr::from(va).align_down_4k();
+        let Some(area) = self.areas.find(page_start) else {
+            return 0;
+        };
+        if !matches!(area.backend(), Backend::Cow(cow) if cow.page_size() == PageSize::Size4K)
+            || !area.flags().contains(MappingFlags::READ)
+        {
+            return 0;
+        }
+        let page_end = VirtAddr::from(va + len).align_up_4k().min(area.end());
+        let max_end = page_start + 33 * PAGE_SIZE_4K;
+        let end = page_end.min(max_end);
+        let mut pt = self.pt.cursor();
+        let mut cur = page_start;
+        while cur < end {
+            match pt.query(cur) {
+                Ok((frame, flags, PageSize::Size4K)) if flags.contains(MappingFlags::READ) => {
+                    if flags.contains(MappingFlags::WRITE)
+                        && pt.protect(cur, flags - MappingFlags::WRITE).is_err()
+                    {
+                        break;
+                    }
+                    if backend::cow::share_frame(frame).is_err() {
+                        break;
+                    }
+                    out.push(frame.as_usize());
+                    cur += PAGE_SIZE_4K;
+                }
+                _ => break,
+            }
+        }
+        if out.is_empty() {
+            0
+        } else {
+            ((page_start.as_usize() + out.len() * PAGE_SIZE_4K) - va).min(len)
+        }
+    }
+
+    /// Release one staged COW 4K frame.
+    pub fn release_tx_frame(pa: PhysAddr) {
+        backend::cow::release_frame(pa, PageSize::Size4K);
+    }
+
     /// Expand an anonymous 4K heap mapping, extending the adjacent heap VMA
     /// in-place when flags match to avoid VMA fragmentation across `brk` calls.
     pub fn map_brk(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {

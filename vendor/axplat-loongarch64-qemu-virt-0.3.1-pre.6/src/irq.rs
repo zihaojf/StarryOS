@@ -13,8 +13,9 @@ use crate::config::devices::{EIOINTC_IRQ, IPI_IRQ, TIMER_IRQ};
 mod eiointc;
 mod pch_pic;
 
-/// The maximum number of IRQs.
-pub const MAX_IRQ_COUNT: usize = 13;
+/// Include the PCH-PIC sources (PCI INTx uses 16..19) in addition to
+/// the 13 local CPU interrupt lines.
+pub const MAX_IRQ_COUNT: usize = pch_pic::IRQ_COUNT;
 const IOCSR_IPI_SEND_CPU_SHIFT: u32 = 16;
 const IOCSR_IPI_SEND_BLOCKING: u32 = 1 << 31;
 
@@ -38,6 +39,9 @@ static IRQ_HANDLER_TABLE: HandlerTable<MAX_IRQ_COUNT> = HandlerTable::new();
 pub(crate) fn init() {
     eiointc::init();
     pch_pic::init();
+    // EIOINTC routes external sources to the CPU's HWI1 line. Keep
+    // this shared parent enabled and mask individual devices below it.
+    ecfg::set_lie(ecfg::read().lie() | LineBasedInterrupt::from_bits_retain(1 << EIOINTC_IRQ));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

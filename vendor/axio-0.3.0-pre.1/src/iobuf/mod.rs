@@ -12,6 +12,13 @@ pub trait IoBuf {
     fn read_offset_mod8(&self) -> Option<usize> { None }
 
     /// Returns the number of bytes between the current position and the end of the buffer.
+    /// Returns `(va, len)` if this buffer is a contiguous user-space source.
+    fn user_slice(&self) -> Option<(usize, usize)> { None }
+
+    /// Advances the buffer after an out-of-band read from its user-space slice.
+    fn advance_user(&mut self, _n: usize) {}
+
+    /// Returns the number of bytes remaining in the buffer.
     fn remaining(&self) -> usize;
 
     /// Returns `true` if there are no remaining bytes in the buffer.

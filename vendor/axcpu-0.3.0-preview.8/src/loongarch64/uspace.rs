@@ -32,18 +32,25 @@ impl UserContext {
     }
 
     /// Discard the old image's FP and LSX state after a successful exec.
-    pub fn reset_fp_on_exec(&mut self) {
+    ///
+    /// # Safety
+    /// The running task's context must be pinned and interrupts masked.
+    pub unsafe fn reset_fp_on_exec(&mut self, ctx: &mut super::TaskContext) {
         #[cfg(feature = "fp-simd")]
         {
-            use super::context::FpuState;
-            static ZERO: FpuState = FpuState { fp: [0; 32], fcc: [0; 8], fcsr: 0, lsx_upper: [0; 32] };
-            let irq_enabled = crate::asm::irqs_enabled();
-            crate::asm::disable_irqs();
-            unsafe { core::arch::asm!("csrwr $zero, 0x31", options(nostack)) };
-            crate::asm::enable_fp();
-            crate::asm::enable_lsx();
-            ZERO.restore();
-            if irq_enabled { crate::asm::enable_irqs(); }
+            // Clear the saved image as well as disabling the live registers.
+            // A switch before first use will reinstall this same image in KS1.
+            debug_assert!(!crate::asm::irqs_enabled());
+            ctx.fpu = Default::default();
+            unsafe {
+                core::arch::asm!(
+                    "csrwr {image}, 0x31",
+                    "csrxchg $zero, {mask}, 0x2",
+                    image = inout(reg) &ctx.fpu => _,
+                    mask = in(reg) 3usize,
+                    options(nostack),
+                );
+            }
         }
     }
 

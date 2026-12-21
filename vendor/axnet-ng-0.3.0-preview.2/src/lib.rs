@@ -46,7 +46,7 @@ use axsync::Mutex;
 use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv4Cidr};
 use spin::{Lazy, Once};
 
-pub use self::local_tcp::register_direct_rx;
+pub use self::local_tcp::{register_direct_rx, register_staged_tx};
 pub use self::socket::*;
 use self::{
     consts::{GATEWAY, IP, IP_PREFIX},
