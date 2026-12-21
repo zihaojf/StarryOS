@@ -130,11 +130,42 @@ impl Ephemeral {
         self.promote(&mut SLOTS[self.0].state.lock())
     }
 
+    /// Called with a borrowed descriptor after verifying the entire user
+    /// range is zero. No promotion, allocation or waiting under the IRQ guard.
+    #[inline]
+    pub(crate) fn try_write_zero_irq_off(&self, len: usize) -> Option<usize> {
+        debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+        let slot = &SLOTS[self.0];
+        // A waiter would own a separate reference. With just this fd,
+        // releasing the mutex cannot trigger a wakeup.
+        if slot.refs.load(Ordering::Relaxed) != 1 {
+            return None;
+        }
+        let mut state = slot.state.try_lock()?;
+        let Some(State::Pending(file)) = &mut *state else { return None };
+        if !file.try_commit_zeroes(len) {
+            return None;
+        }
+        slot.room.store(file.write_room(), Ordering::Relaxed);
+        Some(len)
+    }
+
     pub(super) fn write(&self, src: &mut VmBytes) -> AxResult<usize> {
         let slot = &SLOTS[self.0];
         let room = slot.room.load(Ordering::Relaxed);
         // No descriptor, slot or filesystem lock may span a user fault.
         let data = if let Some(len) = src.take_zeroes(room) {
+            // Keep the verified run as a scalar until there is a reason
+            // to materialize it. On a miss the cursor was already consumed,
+            // so fall back with the captured bytes, never a second user read.
+            if let Some(mut state) = slot.state.try_lock()
+                && let Some(State::Pending(file)) = &mut *state
+                && file.write_room() == room
+                && file.try_commit_zeroes(len)
+            {
+                slot.room.store(file.write_room(), Ordering::Relaxed);
+                return Ok(len);
+            }
             InitialData::Zero(len)
         } else {
             let Some(data) = EphemeralFile::prepare_write(src, room)? else {

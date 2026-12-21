@@ -758,6 +758,29 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         Ok(())
     }
 
+    /// Map one base page without allocating page tables. Only invoke the
+    /// supplier after checking that the slot is vacant, with no fallible
+    /// operation left once a frame has been supplied.
+    #[inline]
+    pub fn try_map_existing_4k(
+        &mut self,
+        va: M::VirtAddr,
+        flags: MappingFlags,
+        supply: impl FnOnce() -> Option<PhysAddr>,
+    ) -> bool {
+        if !PageSize::Size4K.is_aligned(va.into()) { return false; }
+        // Mark the target group for clearing on table reuse. A supplier
+        // miss may conservatively mark an empty slot, never a live PTE.
+        let Ok((entry, PageSize::Size4K)) = self.inner.get_entry_mut(va, true) else {
+            return false;
+        };
+        if !entry.is_unused() { return false; }
+        let Some(pa) = supply() else { return false };
+        *entry = GenericPTE::new_page(pa.align_down(PageSize::Size4K), flags, false);
+        if M::FLUSH_ON_MAP { self.push(va); }
+        true
+    }
+
     /// Maps up to `max_pages` contiguous 4K pages starting at `vaddr` within
     /// a single leaf page table, stopping before any already-mapped entry.
     pub fn map_4k_run(

@@ -65,6 +65,12 @@ impl Inode {
         self.fs.lock().try_stage_initial(self.ino, data, || self.take_initial_empty())
     }
 
+    #[inline]
+    pub(crate) fn try_append_ephemeral_zeroes(&self, id: u32, offset: usize, len: usize) -> bool {
+        let Some(mut fs) = self.fs.try_lock() else { return false };
+        fs.try_append_ephemeral_zeroes(id, offset, len)
+    }
+
     pub(crate) fn write_ephemeral(
         &self, id: u32, offset: usize, data: crate::highlevel::InitialData,
     ) -> Result<(), crate::highlevel::InitialData> {

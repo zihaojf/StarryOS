@@ -633,16 +633,45 @@ impl<P: StagedPages> Delayed<P> {
         if private_only && (node.pins.creator.is_none() || node.pins.file.is_some()) {
             return None;
         }
-        if node.pins.is_live() {
-            return Some(StagedUnlink::Pinned(id));
-        }
-        if node.allocated {
-            return Some(StagedUnlink::Allocated(id));
-        }
-        let bytes = node.data.charge();
-        self.reserved.release(node);
-        let result = extract(node, dir.len == 1);
-        *cell = None;
+        let (bytes, result) = if private_only
+            && matches!(node.data, Payload::Zero(_))
+            && node.pins.writeback.ptr_eq(&Weak::new())
+        {
+            // A private zero prefix has neither a data owner nor a VFS node.
+            // An *empty* writeback Weak is required, not just an expired pin.
+            let (generation, ticket) = node.pins.creator?;
+            if generation.load(core::sync::atomic::Ordering::Acquire) == ticket {
+                return Some(StagedUnlink::Pinned(id));
+            }
+            if node.allocated {
+                return Some(StagedUnlink::Allocated(id));
+            }
+            self.reserved.release(node);
+            let result = extract(node, dir.len == 1);
+            // Only the immutable creator ticket and plain metadata remain.
+            // An extractor may have replaced the payload; in that case keep
+            // the normal destructor. The name is still owned by the bucket.
+            if matches!(node.data, Payload::Zero(_))
+                && node.pins.file.is_none() && node.pins.writeback.ptr_eq(&Weak::new())
+            {
+                mem::forget(cell.take());
+            } else {
+                *cell = None;
+            }
+            (0, result)
+        } else {
+            if node.pins.is_live() {
+                return Some(StagedUnlink::Pinned(id));
+            }
+            if node.allocated {
+                return Some(StagedUnlink::Allocated(id));
+            }
+            let bytes = node.data.charge();
+            self.reserved.release(node);
+            let result = extract(node, dir.len == 1);
+            *cell = None;
+            (bytes, result)
+        };
         dir.erase(index, warm);
         if dir.len == 0 && !warm {
             self.names.remove_empty(parent);
@@ -914,6 +943,13 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         };
         let mut pins = InodePins::default();
         let result = publish(&mut pins, &attr);
+        // An unobserved creator can extend this prefix in place. It owns
+        // neither a Vec nor any page frames, including at length zero.
+        let data = if pins.creator.is_some() {
+            Payload::Zero(0)
+        } else {
+            Payload::Bytes(Vec::new())
+        };
         let (position, record) = self.delayed.nodes.reserve(id);
         // ext4_dir_entry_2 has an eight-byte header and four-byte alignment.
         let dirent_len = (8 + name.as_str().len() as u16).next_multiple_of(4);
@@ -924,7 +960,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             dirent_len,
             attr,
             pins,
-            data: Payload::Bytes(Vec::new()),
+            data,
             allocated: false,
         });
         if matches!(names.buckets[index], Bucket::Empty) {
@@ -1108,6 +1144,41 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         self.delayed.reserved.resize(&mut p.attr, len as u64);
         self.delayed.bytes += charge;
         self.delayed.nodes.relink(slot, charge != 0);
+        true
+    }
+
+    /// Extend an exclusive, fully zero-filled prefix in place. No memory
+    /// charge or payload transfer is needed, but disk reservations, initial
+    /// write ordering and timestamps must match write_ephemeral.
+    #[inline]
+    pub fn try_append_ephemeral_zeroes(&mut self, id: u32, offset: usize, len: usize) -> bool {
+        let Some(end) = offset.checked_add(len) else { return false };
+        if len == 0 || self.check_growth(offset as u64, end as u64).is_err() {
+            return false;
+        }
+        let delayed = &mut self.delayed;
+        let Some(slot) = delayed.nodes.position(id) else { return false };
+        let p = delayed.nodes.at_mut(slot);
+        if p.allocated || p.pins.creator.is_none() || p.pins.file.is_some()
+            || p.attr.size != offset as u64
+        {
+            return false;
+        }
+        let Payload::Zero(prefix) = &mut p.data else { return false };
+        if *prefix != offset {
+            return false;
+        }
+        // All rejection points precede mutation. In particular a miss under
+        // the nonblocking caller must leave the whole write available.
+        *prefix = end;
+        delayed.reserved.resize(&mut p.attr, end as u64);
+        if let Some(now) = H::now() {
+            p.attr.mtime = now;
+            p.attr.ctime = now;
+        }
+        if offset == 0 {
+            delayed.nodes.relink(slot, false);
+        }
         true
     }
 

@@ -184,11 +184,36 @@ pub(crate) struct PipeDescriptor {
 
 impl PipeDescriptor {
     #[inline]
+    fn park_empty(&self, tiny: &mut TinyPipe, len: usize) -> Option<Arc<Pipe>> {
+        if tiny.bulk_active || tiny.len != 0 || tiny.reader.is_some()
+            || self.closed() || self.nonblocking()
+        {
+            return None;
+        }
+        let pin = self.endpoint.clone();
+        tiny.reader_capacity = len;
+        tiny.reader = Some(current().clone());
+        Some(pin)
+    }
+
+    /// Reserve only a blocking read on an empty pipe. No userspace access
+    /// occurs here. A miss leaves the descriptor and buffer untouched.
+    #[inline]
+    pub(crate) fn try_park_empty_irq_off(
+        &self, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
+    ) -> Option<Arc<Pipe>> {
+        debug_assert!(axtask::USER_WAIT_SUPPORTED && (1..=8).contains(&len));
+        if !self.is_read() { return None; }
+        // SAFETY: the UP caller holds the same IRQ guard from this lookup
+        // until it passes the pinned endpoint to the scheduler.
+        unsafe { self.shared.tiny.with_irq_guard(guard, |tiny| self.park_empty(tiny, len)) }
+    }
+
+    #[inline]
     pub(crate) fn read_irq_off(
         &self, buf: *mut u8, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
     ) -> AxResult<LocalRead> {
         debug_assert!(axtask::USER_WAIT_SUPPORTED && (1..=8).contains(&len));
-        let curr = current();
         if !self.is_read() { return Err(AxError::BadFileDescriptor); }
         // The same guard protects lookup, registration and the park.
         // SAFETY: no other tiny guard is held, and a user-copy failure
@@ -206,15 +231,35 @@ impl PipeDescriptor {
                 tiny.len = (old_len - n) as u8;
                 return Ok(LocalRead::Copied(n));
             }
-            if tiny.bulk_active || tiny.reader.is_some() || self.closed() || self.nonblocking() {
-                return Ok(LocalRead::SlowPipe(self.endpoint.clone()));
+            Ok(match self.park_empty(tiny, len) {
+                Some(pin) => LocalRead::Wait(pin),
+                None => LocalRead::SlowPipe(self.endpoint.clone()),
+            })
+        }) }
+    }
+
+    /// Deliver directly only when an enrolled reader can consume the
+    /// entire request. Never modify queue state on a miss.
+    #[inline]
+    pub(crate) fn try_send_waiting_irq_off(
+        &self, buf: *const u8, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
+    ) -> Option<axtask::AxTaskRef> {
+        debug_assert!(axtask::USER_WAIT_SUPPORTED && (1..=8).contains(&len));
+        if !self.is_write() || self.closed() { return None; }
+        // SAFETY: same exclusion as write_irq_off. The resident load is
+        // exception-fixed and never enters the page fault handler.
+        unsafe { self.shared.tiny.with_irq_guard(guard, |tiny| {
+            if tiny.bulk_active || tiny.len != 0 || len > tiny.reader_capacity
+                || self.shared.read_generation.load(Ordering::Relaxed) & 1 != 0
+                || self.shared.poll_rx_waiters.load(Ordering::Relaxed)
+            {
+                return None;
             }
-            // Keep the original endpoint alive across a concurrent close or
-            // dup2. Drop this reference directly without reopening the fd table.
-            let pin = self.endpoint.clone();
-            tiny.reader_capacity = len;
-            tiny.reader = Some(curr.clone());
-            Ok(LocalRead::Wait(pin))
+            let thread = tiny.reader.as_ref()?.try_as_thread()?;
+            let mut bytes = [0u8; 8];
+            if !crate::mm::read_resident_top_level(buf, &mut bytes[..len], guard) { return None; }
+            thread.deliver_pipe_bytes(bytes, len as u8);
+            tiny.reader.take()
         }) }
     }
 

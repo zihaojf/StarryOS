@@ -324,10 +324,33 @@ static void prefix_edges(void) {
     assert(rmdir("paths/tree/sub") == 0 && rmdir("paths/tree") == 0);
 }
 
+/* The compact key and its longer neighbour must remain distinct for
+   every byte position, including a multibyte component at the boundary. */
+static void short_names(void) {
+    const char *names[] = {
+        "abcdefg", "abcdefgh", "abcdefghi", "abcdefgx", "xbcdefgh",
+        "文件a", "文件ab", "文件ac", "文件abc"
+    };
+    enum { n = sizeof(names) / sizeof(names[0]) };
+    _Alignas(8) char path[n][48];
+    for (int i = 0; i < n; ++i) {
+        memset(path[i], '/', sizeof(path[i]));
+        snprintf(path[i], sizeof(path[i]), "paths/%s", names[i]);
+        put(path[i], 1, i + 1);
+    }
+    for (int i = n - 1; i >= 0; --i) {
+        assert(open(path[i], O_EXCL | O_CREAT | O_WRONLY, 0600) == -1 && errno == EEXIST);
+        check(path[i], 1, i + 1);
+        assert(unlink(path[i]) == 0);
+        assert(unlink(path[i]) == -1 && errno == ENOENT);
+    }
+}
+
 static void paths(void) {
     const char *name = "paths/abcdefg-文件";
     assert(mkdir("paths", 0700) == 0);
     prefix_edges();
+    short_names();
     assert(unlink("paths") == -1 && errno == EISDIR);
     put(name, 1024, 7);
     assert(rmdir("paths") == -1 && errno == ENOTEMPTY);

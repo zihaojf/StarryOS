@@ -557,6 +557,9 @@ impl TaskInner {
                 crate::profile::TASK_REUSED.fetch_add(1, Ordering::Relaxed);
             }
             let mut slot = empty.unwrap_or_else(Arc::<AxTask>::new_uninit);
+            #[cfg(feature = "sched-rr")]
+            AxTask::write_into(Arc::get_mut(&mut slot).unwrap(), self);
+            #[cfg(not(feature = "sched-rr"))]
             Arc::get_mut(&mut slot).unwrap().write(AxTask::new(self));
             // SAFETY: written above with a fresh context and a new TaskId.
             unsafe { slot.assume_init() }

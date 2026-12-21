@@ -293,10 +293,15 @@ impl Deref for ThreadSlot {
 
 impl Drop for ThreadSlot {
     fn drop(&mut self) {
-        let slot = self.0.take().unwrap();
-        // SAFETY: this is the only owner, and the slot is now uninitialized.
-        // Drop everything (including the process reference) before pooling.
-        let Thread { signal, .. } = unsafe { slot.assume_init_read() };
+        let mut slot = self.0.take().unwrap();
+        // SAFETY: the slot is initialized and exclusively owned. Keep a
+        // single signal handle while dropping the whole Thread in place.
+        // In particular, no process or file table is retained by the pool.
+        let signal = unsafe {
+            let signal = slot.assume_init_ref().signal.clone();
+            slot.assume_init_drop();
+            signal
+        };
         let empty = ThreadSignalManager::retire(signal);
         let overflow = THREAD_SLOTS.lock().put((slot, empty));
         drop(overflow);

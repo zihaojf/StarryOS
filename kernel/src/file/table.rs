@@ -231,6 +231,25 @@ impl FileTable {
         self.add_with(min, limit, || entry)
     }
 
+    // A recently closed descriptor can be replaced without growing the
+    // vector or scanning the bitmap. Leave an occupied slot to add_with.
+    #[inline]
+    pub(super) fn try_install_next(
+        &mut self, limit: usize, entry: &mut Option<FileDescriptor>,
+    ) -> Option<usize> {
+        let fd = self.next_fd;
+        if fd >= limit.min(AX_FILE_LIMIT) || self.slots.get(fd)?.is_some() {
+            return None;
+        }
+        let file = entry.take()?;
+        if file.cloexec { self.cloexec_count += 1; }
+        self.always_ready.set(fd, file.inner.always_ready());
+        self.occupied.set(fd, true);
+        self.slots[fd] = Some(file);
+        self.next_fd = fd + 1;
+        Some(fd)
+    }
+
     // Search and install under the same writer. Never consume the caller's
     // descriptor on EMFILE so it can be dropped outside the table lock.
     pub(super) fn add_with(
@@ -297,8 +316,10 @@ impl FileTable {
         self.next_fd = self.next_fd.min(fd);
         self.occupied.set(fd, false);
         self.always_ready.set(fd, false);
-        if fd + 1 == self.slots.len() {
-            while self.slots.last().is_some_and(Option::is_none) {
+        // Keep small holes addressable for the next allocation. A sparse
+        // high fd must still shrink the table before a fork clones it.
+        if fd >= 16 && fd + 1 == self.slots.len() {
+            while self.slots.len() > 16 && self.slots.last().is_some_and(Option::is_none) {
                 self.slots.pop();
             }
         }

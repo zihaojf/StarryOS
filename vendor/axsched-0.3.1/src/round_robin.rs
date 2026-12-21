@@ -27,6 +27,20 @@ impl<T, const S: usize> RRTask<T, S> {
         }
     }
 
+    /// Initialize an unpublished scheduler slot without staging another
+    /// copy of the task and its saved CPU context on the kernel stack.
+    #[inline(always)]
+    pub fn write_into(slot: &mut core::mem::MaybeUninit<Self>, inner: T) {
+        let p = slot.as_mut_ptr();
+        // SAFETY: the slot is exclusive and aligned, and no reference to
+        // the wrapper is formed until all three fields have been written.
+        unsafe {
+            (&raw mut (*p).time_slice).write(AtomicIsize::new(S as isize));
+            (&raw mut (*p).links).write(Links::new());
+            (&raw mut (*p).inner).write(inner);
+        }
+    }
+
     fn time_slice(&self) -> isize {
         self.time_slice.load(Ordering::Acquire)
     }

@@ -379,6 +379,13 @@ pub(crate) fn add_descriptor(inner: DescriptorFile, cloexec: bool) -> AxResult<c
     let curr = current();
     let limit = curr.as_thread().proc_data.rlim.read()[RLIMIT_NOFILE].current;
     let mut descriptor = Some(FileDescriptor { inner, cloexec });
+    if axtask::SINGLE_CPU
+        && let Some(handle) = curr.as_thread().file_table.try_write()
+        && let Some(mut table) = handle.try_write()
+        && let Some(fd) = table.try_install_next(limit as usize, &mut descriptor)
+    {
+        return Ok(fd as c_int);
+    }
     with_current_table_mut(|table| {
         table
             .add_with(0, limit as usize, || descriptor.take().unwrap())

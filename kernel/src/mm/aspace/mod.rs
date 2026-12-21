@@ -655,8 +655,10 @@ impl AddrSpace {
                 return false;
             }
             let (sequential, limit) = self.anon_window(page, area.start(), area.end());
-            // Only LoongArch benefits from grouping a first write into a
-            // 16 KiB translation. Keep isolated writes lazy on RISC-V.
+            // Match the regular LoongArch grouping policy after sparse
+            // writes have disabled speculative 16 KiB translations.
+            #[cfg(target_arch = "loongarch64")]
+            let mut sparse_block = None;
             #[cfg(target_arch = "loongarch64")]
             let limit = if write {
                 let base = page.align_down(16384usize);
@@ -664,8 +666,18 @@ impl AddrSpace {
                     && (area.size() <= 256 * 1024 || stack
                         || area.start().as_usize() == crate::config::USER_HEAP_BASE)
                 {
-                    if page != base || self.scattered_writes >= 2 { return false; }
-                    limit.max(4)
+                    if !sequential && !stack && area.size() <= 256 * 1024
+                        && area.start().as_usize() != crate::config::USER_HEAP_BASE
+                        && self.scattered_writes >= 2 && self.last_group_fault.as_usize() != 0
+                    {
+                        // Already past the speculation limit. A mapped slot
+                        // (including COW) still falls through to normal VM.
+                        sparse_block = Some(base);
+                        1
+                    } else {
+                        if page != base || self.scattered_writes >= 2 { return false; }
+                        limit.max(4)
+                    }
                 } else if page != base {
                     limit.min((base + 16384 - page) / PAGE_SIZE_4K)
                 } else { limit }
@@ -675,7 +687,14 @@ impl AddrSpace {
             #[cfg(feature = "profile")]
             if write && !stack { crate::profile::anon_write_fault(area.size()); }
             #[cfg(target_arch = "loongarch64")]
-            if write && n >= 4 { self.last_group_fault = page; }
+            if let Some(base) = sparse_block {
+                if self.last_group_fault.align_down(16384usize) != base {
+                    self.scattered_writes = self.scattered_writes.saturating_add(1);
+                }
+                self.last_group_fault = page;
+            } else if write && n >= 4 {
+                self.last_group_fault = page;
+            }
             for _ in 0..n { crate::profile::inc_pf_anon(); }
             self.note_anon_run(page, n, sequential);
             return true;

@@ -26,9 +26,10 @@ struct SignalFrame {
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-fn restore_frame_with(
+// SAFETY: a successful read must initialize the whole output slice.
+unsafe fn restore_frame_with(
     uctx: &mut UserContext,
-    read: impl FnOnce(*const u8, &mut [u8]) -> bool,
+    read: impl FnOnce(*const u8, &mut [core::mem::MaybeUninit<u8>]) -> bool,
 ) -> Option<u64> {
     // One checked read, from uc_sigmask through the last GPR. The reserved
     // FP area is not part of the task's lazy FP save/restore protocol.
@@ -50,8 +51,11 @@ fn restore_frame_with(
     }
     let addr = sp.checked_add(offset_of!(SignalFrame, ucontext) + MASK)?;
     let mut block = core::mem::MaybeUninit::<Restore>::uninit();
+    // SAFETY: the scratch area is writable but initially uninitialized.
     let dst = unsafe {
-        core::slice::from_raw_parts_mut(block.as_mut_ptr().cast::<u8>(), size_of::<Restore>())
+        core::slice::from_raw_parts_mut(
+            block.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(), size_of::<Restore>(),
+        )
     };
     if !read(addr as *const u8, dst) {
         return None;
@@ -97,17 +101,17 @@ fn restore_frame(uctx: &mut UserContext) -> starry_vm::VmResult<u64> {
     use starry_vm::{VmError, vm_read_slice};
 
     let mut err = None;
-    let mask = restore_frame_with(uctx, |addr, dst| {
-        let dst_uninit = unsafe {
-            core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(), dst.len())
-        };
-        if let Err(e) = vm_read_slice(addr, dst_uninit) {
-            err = Some(e);
-            false
-        } else {
-            true
-        }
-    });
+    // SAFETY: vm_read_slice initializes all bytes on success.
+    let mask = unsafe {
+        restore_frame_with(uctx, |addr, dst| {
+            if let Err(e) = vm_read_slice(addr, dst) {
+                err = Some(e);
+                false
+            } else {
+                true
+            }
+        })
+    };
     match (mask, err) {
         (Some(m), _) => Ok(m),
         (None, Some(e)) => Err(e),
@@ -392,15 +396,19 @@ impl ThreadSignalManager {
     /// Nonblocking `sigreturn` fast path for resident frames with no newly
     /// unblocked pending signals.
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    pub fn restore_irq_off(
+    ///
+    /// # Safety
+    /// A successful read must have initialized every byte of its output.
+    pub unsafe fn restore_irq_off(
         &self,
         uctx: &mut UserContext,
-        read: impl FnOnce(*const u8, &mut [u8]) -> bool,
+        read: impl FnOnce(*const u8, &mut [core::mem::MaybeUninit<u8>]) -> bool,
     ) -> Option<()> {
         if self.has_pending_local.load(Ordering::Acquire) {
             return None;
         }
-        let mask = restore_frame_with(uctx, read)?;
+        // SAFETY: forwarded from the caller.
+        let mask = unsafe { restore_frame_with(uctx, read) }?;
         self.blocked.store(mask, Ordering::Release);
         Some(())
     }

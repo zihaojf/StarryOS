@@ -306,6 +306,17 @@ pub(crate) fn read_resident_top_level(
         && unsafe { copy_irq_off::<true>(dst.as_mut_ptr(), src, dst.len()) }
 }
 
+/// Initialize an output buffer at a top-level IRQ-off trap boundary.
+/// A partial copy reports failure and leaves the buffer uninitialized.
+#[inline(always)]
+pub(crate) fn read_resident_uninit(
+    src: *const u8, dst: &mut [MaybeUninit<u8>], _guard: &kernel_guard::NoPreemptIrqSave,
+) -> bool {
+    debug_assert!(!current().as_thread().is_accessing_user_memory());
+    check_access(src.addr(), dst.len()).is_ok()
+        && unsafe { copy_irq_off::<true>(dst.as_mut_ptr().cast(), src, dst.len()) }
+}
+
 /// Store to user memory on the top-level IRQ-off syscall fast path without
 /// resolving page faults or repeating the nested user-access check.
 #[inline(always)]
@@ -542,43 +553,12 @@ fn copy_path_words<const SPLIT: bool, const N: usize, const RESIDENT: bool>(
 
     let mut load = move || {
         let mut high = 0;
-        let mut separator = None;
         for (i, slot) in storage.iter_mut().enumerate() {
             let offset = i * 8;
             let word = unsafe { load_user_word(start + offset)? };
             slot.write(word);
 
             let nul = word.wrapping_sub(ONES) & !word & HIGH;
-            if SPLIT {
-                // Test each byte exactly: the subtract-and-borrow NUL
-                // detector alone would give spurious trailing matches.
-                let x = word ^ (ONES * u64::from(b'/'));
-                let low = !HIGH;
-                let hits = !((x & low).wrapping_add(low) | x | low)
-                    & (nul.wrapping_sub(1) & !nul);
-                if hits != 0 {
-                    #[cfg(target_arch = "riscv64")]
-                    let byte_idx = {
-                        let mut v = hits;
-                        let mut b = 0usize;
-                        if (v >> 32) != 0 {
-                            v >>= 32;
-                            b += 4;
-                        }
-                        if (v >> 16) != 0 {
-                            v >>= 16;
-                            b += 2;
-                        }
-                        if (v >> 8) != 0 {
-                            b += 1;
-                        }
-                        b
-                    };
-                    #[cfg(not(target_arch = "riscv64"))]
-                    let byte_idx = 7 - hits.leading_zeros() as usize / 8;
-                    separator = Some(offset + byte_idx);
-                }
-            }
             if nul == 0 {
                 high |= word;
                 continue;
@@ -603,6 +583,40 @@ fn copy_path_words<const SPLIT: bool, const N: usize, const RESIDENT: bool>(
             } else {
                 str::from_utf8(bytes).map_err(|_| AxError::IllegalBytes)?
             };
+            // A repeated directory prefix may contain many slashes. Only
+            // locate the last one, working backwards in the kernel snapshot.
+            // Mask the partial word before inspecting the initialized prefix.
+            let mut separator = None;
+            if SPLIT {
+                let mut index = i;
+                let mut part = word & before;
+                loop {
+                    let x = part ^ (ONES * u64::from(b'/'));
+                    // Exact matches, independent of borrow across bytes.
+                    let low = !HIGH;
+                    let hits = !((x & low).wrapping_add(low) | x | low);
+                    if hits != 0 {
+                        #[cfg(target_arch = "riscv64")]
+                        let last = {
+                            // Fill all byte markers below the highest hit.
+                            // The sum fits in one byte even for eight hits.
+                            let mut m = hits | (hits >> 8);
+                            m |= m >> 16;
+                            m |= m >> 32;
+                            (((m >> 7).wrapping_mul(ONES) >> 56) as usize) - 1
+                        };
+                        #[cfg(target_arch = "loongarch64")]
+                        let last = 7 - hits.leading_zeros() as usize / 8;
+                        separator = Some(index * 8 + last);
+                        break;
+                    }
+                    if index == 0 { break; }
+                    index -= 1;
+                    // SAFETY: every preceding slot was initialized by the
+                    // forward loop before it reached the terminating word.
+                    part = unsafe { storage[index].assume_init() };
+                }
+            }
             return Ok(Some((path, separator)));
         }
         Ok(None)
@@ -739,6 +753,21 @@ impl VmBytes {
     /// Consume a complete zero-filled range, or leave the cursor untouched.
     /// The ordinary copy handles nonzero data, faults and partial writes.
     pub(crate) fn take_zeroes(&mut self, limit: usize) -> Option<usize> {
+        self.scan_zeroes::<false>(limit)
+    }
+
+    /// A miss leaves every byte for the normal path, including on a page
+    /// fault. Only use at the top-level UP boundary with interrupts masked.
+    #[inline]
+    pub(crate) fn take_resident_zeroes(
+        &mut self, guard: &kernel_guard::NoPreemptIrqSave,
+    ) -> Option<usize> {
+        let _ = guard;
+        debug_assert!(!current().as_thread().is_accessing_user_memory());
+        self.scan_zeroes::<true>(16 * 1024)
+    }
+
+    fn scan_zeroes<const RESIDENT: bool>(&mut self, limit: usize) -> Option<usize> {
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         {
             let start = self.ptr.addr();
@@ -855,7 +884,7 @@ impl VmBytes {
             }
             #[cfg(target_arch = "riscv64")]
             if len & 127 == 0 {
-                let zero = access_user_memory(|| {
+                let scan = || {
                     let bits: usize;
                     // SAFETY: each iteration consumes 128 aligned bytes with
                     // __ex_table protection on every load; a fault sets bits = 1.
@@ -884,7 +913,8 @@ impl VmBytes {
                         );
                     }
                     bits == 0
-                });
+                };
+                let zero = if RESIDENT { scan() } else { access_user_memory(scan) };
                 if zero {
                     self.ptr = self.ptr.wrapping_add(len);
                     self.len = 0;
@@ -892,7 +922,7 @@ impl VmBytes {
                 }
                 return None;
             }
-            let zero = access_user_memory(|| {
+            let scan = || {
                 let bits: usize;
                 macro_rules! scan {
                     ($load:literal, $addi:literal, $jump:literal, $fault:literal) => {
@@ -923,7 +953,8 @@ impl VmBytes {
                     "3: ld.d {word}, \\base, \\off", "addi.d", "b 5f", "4: addi.d {bits}, $zero, 1"
                 );
                 bits == 0
-            });
+            };
+            let zero = if RESIDENT { scan() } else { access_user_memory(scan) };
             if zero {
                 self.ptr = self.ptr.wrapping_add(len);
                 self.len = 0;

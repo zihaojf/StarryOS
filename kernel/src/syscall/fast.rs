@@ -58,6 +58,18 @@ pub(crate) fn try_irq_off(
                 }
                 return None;
             }
+            if let DescriptorFile::Ephemeral(handle) = file {
+                // Never pin or promote a file inside the local borrow. All
+                // loads have exception fixups, and a failed commit is inert.
+                if nr != Sysno::write as usize || !(512..=16 * 1024).contains(&len)
+                    || axtask::future::has_realtime_timer()
+                {
+                    return None;
+                }
+                let n = crate::mm::VmBytes::new(buf, len).take_resident_zeroes(guard)?;
+                let n = handle.try_write_zero_irq_off(n)?;
+                return Some(FastCall::Done(Ok(n as isize)));
+            }
             let DescriptorFile::Pipe(pipe) = file else { return None };
             if !(1..=8).contains(&len) { return None; }
             if nr == Sysno::write as usize {
@@ -83,18 +95,6 @@ pub(crate) fn try_irq_off(
         sys_getpid()
     } else if nr == Sysno::gettid as usize {
         sys_gettid()
-    } else if nr == Sysno::fstat as usize || nr == Sysno::statx as usize
-        || nr == linux_raw_sys::general::__NR_newfstatat as usize
-    {
-        super::fs::try_fstat_irq_off(uctx, guard)?
-    } else if nr == Sysno::unlinkat as usize {
-        if uctx.arg0() as i32 != linux_raw_sys::general::AT_FDCWD || uctx.arg2() != 0 {
-            return None;
-        }
-        crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
-            axfs::FS_CONTEXT.try_unlink_sibling_irq_off(path, sep)
-        })?
-        .map(|_| 0)
     } else if nr == Sysno::kill as usize {
         let pid = uctx.arg0() as i32;
         let signo = uctx.arg1() as u32;
@@ -105,12 +105,6 @@ pub(crate) fn try_irq_off(
         let sig = starry_signal::Signo::from_repr(signo as u8)?;
         if thr.signal.signal_blocked(sig) {
             return None;
-        }
-        if thr.signal
-            .try_deliver_user_irq_off(uctx, sig, |dst, src| crate::mm::write_resident_words(dst, src, guard))
-            .is_some()
-        {
-            return Some(FastCall::Done(Ok(uctx.retval() as isize)));
         }
         thr.signal.send_user_to_own_process(sig, sender);
         return Some(FastCall::DeliverSignal(Ok(0)));
@@ -136,12 +130,6 @@ pub(crate) fn try_irq_off(
         } else {
             FastCall::Done(Ok(0))
         });
-    } else if nr == Sysno::rt_sigreturn as usize {
-        thr.signal
-            .restore_irq_off(uctx, |src, dst| crate::mm::read_resident_top_level(src, dst, guard))?;
-        Ok(uctx.retval() as isize)
-    } else if nr == Sysno::rt_sigaction as usize {
-        super::signal::try_rt_sigaction_irq_off(uctx, thr, guard)?
     } else if nr == Sysno::rt_sigprocmask as usize {
         super::signal::try_rt_sigprocmask_irq_off(uctx, thr, guard)?
     } else if nr == Sysno::clock_gettime as usize {
@@ -150,10 +138,6 @@ pub(crate) fn try_irq_off(
         bytes[..8].copy_from_slice(&now.as_secs().to_ne_bytes());
         bytes[8..].copy_from_slice(&u64::from(now.subsec_nanos()).to_ne_bytes());
         write_resident_guarded(uctx.arg1() as _, &bytes, guard).then_some(Ok(0))?
-    } else if nr == Sysno::brk as usize || nr == Sysno::mmap as usize
-        || nr == Sysno::munmap as usize || nr == Sysno::mprotect as usize || nr == Sysno::madvise as usize
-    {
-        super::mm::try_anon_syscall(uctx, &thr.proc_data, guard)?
     } else if nr == Sysno::futex as usize {
         let addr = uctx.arg0();
         if addr & 3 != 0 { return None; }
@@ -191,10 +175,6 @@ pub(crate) fn try_irq_off(
             vector_io(file, nr == Sysno::writev as usize, uctx.arg1(), uctx.arg2(), guard)
         }) }??;
         Ok(n)
-    } else if nr == Sysno::close as usize {
-        unsafe { crate::file::try_close_ephemeral_irq_off(uctx.arg0() as i32) }?
-    } else if nr == Sysno::pselect6 as usize {
-        try_pselect6_irq_off(uctx, guard)?
     } else if nr == Sysno::pread64 as usize || nr == Sysno::pwrite64 as usize {
         let offset = uctx.arg3() as i64;
         if offset < 0 { return None; }
@@ -437,4 +417,60 @@ fn try_pselect6_irq_off(
     if bits & !fixed != 0 { return None; }
     crate::mm::write_resident_words(ptr as _, &bits.to_ne_bytes()[..bytes], guard)
         .then_some(Ok(bits.count_ones() as isize))
+}
+
+/// Syscalls with one synchronous result, no wait registration and no
+/// scheduled signal delivery. A miss goes directly to the generic syscall.
+#[inline(always)]
+pub(crate) fn try_complete_irq_off(
+    uctx: &mut UserContext,
+    thr: &crate::task::Thread,
+    guard: &NoPreemptIrqSave,
+) -> Option<axerrno::AxResult<isize>> {
+    let nr = uctx.sysno();
+    Some(if nr == Sysno::fstat as usize || nr == Sysno::statx as usize
+        || nr == linux_raw_sys::general::__NR_newfstatat as usize
+    {
+        super::fs::try_fstat_irq_off(uctx, guard)?
+    } else if nr == Sysno::unlinkat as usize {
+        if uctx.arg0() as i32 != linux_raw_sys::general::AT_FDCWD || uctx.arg2() != 0 {
+            return None;
+        }
+        crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
+            axfs::FS_CONTEXT.try_unlink_sibling_irq_off(path, sep)
+        })?
+        .map(|_| 0)
+    } else if nr == Sysno::rt_sigreturn as usize {
+        // SAFETY: the fixup reports success only after every byte is copied.
+        unsafe {
+            thr.signal.restore_irq_off(uctx, |src, dst| {
+                crate::mm::read_resident_uninit(src, dst, guard)
+            })?;
+        }
+        Ok(uctx.retval() as isize)
+    } else if nr == Sysno::kill as usize {
+        let pid = uctx.arg0() as i32;
+        if pid <= 0 || pid as u32 != thr.proc_data.proc.pid() {
+            return None;
+        }
+        let sig = starry_signal::Signo::from_repr(u8::try_from(uctx.arg1() as u32).ok()?)?;
+        // The compact handler rejects pending, masked and special signals.
+        // On a miss the ordinary send path remains responsible for queueing.
+        thr.signal.try_deliver_user_irq_off(uctx, sig, |dst, src| {
+            crate::mm::write_resident_words(dst, src, guard)
+        })?;
+        Ok(uctx.retval() as isize)
+    } else if nr == Sysno::rt_sigaction as usize {
+        super::signal::try_rt_sigaction_irq_off(uctx, thr, guard)?
+    } else if nr == Sysno::close as usize {
+        unsafe { crate::file::try_close_ephemeral_irq_off(uctx.arg0() as i32) }?
+    } else if nr == Sysno::brk as usize || nr == Sysno::mmap as usize
+        || nr == Sysno::munmap as usize || nr == Sysno::mprotect as usize || nr == Sysno::madvise as usize
+    {
+        super::mm::try_anon_syscall(uctx, &thr.proc_data, guard)?
+    } else if nr == Sysno::pselect6 as usize {
+        try_pselect6_irq_off(uctx, guard)?
+    } else {
+        return None;
+    })
 }

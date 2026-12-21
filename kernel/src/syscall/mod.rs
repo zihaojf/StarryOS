@@ -1,5 +1,5 @@
 mod fast;
-pub(crate) use fast::{FastCall, try_irq_off};
+pub(crate) use fast::{FastCall, try_complete_irq_off, try_irq_off};
 mod fs;
 mod io_mpx;
 mod ipc;
@@ -78,21 +78,25 @@ impl PendingRead {
         };
         // A close by another thread can leave this pin as the final
         // reference. Release it with IRQs restored in that case.
-        let result = if let Some(guard) = irq.as_ref()
+        if let Some(guard) = irq.as_ref()
             && alloc::sync::Arc::strong_count(&endpoint) > 1
             && let Some((bytes, n)) = thread.take_pipe_bytes()
         {
             debug_assert!(n <= len);
-            if crate::mm::write_resident_guarded(buf, &bytes[..n], guard) {
-                Ok(n)
-            } else {
-                drop(irq.take());
-                starry_vm::vm_write_slice(buf, &bytes[..n]).map(|_| n).map_err(AxError::from)
+            // This resumes the outer user loop directly, never a nested
+            // copy. Commit a resident mailbox delivery before the next trap.
+            if crate::mm::write_resident_top_level(buf, &bytes[..n], guard) {
+                uctx.set_retval(n);
+                return;
             }
-        } else {
             drop(irq.take());
-            endpoint.complete_short_read(thread, buf, len)
-        };
+            let result = starry_vm::vm_write_slice(buf, &bytes[..n])
+                .map(|_| n as isize).map_err(AxError::from);
+            finish_io(uctx, Sysno::read, result);
+            return;
+        }
+        drop(irq.take());
+        let result = endpoint.complete_short_read(thread, buf, len);
         finish_io(uctx, Sysno::read, result.map(|n| n as isize));
     }
 }

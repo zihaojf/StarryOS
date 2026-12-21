@@ -757,6 +757,21 @@ struct ReleaseInner {
 impl Release {
     #[inline(always)]
     pub(crate) fn retire(&mut self, batch: &mut RetiredData, data: &mut InitialData, last: bool) {
+        // A zero run has nothing to donate. The last name must still
+        // drain real owners accumulated from earlier files.
+        if matches!(data, InitialData::Zero(_)) {
+            if last && (!batch.bytes.is_empty() || !batch.frames.is_empty()) {
+                self.finish(batch);
+            }
+            return;
+        }
+        self.retire_storage(batch, data, last);
+    }
+
+    // Keep frame transfer, allocation and recycler bookkeeping off the
+    // metadata-only path while preserving a single namespace lookup.
+    #[inline(never)]
+    fn retire_storage(&mut self, batch: &mut RetiredData, data: &mut InitialData, last: bool) {
         match batch.collect(data) {
             Ok(false) if !last => {}
             Ok(_) => self.finish(batch),
@@ -836,6 +851,19 @@ impl EphemeralFile {
             return Ok(None);
         }
         copy_initial(src, size).map(Some)
+    }
+
+    /// Consume only a verified zero run. A busy filesystem or a lost
+    /// creator claim leaves both the shared offset and inode untouched.
+    #[inline]
+    pub fn try_commit_zeroes(&mut self, len: usize) -> bool {
+        if len == 0 || len > self.write_room()
+            || !Self::directory(&self.parent).try_append_ephemeral_zeroes(self.id, self.offset, len)
+        {
+            return false;
+        }
+        self.offset += len;
+        true
     }
 
     pub fn commit_write(&mut self, data: InitialData) -> Result<usize, InitialData> {

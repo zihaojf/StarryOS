@@ -108,6 +108,8 @@ impl GlobalAllocator {
     pub fn prezero_idle(&self) {}
     /// No spare frames are held here.
     pub fn prezero_after_fault(&self) {}
+    /// No cached frames on this allocator.
+    pub fn try_take_anon_page(&self, _: bool) -> Option<(usize, bool)> { None }
     /// Fall back to normal allocation with interrupts enabled.
     pub fn take_clean_anon(&self, _: &mut [usize], _: bool) -> usize { 0 }
     /// Fall back to single-page allocations with caller-side clearing.

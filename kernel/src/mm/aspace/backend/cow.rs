@@ -402,13 +402,29 @@ impl CowBackend {
         mapped
     }
 
-    /// Map a bounded prefix using only a present leaf and an existing
-    /// immutable zero page or a pre-cleared private run. A miss consumes no PTE.
+    /// Only use existing leaves. A single write can also consume one detached
+    /// frame on UP without an active realtime timer. Bulk faults still need
+    /// pre-cleared frames. A miss consumes neither a frame nor a PTE.
     pub(crate) fn try_anon_irq_off(
         &self, page: VirtAddr, limit: usize, flags: MappingFlags, access: MappingFlags,
         pt: &mut PageTableCursor,
     ) -> usize {
         debug_assert!(self.is_anonymous() && self.size == PageSize::Size4K);
+        if limit == 1 && access.contains(MappingFlags::WRITE) {
+            // Sparse reservations need one lookup, no speculative neighbours
+            // and no batch scratch space. Never refill under IRQ exclusion.
+            return usize::from(pt.try_map_existing_4k(page, flags, || {
+                let allow_dirty = axtask::SINGLE_CPU && !axtask::future::has_realtime_timer();
+                let (addr, clean) = global_allocator().try_take_anon_page(allow_dirty)?;
+                let va = VirtAddr::from(addr);
+                if !clean {
+                    // SAFETY: the detached page has no other users and no
+                    // PTE can point to it until the callback returns.
+                    unsafe { super::zero_page_4k(va.as_mut_ptr()) };
+                }
+                Some(virt_to_phys(va))
+            }));
+        }
         let count = limit.min(pt.vacant_leaf_capacity(page));
         if count == 0 { return 0; }
         if access.contains(MappingFlags::READ) && !access.contains(MappingFlags::WRITE) {

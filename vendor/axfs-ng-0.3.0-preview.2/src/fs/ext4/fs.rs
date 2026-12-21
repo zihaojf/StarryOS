@@ -740,6 +740,7 @@ impl Ext4Filesystem {
         previous
     }
 
+    #[inline]
     pub(super) fn unlink_ephemeral_into(
         &self,
         parent_ino: u32,

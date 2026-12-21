@@ -443,6 +443,34 @@ impl GlobalAllocator {
         }
     }
 
+    /// Take one anonymous frame without allocating a batch or touching the
+    /// bitmap. Return the direct-map address and whether it is already clean.
+    /// A dirty frame is privately owned and must be cleared before publication.
+    #[inline]
+    pub fn try_take_anon_page(&self, allow_dirty: bool) -> Option<(usize, bool)> {
+        #[cfg(feature = "level-1")]
+        {
+            let _ = allow_dirty;
+            None
+        }
+        #[cfg(not(feature = "level-1"))]
+        {
+            let mut cache = self.page_cache_4k.try_lock()?;
+            let page = if let Some(addr) = cache.zero.pop() {
+                (addr, true)
+            } else if allow_dirty {
+                (cache.general.pop()?, false)
+            } else {
+                return None;
+            };
+            drop(cache);
+            self.record_usage_alloc(UsageKind::VirtMem, PAGE_SIZE);
+            #[cfg(feature = "profile")]
+            crate::profile::record_alloc(UsageKind::VirtMem, 1);
+            Some(page)
+        }
+    }
+
     /// Consume only previously scrubbed pages. No allocator refill, clearing
     /// or bitmap walk while the caller is servicing an IRQ-off fault.
     pub fn take_clean_anon(&self, out: &mut [usize], block: bool) -> usize {

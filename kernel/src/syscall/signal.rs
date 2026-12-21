@@ -136,6 +136,23 @@ pub(crate) fn try_rt_sigprocmask_irq_off(
     Some(Ok(0))
 }
 
+// Compare native words in the ABI image. The generic byte-slice comparison
+// can generate an out-of-line memcmp even for a single signal action.
+#[inline(always)]
+fn action_changed(
+    a: &[u8; size_of::<kernel_sigaction>()],
+    b: &[u8; size_of::<kernel_sigaction>()],
+) -> bool {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    {
+        let word = |bytes: &[u8]| u64::from_ne_bytes(bytes.try_into().unwrap());
+        word(&a[..8]) != word(&b[..8]) || word(&a[8..16]) != word(&b[8..16])
+            || word(&a[16..]) != word(&b[16..])
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    { a != b }
+}
+
 pub(crate) fn try_rt_sigaction_irq_off(
     uctx: &axhal::uspace::UserContext,
     thr: &crate::task::Thread,
@@ -175,7 +192,7 @@ pub(crate) fn try_rt_sigaction_irq_off(
             return None;
         }
         if let Some(bytes) = new_act
-            && bytes != previous
+            && action_changed(&bytes, &previous)
         {
             let act: kernel_sigaction = unsafe { core::mem::transmute(bytes) };
             actions[signo] = act.into();
