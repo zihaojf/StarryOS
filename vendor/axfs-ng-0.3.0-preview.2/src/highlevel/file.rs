@@ -830,7 +830,7 @@ impl EphemeralFile {
     /// Caller verified root credentials and a newly created simple file.
     #[inline]
     pub fn try_create_irq_off(
-        parent: Location, name: &str, mode: NodePermission, gid: u32,
+        parent: Location, name: axfs_ng_vfs::NameKey<'_>, mode: NodePermission, gid: u32,
         flags: FileFlags, generation: &'static AtomicU64,
     ) -> Option<Self> {
         if parent.may_be_mountpoint() || parent.is_root_of_mount() { return None; }

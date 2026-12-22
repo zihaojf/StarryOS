@@ -675,6 +675,21 @@ pub(crate) fn with_vm_path<R>(
     with_vm_path_info::<false, _>(ptr, |path, _| f(path))
 }
 
+/// Read at most eight naturally aligned words under the current UP guard.
+/// Each load has its own exception fixup, including at a page boundary.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline(always)]
+pub(crate) fn resident_path_reader(
+    start: usize, _guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<impl FnMut(usize) -> Option<u64> + '_> {
+    if start & 7 != 0 || check_access(start, 64).is_err() { return None; }
+    Some(move |i| {
+        if i >= 8 { return None; }
+        // SAFETY: checked the full aligned range and this word's index.
+        unsafe { load_user_word(start + 8 * i).ok() }
+    })
+}
+
 /// Fast aligned path reader for nonblocking `try_irq_off` syscalls.
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 pub(crate) fn with_resident_path_words<R>(

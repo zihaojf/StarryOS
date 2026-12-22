@@ -322,21 +322,44 @@ pub(crate) unsafe fn with_local_files<T>(op: impl FnOnce(&FileTable) -> T) -> Op
     Some(op(unsafe { &*inner.as_mut_ptr() }))
 }
 
+/// # Safety
+/// Only at a fresh syscall boundary with no outstanding descriptor borrows.
+/// The operation must not block, schedule, reenter the table or enable IRQs.
 #[inline]
-pub(crate) unsafe fn try_close_ephemeral_irq_off(fd: i32) -> Option<AxResult<isize>> {
+pub(crate) unsafe fn with_local_files_mut<T>(
+    thread: &crate::task::Thread, _guard: &kernel_guard::NoPreemptIrqSave,
+    op: impl FnOnce(&mut FileTable) -> T,
+) -> T {
     debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
-    let curr = current();
-    let handle = curr.as_thread().file_table.try_write()?;
-    let mut inner = handle.try_write()?;
-    let Some(entry) = inner.get(fd as usize) else {
-        return Some(Err(AxError::BadFileDescriptor));
-    };
-    if !matches!(&entry.inner, DescriptorFile::Ephemeral(file) if file.can_close_local()) {
-        return None;
-    }
-    let removed = inner.remove(fd as usize);
-    drop(inner);
-    drop(handle);
+    use core::sync::atomic::{compiler_fence, Ordering};
+    // Both NoPreemptRwLocks use preemption exclusion alone on UP. The
+    // enclosing guard already provides it for the entire operation.
+    compiler_fence(Ordering::Acquire);
+    let handle = unsafe { &*thread.file_table.as_mut_ptr() };
+    let result = op(unsafe { &mut *handle.as_mut_ptr() });
+    compiler_fence(Ordering::Release);
+    result
+}
+
+/// # Safety
+/// Call at syscall entry on the current thread with no active table borrows.
+#[inline]
+pub(crate) unsafe fn try_close_ephemeral_irq_off(
+    thread: &crate::task::Thread, fd: i32, guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<AxResult<isize>> {
+    if !axtask::SINGLE_CPU { return None; }
+    // SAFETY: synchronous close at syscall entry. Only inspect the entry
+    // and detach it here. Release the object outside the table borrow.
+    let removed = unsafe {
+        with_local_files_mut(thread, guard, |inner| {
+            let Some(entry) = inner.get(fd as usize) else { return Some(None) };
+            if !matches!(&entry.inner, DescriptorFile::Ephemeral(file) if file.can_close_local()) {
+                return None;
+            }
+            Some(inner.remove(fd as usize))
+        })
+    }?;
+    if removed.is_none() { return Some(Err(AxError::BadFileDescriptor)); }
     if let Some(FileDescriptor { inner: DescriptorFile::Ephemeral(file), .. }) = removed {
         file.drop_irq_off();
     } else {

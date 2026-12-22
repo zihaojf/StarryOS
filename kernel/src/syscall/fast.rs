@@ -590,7 +590,7 @@ pub(crate) fn try_complete_irq_off(
             .map(|_| 0)
         }
         n if n == Sysno::close as usize => {
-            unsafe { crate::file::try_close_ephemeral_irq_off(uctx.arg0() as i32) }?
+            unsafe { crate::file::try_close_ephemeral_irq_off(thr, uctx.arg0() as i32, guard) }?
         }
         n if n == Sysno::fstat as usize
             || n == Sysno::statx as usize

@@ -619,7 +619,7 @@ impl DirNode {
     #[inline(always)]
     pub unsafe fn try_unlink_ephemeral_with(
         &self,
-        name: &str,
+        key: NameKey<'_>,
         f: impl FnOnce(NameKey<'_>) -> Option<usize>,
     ) -> Option<VfsResult<()>> {
         if self.cache.is_locked() {
@@ -629,7 +629,6 @@ impl DirNode {
         if children.backend_only == 0 {
             return None;
         }
-        let key = NameKey::new(name);
         if !children.entries.is_empty() && children.get(key).is_some() {
             return None;
         }
@@ -916,10 +915,11 @@ impl DirNode {
     #[inline(always)]
     pub unsafe fn try_create_ephemeral_with(
         &self,
-        name: &str,
+        key: NameKey<'_>,
         namespace_epoch: usize,
         f: impl FnOnce(&FileName) -> Option<u32>,
     ) -> Option<(u32, FileName)> {
+        let name = key.text();
         if name.is_empty() || name.len() > 16 || name.as_bytes().contains(&b'/') {
             return None;
         }
@@ -928,7 +928,6 @@ impl DirNode {
             return None;
         }
         let children = unsafe { &mut *self.cache.as_mut_ptr() };
-        let key = NameKey::new(name);
         if (!children.entries.is_empty() && children.get(key).is_some())
             || !children.absent_from_snapshot_key(key, Some(namespace_epoch))
         {

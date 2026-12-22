@@ -85,6 +85,40 @@ impl SharedFsContext {
         self.refill_sibling(prefix, leaf)
     }
 
+    /// Return a pinned directory and an owned kernel copy of its child name.
+    ///
+    /// # Safety
+    /// Hold the UP interrupt and preemption guard. The loader must only
+    /// perform fault-contained little-endian word loads. It must never
+    /// schedule or reenter the filesystem while the prefix is borrowed.
+    #[inline]
+    pub unsafe fn try_recent_create_parent<'a>(
+        &self, load: impl FnMut(usize) -> Option<u64>, out: &'a mut [u8; 8],
+    ) -> Option<(Location, axfs_ng_vfs::NameKey<'a>)> {
+        let guard = self.published.try_lock()?;
+        let parent = guard.recent.as_deref()?;
+        let key = parent.read_leaf(load, out)?;
+        Some((parent.dir.clone(), key))
+    }
+
+    /// # Safety
+    /// Run only on UP with preemption and IRQs disabled. The loader must
+    /// not block, schedule, reenter the filesystem or modify the directory.
+    #[inline]
+    pub unsafe fn try_recent_unlink(
+        &self, load: impl FnMut(usize) -> Option<u64>,
+    ) -> Option<VfsResult<()>> {
+        let guard = self.published.try_lock()?;
+        let parent = guard.recent.as_deref()?;
+        if !parent.ext4_fast { return None; }
+        let mut data = [0; 8];
+        let leaf = parent.read_leaf(load, &mut data)?;
+        let dir = parent.dir.entry().as_dir().ok()?;
+        let inode = dir.downcast_ref::<crate::fs::ext4::Inode>()?;
+        // SAFETY: the caller retains the UP guard through the VFS edit.
+        unsafe { dir.try_unlink_ephemeral_with(leaf, |key| inode.try_unlink_ephemeral_direct(key)) }
+    }
+
     /// Non-blocking `unlink_sibling_at` for IRQ-off ephemeral unlink fast paths.
     #[inline]
     pub fn try_unlink_sibling_irq_off(
@@ -112,7 +146,7 @@ impl SharedFsContext {
                 && let Some(inode) = dir.downcast_ref::<crate::fs::ext4::Inode>()
             {
                 return unsafe {
-                    dir.try_unlink_ephemeral_with(leaf, |key| {
+                    dir.try_unlink_ephemeral_with(axfs_ng_vfs::NameKey::new(leaf), |key| {
                         inode.try_unlink_ephemeral_direct(key)
                     })
                 };
@@ -298,9 +332,41 @@ struct Prefix {
     ancestors: Vec<Location>,
     dir: Location,
     ext4_fast: bool,
+    // Full initial words followed by one masked word, including the slash.
+    // Prefixes longer than the buffer use the ordinary pathname reader.
+    words: [u64; 7],
 }
 
 impl Prefix {
+    /// The prefix was resolved without symlinks. Compare every byte through
+    /// the separator, then accept one short ASCII component from the same
+    /// loads. Never read the next word after a terminator or a fault.
+    #[inline(always)]
+    fn read_leaf<'a>(
+        &self, mut load: impl FnMut(usize) -> Option<u64>, out: &'a mut [u8; 8],
+    ) -> Option<axfs_ng_vfs::NameKey<'a>> {
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let n = self.path.len() + 1;
+        if n > 56 || self.epoch != axfs_ng_vfs::path_epoch() { return None; }
+        let i = n / 8;
+        for j in 0..i {
+            if load(j)? != self.words[j] { return None; }
+        }
+        let mut word = load(i)?;
+        let shift = (n & 7) * 8;
+        if shift != 0 {
+            let mask = (1u64 << shift) - 1;
+            if word & mask != self.words[i] { return None; }
+            let zeros = word.wrapping_sub(ONES) & !word & HIGH;
+            word >>= shift;
+            if zeros == 0 {
+                word |= load(i + 1)? << (64 - shift);
+            }
+        }
+        axfs_ng_vfs::NameKey::from_ascii_leaf(word, out)
+    }
+
     /// Compare exactly the initialized prefix bytes. Both the short path
     /// buffer and most heap strings are word aligned. Use narrower aligned
     /// loads for the tail, never reading bytes beyond either string.
@@ -502,8 +568,14 @@ impl FsContext {
                 .ok()
                 .and_then(|d| d.downcast_ref::<crate::fs::ext4::Inode>())
                 .is_some();
+        let mut words = [0u64; 7];
+        if prefix.len() < 56 {
+            for (i, byte) in prefix.bytes().chain(core::iter::once(b'/')).enumerate() {
+                words[i / 8] |= u64::from(byte) << ((i & 7) * 8);
+            }
+        }
         let new = Arc::new(Prefix {
-            ancestors, base: base.clone(), path: prefix.into(), epoch, dir, ext4_fast,
+            ancestors, base: base.clone(), path: prefix.into(), epoch, dir, ext4_fast, words,
         });
         let old = {
             let mut cache = self.prefixes.lock();

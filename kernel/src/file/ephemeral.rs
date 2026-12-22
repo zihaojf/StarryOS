@@ -140,7 +140,7 @@ impl Ephemeral {
 
     #[inline]
     pub(crate) fn try_create_irq_off(
-        parent: Location, name: &str, mode: axfs_ng_vfs::NodePermission, gid: u32,
+        parent: Location, name: axfs_ng_vfs::NameKey<'_>, mode: axfs_ng_vfs::NodePermission, gid: u32,
         flags: FileFlags,
     ) -> Option<Self> {
         let handle = Self::reserve_irq_off()?;

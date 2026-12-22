@@ -254,6 +254,12 @@ fn try_unlinkat_irq_off(
     if uctx.arg0() as i32 != linux_raw_sys::general::AT_FDCWD || uctx.arg2() != 0 {
         return None;
     }
+    let load = crate::mm::resident_path_reader(uctx.arg1(), guard)?;
+    // SAFETY: run_user retains UP IRQ exclusion and the loader only probes
+    // resident words. A miss has no side effects and takes the normal path.
+    if let Some(result) = unsafe { axfs::FS_CONTEXT.try_recent_unlink(load) } {
+        return Some(result.map(|_| 0));
+    }
     crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
         axfs::FS_CONTEXT.try_unlink_sibling_irq_off(path, sep)
     })
@@ -628,7 +634,7 @@ fn run_user(
             if nr == Sysno::close as usize {
                 let accounting = crate::profile::SyscallGuard::enter(nr);
                 if let Some(res) =
-                    unsafe { crate::file::try_close_ephemeral_irq_off(uctx.arg0() as i32) }
+                    unsafe { crate::file::try_close_ephemeral_irq_off(thr, uctx.arg0() as i32, guard) }
                 {
                     crate::profile::record_syscall_entry(true);
                     crate::syscall::set_result(uctx, res);

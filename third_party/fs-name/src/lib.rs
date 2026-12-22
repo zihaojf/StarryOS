@@ -20,6 +20,30 @@ pub struct NameKey<'a> {
 }
 
 impl<'a> NameKey<'a> {
+    /// Convert a NUL-terminated little-endian word to a single non-dot
+    /// ASCII component. The spelling and digest come from the same value.
+    #[inline(always)]
+    pub fn from_ascii_leaf(word: u64, out: &'a mut [u8; 8]) -> Option<Self> {
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let nul = word.wrapping_sub(ONES) & !word & HIGH;
+        if nul == 0 { return None; }
+        let before = nul.wrapping_sub(1) & !nul;
+        let len = (((before & HIGH) >> 7).wrapping_mul(ONES) >> 56) as usize;
+        let slash = word ^ (ONES * u64::from(b'/'));
+        let bad = word | (slash.wrapping_sub(ONES) & !slash);
+        // Include all bytes preceding NUL, but ignore any trailing garbage.
+        if len == 0 || bad & before & HIGH != 0 { return None; }
+        let leaf = word & before;
+        if leaf == 0x2e || leaf == 0x2e2e { return None; }
+        *out = leaf.to_le_bytes();
+        // SAFETY: bad excludes every high bit preceding the first NUL.
+        let text = unsafe { core::str::from_utf8_unchecked(&out[..len]) };
+        let mut state = HASHER.build_hasher();
+        state.write_u64(leaf);
+        Some(Self { text, hash: state.finish(), short: leaf })
+    }
+
     #[inline(always)]
     pub fn new(text: &'a str) -> Self {
         let mut state = HASHER.build_hasher();

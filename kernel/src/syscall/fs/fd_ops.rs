@@ -169,26 +169,41 @@ pub(crate) fn try_create_irq_off(
         if cred.uid.effective != 0 { return None; }
         cred.gid.effective
     };
-    crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
-        let name = &path[sep.map_or(0, |n| n + 1)..];
-        if name.is_empty() || name.len() > 16 { return None; }
-        let parent = FS_CONTEXT.try_create_parent_irq_off(path, sep)?;
+    let install = |parent: Location, name: axfs_ng_vfs::NameKey<'_>| {
         // As in AccessIdentity::check_location, root has W_OK | X_OK
         // for any directory. as_dir() below rejects other types.
         let mode = NodePermission::from_bits_truncate(
             (uctx.arg3() as u32 & !thread.proc_data.umask()) as u16,
         );
         let limit = thread.proc_data.rlim.read()[RLIMIT_NOFILE].current;
-        let handle = thread.file_table.try_write()?;
-        let mut table = handle.try_write()?;
-        let fd = table.try_install_next_with(limit as usize, || {
+        let make = || {
             let file = Ephemeral::try_create_irq_off(parent, name, mode, gid, access)?;
             Some(crate::file::FileDescriptor {
                 inner: DescriptorFile::Ephemeral(file),
                 cloexec: flags & O_CLOEXEC != 0,
             })
-        })?;
+        };
+        // SAFETY: synchronous create at syscall entry. The nonblocking
+        // filesystem operation does not access the descriptor table.
+        let fd = unsafe {
+            crate::file::with_local_files_mut(thread, guard, |table| {
+                table.try_install_next_with(limit as usize, make)
+            })
+        }?;
         Some(fd as isize)
+    };
+    let load = crate::mm::resident_path_reader(uctx.arg1(), guard)?;
+    let mut leaf = [0; 8];
+    // SAFETY: UP guard is still active and the loader only reads resident
+    // user words, with an exception fixup on each access.
+    if let Some((parent, key)) = unsafe { FS_CONTEXT.try_recent_create_parent(load, &mut leaf) } {
+        return install(parent, key);
+    }
+    crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
+        let name = &path[sep.map_or(0, |n| n + 1)..];
+        if name.is_empty() || name.len() > 16 { return None; }
+        let parent = FS_CONTEXT.try_create_parent_irq_off(path, sep)?;
+        install(parent, axfs_ng_vfs::NameKey::new(name))
     })
 }
 
