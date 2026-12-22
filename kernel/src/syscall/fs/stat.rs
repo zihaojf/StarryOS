@@ -23,7 +23,7 @@ pub(crate) fn try_fstat_irq_off(
     guard: &kernel_guard::NoPreemptIrqSave,
 ) -> Option<AxResult<isize>> {
     use crate::{
-        file::{DescriptorFile, local_descriptor},
+        file::local_descriptor,
         mm::{read_resident_top_level, write_resident_top_level},
     };
     use linux_raw_sys::general::{AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW, STATX__RESERVED};
@@ -76,8 +76,7 @@ pub(crate) fn try_fstat_irq_off(
     // promotes a lazy file, or performs I/O. Only owned fields leave the borrow.
     let snapshot = unsafe {
         local_descriptor(fd, |entry| {
-            let DescriptorFile::Other(file) = entry else { return None };
-            let metadata = file.downcast_ref::<File>()?.inner().try_metadata()?;
+            let metadata = entry.as_file()?.inner().try_metadata()?;
             Some(metadata_to_kstat(&metadata))
         })
     }??;

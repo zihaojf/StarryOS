@@ -84,6 +84,8 @@ pub struct TcpSocket {
 
     general: GeneralOptions,
     rx_closed: AtomicBool,
+    // Accepted loopback endpoints have no smoltcp option storage.
+    accepted_nodelay: AtomicBool,
     was_connected: AtomicBool,
     poll_rx_closed: PollSet,
 }
@@ -100,6 +102,7 @@ impl TcpSocket {
             local: spin::Once::new(),
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
+            accepted_nodelay: AtomicBool::new(false),
             was_connected: AtomicBool::new(false),
             poll_rx_closed: PollSet::new(),
         }
@@ -120,6 +123,10 @@ impl TcpSocket {
         Ok(())
     }
 
+    pub(crate) fn try_staged_io(&self, va: usize, len: usize, write: bool) -> Option<()> {
+        self.local.get()?.try_staged_io(va, len, write)
+    }
+
     pub(crate) fn reserve_read(&self, len: usize) -> bool {
         self.general.can_handoff(len) && self.local.get().is_some_and(Endpoint::reserve_read)
     }
@@ -128,8 +135,13 @@ impl TcpSocket {
         self.local.get().unwrap().finish_read();
     }
 
-    pub(crate) fn try_send_local(&self, data: &[u8], nonblock: bool) -> Option<AxResult<usize>> {
-        self.local.get()?.try_send(data, nonblock || self.general.nonblocking())
+    pub(crate) fn try_send_local(
+        &self,
+        len: usize,
+        nonblock: bool,
+        copy: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Option<AxResult<usize>> {
+        self.local.get()?.try_send(len, nonblock || self.general.nonblocking(), copy)
     }
 
     pub(crate) fn try_recv_local(
@@ -190,6 +202,7 @@ impl TcpSocket {
             local: spin::Once::new(),
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
+            accepted_nodelay: AtomicBool::new(false),
             was_connected: AtomicBool::new(true),
             poll_rx_closed: PollSet::new(),
         };
@@ -202,7 +215,7 @@ impl TcpSocket {
     }
 
     /// Creates a connected loopback TCP socket without allocating a smoltcp metadata slot.
-    fn new_local(local: Endpoint) -> Self {
+    fn new_local(local: Endpoint, no_delay: bool) -> Self {
         let result = Self {
             state: StateLock::new(State::Connected),
             handle: None,
@@ -210,6 +223,7 @@ impl TcpSocket {
             local: spin::Once::new(),
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
+            accepted_nodelay: AtomicBool::new(no_delay),
             was_connected: AtomicBool::new(true),
             poll_rx_closed: PollSet::new(),
         };
@@ -331,8 +345,8 @@ impl Configurable for TcpSocket {
 
         match option {
             O::NoDelay(no_delay) => {
-                **no_delay = if self.is_local() {
-                    true
+                **no_delay = if self.handle.is_none() {
+                    self.accepted_nodelay.load(Ordering::Relaxed)
                 } else {
                     self.with_smol_socket(|socket| !socket.nagle_enabled())
                 };
@@ -371,7 +385,9 @@ impl Configurable for TcpSocket {
 
         match option {
             O::NoDelay(no_delay) => {
-                if !self.is_local() {
+                if self.handle.is_none() {
+                    self.accepted_nodelay.store(*no_delay, Ordering::Relaxed);
+                } else {
                     self.with_smol_socket(|socket| {
                         socket.set_nagle_enabled(!no_delay);
                     });
@@ -521,12 +537,21 @@ impl SocketOps for TcpSocket {
         }
 
         let bound_port = self.bound_endpoint()?.port;
+        // A previous direct client may already be runnable. Give it one
+        // turn before polling the NIC and registering a blocking accept.
+        if axtask::SINGLE_CPU && !self.general.nonblocking()
+            && self.general.recv_timeout().is_none() && LISTEN_TABLE.take_local_turn(bound_port)
+        {
+            axtask::yield_now();
+        }
         let pending = self.general.recv_poller(self, || {
             crate::try_io(|| LISTEN_TABLE.accept(bound_port))
         })?;
         let socket = match pending {
             Pending::Remote(handle) => TcpSocket::new_connected(handle),
-            Pending::Local(local) => TcpSocket::new_local(local),
+            Pending::Local(local) => TcpSocket::new_local(
+                local, self.with_smol_socket(|socket| !socket.nagle_enabled()),
+            ),
         };
         Ok(Socket::Tcp(socket))
     }
@@ -741,6 +766,18 @@ impl SocketOps for TcpSocket {
 }
 
 impl TcpSocket {
+    pub(crate) fn try_select(&self, read: bool, write: bool) -> Option<(bool, bool)> {
+        if let Some(local) = self.local.get() {
+            return local.try_select(read, write);
+        }
+        if !self.is_listening() { return None; }
+        let sockets = SOCKET_SET.inner.try_lock()?;
+        let endpoint = sockets.get::<smol::Socket>(self.handle?).get_bound_endpoint();
+        if endpoint.port == 0 { return None; }
+        LISTEN_TABLE.idle_listener(endpoint.port)?;
+        Some((false, false))
+    }
+
     pub(crate) fn readiness(&self) -> IoEvents {
         if let Some(local) = self.local.get() {
             return local.readiness();

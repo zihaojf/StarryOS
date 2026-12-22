@@ -16,7 +16,7 @@ use crate::{
     mm::copy_from_kernel,
     task::{
         AsThread, ProcessData, ProcessMemory, Thread, VforkDone, add_task_to_table, add_thread_to_table,
-        new_user_task_shared,
+        new_clone_task,
     },
 };
 
@@ -176,11 +176,7 @@ impl CloneArgs {
         let curr = current();
         let old_proc_data = &curr.as_thread().proc_data;
 
-        let mut prepared = PreparedTask::from(new_user_task_shared(
-            curr.clone_name(),
-            new_uctx,
-            set_child_tid,
-        ));
+        let mut prepared = PreparedTask::from(new_clone_task(curr.clone_name()));
         let new_task = prepared.task_mut();
         #[cfg(target_arch = "riscv64")]
         {
@@ -258,7 +254,7 @@ impl CloneArgs {
             proc_data
         };
 
-        new_proc_data.proc.add_thread(tid);
+        let workers = new_proc_data.proc.add_thread_counted(tid);
 
         let parent_files = curr.as_thread().file_table.read();
         let files = if flags.contains(CloneFlags::FILES) {
@@ -275,6 +271,7 @@ impl CloneArgs {
             curr.as_thread().credentials.read().clone(),
             vfork.clone(),
         );
+        thr.prepare_start(new_uctx, set_child_tid);
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }
@@ -303,6 +300,14 @@ impl CloneArgs {
         // Publish first, then sleep with no task, address-space or fd locks.
         if let Some(done) = vfork {
             done.wait();
+        } else if axtask::SINGLE_CPU && flags.contains(CloneFlags::THREAD)
+            && workers.is_multiple_of(32) && workers != 0
+            && curr.sched_policy() == axtask::SCHED_OTHER
+        {
+            // Give ready workers a turn at each full pool's worth of live
+            // threads. This limits stack churn during rapid fan-out on UP
+            // without making each isolated clone yield to its child.
+            axtask::yield_now();
         }
         Ok(tid as _)
     }

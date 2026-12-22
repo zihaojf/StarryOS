@@ -45,6 +45,36 @@ impl Inode {
         })
     }
 
+    #[inline(always)]
+    pub(crate) fn namespace_epoch_direct(&self) -> usize {
+        self.fs.namespace_epoch(self.ino).load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_unlink_ephemeral_direct(&self, key: NameKey<'_>) -> Option<usize> {
+        self.fs.try_unlink_ephemeral_direct(self.ino, key)
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_create_ephemeral_direct(
+        &self,
+        name: &FileName,
+        mode: NodePermission,
+        gid: u32,
+        epoch: usize,
+        generation: &'static AtomicU64,
+    ) -> Option<u32> {
+        let mut fs = self.fs.try_lock_for_create(self.ino, epoch)?;
+        let gid = match self.setgid.load(Ordering::Relaxed) {
+            0 => return None,
+            1 => gid,
+            cached => (cached - 2) as u32,
+        };
+        let id = fs.try_defer_ephemeral(self.ino, name, mode.bits() as _, gid, generation)?;
+        self.fs.bump_namespace_epoch(self.ino);
+        Some(id)
+    }
+
     // First cache publication and first write compete for this fact. Direct
     // I/O and resizing also revoke it, even if the original fd is still lazy.
     pub(super) fn take_initial_empty(&self) -> bool {
@@ -69,6 +99,14 @@ impl Inode {
     pub(crate) fn try_append_ephemeral_zeroes(&self, id: u32, offset: usize, len: usize) -> bool {
         let Some(mut fs) = self.fs.try_lock() else { return false };
         fs.try_append_ephemeral_zeroes(id, offset, len)
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_fill_staged<const NEW_PAGE: bool>(
+        &self, old: u64, end: u64, fill: impl FnOnce() -> bool,
+    ) -> bool {
+        !self.initially_empty.load(Ordering::Acquire)
+            && self.fs.try_fill_staged::<NEW_PAGE>(self.ino, old, end, fill)
     }
 
     pub(crate) fn write_ephemeral(
@@ -489,6 +527,23 @@ impl DirNodeOps for Inode {
         Ok(res)
     }
 
+    fn try_create_ephemeral(
+        &self, name: &FileName, mode: NodePermission, gid: u32,
+        epoch: usize, generation: &'static AtomicU64,
+    ) -> Option<u32> {
+        let mut fs = self.fs.try_lock_for_create(self.ino, epoch)?;
+        // Root creating a regular file inherits the parent group, but
+        // does not inherit the mode bit or need a group membership check.
+        let gid = match self.setgid.load(Ordering::Relaxed) {
+            0 => return None,
+            1 => gid,
+            cached => (cached - 2) as u32,
+        };
+        let id = fs.try_defer_ephemeral(self.ino, name, mode.bits() as _, gid, generation)?;
+        self.fs.bump_namespace_epoch(self.ino);
+        Some(id)
+    }
+
     fn create_ephemeral(
         &self, name: &FileName, permission: NodePermission, owner: Option<(u32, u32)>,
         absent_at: Option<usize>, generation: &'static AtomicU64,
@@ -504,11 +559,11 @@ impl DirNodeOps for Inode {
     }
 
     fn unlink_ephemeral(&self, edit: &mut axfs_ng_vfs::StagedUnlink<'_, '_>) {
-        self.fs.unlink_ephemeral_into(self.ino, edit, false);
+        self.fs.unlink_ephemeral_into::<false>(self.ino, edit);
     }
 
     fn try_unlink_ephemeral(&self, edit: &mut axfs_ng_vfs::StagedUnlink<'_, '_>) {
-        self.fs.unlink_ephemeral_into(self.ino, edit, true);
+        self.fs.unlink_ephemeral_into::<true>(self.ino, edit);
     }
 
     fn create_at_epoch(

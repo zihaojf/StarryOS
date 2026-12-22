@@ -295,6 +295,47 @@ pub(crate) fn try_write_resident(dst: *mut u8, src: &[u8]) -> bool {
         && unsafe { copy_without_faults::<false>(dst, src.as_ptr(), src.len()) }
 }
 
+/// A bounded user range on the nonfaulting top-level syscall path. Verify
+/// both bounds before taking file locks. No user reference is created.
+pub(crate) struct ResidentBuffer<'a> {
+    ptr: *mut u8,
+    len: usize,
+    _guard: &'a kernel_guard::NoPreemptIrqSave,
+}
+
+impl<'a> ResidentBuffer<'a> {
+    #[inline(always)]
+    pub fn new(ptr: *mut u8, len: usize, guard: &'a kernel_guard::NoPreemptIrqSave) -> Option<Self> {
+        debug_assert!(!current().as_thread().is_accessing_user_memory());
+        if len > PAGE_SIZE_4K - (ptr.addr() & (PAGE_SIZE_4K - 1)) { return None; }
+        Self::bounded(ptr, len, guard)
+    }
+
+    /// Unlike a file cache writer, a socket writes only into unpublished
+    /// queue space. It can safely abandon a partial copy on a second-page
+    /// fault. The receive path commits only after the copyout succeeds.
+    #[inline(always)]
+    pub fn bounded(ptr: *mut u8, len: usize, guard: &'a kernel_guard::NoPreemptIrqSave) -> Option<Self> {
+        debug_assert!(!current().as_thread().is_accessing_user_memory());
+        if len > PAGE_SIZE_4K { return None; }
+        check_access(ptr.addr(), len).ok()?;
+        Some(Self { ptr, len, _guard: guard })
+    }
+
+    #[inline(always)]
+    pub fn load(&self, dst: &mut [u8]) -> bool {
+        // SAFETY: both ranges cover dst.len(). The exception fixup runs
+        // with the IRQ guard still held and does not resolve the fault.
+        dst.len() == self.len && unsafe { user_copy(dst.as_mut_ptr(), self.ptr, self.len) == 0 }
+    }
+
+    #[inline(always)]
+    pub fn store(&self, src: &[u8]) -> bool {
+        // SAFETY: a read can be shorter at EOF, never longer than requested.
+        src.len() <= self.len && unsafe { user_copy(self.ptr, src.as_ptr(), src.len()) == 0 }
+    }
+}
+
 /// Load from user memory on the top-level IRQ-off syscall fast path without
 /// resolving page faults or repeating the nested user-access check.
 #[inline(always)]
@@ -544,6 +585,7 @@ unsafe fn load_user_word(addr: usize) -> AxResult<u64> {
 /// fixup and cannot cross a page boundary. Stop before loading the next
 /// word if this one contains the terminator.
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline(always)]
 fn copy_path_words<const SPLIT: bool, const N: usize, const RESIDENT: bool>(
     start: usize,
     storage: &mut [MaybeUninit<u64>; N],
@@ -884,6 +926,17 @@ impl VmBytes {
             }
             #[cfg(target_arch = "riscv64")]
             if len & 127 == 0 {
+                // LASX already scans four vectors at once. On RV64, prove
+                // zero suffixes in O(pages) before the scalar loop. Rounding
+                // up only rereads verified bytes inside the original input.
+                let mut scan_len = len;
+                if RESIDENT && axtask::SINGLE_CPU && len >= PAGE_SIZE_4K {
+                    let curr = current();
+                    let memory = curr.as_thread().proc_data.memory.read();
+                    if let Some(space) = memory.aspace.try_lock() {
+                        scan_len = space.zero_scan_prefix(start, len).next_multiple_of(128);
+                    }
+                }
                 let scan = || {
                     let bits: usize;
                     // SAFETY: each iteration consumes 128 aligned bytes with
@@ -908,13 +961,19 @@ impl VmBytes {
                             bits = inout(reg) 0usize => bits,
                             word = out(reg) _,
                             addr = inout(reg) start => _,
-                            end = in(reg) start + len,
+                            end = in(reg) start + scan_len,
                             options(nostack),
                         );
                     }
                     bits == 0
                 };
-                let zero = if RESIDENT { scan() } else { access_user_memory(scan) };
+                let zero = if scan_len == 0 {
+                    true
+                } else if RESIDENT {
+                    scan()
+                } else {
+                    access_user_memory(scan)
+                };
                 if zero {
                     self.ptr = self.ptr.wrapping_add(len);
                     self.len = 0;
@@ -1045,6 +1104,59 @@ impl Write for VmBytesMut {
 }
 
 impl IoBufMut for VmBytesMut {
+    unsafe fn write_staged_pages(&mut self, pages: &[&[u8]]) -> Option<axio::Result<usize>> {
+        if !axtask::SINGLE_CPU || !(3..=33).contains(&pages.len())
+            || axtask::future::has_realtime_timer()
+        {
+            return self.write_page_batch(pages);
+        }
+        let offset = self.ptr.addr() & (PAGE_SIZE_4K - 1);
+        let head = usize::from(offset != 0);
+        if head != 0 && pages[0].len() != PAGE_SIZE_4K - offset {
+            return self.write_page_batch(pages);
+        }
+        // A full frame-sized slice must be aligned by the caller's contract.
+        let whole = pages[head..].iter().take_while(|p| p.len() == PAGE_SIZE_4K).count();
+        if whole < 2 {
+            return self.write_page_batch(pages);
+        }
+        let len = pages.iter().try_fold(0usize, |sum, page| sum.checked_add(page.len()))?;
+        if len > self.len || check_access(self.ptr.addr(), len).is_err() { return None; }
+
+        // Commit the prefix first. After any successful write, only report
+        // bytes actually consumed, even if the suffix faults.
+        let mut done = 0;
+        if head != 0 {
+            match self.write_page_batch(&pages[..head]) {
+                Some(Ok(n)) if n == pages[0].len() => done = n,
+                partial => return partial,
+            }
+        }
+        let mapped = {
+            let curr = current();
+            let mem = curr.as_thread().proc_data.memory();
+            let mut count = 0;
+            if let Some(mut space) = mem.aspace.try_lock() {
+                // SAFETY: the caller pins the full frames throughout remapping.
+                count = unsafe {
+                    space.map_staged_rx(VirtAddr::from(self.ptr.addr()), &pages[head..head + whole])
+                };
+            }
+            count
+        };
+        self.advance_direct_rx(mapped * PAGE_SIZE_4K);
+        done += mapped * PAGE_SIZE_4K;
+        if head + mapped == pages.len() {
+            return Some(Ok(done));
+        }
+        // No address space lock across a potentially faulting copy.
+        match self.write_page_batch(&pages[head + mapped..]) {
+            Some(Ok(n)) => Some(Ok(done + n)),
+            _ if done != 0 => Some(Ok(done)),
+            other => other,
+        }
+    }
+
     fn write_page_batch(&mut self, pages: &[&[u8]]) -> Option<axio::Result<usize>> {
         let len = pages.iter().try_fold(0usize, |sum, page| sum.checked_add(page.len()))?;
         if len > self.len || check_access(self.ptr.addr(), len).is_err() { return None; }
@@ -1089,6 +1201,21 @@ impl IoBufMut for VmBytesMut {
     fn remaining_mut(&self) -> usize {
         self.len
     }
+}
+
+/// Confirm that a whole user buffer aliases the immutable queued pages.
+/// Called with the stream lock held, so never block on the address space.
+pub fn matches_staged(va: usize, frames: &[usize], rx: bool) -> bool {
+    if !axtask::SINGLE_CPU || !(3..=33).contains(&frames.len())
+        || !va.is_multiple_of(PAGE_SIZE_4K) || axtask::future::has_realtime_timer()
+        || check_access(va, frames.len() * PAGE_SIZE_4K).is_err()
+    {
+        return false;
+    }
+    let curr = current();
+    let mem = curr.as_thread().proc_data.memory();
+    let Some(mut space) = mem.aspace.try_lock() else { return false };
+    space.matches_staged(VirtAddr::from(va), frames, rx)
 }
 
 /// Stages resident private 4K COW pages from the current task for zero-copy loopback TX.

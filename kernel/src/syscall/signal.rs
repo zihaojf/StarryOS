@@ -45,24 +45,26 @@ pub fn sys_rt_sigprocmask(
     let sig = &curr.as_thread().signal;
     let old = sig.blocked();
 
-    if let Some(oldset) = oldset.nullable() {
-        oldset.vm_write(old)?;
-    }
-
-    if let Some(set) = set.nullable() {
-        let set = unsafe { set.vm_read_uninit()?.assume_init() };
-
-        let set = match how as u32 {
+    // Input and output may overlap. Snapshot the input before copying
+    // out, including when an unaligned word took the fault-capable path.
+    let next = if let Some(set) = set.nullable() {
+        let bytes = set.cast::<[u8; 8]>().vm_read()?;
+        let set = SignalSet::from_u64(u64::from_ne_bytes(bytes));
+        Some(match how as u32 {
             SIG_BLOCK => old | set,
             SIG_UNBLOCK => old & !set,
             SIG_SETMASK => set,
             _ => return Err(AxError::InvalidInput),
-        };
-
+        })
+    } else {
+        None
+    };
+    if let Some(oldset) = oldset.nullable() {
+        oldset.cast::<[u8; 8]>().vm_write(old.as_u64().to_ne_bytes())?;
+    }
+    if let Some(set) = next && set != old {
         debug!("sys_rt_sigprocmask <= {set:?}");
-        if set != old {
-            sig.set_blocked(set);
-        }
+        sig.set_blocked(set);
     }
 
     Ok(0)

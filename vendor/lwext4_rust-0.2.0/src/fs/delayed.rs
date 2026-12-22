@@ -93,6 +93,26 @@ impl DirectoryNames {
         Ok(())
     }
 
+    // Probe an existing table only. Never reuse a tombstone until the
+    // terminating empty bucket proves there is no later duplicate.
+    #[inline(always)]
+    fn resident_vacancy(&self, key: NameKey<'_>) -> Option<usize> {
+        let cap = self.buckets.len();
+        if self.len >= cap / 2 { return None; }
+        let mut first = None;
+        let mut i = key.hash() as usize & (cap - 1);
+        for _ in 0..8 {
+            match &self.buckets[i] {
+                Bucket::Live(e) if e.name.matches(key) => return None,
+                Bucket::Deleted if first.is_none() => first = Some(i),
+                Bucket::Empty => return first.or((self.used < cap - cap / 4).then_some(i)),
+                _ => {}
+            }
+            i = (i + 1) & (cap - 1);
+        }
+        None
+    }
+
     fn vacant(&mut self, key: NameKey<'_>) -> Ext4Result<usize> {
         loop {
             let cap = self.buckets.len();
@@ -130,12 +150,18 @@ impl DirectoryNames {
         let cap = self.buckets.len();
         self.len -= 1;
         // The last bucket of a chain can immediately terminate probes.
-        self.buckets[index] = if matches!(self.buckets[(index + 1) & (cap - 1)], Bucket::Empty) {
+        let replacement = if matches!(self.buckets[(index + 1) & (cap - 1)], Bucket::Empty) {
             self.used -= 1;
             Bucket::Empty
         } else {
             Bucket::Deleted
         };
+        let old = mem::replace(&mut self.buckets[index], replacement);
+        if matches!(&old, Bucket::Live(e) if e.name.is_shared()) {
+            drop(old);
+        } else {
+            mem::forget(old);
+        }
         if cap > (if warm { 512 } else { 32 }) && self.len == cap / 8 {
             let _ = self.resize(cap / 4);
         }
@@ -356,7 +382,7 @@ impl Reservations {
 // bits select a stable primary cell. Only simultaneous live generations
 // require a map. Published directory cookies may still point at empty or
 // reused cells, so every external lookup checks the complete inode id.
-const SLOTS: usize = 16;
+const SLOTS: usize = 64;
 const MAX_PRIMARY: usize = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -491,7 +517,7 @@ impl<P> PendingNodes<P> {
         slot
     }
 
-    #[inline]
+    #[inline(always)]
     fn reserve(&mut self, id: u32) -> (Slot, &mut Option<Pending<P>>) {
         let mut slot = Slot(id & self.mask);
         // Ids start at FIRST and increase by exactly one. A collision
@@ -530,7 +556,7 @@ impl<P> PendingNodes<P> {
         self.links[next as usize].prev = prev;
     }
 
-    #[inline]
+    #[inline(always)]
     fn append(&mut self, slot: Slot, data: bool) {
         let head = data as usize;
         let prev = self.links[head].prev;
@@ -640,7 +666,7 @@ impl<P: StagedPages> Delayed<P> {
             // A private zero prefix has neither a data owner nor a VFS node.
             // An *empty* writeback Weak is required, not just an expired pin.
             let (generation, ticket) = node.pins.creator?;
-            if generation.load(core::sync::atomic::Ordering::Acquire) == ticket {
+            if generation.load(core::sync::atomic::Ordering::Relaxed) == ticket {
                 return Some(StagedUnlink::Pinned(id));
             }
             if node.allocated {
@@ -709,6 +735,49 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             }
         }
         Ok(())
+    }
+
+    /// Extend only inside the last reserved block. Equivalent to
+    /// resize_staged when neither the block count nor the payload changes.
+    #[inline]
+    pub fn try_fill_reserved_tail(
+        &mut self, id: u32, old: u64, end: u64, fill: impl FnOnce() -> bool,
+    ) -> bool {
+        if end <= old || end > self.delayed.byte_limit as u64 {
+            return false;
+        }
+        let Some(p) = self.delayed.nodes.get_mut(id) else {
+            return self.extend_pending(self.disk_ino(id), Some(old), end, fill);
+        };
+        if p.allocated || p.attr.size != old || end > p.attr.blocks * 512 {
+            return false;
+        }
+        if !fill() { return false; }
+        p.attr.size = end;
+        true
+    }
+
+    /// Extend a pending inode after a nonblocking new-page fill. The
+    /// mount lock protects both the free-space check and reservation.
+    #[inline]
+    pub fn try_fill_staged_page(
+        &mut self, id: u32, old: u64, end: u64, fill: impl FnOnce() -> bool,
+    ) -> bool {
+        if end <= old || end > self.delayed.byte_limit as u64
+            || self.check_growth(old, end).is_err()
+        {
+            return false;
+        }
+        let Some(p) = self.delayed.nodes.get_mut(id) else {
+            return self.extend_pending(self.disk_ino(id), Some(old), end, fill);
+        };
+        if p.allocated || p.attr.size != old || p.data.len() as u64 > old {
+            return false;
+        }
+        // No operation after a successful fill can allocate or fail.
+        if !fill() { return false; }
+        self.delayed.reserved.resize(&mut p.attr, end);
+        true
     }
 
     // Return the old size so ensure_len only invalidates caches on growth.
@@ -856,7 +925,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             Err(e) if e.code == ENOENT as i32 => {}
             Err(e) => return Err(e),
         }
-        self.stage_regular(parent, &NameKey::new(name).owned(), mode, owner, true, |_, attr| attr.clone())
+        self.stage_regular::<_, false>(parent, &NameKey::new(name).owned(), mode, owner, true, |_, attr| attr.clone())
     }
 
     /// The caller holds the filesystem lock. Only a revalidated directory
@@ -867,7 +936,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         &mut self, parent: u32, name: &FileName, mode: u32, owner: Option<(u32, u32)>,
         absent: bool, generation: &'static core::sync::atomic::AtomicU64,
     ) -> Ext4Result<Option<u32>> {
-        self.stage_regular(parent, name, mode, owner, absent, |pins, attr| {
+        self.stage_regular::<_, false>(parent, name, mode, owner, absent, |pins, attr| {
             let ticket = generation.load(core::sync::atomic::Ordering::Relaxed);
             pins.creator = Some((generation, ticket));
             attr.ino
@@ -878,12 +947,25 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         &mut self, parent: u32, name: &FileName, mode: u32, owner: Option<(u32, u32)>,
         absent: bool, create: impl FnOnce(u32) -> Arc<T>,
     ) -> Ext4Result<Option<Arc<T>>> {
-        self.stage_regular(parent, name, mode, owner, absent, |pins, attr| {
+        self.stage_regular::<_, false>(parent, name, mode, owner, absent, |pins, attr| {
             pins.file_node(|| create(attr.ino))
         })
     }
 
-    fn stage_regular<T>(
+    /// The caller revalidated the snapshot under the filesystem lock.
+    /// A miss cannot allocate, publish a name, or consume a generation.
+    pub fn try_defer_ephemeral(
+        &mut self, parent: u32, name: &FileName, mode: u32, gid: u32,
+        generation: &'static core::sync::atomic::AtomicU64,
+    ) -> Option<u32> {
+        self.stage_regular::<_, true>(parent, name, mode, Some((0, gid)), true, |pins, attr| {
+            let ticket = generation.load(core::sync::atomic::Ordering::Relaxed);
+            pins.creator = Some((generation, ticket));
+            attr.ino
+        }).ok().flatten()
+    }
+
+    fn stage_regular<T, const RESIDENT: bool>(
         &mut self, parent: u32, name: &FileName, mode: u32, owner: Option<(u32, u32)>,
         absent: bool, publish: impl FnOnce(&mut InodePins, &FileAttr) -> T,
     ) -> Ext4Result<Option<T>> {
@@ -901,7 +983,18 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if self.low_space(4) {
             return Ok(None);
         }
-        if self.delayed.nodes.len >= self.delayed.file_limit
+        if RESIDENT {
+            let nodes = &self.delayed.nodes;
+            let n = ((FIRST + self.delayed.next) & nodes.mask) as usize;
+            // reserve() can grow the slab or allocate an overflow slot.
+            // No intervening edit is possible while borrowing &mut self.
+            if !absent || nodes.len >= self.delayed.file_limit
+                || !nodes.blocks.get(n / SLOTS)
+                    .and_then(|b| b.records.get(n % SLOTS)).is_some_and(Option::is_none)
+            {
+                return Ok(None);
+            }
+        } else if self.delayed.nodes.len >= self.delayed.file_limit
             && let Some(id) = self.delayed.oldest() {
             self.materialize_for(id, MaterializeReason::FileLimit)?;
         }
@@ -911,9 +1004,17 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         // Acquire the parent handle before borrowing the insertion slot.
         // Look up its disk entry only after rejecting any in-memory collision.
         let directory = if absent { None } else { Some(self.inode_ref(parent)?) };
-        let names = self.delayed.names.for_create(parent)?;
         let key = name.key();
-        let index = names.vacant(key)?;
+        let (names, index) = if RESIDENT {
+            let names = &mut self.delayed.names.current;
+            if names.parent != parent { return Ok(None); }
+            let Some(index) = names.resident_vacancy(key) else { return Ok(None) };
+            (names, index)
+        } else {
+            let names = self.delayed.names.for_create(parent)?;
+            let index = names.vacant(key)?;
+            (names, index)
+        };
         if let Some(dir) = directory {
             match dir.lookup(key.text()) {
                 Ok(_) => return Err((EEXIST as i32).into()),
@@ -922,6 +1023,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             }
         }
         if self.delayed.unallocated >= u32::from_le(self.inner.sb.free_inodes_count) {
+            if RESIDENT { return Ok(None); }
             return Err((ENOSPC as i32).into());
         }
         let id = FIRST + self.delayed.next;
@@ -966,7 +1068,14 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if matches!(names.buckets[index], Bucket::Empty) {
             names.used += 1;
         }
-        names.buckets[index] = Bucket::Live(NamedInode { id, slot: position, name: name.clone() });
+        // SAFETY: vacant()/resident_vacancy() only return Empty or Deleted
+        // buckets, which carry no drop glue.
+        unsafe {
+            core::ptr::write(
+                &mut names.buckets[index],
+                Bucket::Live(NamedInode { id, slot: position, name: name.clone() }),
+            );
+        }
         names.len += 1;
         self.delayed.unallocated += 1;
         self.delayed.nodes.append(position, false);

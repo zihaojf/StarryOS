@@ -443,6 +443,32 @@ impl GlobalAllocator {
         }
     }
 
+    /// Take a zeroed file frame without a bitmap allocation. The caller
+    /// owns it and must return it as one PageCache page, even on failure.
+    #[inline]
+    pub fn try_take_file_page(&self) -> Option<usize> {
+        #[cfg(feature = "level-1")]
+        { None }
+        #[cfg(not(feature = "level-1"))]
+        {
+            let addr = {
+                let mut cache = self.page_cache_4k.try_lock()?;
+                // Leave the scrubbed reserve for anonymous faults.
+                cache.file.pop().or_else(|| cache.general.pop())?
+            };
+            // SAFETY: the frame was removed from the free stack. Its entire
+            // tail must be initialized before exposure through a file mapping.
+            #[cfg(target_pointer_width = "64")]
+            unsafe { page_table_multiarch::zero_page_4k(addr as *mut u8) };
+            #[cfg(not(target_pointer_width = "64"))]
+            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, PAGE_SIZE) };
+            self.record_usage_alloc(UsageKind::PageCache, PAGE_SIZE);
+            #[cfg(feature = "profile")]
+            crate::profile::record_alloc(UsageKind::PageCache, 1);
+            Some(addr)
+        }
+    }
+
     /// Take one anonymous frame without allocating a batch or touching the
     /// bitmap. Return the direct-map address and whether it is already clean.
     /// A dirty frame is privately owned and must be cleared before publication.
@@ -459,7 +485,7 @@ impl GlobalAllocator {
             let page = if let Some(addr) = cache.zero.pop() {
                 (addr, true)
             } else if allow_dirty {
-                (cache.general.pop()?, false)
+                (cache.general.pop().or_else(|| cache.file.pop())?, false)
             } else {
                 return None;
             };
@@ -706,6 +732,15 @@ impl GlobalAllocator {
         #[cfg(not(feature = "level-1"))]
         {
             let mut cache = self.page_cache_4k.lock();
+            // Preserve the same LIFO order and reserve policy. Fall back
+            // to the per-frame drain path if the entire batch cannot fit.
+            let stack = &mut cache.general;
+            if !matches!(kind, UsageKind::PageCache) && num_pages <= PAGE_CACHE_CAP - stack.len {
+                let end = stack.len + num_pages;
+                stack.pages[stack.len..end].copy_from_slice(addrs);
+                stack.len = end;
+                return;
+            }
             for &pos in addrs {
                 if !cache.try_push(pos, kind) {
                     let mut palloc = self.palloc.lock();

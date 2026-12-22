@@ -36,6 +36,15 @@ pub trait IoBufMut {
     /// Optional scatter-source write under one destination access guard.
     fn write_page_batch(&mut self, _pages: &[&[u8]]) -> Option<crate::Result<usize>> { None }
 
+    /// Writes a batch of immutable pages, optionally retaining COW references.
+    ///
+    /// # Safety
+    /// Every slice must lie within one kernel direct-mapped 4 KiB COW frame
+    /// held immutable by a staged TX reference through the end of this call.
+    unsafe fn write_staged_pages(&mut self, pages: &[&[u8]]) -> Option<crate::Result<usize>> {
+        self.write_page_batch(pages)
+    }
+
     /// Low three address bits of the next contiguous buffer, when known.
     fn write_offset_mod8(&self) -> Option<usize> { None }
 

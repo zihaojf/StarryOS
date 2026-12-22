@@ -94,10 +94,10 @@ pub type BitAlloc256M = BitAllocCascade16<BitAlloc16M>;
 pub struct BitAllocCascade16<T: BitAlloc> {
     /// for each bit, 1 indicates available, 0 indicates inavailable
     bitset: u16,
-    // Negative cache for aligned four-page requests. A failed subtree
+    // Negative cache for aligned 4, 8 and 16-page requests. A failed subtree
     // stays exhausted until a page is returned to it. This avoids rescanning
     // a fragmented prefix on every block fault.
-    exhausted4: u16,
+    exhausted: [u16; 3],
     sub: [T; 16],
 }
 
@@ -106,7 +106,7 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
 
     const DEFAULT: Self = BitAllocCascade16 {
         bitset: 0,
-        exhausted4: 0,
+        exhausted: [0; 3],
         sub: [T::DEFAULT; 16],
     };
 
@@ -133,8 +133,13 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
         if base.is_none() && align_log2 < usize::BITS as usize {
             let align = 1usize << align_log2;
             if size != 0 && size <= align && T::CAP % align == 0 {
-                let block4 = size == 4 && align == 4;
-                let mut candidates = if block4 { self.bitset & !self.exhausted4 } else { self.bitset };
+                let blocked = if size == align && (2..=4).contains(&align_log2) {
+                    Some(&mut self.exhausted[align_log2 - 2])
+                } else {
+                    None
+                };
+                let mut candidates = self.bitset & !blocked.as_deref().copied().unwrap_or(0);
+                let mut blocked = blocked;
                 while candidates != 0 {
                     let i = candidates.trailing_zeros() as usize;
                     let sub = &mut self.sub[i];
@@ -142,8 +147,8 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
                         self.bitset.set_bit(i, !sub.is_empty());
                         return Some(i * T::CAP + offset);
                     }
-                    if block4 {
-                        self.exhausted4.set_bit(i, true);
+                    if let Some(bits) = blocked.as_deref_mut() {
+                        bits.set_bit(i, true);
                     }
                     candidates &= candidates - 1;
                 }
@@ -164,7 +169,7 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
     fn dealloc(&mut self, key: usize) -> bool {
         let i = key / T::CAP;
         self.bitset.set_bit(i, true);
-        self.exhausted4.set_bit(i, false);
+        for bits in &mut self.exhausted { bits.set_bit(i, false); }
         self.sub[i].dealloc(key % T::CAP)
     }
 
@@ -188,7 +193,7 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
             } else {
                 T::CAP
             };
-            self.exhausted4.set_bit(i, false);
+            for bits in &mut self.exhausted { bits.set_bit(i, false); }
             success = success && self.sub[i].dealloc_contiguous(begin, end - begin);
             self.bitset.set_bit(i, !self.sub[i].is_empty());
         }
@@ -239,7 +244,7 @@ impl<T: BitAlloc> BitAllocCascade16<T> {
             } else {
                 T::CAP
             };
-            self.exhausted4.set_bit(i, false);
+            for bits in &mut self.exhausted { bits.set_bit(i, false); }
             f(&mut self.sub[i], begin..end);
             self.bitset.set_bit(i, !self.sub[i].is_empty());
         }
@@ -453,6 +458,28 @@ mod tests {
         assert_eq!(ba.alloc_contiguous(None, 4, 2), None);
         ba.insert(12..16);
         assert_eq!(ba.alloc_contiguous(None, 4, 2), Some(12));
+    }
+
+    #[test]
+    fn invalidate_each_aligned_size_on_return() {
+        for log in 2..=4 {
+            let n = 1 << log;
+            let mut ba = BitAlloc4K::default();
+            ba.insert(0..n - 1);
+            ba.insert(256..256 + n);
+            assert_eq!(ba.alloc_contiguous(None, n, log), Some(256));
+            assert_eq!(ba.alloc_contiguous(None, n, log), None);
+            assert!(ba.dealloc(n - 1));
+            assert_eq!(ba.alloc_contiguous(None, n, log), Some(0));
+            ba.insert(0..1);
+            assert_eq!(ba.alloc_contiguous(None, n, log), None);
+            assert!(ba.dealloc_contiguous(1, n - 1));
+            assert_eq!(ba.alloc_contiguous(None, n, log), Some(0));
+            ba.insert(0..1);
+            assert_eq!(ba.alloc_contiguous(None, n, log), None);
+            ba.insert(n..2 * n);
+            assert_eq!(ba.alloc_contiguous(None, n, log), Some(n));
+        }
     }
 
     #[test]

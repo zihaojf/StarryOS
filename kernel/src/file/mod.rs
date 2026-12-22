@@ -209,14 +209,28 @@ impl_downcast!(sync FileLike);
 pub(crate) enum DescriptorFile {
     Pipe(pipe::PipeDescriptor),
     Ephemeral(Ephemeral),
+    // An open File remains concrete for borrowed I/O. It owns exactly the
+    // same open description as a type-erased Arc, including for dup and fork.
+    Fs(Arc<File>),
     Other(Arc<dyn FileLike>),
 }
 
 impl DescriptorFile {
+    #[inline(always)]
+    pub(crate) fn as_file(&self) -> Option<&File> {
+        match self {
+            Self::Fs(file) => Some(file),
+            // FileLike objects may also be installed outside openat.
+            Self::Other(file) => file.downcast_ref::<File>(),
+            _ => None,
+        }
+    }
+
     fn always_ready(&self) -> bool {
         match self {
             Self::Ephemeral(_) => true,
             Self::Pipe(_) => false,
+            Self::Fs(file) => file.always_read_write_ready(),
             Self::Other(file) => file.always_read_write_ready(),
         }
     }
@@ -226,6 +240,7 @@ impl DescriptorFile {
         match self {
             Self::Ephemeral(_) => IoEvents::IN | IoEvents::OUT,
             Self::Pipe(pipe) => pipe.readiness(),
+            Self::Fs(file) => file.readiness(),
             Self::Other(file) => file.readiness(),
         }
     }
@@ -235,6 +250,8 @@ impl DescriptorFile {
     pub(crate) fn pin(&self) -> Self {
         match self {
             Self::Pipe(pipe) => Self::Other(pipe.endpoint.clone()),
+            // The pinned slow path also serves direct-memory writes.
+            Self::Fs(file) => Self::Other(file.clone()),
             other => other.clone(),
         }
     }
@@ -243,6 +260,7 @@ impl DescriptorFile {
         match self {
             Self::Pipe(pipe) => pipe.endpoint,
             Self::Ephemeral(handle) => handle.file(),
+            Self::Fs(file) => file,
             Self::Other(file) => file,
         }
     }
@@ -251,7 +269,8 @@ impl DescriptorFile {
         match self {
             Self::Ephemeral(handle) => handle.write(&mut src),
             Self::Pipe(pipe) => pipe.write(&mut src),
-            Self::Other(file) => {
+            entry @ (Self::Fs(_) | Self::Other(_)) => {
+                let file = entry.into_file();
                 if let Some(f) = file.downcast_ref::<File>()
                     && let Some(result) = f.discard(src.ptr, src.len)
                 {
@@ -318,7 +337,11 @@ pub(crate) unsafe fn try_close_ephemeral_irq_off(fd: i32) -> Option<AxResult<isi
     let removed = inner.remove(fd as usize);
     drop(inner);
     drop(handle);
-    drop(removed);
+    if let Some(FileDescriptor { inner: DescriptorFile::Ephemeral(file), .. }) = removed {
+        file.drop_irq_off();
+    } else {
+        drop(removed);
+    }
     Some(Ok(0))
 }
 

@@ -2,7 +2,7 @@ use alloc::{
     borrow::{Cow, ToOwned},
     collections::vec_deque::VecDeque,
     string::String,
-    sync::{Arc, Weak},
+    sync::Arc,
     vec::Vec,
 };
 
@@ -30,10 +30,10 @@ pub struct SharedFsContext {
 }
 
 // The most recent proof belongs to exactly this published root/cwd.
-// Eviction from the shared prefix cache must still release the directory.
+// Keeping it strong avoids Weak::upgrade + Arc::drop on every IRQ-off op.
 struct Published {
     fs: Arc<FsContext>,
-    recent: Weak<Prefix>,
+    recent: Option<Arc<Prefix>>,
 }
 
 impl SharedFsContext {
@@ -41,7 +41,7 @@ impl SharedFsContext {
         Self {
             published: kspin::SpinNoPreempt::new(Published {
                 fs: Arc::new(ctx),
-                recent: Weak::new(),
+                recent: None,
             }),
             writers: Mutex::new(()),
         }
@@ -75,7 +75,7 @@ impl SharedFsContext {
         if leaf.is_empty() || matches!(leaf, "." | "..") {
             return None;
         }
-        let cached = self.published.lock().recent.upgrade();
+        let cached = self.published.lock().recent.clone();
         if let Some(parent) = cached
             && parent.epoch == axfs_ng_vfs::path_epoch()
             && parent.same_bytes(prefix.as_bytes())
@@ -86,6 +86,7 @@ impl SharedFsContext {
     }
 
     /// Non-blocking `unlink_sibling_at` for IRQ-off ephemeral unlink fast paths.
+    #[inline]
     pub fn try_unlink_sibling_irq_off(
         &self, path: &str, separator: Option<usize>,
     ) -> Option<VfsResult<()>> {
@@ -93,8 +94,8 @@ impl SharedFsContext {
             if path.is_empty() || matches!(path, "." | "..") {
                 return None;
             }
-            let dir = self.published.try_lock()?.fs.current_dir.clone();
-            return dir.try_unlink_ephemeral_leaf(path);
+            let published = self.published.try_lock()?;
+            return unsafe { published.fs.current_dir.try_unlink_ephemeral_leaf_irq_off(path) };
         };
         if path.as_bytes().get(sep) != Some(&b'/') {
             return None;
@@ -103,11 +104,37 @@ impl SharedFsContext {
         if leaf.is_empty() || matches!(leaf, "." | "..") {
             return None;
         }
-        let parent = self.published.try_lock()?.recent.upgrade()?;
+        let published = self.published.try_lock()?;
+        let parent = published.recent.as_deref()?;
         if parent.epoch == axfs_ng_vfs::path_epoch() && parent.same_bytes(prefix.as_bytes()) {
-            return parent.dir.try_unlink_ephemeral_leaf(leaf);
+            if parent.ext4_fast
+                && let Ok(dir) = parent.dir.entry().as_dir()
+                && let Some(inode) = dir.downcast_ref::<crate::fs::ext4::Inode>()
+            {
+                return unsafe {
+                    dir.try_unlink_ephemeral_with(leaf, |key| {
+                        inode.try_unlink_ephemeral_direct(key)
+                    })
+                };
+            }
+            return unsafe { parent.dir.try_unlink_ephemeral_leaf_irq_off(leaf) };
         }
         None
+    }
+
+    /// Never refresh a stale prefix while interrupts are disabled.
+    #[inline]
+    pub fn try_create_parent_irq_off(&self, path: &str, separator: Option<usize>) -> Option<Location> {
+        let published = self.published.try_lock()?;
+        let Some(sep) = separator else {
+            return Some(published.fs.current_dir.clone());
+        };
+        if sep == 0 || path.as_bytes().get(sep) != Some(&b'/') { return None; }
+        let parent = published.recent.as_deref()?;
+        if parent.epoch != axfs_ng_vfs::path_epoch() || !parent.same_bytes(&path.as_bytes()[..sep]) {
+            return None;
+        }
+        Some(parent.dir.clone())
     }
 
     /// Fast lookup of the recently cached parent directory for `openat(O_CREAT)`.
@@ -124,7 +151,7 @@ impl SharedFsContext {
         }
         let (fs, base, epoch) = {
             let mut published = self.published.lock();
-            if let Some(parent) = published.recent.upgrade()
+            if let Some(parent) = published.recent.as_deref()
                 && parent.epoch == axfs_ng_vfs::path_epoch()
                 && parent.same_bytes(prefix.as_bytes())
             {
@@ -135,7 +162,7 @@ impl SharedFsContext {
             let epoch = axfs_ng_vfs::path_epoch();
             let found = fs.prefixes.lock().find(base, prefix, epoch);
             if let Some(parent) = found {
-                let old = core::mem::replace(&mut published.recent, Arc::downgrade(&parent));
+                let old = core::mem::replace(&mut published.recent, Some(parent.clone()));
                 drop(published);
                 drop(old);
                 return (parent.epoch == axfs_ng_vfs::path_epoch()).then(|| parent.dir.clone());
@@ -146,9 +173,9 @@ impl SharedFsContext {
         let old = {
             let mut published = self.published.lock();
             if Arc::ptr_eq(&published.fs, &fs) {
-                core::mem::replace(&mut published.recent, Arc::downgrade(&parent))
+                core::mem::replace(&mut published.recent, Some(parent.clone()))
             } else {
-                Weak::new()
+                None
             }
         };
         drop(old);
@@ -167,7 +194,7 @@ impl SharedFsContext {
             let epoch = axfs_ng_vfs::path_epoch();
             let found = fs.prefixes.lock().find(base, prefix, epoch);
             if let Some(parent) = found {
-                let old = core::mem::replace(&mut published.recent, Arc::downgrade(&parent));
+                let old = core::mem::replace(&mut published.recent, Some(parent.clone()));
                 drop(published);
                 drop(old);
                 if parent.epoch != axfs_ng_vfs::path_epoch() {
@@ -181,9 +208,9 @@ impl SharedFsContext {
         let old = {
             let mut published = self.published.lock();
             if Arc::ptr_eq(&published.fs, &fs) {
-                core::mem::replace(&mut published.recent, Arc::downgrade(&parent))
+                core::mem::replace(&mut published.recent, Some(parent.clone()))
             } else {
-                Weak::new()
+                None
             }
         };
         drop(old);
@@ -270,6 +297,7 @@ struct Prefix {
     epoch: usize,
     ancestors: Vec<Location>,
     dir: Location,
+    ext4_fast: bool,
 }
 
 impl Prefix {
@@ -287,11 +315,19 @@ impl Prefix {
         if (left.addr() | right.addr()) & 7 != 0 {
             return self.path.as_bytes() == path;
         }
-        let mut i = 0;
-        // SAFETY: the inputs have the same length and 8-byte alignment.
-        // Each step consumes a complete integer, largest first, leaving
-        // the current offset aligned for the next smaller integer.
+        // Fast exact paths for common short directory prefixes (e.g. "/var/tmp").
         unsafe {
+            if len == 8 {
+                return left.cast::<u64>().read() == right.cast::<u64>().read();
+            }
+            if len == 4 {
+                return left.cast::<u32>().read() == right.cast::<u32>().read();
+            }
+            if len == 16 {
+                return left.cast::<u64>().read() == right.cast::<u64>().read()
+                    && left.add(8).cast::<u64>().read() == right.add(8).cast::<u64>().read();
+            }
+            let mut i = 0;
             while len - i >= 8 {
                 if left.add(i).cast::<u64>().read() != right.add(i).cast::<u64>().read() {
                     return false;
@@ -458,8 +494,16 @@ impl FsContext {
             if !dir.is_dir() { return None; }
         }
         if axfs_ng_vfs::path_epoch() != epoch { return None; }
+        let ext4_fast = !dir.may_be_mountpoint()
+            && !dir.is_root_of_mount()
+            && dir
+                .entry()
+                .as_dir()
+                .ok()
+                .and_then(|d| d.downcast_ref::<crate::fs::ext4::Inode>())
+                .is_some();
         let new = Arc::new(Prefix {
-            ancestors, base: base.clone(), path: prefix.into(), epoch, dir,
+            ancestors, base: base.clone(), path: prefix.into(), epoch, dir, ext4_fast,
         });
         let old = {
             let mut cache = self.prefixes.lock();

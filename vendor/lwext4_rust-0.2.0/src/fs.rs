@@ -97,6 +97,9 @@ struct ClosedPage {
 
 struct PendingFile {
     ino: u32,
+    // An empty disk inode may have a reserved but unwritten tail. Only the
+    // prefix below data.len() has backing bytes. Reads zero the remainder.
+    len: u64,
     data: Vec<u8>,
 }
 
@@ -346,7 +349,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
     fn writeback(&mut self, slot: usize) -> Ext4Result<()> {
         let Some(file) = self.pending[slot].take() else { return Ok(()) };
-        let len = file.data.len() as u64;
+        let len = file.len;
         let result = (|| {
             let mut inode = self.inode_ref(file.ino)?;
             inode.set_len(len)?;
@@ -467,8 +470,8 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             ext4_fs_free_inode(&mut inode.inner).context("free unlinked inode")?;
         }
         if let Some(slot) = self.pending_slot(ino) {
-            let len = self.pending[slot].take().unwrap().data.len();
-            self.reserved -= self.blocks_for(len as u64);
+            let len = self.pending[slot].take().unwrap().len;
+            self.reserved -= self.blocks_for(len);
         }
         if !self.closed.is_empty() {
             self.closed.retain(|p| p.ino != ino);
@@ -498,7 +501,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         let ino=self.disk_ino(ino);
 
         if let Some(slot) = self.pending_slot(ino) {
-            return Ok(self.pending[slot].as_ref().unwrap().data.len() as u64);
+            return Ok(self.pending[slot].as_ref().unwrap().len);
         }
         Ok(self.load_inode(ino)?.size())
     }
@@ -598,7 +601,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         self.load_inode(ino)?.get_attr(attr);
         attr.ino=self.visible_ino(ino);
         if let Some(slot) = self.pending_slot(ino) {
-            attr.size = self.pending[slot].as_ref().unwrap().data.len() as u64;
+            attr.size = self.pending[slot].as_ref().unwrap().len;
             attr.blocks = self.blocks_for(attr.size) * (attr.block_size / 512);
         }
         Ok(())
@@ -617,10 +620,12 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         let ino=self.disk_ino(ino);
 
         if let Some(slot) = self.pending_slot(ino) {
-            let data = &self.pending[slot].as_ref().unwrap().data;
-            let start = offset.min(data.len() as u64) as usize;
-            let n = buf.len().min(data.len() - start);
-            buf[..n].copy_from_slice(&data[start..start + n]);
+            let file = self.pending[slot].as_ref().unwrap();
+            let n = file.len.saturating_sub(offset).min(buf.len() as u64) as usize;
+            let start = offset.min(file.data.len() as u64) as usize;
+            let copied = n.min(file.data.len() - start);
+            buf[..copied].copy_from_slice(&file.data[start..start + copied]);
+            buf[copied..n].fill(0);
             return Ok(n);
         }
         if self.closed.is_empty() { return self.load_inode(ino)?.read_at(buf, offset); }
@@ -705,6 +710,30 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         self.make_space(end)?;
         self.inode_ref(ino)?.write_at(buf, offset)
     }
+
+    // Continue buffered growth of an initially empty inode. Reserve space
+    // before publishing the new EOF. No allocation, I/O or eviction here.
+    // The first write into the unbacked suffix goes through writeback()
+    // and materializes the complete length before submitting data.
+    #[inline]
+    fn extend_pending(
+        &mut self, ino: u32, expected: Option<u64>, end: u64, fill: impl FnOnce() -> bool,
+    ) -> bool {
+        if end > self.delayed.byte_limit as u64 { return false; }
+        let Some(slot) = self.pending_slot(ino) else { return false };
+        let old = self.pending[slot].as_ref().unwrap().len;
+        if expected.is_some_and(|n| n != old) { return false; }
+        if end <= old { return expected.is_none(); }
+        // Keep the deferred run within the direct page cache. Sparse
+        // jumps and larger files use ordinary ext4 block allocation.
+        if end - old > 4096 || end > 512 * 4096 { return false; }
+        let needed = self.blocks_for(end) - self.blocks_for(old);
+        if self.low_space(needed + 64) || !fill() { return false; }
+        self.pending[slot].as_mut().unwrap().len = end;
+        self.reserved += needed;
+        true
+    }
+
     pub fn ensure_len(&mut self, ino: u32, end: u64, on_growth: impl FnOnce()) -> Ext4Result<()> {
         if end > self.delayed.byte_limit as u64 { self.materialize_for(ino, MaterializeReason::ByteLimit)?; }
         if let Some(old) = self.resize_staged(ino, end, true)? {
@@ -716,9 +745,15 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         let ino=self.disk_ino(ino);
 
         let mut on_growth = Some(on_growth);
+        if end > SMALL_BYTES as u64 && self.extend_pending(ino, None, end, || {
+            on_growth.take().unwrap()();
+            true
+        }) {
+            return Ok(());
+        }
         if end != 0 && end <= SMALL_BYTES as u64 {
             let existing = self.pending_slot(ino);
-            let old = existing.map(|i| self.pending[i].as_ref().unwrap().data.len());
+            let old = existing.map(|i| self.pending[i].as_ref().unwrap().len as usize);
             if old.is_some_and(|n| end <= n as u64) { return Ok(()); }
             if old.is_some() || {
                 let inode = self.load_inode(ino)?;
@@ -735,11 +770,12 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
                         self.writeback(slot)?;
                     }
                     let mut file = self.pending[slot].take().unwrap_or_else(|| PendingFile {
-                        ino, data: Vec::new(),
+                        ino, len: 0, data: Vec::new(),
                     });
                     if file.data.try_reserve(end as usize - file.data.len()).is_ok() {
                         on_growth.take().unwrap()();
                         file.data.resize(end as usize, 0);
+                        file.len = end;
                         self.pending[slot] = Some(file);
                         self.reserved += needed;
                         return Ok(());

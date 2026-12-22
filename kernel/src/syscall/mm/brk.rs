@@ -29,7 +29,7 @@ pub(crate) fn adjust_brk<const NOWAIT: bool>(memory: &ProcessMemory, addr: usize
         let start = VirtAddr::from(before.min(after));
         let size = before.abs_diff(after);
         let result = if after > before {
-            space.map_brk(start, size, MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER)
+            space.map_brk::<NOWAIT>(start, size, MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER)
         } else {
             if NOWAIT && !space.simple_anon_edit(start, size, false) { return None; }
             space.unmap(start, size)

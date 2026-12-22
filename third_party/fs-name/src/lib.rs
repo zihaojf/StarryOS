@@ -5,11 +5,11 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use core::hash::{BuildHasher, Hasher};
-use hashbrown::DefaultHashBuilder;
-use spin::Lazy;
+use foldhash::fast::FixedState;
 
 // Both layers need the same seed, including lookups initiated inside ext4.
-static HASHER: Lazy<DefaultHashBuilder> = Lazy::new(DefaultHashBuilder::default);
+// FixedState is const-initialized, avoiding Lazy's atomic/fence on every call.
+const HASHER: FixedState = FixedState::with_seed(0x9e37_79b9_7f4a_7c15);
 
 /// A borrowed name and its digest. Only constructors in this crate can pair them.
 #[derive(Clone, Copy)]
@@ -20,19 +20,25 @@ pub struct NameKey<'a> {
 }
 
 impl<'a> NameKey<'a> {
-    #[inline]
+    #[inline(always)]
     pub fn new(text: &'a str) -> Self {
         let mut state = HASHER.build_hasher();
         // Short components are common in temporary and build directories.
-        // Pack their complete spelling once, without an unaligned word load.
-        let mut short = 0;
-        if text.len() <= 8 {
-            for &byte in text.as_bytes().iter().rev() {
-                short = (short << 8) | u64::from(byte);
+        // Pack their complete spelling once; use an aligned word load at 8 bytes.
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut short = 0u64;
+        if len <= 8 {
+            if len == 8 && bytes.as_ptr().addr() & 7 == 0 {
+                short = unsafe { bytes.as_ptr().cast::<u64>().read().to_le() };
+            } else {
+                for &byte in bytes.iter().rev() {
+                    short = (short << 8) | u64::from(byte);
+                }
             }
             state.write_u64(short);
         } else {
-            state.write(text.as_bytes());
+            state.write(bytes);
         }
         Self { text, hash: state.finish(), short }
     }
@@ -110,7 +116,12 @@ impl FileName {
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    pub fn is_shared(&self) -> bool {
+        matches!(self.text, Text::Shared(_))
+    }
+
+    #[inline(always)]
     pub fn as_str(&self) -> &str {
         match &self.text {
             Text::Short { len, word } => {

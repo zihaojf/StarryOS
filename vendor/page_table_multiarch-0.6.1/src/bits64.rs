@@ -50,6 +50,10 @@ pub struct PageTable64<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     // allocation. None selects the recursive walk for larger trees.
     owned_tables: Option<ArrayVec<TableFrame, 24>>,
     root_dirty: u32,
+    // One exact match per address space. No frame pointers or references
+    // are retained. An empty list represents an invalid proof.
+    verified_start: usize,
+    verified_frames: ArrayVec<usize, 33>,
     #[cfg(feature = "copy-from")]
     borrowed_entries: bitmaps::Bitmap<ENTRY_COUNT>,
     #[cfg(feature = "copy-from")]
@@ -67,6 +71,8 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             root_paddr,
             owned_tables: Some(ArrayVec::new()),
             root_dirty: 0,
+            verified_start: 0,
+            verified_frames: ArrayVec::new(),
             #[cfg(feature = "copy-from")]
             borrowed_entries: bitmaps::Bitmap::new(),
             #[cfg(feature = "copy-from")]
@@ -94,6 +100,67 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         }
         let off = size.align_offset(vaddr.into());
         Ok((entry.paddr().add(off), entry.flags(), size))
+    }
+
+    /// Check current user-readable, non-writable 4 KiB mappings against
+    /// pinned physical frames without editing any PTE or retaining pointers.
+    #[inline]
+    pub fn matches_readonly_4k(&mut self, start: M::VirtAddr, frames: &[usize]) -> bool {
+        let addr = start.into();
+        // Shared subtrees may be edited through a different root. Never
+        // retain a proof for them. Restrict this slot to one leaf table.
+        let mut private = !frames.is_empty()
+            && frames.len() <= self.verified_frames.capacity()
+            && frames.len() <= ENTRY_COUNT - p1_index(addr);
+        #[cfg(feature = "copy-from")]
+        {
+            let root_index = (addr >> (12 + 9 * (M::LEVELS - 1))) & (ENTRY_COUNT - 1);
+            private &= !self.borrowed_entries.get(root_index)
+                && !self.lent_subtrees.load(core::sync::atomic::Ordering::Acquire);
+        }
+        if private && self.verified_start == addr
+            && self.verified_frames.len() == frames.len()
+            && self.verified_frames.iter().zip(frames).all(|(a, b)| a == b)
+        {
+            return true;
+        }
+        if !self.walk_readonly_4k(start, frames) { return false; }
+        if private {
+            self.verified_frames.clear();
+            self.verified_frames.try_extend_from_slice(frames).unwrap();
+            self.verified_start = addr;
+        }
+        true
+    }
+
+    fn walk_readonly_4k(&self, start: M::VirtAddr, mut frames: &[usize]) -> bool {
+        let mut addr = start.into();
+        if !PageSize::Size4K.is_aligned(addr)
+            || frames.len() > (usize::MAX - addr) / PAGE_SIZE_4K
+        {
+            return false;
+        }
+        let read = MappingFlags::USER | MappingFlags::READ;
+        while !frames.is_empty() {
+            let mut table = self.table_of(self.root_paddr);
+            for level in (1..M::LEVELS).rev() {
+                let i = (addr >> (12 + 9 * level)) & (ENTRY_COUNT - 1);
+                let Ok(next) = self.next_table(&table[i]) else { return false };
+                table = next;
+            }
+            let i = p1_index(addr);
+            let count = frames.len().min(ENTRY_COUNT - i);
+            for (pte, &pa) in table[i..i + count].iter().zip(frames) {
+                if !pte.is_present() || pte.paddr().as_usize() != pa
+                    || (pte.flags() & (read | MappingFlags::WRITE)) != read
+                {
+                    return false;
+                }
+            }
+            frames = &frames[count..];
+            addr += count * PAGE_SIZE_4K;
+        }
+        true
     }
 
     /// Number of slots left in an existing leaf table, including this
@@ -181,6 +248,9 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     ///
     /// The TLB will be flushed automatically when the cursor is dropped.
     pub fn cursor(&mut self) -> PageTable64Cursor<'_, M, PTE, H> {
+        // Every software modification to a private leaf goes through a
+        // cursor. Invalidate even if a caller will touch an unrelated range.
+        self.verified_frames.clear();
         PageTable64Cursor::new(self)
     }
 }
@@ -341,6 +411,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         }
     }
 
+    #[inline]
     fn next_table_mut<'a>(&mut self, entry: &PTE) -> PagingResult<&'a mut [PTE]> {
         if entry.paddr().as_usize() == 0 {
             Err(PagingError::NotMapped)
@@ -412,6 +483,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         Ok((p1e, PageSize::Size4K))
     }
 
+    #[inline]
     fn get_entry_mut(&mut self, vaddr: M::VirtAddr, remap: bool) -> PagingResult<(&mut PTE, PageSize)> {
         let vaddr: usize = vaddr.into();
         let p3 = if M::LEVELS == 3 {
@@ -650,19 +722,16 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         Self::queue_flush(&mut self.flusher, vaddr);
     }
 
+    #[inline]
     fn queue_flush(flusher: &mut TlbFlusher<M>, vaddr: M::VirtAddr) {
-        match flusher {
-            TlbFlusher::None => {
-                let mut arr = ArrayVec::new();
-                arr.push(vaddr);
-                *flusher = TlbFlusher::Array(arr);
+        // Insert the first address in place, just like subsequent ones.
+        if matches!(flusher, TlbFlusher::None) {
+            *flusher = TlbFlusher::Array(ArrayVec::new());
+        }
+        if let TlbFlusher::Array(arr) = flusher {
+            if arr.try_push(vaddr).is_err() {
+                *flusher = TlbFlusher::Full;
             }
-            TlbFlusher::Array(arr) => {
-                if arr.try_push(vaddr).is_err() {
-                    *flusher = TlbFlusher::Full;
-                }
-            }
-            TlbFlusher::Full => {}
         }
     }
 
@@ -883,12 +952,14 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             let index = p1_index(base);
             let dst = child.inner.leaf_4k_mut(base, src.len())
                 .map_err(|err| (base.into(), err))?;
-            for (i, entry) in src.iter_mut().enumerate().skip(first) {
+            let count = src.len() - first;
+            let base_va = base + first * PAGE_SIZE_4K;
+            let dst_slice = &mut dst[index + first..index + first + count];
+            for (i, (entry, slot)) in src[first..].iter_mut().zip(dst_slice.iter_mut()).enumerate() {
                 if !entry.is_present() {
                     continue;
                 }
-                let va: M::VirtAddr = (base + i * PAGE_SIZE_4K).into();
-                let slot = &mut dst[index + i];
+                let va: M::VirtAddr = (base_va + i * PAGE_SIZE_4K).into();
                 if !slot.is_unused() {
                     return Err((va, PagingError::AlreadyMapped));
                 }
@@ -905,6 +976,39 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             }
         }
         Ok(())
+    }
+
+    /// Visit the consecutive resident 4 KiB prefix, walking each leaf
+    /// table only once. Stop at a hole, a huge page, or the first entry
+    /// rejected by the callback. Unchanged entries need no invalidation.
+    /// As with remap, retire displaced frames only after flushing the cursor.
+    #[inline]
+    pub fn update_present_4k(
+        &mut self,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
+        mut update: impl FnMut(PhysAddr, MappingFlags) -> Option<(PhysAddr, MappingFlags)>,
+    ) {
+        let mut addr = start.into();
+        let limit = end.into();
+        if !PageSize::Size4K.is_aligned(addr) || !PageSize::Size4K.is_aligned(limit) {
+            return;
+        }
+        while let Ok(Some((base, entries, PageSize::Size4K))) = self.inner.next_leaf_mut(addr, limit) {
+            if base != addr { break; }
+            for entry in entries {
+                if !entry.is_present() { return; }
+                let old = entry.paddr();
+                let flags = entry.flags();
+                let Some((new, perm)) = update(old, flags) else { return };
+                if old != new || flags != perm {
+                    entry.set_paddr(new);
+                    entry.set_flags(perm, false);
+                    Self::queue_flush(&mut self.flusher, addr.into());
+                }
+                addr += PAGE_SIZE_4K;
+            }
+        }
     }
 
     /// Remaps the mapping starting at `vaddr`, updates both the physical
@@ -1036,8 +1140,21 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         entries: &mut [PTE],
         on_unmap: &mut impl FnMut(PhysAddr),
     ) {
+        // Down-growing stacks often have a long untouched prefix.
+        // Test a cache line at a time, skipping only genuinely unused PTEs.
+        // Non-present entries carrying software state still need clearing.
+        let mut skip = 0usize;
+        if entries.first().is_some_and(|entry| entry.is_unused()) {
+            while let Some(group) = entries[skip..].first_chunk::<8>() {
+                if !group.iter().fold(true, |empty, entry| empty & entry.is_unused()) {
+                    break;
+                }
+                skip += group.len();
+            }
+        }
+        let base = base + skip * PAGE_SIZE_4K;
         let mut need_push = !matches!(flusher, TlbFlusher::Full);
-        for (i, entry) in entries.iter_mut().enumerate() {
+        for (i, entry) in entries[skip..].iter_mut().enumerate() {
             if entry.is_present() {
                 let frame = entry.paddr();
                 entry.clear();

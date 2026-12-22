@@ -112,6 +112,28 @@ impl core::fmt::Display for RecvError {
 #[cfg(feature = "std")]
 impl std::error::Error for RecvError {}
 
+/// An immutable suffix of a local datagram, retained until consumption.
+/// Segments must be nonempty up to the full length reserved in the RX ring.
+#[cfg(feature = "alloc")]
+pub trait LocalPayload: core::any::Any + core::fmt::Debug + Send + Sync {
+    fn segment(&self, offset: usize) -> &[u8];
+}
+
+/// A queued immutable payload can be shared by independently reserved packets.
+#[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+pub type LocalPayloadRef = alloc::sync::Arc<dyn LocalPayload>;
+/// Targets without atomic pointers retain exclusive ownership of each payload.
+#[cfg(all(feature = "alloc", not(target_has_atomic = "ptr")))]
+pub type LocalPayloadRef = alloc::boxed::Box<dyn LocalPayload>;
+
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+struct Loan {
+    slot: usize,
+    head: usize,
+    payload: LocalPayloadRef,
+}
+
 /// A User Datagram Protocol socket.
 ///
 /// A UDP socket is bound to a specific endpoint, and owns transmit and receive
@@ -121,6 +143,10 @@ pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
     connected_peer: Option<IpEndpoint>,
     rx_buffer: PacketBuffer<'a>,
+    // The original FIFO owns packet boundaries, capacity and readiness.
+    // A nonempty reservation has a unique, stable address until dequeue.
+    #[cfg(feature = "alloc")]
+    loans: alloc::collections::VecDeque<Loan>,
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
@@ -137,6 +163,8 @@ impl<'a> Socket<'a> {
             endpoint: IpListenEndpoint::default(),
             connected_peer: None,
             rx_buffer,
+            #[cfg(feature = "alloc")]
+            loans: alloc::collections::VecDeque::new(),
             tx_buffer,
             hop_limit: None,
             #[cfg(feature = "async")]
@@ -249,6 +277,8 @@ impl<'a> Socket<'a> {
         self.tx_buffer.reset();
         self.connected_peer = None;
         self.rx_buffer.reset();
+        #[cfg(feature = "alloc")]
+        self.loans.clear();
 
         #[cfg(feature = "async")]
         {
@@ -387,11 +417,137 @@ impl<'a> Socket<'a> {
         Ok(())
     }
 
+    /// Reserve the complete packet before acquiring a local payload.
+    /// A failed producer leaves neither a descriptor nor a partial packet.
+    #[cfg(feature = "alloc")]
+    pub fn receive_local_parts<E>(
+        &mut self, size: usize, metadata: UdpMetadata,
+        fill: impl FnOnce(
+            &mut [u8], Option<&LocalPayloadRef>,
+        ) -> Result<Option<(usize, LocalPayloadRef)>, E>,
+    ) -> Option<Result<(), E>> {
+        let loans = &mut self.loans;
+        let result = self.rx_buffer.try_enqueue_contiguous(size, metadata, |buf| {
+            // A hint only. It may belong to an unrelated sender. The
+            // producer must validate the entire suffix before reuse.
+            let last = loans.back().map(|loan| &loan.payload);
+            if let Some((head, payload)) = fill(buf, last)? {
+                assert!(head < size);
+                loans.push_back(Loan { slot: buf.as_ptr() as usize, head, payload });
+            }
+            Ok(())
+        })?;
+        #[cfg(feature = "async")]
+        if result.is_ok() {
+            self.rx_waker.wake();
+        }
+        Some(result)
+    }
+
+    /// Check before receive_local_parts with the same exclusive borrow.
+    /// No allocation or callback is required for one more deferred packet.
+    #[cfg(feature = "alloc")]
+    pub fn can_extend_local_parts(&self) -> bool {
+        #[cfg(feature = "async")]
+        if self.rx_waker.is_registered() { return false; }
+        !self.loans.is_empty() && self.loans.len() < self.loans.capacity()
+    }
+
+    /// Commit both queues only after a successful transfer. Leave ordinary
+    /// packets, zero-length packets, and the last pin to the normal receiver.
+    #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
+    pub fn try_read_local_parts(
+        &mut self, len: usize,
+        transfer: impl FnOnce(&mut [u8], &UdpMetadata, &LocalPayloadRef) -> Option<()>,
+    ) -> Option<()> {
+        let loan = self.loans.front()?;
+        if alloc::sync::Arc::strong_count(&loan.payload) < 2 { return None; }
+        self.rx_buffer.dequeue_with(|meta, buf| {
+            if buf.is_empty() || buf.len() != len || buf.as_ptr() as usize != loan.slot {
+                return Err(());
+            }
+            transfer(&mut buf[..loan.head], meta, &loan.payload).ok_or(())
+        }).ok()?.ok()?;
+        self.loans.pop_front();
+        Some(())
+    }
+
+    /// Small IRQ-off reads must leave deferred copies to an ordinary call.
+    #[cfg(feature = "alloc")]
+    pub fn has_local_parts(&self) -> bool {
+        !self.loans.is_empty()
+    }
+
+    #[cfg(feature = "alloc")]
+    fn front_has_parts(&mut self) -> bool {
+        self.loans.front().is_some_and(|loan| {
+            self.rx_buffer.peek().is_ok_and(|(_, buf)| {
+                !buf.is_empty() && buf.as_ptr() as usize == loan.slot
+            })
+        })
+    }
+
+    /// Copy a ready datagram without materializing pinned pages. A peek
+    /// or a failed copy leaves the packet queued, including its endpoint.
+    #[cfg(feature = "alloc")]
+    pub fn try_recv_contiguous<T>(
+        &mut self,
+        peek: bool,
+        copy: impl FnOnce(&[u8], &UdpMetadata) -> Option<T>,
+    ) -> Option<T> {
+        if self.has_local_parts() {
+            return None;
+        }
+        if peek {
+            let (payload, metadata) = self.peek().ok()?;
+            return copy(payload, metadata);
+        }
+        self.rx_buffer
+            .dequeue_with(|metadata, payload| copy(payload, metadata).ok_or(()))
+            .ok()?
+            .ok()
+    }
+
+    /// Return the head, full datagram size, endpoint and pinned suffix.
+    /// Ordinary packets, short buffers and peeks use the contiguous API.
+    #[cfg(feature = "alloc")]
+    pub fn take_local_parts(&mut self, capacity: usize) -> Option<(
+        &[u8], usize, UdpMetadata, LocalPayloadRef,
+    )> {
+        if !self.front_has_parts() || self.rx_buffer.peek().ok()?.1.len() > capacity {
+            return None;
+        }
+        let (meta, buf) = self.rx_buffer.dequeue().ok()?;
+        let loan = self.loans.pop_front().unwrap();
+        Some((&buf[..loan.head], buf.len(), meta, loan.payload))
+    }
+
+    // Materialize in the original reservation for generic receivers. The
+    // rejected dequeue retains the packet for both peek and a later read.
+    #[cfg(feature = "alloc")]
+    fn materialize_front(&mut self) {
+        if !self.front_has_parts() { return; }
+        let loan = self.loans.pop_front().unwrap();
+        let _ = self.rx_buffer.dequeue_with(|_, buf| {
+            let out = &mut buf[loan.head..];
+            let mut off = 0;
+            while off < out.len() {
+                let part = loan.payload.segment(off);
+                assert!(!part.is_empty());
+                out[off..off + part.len()].copy_from_slice(part);
+                off += part.len();
+            }
+            Err::<(), ()>(())
+        });
+    }
+
     /// Dequeue a packet received from a remote endpoint, and return the endpoint as well
     /// as a pointer to the payload.
     ///
     /// This function returns `Err(Error::Exhausted)` if the receive buffer is empty.
     pub fn recv(&mut self) -> Result<(&[u8], UdpMetadata), RecvError> {
+        #[cfg(feature = "alloc")]
+        self.materialize_front();
         let (remote_endpoint, payload_buf) =
             self.rx_buffer.dequeue().map_err(|_| RecvError::Exhausted)?;
 
@@ -429,6 +585,8 @@ impl<'a> Socket<'a> {
     ///
     /// It returns `Err(Error::Exhausted)` if the receive buffer is empty.
     pub fn peek(&mut self) -> Result<(&[u8], &UdpMetadata), RecvError> {
+        #[cfg(feature = "alloc")]
+        self.materialize_front();
         let endpoint = self.endpoint;
         self.rx_buffer.peek().map_err(|_| RecvError::Exhausted).map(
             |(remote_endpoint, payload_buf)| {

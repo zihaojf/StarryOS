@@ -21,6 +21,8 @@ use super::{
     pages_in,
 };
 
+// Reference updates can race with preemption even on a single CPU when
+// the last network pin is dropped outside the original address-space lock.
 // A private frame starts with one owner. Each counter counts only the extra
 // owners; the last release therefore sees zero. Explicit hugetlb uses its head PFN.
 // THPs use one count per constituent frame so one sibling can split alone.
@@ -30,6 +32,10 @@ struct FrameCounters {
 }
 
 static FRAME_COUNTERS: Once<Vec<FrameCounters>> = Once::new();
+static PRIMARY_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PRIMARY_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static PRIMARY_PTR: core::sync::atomic::AtomicPtr<AtomicU32> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 pub(in crate::mm::aspace) fn init_frame_counters() -> AxResult {
     FRAME_COUNTERS.try_call_once(|| -> AxResult<_> {
@@ -44,28 +50,77 @@ pub(in crate::mm::aspace) fn init_frame_counters() -> AxResult {
             counts.resize_with(pages, || AtomicU32::new(0));
             banks.push(FrameCounters { first_pfn, counts });
         }
+        // Cache the largest bank for O(1), fence-free lookups (hits high RAM on LA64).
+        if let Some(best) = banks.iter().max_by_key(|b| b.counts.len()) {
+            PRIMARY_BASE.store(best.first_pfn, Ordering::Relaxed);
+            PRIMARY_LEN.store(best.counts.len(), Ordering::Relaxed);
+            PRIMARY_PTR.store(best.counts.as_ptr().cast_mut(), Ordering::Relaxed);
+        }
         Ok(banks)
     })?;
     Ok(())
 }
 
-#[inline]
+#[inline(always)]
 fn frame_counter(frame: PhysAddr) -> &'static AtomicU32 {
     let pfn = frame.as_usize() >> 12;
+    let idx = pfn.wrapping_sub(PRIMARY_BASE.load(Ordering::Relaxed));
+    if idx < PRIMARY_LEN.load(Ordering::Relaxed) {
+        // SAFETY: PRIMARY_PTR points into the leaked/static `FRAME_COUNTERS` Vec
+        // and idx < len.
+        return unsafe { &*PRIMARY_PTR.load(Ordering::Relaxed).add(idx) };
+    }
     // LoongArch can have distinct low and high RAM banks with a large MMIO hole.
     FRAME_COUNTERS.get().unwrap().iter()
         .find_map(|bank| bank.counts.get(pfn.wrapping_sub(bank.first_pfn)))
         .expect("COW frame outside allocator RAM")
 }
 
-#[inline]
-pub(in crate::mm::aspace) fn share_frame(frame: PhysAddr) -> AxResult {
-    let counter = frame_counter(frame);
-    if axtask::SINGLE_CPU {
-        let n = counter.load(Ordering::Relaxed);
-        let next = n.checked_add(1).ok_or(AxError::NoMemory)?;
-        counter.store(next, Ordering::Relaxed);
+#[inline(always)]
+fn retain_counter_local(counter: &AtomicU32) -> AxResult {
+    let n = counter.load(Ordering::Relaxed);
+    if n < i32::MAX as u32 {
+        counter.store(n + 1, Ordering::Relaxed);
         return Ok(());
+    }
+    Err(AxError::NoMemory)
+}
+
+#[inline(always)]
+fn release_last_owner_local(frame: PhysAddr) -> bool {
+    release_counter_local(frame_counter(frame))
+}
+
+#[inline(always)]
+fn release_counter_local(counter: &AtomicU32) -> bool {
+    let n = counter.load(Ordering::Relaxed);
+    if n != 0 {
+        counter.store(n - 1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn retain_leaf_local(base: PhysAddr, size: PageSize) -> Result<(), PagingError> {
+    if size == PageSize::Size4K {
+        return retain_counter_local(frame_counter(base)).map_err(|_| PagingError::NoMemory);
+    }
+    retain_leaf(base, size)
+}
+
+#[inline]
+fn retain_counter(counter: &AtomicU32) -> AxResult {
+    if axtask::SINGLE_CPU {
+        // One AMO is preemption-safe. Reserve the upper half of the
+        // counter for in-flight increments which have to roll back. A
+        // suspended increment still holds a live reference. There are
+        // far fewer tasks than 2^31, even with one pending per task.
+        if counter.fetch_add(1, Ordering::Relaxed) < i32::MAX as u32 {
+            return Ok(());
+        }
+        counter.fetch_sub(1, Ordering::Relaxed);
+        return Err(AxError::NoMemory);
     }
     counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
@@ -74,15 +129,21 @@ pub(in crate::mm::aspace) fn share_frame(frame: PhysAddr) -> AxResult {
 }
 
 #[inline]
+pub(in crate::mm::aspace) fn share_frame(frame: PhysAddr) -> AxResult {
+    retain_counter(frame_counter(frame))
+}
+
+#[inline]
 fn release_last_owner(frame: PhysAddr) -> bool {
     let counter = frame_counter(frame);
     if axtask::SINGLE_CPU {
-        let n = counter.load(Ordering::Relaxed);
-        if n == 0 {
-            return true;
+        if counter.fetch_sub(1, Ordering::Relaxed) != 0 {
+            return false;
         }
-        counter.store(n - 1, Ordering::Relaxed);
-        return false;
+        // With no extra owner the frame is exclusively ours, and no one
+        // can acquire a pin until we return it to the allocator.
+        counter.store(0, Ordering::Relaxed);
+        return true;
     }
     counter
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -120,7 +181,7 @@ fn retain_leaf(base: PhysAddr, size: PageSize) -> Result<(), PagingError> {
     debug_assert_eq!(size, PageSize::Size2M);
     let counts = thp_counts(base);
     for (i, count) in counts.iter().enumerate() {
-        if count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)).is_err() {
+        if retain_counter(count).is_err() {
             for prev in &counts[..i] {
                 prev.fetch_sub(1, Ordering::AcqRel);
             }
@@ -178,6 +239,30 @@ impl Drop for AnonBatch {
 
 // A permanent owner keeps the frame immutable even with a single mapped PTE.
 static ZERO_FRAME: Once<PhysAddr> = Once::new();
+
+#[cfg(target_arch = "riscv64")]
+impl AddrSpace {
+    /// Return the unchecked prefix before a suffix of immutable zero pages.
+    /// The first page of a stack buffer often shares a writable call frame.
+    /// Only skip bytes whose *current* user PTE maps the permanent zero frame.
+    #[inline(never)]
+    pub(in crate::mm) fn zero_scan_prefix(&self, start: usize, len: usize) -> usize {
+        let Some(&zero) = ZERO_FRAME.get() else { return len };
+        let mut tail = start + len;
+        while tail > start {
+            let page = VirtAddr::from(tail - 1).align_down_4k();
+            let Ok((pa, flags, size)) = self.pt.query(page) else { break };
+            if pa != zero || size != PageSize::Size4K
+                || !flags.contains(MappingFlags::USER | MappingFlags::READ)
+                || flags.contains(MappingFlags::WRITE)
+            {
+                break;
+            }
+            tail = page.as_usize();
+        }
+        tail.saturating_sub(start)
+    }
+}
 
 fn acquire_zero_frame() -> AxResult<PhysAddr> {
     let frame = *ZERO_FRAME.try_call_once(|| alloc_frame(true, PageSize::Size4K))?;
@@ -257,14 +342,37 @@ impl Drop for ElfEntryPage {
     }
 }
 
-/// Keep a bounded set of immutable, refcounted copies of resident ELF pages.
+// The file page index is already reduced modulo ELF_PAGES_SLOTS.
+// Allocate small groups lazily and retain the same collision policy,
+// including the full generation and offset check at each access.
 #[cfg(not(target_arch = "loongarch64"))]
-pub(crate) type ElfPages = Arc<Mutex<BTreeMap<usize, Option<ElfEntryPage>>>>;
-
-// Reserve the four physical slots together, even when faults or read-ahead
-// supply individual pages out of order. Only initialized slots reach a PTE.
+type ElfSlot = ElfEntryPage;
 #[cfg(target_arch = "loongarch64")]
-pub(crate) type ElfPages = Arc<Mutex<BTreeMap<usize, ElfBlock>>>;
+type ElfSlot = ElfBlock;
+
+const ELF_GROUP: usize = 16;
+type ElfGroup = alloc::boxed::Box<[Option<ElfSlot>; ELF_GROUP]>;
+
+#[derive(Default)]
+pub(crate) struct ElfSlots {
+    groups: [Option<ElfGroup>; ELF_PAGES_SLOTS / ELF_GROUP],
+}
+
+impl ElfSlots {
+    #[inline]
+    fn get(&self, key: usize) -> Option<&ElfSlot> {
+        self.groups[key / ELF_GROUP].as_ref()?[key % ELF_GROUP].as_ref()
+    }
+
+    #[inline]
+    fn slot(&mut self, key: usize) -> &mut Option<ElfSlot> {
+        let group = self.groups[key / ELF_GROUP]
+            .get_or_insert_with(|| alloc::boxed::Box::new(core::array::from_fn(|_| None)));
+        &mut group[key % ELF_GROUP]
+    }
+}
+
+pub(crate) type ElfPages = Arc<Mutex<ElfSlots>>;
 
 #[cfg(target_arch = "loongarch64")]
 pub(crate) struct ElfBlock {
@@ -285,14 +393,12 @@ impl Drop for ElfBlock {
 
 #[cfg(target_arch = "loongarch64")]
 fn acquire_elf_page(
-    pages: &mut BTreeMap<usize, ElfBlock>,
+    pages: &mut ElfSlots,
     va: VirtAddr,
     offset: u64,
     id: u64,
     bytes: &[u8],
 ) -> AxResult<PhysAddr> {
-    use alloc::collections::btree_map::Entry;
-
     debug_assert_eq!(bytes.len(), 4096);
     let lane = (va.as_usize() >> 12) & 3;
     let start = offset.wrapping_sub((lane * 4096) as u64);
@@ -304,17 +410,14 @@ fn acquire_elf_page(
             snapshots: [None; 4],
         })
     };
-    let block = match pages.entry(key) {
-        Entry::Vacant(slot) => slot.insert(new_block()?),
-        Entry::Occupied(slot) => {
-            let block = slot.into_mut();
-            if block.offset != start || block.snapshots[lane].is_some_and(|old| old != id) {
-                // Existing mappings keep their references to the previous generation.
-                *block = new_block()?;
-            }
-            block
-        }
-    };
+    let slot = pages.slot(key);
+    if slot.as_ref().is_none_or(|block| {
+        block.offset != start || block.snapshots[lane].is_some_and(|old| old != id)
+    }) {
+        // Existing mappings keep their references to the previous generation.
+        *slot = Some(new_block()?);
+    }
+    let block = slot.as_mut().unwrap();
     let frame = block.base + lane * 4096;
     if block.snapshots[lane].is_none() {
         unsafe {
@@ -340,7 +443,7 @@ pub(crate) fn shared_ro_file_pages(inode: u64) -> ElfPages {
     if table.len() >= SHARED_RO_FILE_LIMIT {
         table.clear();
     }
-    let pages = Arc::new(Mutex::new(BTreeMap::new()));
+    let pages = Arc::new(Mutex::new(ElfSlots::default()));
     table.insert(inode, pages.clone());
     pages
 }
@@ -402,6 +505,27 @@ impl CowBackend {
         mapped
     }
 
+    /// One vacant slot, no speculative neighbours or batch storage.
+    #[inline(always)]
+    pub(crate) fn try_single_write(
+        &self, page: VirtAddr, flags: MappingFlags, pt: &mut PageTableCursor,
+    ) -> bool {
+        debug_assert!(self.is_anonymous() && self.size == PageSize::Size4K);
+        // Sparse reservations need one lookup, no speculative neighbours
+        // and no batch scratch space. Never refill under IRQ exclusion.
+        pt.try_map_existing_4k(page, flags, || {
+            let allow_dirty = axtask::SINGLE_CPU && !axtask::future::has_realtime_timer();
+            let (addr, clean) = global_allocator().try_take_anon_page(allow_dirty)?;
+            let va = VirtAddr::from(addr);
+            if !clean {
+                // SAFETY: the detached page has no other users and no
+                // PTE can point to it until the callback returns.
+                unsafe { super::zero_page_4k(va.as_mut_ptr()) };
+            }
+            Some(virt_to_phys(va))
+        })
+    }
+
     /// Only use existing leaves. A single write can also consume one detached
     /// frame on UP without an active realtime timer. Bulk faults still need
     /// pre-cleared frames. A miss consumes neither a frame nor a PTE.
@@ -410,21 +534,6 @@ impl CowBackend {
         pt: &mut PageTableCursor,
     ) -> usize {
         debug_assert!(self.is_anonymous() && self.size == PageSize::Size4K);
-        if limit == 1 && access.contains(MappingFlags::WRITE) {
-            // Sparse reservations need one lookup, no speculative neighbours
-            // and no batch scratch space. Never refill under IRQ exclusion.
-            return usize::from(pt.try_map_existing_4k(page, flags, || {
-                let allow_dirty = axtask::SINGLE_CPU && !axtask::future::has_realtime_timer();
-                let (addr, clean) = global_allocator().try_take_anon_page(allow_dirty)?;
-                let va = VirtAddr::from(addr);
-                if !clean {
-                    // SAFETY: the detached page has no other users and no
-                    // PTE can point to it until the callback returns.
-                    unsafe { super::zero_page_4k(va.as_mut_ptr()) };
-                }
-                Some(virt_to_phys(va))
-            }));
-        }
         let count = limit.min(pt.vacant_leaf_capacity(page));
         if count == 0 { return 0; }
         if access.contains(MappingFlags::READ) && !access.contains(MappingFlags::WRITE) {
@@ -501,6 +610,43 @@ impl CowBackend {
         }
     }
 
+    // Called only after the old translations have been invalidated. Keep
+    // the preemption guard bounded by one leaf and outside allocator calls.
+    fn release_batch(frames: &mut [usize]) -> usize {
+        let mut free = 0;
+        if axtask::SINGLE_CPU && frames.len() > 1 {
+            let base = PRIMARY_BASE.load(Ordering::Relaxed);
+            let len = PRIMARY_LEN.load(Ordering::Relaxed);
+            let ptr = PRIMARY_PTR.load(Ordering::Relaxed);
+            for first in (0..frames.len()).step_by(THP_PAGES) {
+                let _guard = kernel_guard::NoPreempt::new();
+                for i in first..(first + THP_PAGES).min(frames.len()) {
+                    let frame = PhysAddr::from(frames[i]);
+                    let idx = (frame.as_usize() >> 12).wrapping_sub(base);
+                    let last = if idx < len {
+                        // SAFETY: immutable bank storage as in frame_counter.
+                        release_counter_local(unsafe { &*ptr.add(idx) })
+                    } else {
+                        release_last_owner_local(frame)
+                    };
+                    if last {
+                        frames[free] = phys_to_virt(frame).as_usize();
+                        free += 1;
+                    }
+                }
+            }
+        } else {
+            for i in 0..frames.len() {
+                let pa = PhysAddr::from(frames[i]);
+                if release_last_owner(pa) {
+                    frames[free] = phys_to_virt(pa).as_usize();
+                    free += 1;
+                }
+            }
+        }
+        free
+    }
+
     /// Gather frames for a live address space. Keep references until the
     /// cursor has invalidated every old translation, including partial errors.
     /// The teardown path has a separate outer no-preempt/root-flush guard.
@@ -538,16 +684,11 @@ impl CowBackend {
             // and a single address-space invalidation above that threshold.
             pt.flush();
             for pa in huge.drain(..) { release_thp(pa); }
-            let mut free = 0;
-            for i in 0..frames.len() {
-                let pa = PhysAddr::from(frames[i]);
-                if release_last_owner(pa) {
-                    frames[free] = phys_to_virt(pa).as_usize();
-                    free += 1;
-                }
+            if !frames.is_empty() {
+                let free = Self::release_batch(&mut frames);
+                global_allocator().dealloc_pages_4k_batch(&frames[..free], UsageKind::VirtMem);
+                frames.clear();
             }
-            global_allocator().dealloc_pages_4k_batch(&frames[..free], UsageKind::VirtMem);
-            frames.clear();
             result?;
             start = end;
         }
@@ -615,10 +756,12 @@ impl CowBackend {
             };
             #[cfg(not(target_arch = "loongarch64"))]
             let mapped = {
+                #[cfg(target_arch = "riscv64")]
+                cache.read_around_exec(offset);
                 let mut mapped = false;
                 cache.with_resident_snapshot(offset, 4096, |id, bytes| {
                     let mut pages = pages.lock();
-                    let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
+                    let slot = pages.slot((offset as usize / 4096) % ELF_PAGES_SLOTS);
                     mapped = ElfEntryPage::install(slot, (id, offset), bytes, 0, vaddr, flags, pt).is_ok();
                 });
                 mapped
@@ -795,7 +938,7 @@ impl CowBackend {
                         let lane = ((first.as_usize() >> 12) + index) & 3;
                         let base = offset.wrapping_sub(lane as u64 * 4096);
                         let key = (base / 4096) as usize % ELF_PAGES_SLOTS;
-                        let Some(block) = pages.get(&key) else { return false };
+                        let Some(block) = pages.get(key) else { return false };
                         if block.offset != base || block.snapshots[lane] != Some(id) {
                             return false;
                         }
@@ -804,7 +947,7 @@ impl CowBackend {
                     #[cfg(not(target_arch = "loongarch64"))]
                     let frame = {
                         let key = (offset as usize / 4096) % ELF_PAGES_SLOTS;
-                        let Some(Some(page)) = pages.get(&key) else { return false };
+                        let Some(page) = pages.get(key) else { return false };
                         if page.snapshot != (id, offset, 0, 4096) { return false; }
                         page.frame
                     };
@@ -814,7 +957,7 @@ impl CowBackend {
                     { acquire_elf_page(pages, first + index * 4096, offset, id, bytes) }
                     #[cfg(not(target_arch = "loongarch64"))]
                     {
-                        let slot = pages.entry((offset as usize / 4096) % ELF_PAGES_SLOTS).or_default();
+                        let slot = pages.slot((offset as usize / 4096) % ELF_PAGES_SLOTS);
                         ElfEntryPage::acquire(slot, (id, offset), bytes, 0, allocate)
                     }
                 }
@@ -949,7 +1092,13 @@ impl CowBackend {
             pt.split_2m(vaddr)?;
             crate::profile::inc_thp_split();
         }
-        if frame_counter(paddr).load(Ordering::Acquire) == 0 {
+        let single = axtask::SINGLE_CPU;
+        let is_zero = if single {
+            frame_counter(paddr).load(Ordering::Relaxed) == 0
+        } else {
+            frame_counter(paddr).load(Ordering::Acquire) == 0
+        };
+        if is_zero {
             pt.protect(vaddr, flags)?;
             return Ok(());
         }
@@ -1009,15 +1158,28 @@ impl BackendOps for CowBackend {
             // one inline buffer of allocator addresses, with no zero-filled
             // scratch arrays for sparse runs or fully shared fork mappings.
             let mut free = SmallVec::<[usize; 64]>::new();
-            let result = pt.unmap_mixed_range(range.start, range.end, |frame| {
-                if release_last_owner(frame) {
-                    free.push(phys_to_virt(frame).as_usize());
-                    if free.len() == 64 {
-                        global_allocator().dealloc_pages_4k_batch(&free, UsageKind::VirtMem);
-                        free.clear();
+            let result = if axtask::SINGLE_CPU {
+                let _guard = kernel_guard::NoPreempt::new();
+                pt.unmap_mixed_range(range.start, range.end, |frame| {
+                    if release_last_owner_local(frame) {
+                        free.push(phys_to_virt(frame).as_usize());
+                        if free.len() == 64 {
+                            global_allocator().dealloc_pages_4k_batch(&free, UsageKind::VirtMem);
+                            free.clear();
+                        }
                     }
-                }
-            }, Some(&mut release_thp));
+                }, Some(&mut release_thp))
+            } else {
+                pt.unmap_mixed_range(range.start, range.end, |frame| {
+                    if release_last_owner(frame) {
+                        free.push(phys_to_virt(frame).as_usize());
+                        if free.len() == 64 {
+                            global_allocator().dealloc_pages_4k_batch(&free, UsageKind::VirtMem);
+                            free.clear();
+                        }
+                    }
+                }, Some(&mut release_thp))
+            };
             if !free.is_empty() {
                 global_allocator().dealloc_pages_4k_batch(&free, UsageKind::VirtMem);
             }
@@ -1141,9 +1303,13 @@ impl BackendOps for CowBackend {
             let mut start = range.start;
             while start < range.end {
                 let end = super::super::edit_end(old_pt, start, range.end);
-                if let Err((failed, err)) = old_pt.share_cow_range(
-                    new_pt, start, end, flags, retain_leaf,
-                ) {
+                let res = if axtask::SINGLE_CPU {
+                    let _guard = kernel_guard::NoPreempt::new();
+                    old_pt.share_cow_range(new_pt, start, end, flags, retain_leaf_local)
+                } else {
+                    old_pt.share_cow_range(new_pt, start, end, flags, retain_leaf)
+                };
+                if let Err((failed, err)) = res {
                     if failed > range.start {
                         self.unmap(VirtAddrRange::new(range.start, failed), new_pt)?;
                     }

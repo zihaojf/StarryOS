@@ -108,6 +108,8 @@ impl GlobalAllocator {
     pub fn prezero_idle(&self) {}
     /// No spare frames are held here.
     pub fn prezero_after_fault(&self) {}
+    /// File pages use the regular allocation path on this allocator.
+    pub fn try_take_file_page(&self) -> Option<usize> { None }
     /// No cached frames on this allocator.
     pub fn try_take_anon_page(&self, _: bool) -> Option<(usize, bool)> { None }
     /// Fall back to normal allocation with interrupts enabled.

@@ -169,6 +169,97 @@ fn get_tcp_info(fd: i32, optval: *mut u8, optlen: *mut socklen_t) -> AxResult<is
     Ok(0)
 }
 
+// Only IP options backed by constants or atomics can run under a
+// local descriptor borrow. Other options may acquire sleeping locks.
+pub(crate) fn try_socket_option_irq_off(
+    uctx: &axhal::uspace::UserContext,
+    guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<AxResult<isize>> {
+    use linux_raw_sys::net::{SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SOL_SOCKET};
+
+    use crate::{
+        file::{DescriptorFile, local_descriptor},
+        mm::{read_resident_top_level, write_resident_top_level},
+    };
+
+    let name = uctx.arg2() as u32;
+    let ptr = uctx.arg3();
+    if uctx.arg1() as u32 != SOL_SOCKET
+        || !matches!(name, SO_REUSEADDR | SO_SNDBUF | SO_RCVBUF)
+        || ptr & 3 != 0
+    {
+        return None;
+    }
+    let set = uctx.sysno() == syscalls::Sysno::setsockopt as usize;
+    let len = uctx.arg4();
+    let mut word = [0; 4];
+    let input = if set {
+        if len as socklen_t != 4 || !read_resident_top_level(ptr as _, &mut word, guard) {
+            return None;
+        }
+        Some(i32::from_ne_bytes(word))
+    } else {
+        // The regular ABI requires two readable, writable, aligned words.
+        // Restrict the fast path to the exact size so that the first
+        // store is idempotent even if the final store faults.
+        if len & 3 != 0 || ptr == len
+            || !read_resident_top_level(len as _, &mut word, guard)
+            || u32::from_ne_bytes(word) != 4
+            || !read_resident_top_level(ptr as _, &mut word, guard)
+        {
+            return None;
+        }
+        None
+    };
+
+    fn apply(socket: &Socket, name: u32, input: Option<i32>) -> AxResult<i32> {
+        macro_rules! scalar {
+            ($which:ident, $conv:ty) => {{
+                if let Some(raw) = input {
+                    let value = <$conv>::sys_to_rust(raw)?;
+                    socket.set_option(SetSocketOption::$which(&value))?;
+                    Ok(0)
+                } else {
+                    let mut value = Default::default();
+                    socket.get_option(GetSocketOption::$which(&mut value))?;
+                    <$conv>::rust_to_sys(value)
+                }
+            }};
+        }
+        match name {
+            SO_REUSEADDR => scalar!(ReuseAddress, conv::IntBool),
+            SO_SNDBUF => scalar!(SendBuffer, conv::Int<usize>),
+            SO_RCVBUF => scalar!(ReceiveBuffer, conv::Int<usize>),
+            _ => unreachable!(),
+        }
+    }
+
+    // SAFETY: UP under the syscall IRQ guard. Only the three lock-free
+    // TCP/UDP options above are allowed. No descriptor reference escapes.
+    let result = unsafe {
+        local_descriptor(uctx.arg0() as i32, |file| {
+            let DescriptorFile::Other(file) = file else { return None };
+            let socket = file.downcast_ref::<Socket>()?;
+            if !matches!(&socket.0, axnet::Socket::Tcp(_) | axnet::Socket::Udp(_)) {
+                return None;
+            }
+            Some(apply(socket, name, input))
+        })
+    }??;
+    if set {
+        // The option has already been applied. Do not replay a setter,
+        // including unsupported options rejected by the transport.
+        return Some(result.map(|_| 0));
+    }
+    let value = result.ok()?;
+    if !write_resident_top_level(len as _, &4u32.to_ne_bytes(), guard)
+        || !write_resident_top_level(ptr as _, &value.to_ne_bytes(), guard)
+    {
+        return None;
+    }
+    Some(Ok(0))
+}
+
 pub fn sys_getsockopt(
     fd: i32,
     level: u32,

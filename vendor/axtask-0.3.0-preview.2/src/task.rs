@@ -549,7 +549,7 @@ impl TaskInner {
     #[inline(always)]
     fn into_private_arc(self) -> AxTaskRef {
         #[cfg(not(feature = "smp"))]
-        let empty = TASK_SLOTS.lock().iter_mut().find_map(Option::take);
+        let empty = TASK_SLOTS.lock().take();
         #[cfg(not(feature = "smp"))]
         {
             #[cfg(feature = "profile")]
@@ -831,8 +831,31 @@ const KSTACK_POOL_CAP: usize = 32;
 type EmptyTask = Arc<core::mem::MaybeUninit<AxTask>>;
 
 #[cfg(not(feature = "smp"))]
-static TASK_SLOTS: SpinNoIrq<[Option<EmptyTask>; KSTACK_POOL_CAP]> =
-    SpinNoIrq::new([const { None }; KSTACK_POOL_CAP]);
+struct TaskSlots {
+    slots: [Option<EmptyTask>; KSTACK_POOL_CAP],
+    len: usize,
+}
+
+#[cfg(not(feature = "smp"))]
+impl TaskSlots {
+    fn take(&mut self) -> Option<EmptyTask> {
+        self.len = self.len.checked_sub(1)?;
+        self.slots[self.len].take()
+    }
+
+    fn put(&mut self, slot: EmptyTask) -> Option<EmptyTask> {
+        if self.len == self.slots.len() { return Some(slot); }
+        self.slots[self.len] = Some(slot);
+        self.len += 1;
+        None
+    }
+}
+
+#[cfg(not(feature = "smp"))]
+static TASK_SLOTS: SpinNoIrq<TaskSlots> = SpinNoIrq::new(TaskSlots {
+    slots: [const { None }; KSTACK_POOL_CAP],
+    len: 0,
+});
 
 #[cfg(not(feature = "smp"))]
 pub(crate) fn recycle_exited(mut task: AxTaskRef) {
@@ -848,10 +871,8 @@ pub(crate) fn recycle_exited(mut task: AxTaskRef) {
     // Arc allocation and destroy its initialized payload exactly once.
     let mut slot: EmptyTask = unsafe { Arc::from_raw(Arc::into_raw(task).cast()) };
     unsafe { Arc::get_mut(&mut slot).unwrap().assume_init_drop() };
-    let mut slots = TASK_SLOTS.lock();
-    if let Some(free) = slots.iter_mut().find(|s| s.is_none()) {
-        *free = Some(slot);
-    }
+    let overflow = TASK_SLOTS.lock().put(slot);
+    drop(overflow);
 }
 
 struct KstackPool {

@@ -36,20 +36,36 @@ fn direct_rx_fn() -> Option<DirectRxCopyFn> {
 pub type StageTxFn = fn(usize, usize, &mut Vec<usize>) -> usize;
 pub type ReleaseTxFn = fn(&[usize]);
 pub type PhysToVirtFn = fn(usize) -> *const u8;
+pub type MatchStagedFn = fn(usize, &[usize], bool) -> bool;
+
+static MATCH_STAGED: AtomicUsize = AtomicUsize::new(0);
 
 static STAGE_TX: AtomicUsize = AtomicUsize::new(0);
 static RELEASE_TX: AtomicUsize = AtomicUsize::new(0);
 static PHYS_TO_VIRT: AtomicUsize = AtomicUsize::new(0);
 
-/// Registers kernel callbacks for COW-staged zero-copy loopback TCP sends.
-pub fn register_staged_tx(stage: StageTxFn, release: ReleaseTxFn, phys_to_virt: PhysToVirtFn) {
+/// Registers kernel callbacks for staged loopback sends.
+///
+/// # Safety
+/// Register once at boot before networking starts. Each entry returned by
+/// `stage` must pin an immutable 4 KiB COW frame, readable through its
+/// kernel linear mapping from `phys_to_virt` until `release` drops that pin.
+/// The match callback must verify current permissions and frame identity
+/// for every user page, including write access to a receive buffer.
+pub unsafe fn register_staged_tx(
+    stage: StageTxFn,
+    release: ReleaseTxFn,
+    phys_to_virt: PhysToVirtFn,
+    matches: MatchStagedFn,
+) {
+    MATCH_STAGED.store(matches as usize, Ordering::Release);
     STAGE_TX.store(stage as usize, Ordering::Release);
     RELEASE_TX.store(release as usize, Ordering::Release);
     PHYS_TO_VIRT.store(phys_to_virt as usize, Ordering::Release);
 }
 
 #[inline]
-fn staged_tx_fns() -> Option<(StageTxFn, PhysToVirtFn)> {
+pub(crate) fn staged_tx_fns() -> Option<(StageTxFn, PhysToVirtFn)> {
     let s = STAGE_TX.load(Ordering::Acquire);
     let p = PHYS_TO_VIRT.load(Ordering::Acquire);
     (s != 0 && p != 0).then(|| unsafe {
@@ -60,7 +76,31 @@ fn staged_tx_fns() -> Option<(StageTxFn, PhysToVirtFn)> {
     })
 }
 
-struct CowFrames(Vec<usize>);
+pub(crate) struct CowFrames(pub(crate) Vec<usize>);
+
+impl CowFrames {
+    /// Only accept an exact match of complete pages. In particular, a
+    /// partially consumed queue entry must never skip its leading offset.
+    fn matches(&self, va: usize, len: usize, rx: bool) -> bool {
+        if len != self.0.len() * 4096 || va & 4095 != 0 {
+            return false;
+        }
+        self.matches_pages(va, self.0.len(), rx)
+    }
+
+    /// Check a prefix while its frame references are still held. The caller
+    /// must copy partial receive pages and account for any inline prefix.
+    pub(crate) fn matches_pages(&self, va: usize, count: usize, rx: bool) -> bool {
+        let Some(frames) = self.0.get(..count) else { return false };
+        let addr = MATCH_STAGED.load(Ordering::Acquire);
+        if addr == 0 {
+            return false;
+        }
+        // SAFETY: only register_staged_tx publishes a MatchStagedFn.
+        let matches = unsafe { core::mem::transmute::<usize, MatchStagedFn>(addr) };
+        matches(va, frames, rx)
+    }
+}
 
 impl Drop for CowFrames {
     fn drop(&mut self) {
@@ -76,7 +116,7 @@ impl Drop for CowFrames {
 
 enum StagedItem {
     Cow {
-        frames: CowFrames,
+        frames: Arc<CowFrames>,
         offset: usize,
         len: usize,
     },
@@ -106,6 +146,20 @@ struct Stream {
     staged_bytes: usize,
     fin: bool,
     read_closed: bool,
+}
+
+impl Stream {
+    // A direct connection has no intermediate TCP stack queue. For a
+    // staged transfer, account for the send and receive windows together.
+    // Keep plain copies on the original ring and allocate no extra ring.
+    fn staged_room(&self) -> usize {
+        self.bytes.capacity().saturating_add(crate::consts::TCP_TX_BUF_LEN)
+            .saturating_sub(self.staged_bytes)
+    }
+
+    fn is_full(&self) -> bool {
+        self.bytes.is_full() || (self.staged_bytes != 0 && self.staged_room() == 0)
+    }
 }
 
 struct Channel {
@@ -219,6 +273,21 @@ impl Endpoint {
         }
     }
 
+    // select observes HUP as readable. Here HUP implies EOF, which is
+    // already included in IN. Inspect only the requested directions.
+    #[inline]
+    pub(crate) fn try_select(&self, read: bool, write: bool) -> Option<(bool, bool)> {
+        let r = if read {
+            let rx = self.rx().stream.try_lock()?;
+            rx.fin || rx.read_closed || !rx.bytes.is_empty() || rx.staged_bytes != 0
+        } else { false };
+        let w = if write {
+            let tx = self.tx().stream.try_lock()?;
+            tx.fin || tx.read_closed || !tx.is_full()
+        } else { false };
+        Some((r, w))
+    }
+
     pub fn readiness(&self) -> IoEvents {
         let mut events = IoEvents::empty();
         let rx = self.rx().stream.lock();
@@ -227,8 +296,7 @@ impl Endpoint {
         events.set(IoEvents::RDHUP, eof);
         drop(rx);
         let tx = self.tx().stream.lock();
-        let tx_full = tx.bytes.is_full() || tx.bytes.len() + tx.staged_bytes >= tx.bytes.capacity();
-        events.set(IoEvents::OUT, tx.fin || tx.read_closed || !tx_full);
+        events.set(IoEvents::OUT, tx.fin || tx.read_closed || !tx.is_full());
         events.set(IoEvents::HUP, eof && (tx.fin || tx.read_closed));
         events
     }
@@ -288,25 +356,35 @@ impl Endpoint {
             while src.remaining() >= 16384
                 && let Some((va, len)) = src.user_slice()
             {
-                let avail = stream.bytes.capacity().saturating_sub(stream.staged_bytes);
+                let avail = stream.staged_room();
                 if avail < 16384 {
                     break;
                 }
                 let cap_len = len.min(avail);
-                drop(stream);
-                let mut raw_frames = Vec::new();
-                let n = stage_fn(va, cap_len, &mut raw_frames);
-                let frames = CowFrames(raw_frames);
-                stream = channel.stream.lock();
-                if stream.fin || stream.read_closed {
-                    drop(frames);
+                // Borrow pins only from this live queue. An intervening
+                // COW, unmap or permission change invalidates the match.
+                let (frames, n) = if let Some(StagedItem::Cow { frames, .. }) = stream.staged.back()
+                    && frames.matches(va, cap_len, false)
+                {
+                    (Arc::clone(frames), cap_len)
+                } else {
                     drop(stream);
-                    return Err(AxError::BrokenPipe);
-                }
-                if n == 0 || !stream.bytes.is_empty() {
-                    drop(frames);
-                    break;
-                }
+                    let mut raw_frames = Vec::new();
+                    let n = stage_fn(va, cap_len, &mut raw_frames);
+                    let frames = (n != 0).then(|| Arc::new(CowFrames(raw_frames)));
+                    stream = channel.stream.lock();
+                    if stream.fin || stream.read_closed {
+                        drop(stream);
+                        return Err(AxError::BrokenPipe);
+                    }
+                    let Some(frames) = frames else { break };
+                    if !stream.bytes.is_empty()
+                        || n > stream.staged_room()
+                    {
+                        break;
+                    }
+                    (frames, n)
+                };
                 stream.staged.push_back(StagedItem::Cow {
                     frames,
                     offset: va & 4095,
@@ -321,13 +399,14 @@ impl Endpoint {
             if src.remaining() == 0 {
                 break stage_result;
             }
-            if stream.bytes.len() + stream.staged_bytes >= stream.bytes.capacity()
-                || (stream.staged.is_empty() && stream.bytes.is_full())
-            {
-                break if *sent != start { Ok(()) } else { Err(AxError::WouldBlock) };
+            if stream.is_full() {
+                // Let the poller retry the unsent suffix of a blocking write.
+                // TcpSocket::send returns any queued prefix on interruption,
+                // timeout or a nonblocking WouldBlock.
+                break Err(AxError::WouldBlock);
             }
             if !stream.staged.is_empty() {
-                let avail = stream.bytes.capacity().saturating_sub(stream.staged_bytes);
+                let avail = stream.staged_room();
                 let want = src.remaining().min(avail);
                 let mut data = alloc::vec![0u8; want];
                 let res = src.read(&mut data);
@@ -363,6 +442,45 @@ impl Endpoint {
         result
     }
 
+    /// Commit exactly one complete staged entry without allocating, waking
+    /// poll callbacks, or retiring the last frame pin under IRQ exclusion.
+    /// Nothing has been committed if any test fails.
+    pub(crate) fn try_staged_io(&self, va: usize, len: usize, write: bool) -> Option<()> {
+        let channel = if write { self.tx() } else { self.rx() };
+        let mut stream = channel.stream.try_lock()?;
+        if !stream.bytes.is_empty() || stream.staged_bytes == 0 {
+            return None;
+        }
+        if write {
+            if stream.fin || stream.read_closed || channel.readers.has_waiters()
+                || stream.staged_room() < len || stream.staged.len() == stream.staged.capacity()
+            {
+                return None;
+            }
+            let StagedItem::Cow { frames, .. } = stream.staged.back()? else { return None };
+            if !frames.matches(va, len, false) {
+                return None;
+            }
+            let frames = Arc::clone(frames);
+            stream.staged.push_back(StagedItem::Cow { frames, offset: 0, len });
+            stream.staged_bytes += len;
+            drop(stream);
+            channel.short.notify();
+        } else {
+            if channel.writers.has_waiters() {
+                return None;
+            }
+            let StagedItem::Cow { frames, offset: 0, len: queued } = stream.staged.front()?
+                else { return None };
+            if *queued != len || Arc::strong_count(frames) < 2 || !frames.matches(va, len, true) {
+                return None;
+            }
+            stream.staged.pop_front();
+            stream.staged_bytes -= len;
+        }
+        Some(())
+    }
+
     pub fn reserve_read(&self) -> bool {
         let rx = self.rx();
         rx.stream.try_lock().is_some_and(|s| {
@@ -374,7 +492,12 @@ impl Endpoint {
         self.rx().short.finish();
     }
 
-    pub fn try_send(&self, data: &[u8], nonblock: bool) -> Option<AxResult<usize>> {
+    pub fn try_send(
+        &self,
+        len: usize,
+        nonblock: bool,
+        copy: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Option<AxResult<usize>> {
         let channel = self.tx();
         let mut stream = channel.stream.try_lock()?;
         if stream.fin || stream.read_closed {
@@ -383,20 +506,26 @@ impl Endpoint {
         if stream.staged_bytes != 0 {
             return None;
         }
-        if stream.bytes.window() < data.len() {
-            if !nonblock {
-                return None;
-            }
-            if stream.bytes.is_full() {
-                return Some(Err(AxError::WouldBlock));
-            }
+        if stream.bytes.is_full() {
+            return nonblock.then_some(Err(AxError::WouldBlock));
         }
         // Poll callbacks can do arbitrary work. In the UP IRQ-off loop
         // only a single scheduler handoff is allowed.
         if channel.readers.has_waiters() {
             return None;
         }
-        let n = stream.bytes.enqueue_slice(data);
+        // A split reservation or a fault must not expose a prefix.
+        // Delegate wraparound, short writes and blocking to send().
+        let (n, ()) = stream.bytes.enqueue_many_with(|dst| {
+            if dst.len() >= len && copy(&mut dst[..len]) {
+                (len, ())
+            } else {
+                (0, ())
+            }
+        });
+        if n == 0 {
+            return None;
+        }
         drop(stream);
         channel.short.notify();
         Some(Ok(n))
@@ -422,6 +551,10 @@ impl Endpoint {
         }
         let data = stream.bytes.get_allocated(0, len);
         let n = data.len();
+        // Preserve the regular receive path's handling of a wrapped ring.
+        if n < len.min(stream.bytes.len()) {
+            return None;
+        }
         if !copy(data, self.peer.into()) {
             return None;
         }
@@ -584,7 +717,9 @@ impl Endpoint {
                 break;
             }
         }
-        let mut retired: Vec<CowFrames> = Vec::new();
+        // Keep the common single retirement off the heap. Drop the last
+        // owner after unlocking the stream, including on partial faults.
+        let mut retired = (None, Vec::new());
         if dst.remaining_mut() != 0 && stream.bytes.is_empty() && !stream.staged.is_empty() {
             let p2v = staged_tx_fns().map(|(_, p)| p);
             let mut peek_idx = 0usize;
@@ -606,34 +741,48 @@ impl Endpoint {
                         let Some(p2v) = p2v else { break };
                         let mut item_off = *offset;
                         let mut item_rem = *len;
-                        let mut slices: [&[u8]; 33] = [&[]; 33];
-                        let mut count = 0usize;
-                        let mut batch_rem = item_rem.min(dst.remaining_mut());
-                        let mut scan_off = item_off;
-                        while batch_rem > 0 && count < slices.len() {
-                            let page_idx = scan_off >> 12;
-                            let in_page = scan_off & 4095;
-                            let chunk_len = batch_rem.min(4096 - in_page);
-                            let ptr = unsafe { p2v(frames.0[page_idx]).add(in_page) };
-                            slices[count] = unsafe { core::slice::from_raw_parts(ptr, chunk_len) };
-                            count += 1;
-                            scan_off += chunk_len;
-                            batch_rem -= chunk_len;
-                        }
-                        let mut batch_done = false;
-                        if count > 1
-                            && let Some(Ok(n)) = dst.write_page_batch(&slices[..count])
-                            && n > 0
+                        // The destination may already own these very same
+                        // read-only frames. Validate while the queue pins
+                        // every byte. PEEK has exactly the same data path.
+                        let batch = if item_off == 0
+                            && let Some((va, room)) = dst.direct_rx_target()
+                            && room >= item_rem
+                            && frames.matches(va, item_rem, true)
                         {
+                            dst.advance_direct_rx(item_rem);
+                            Some(item_rem)
+                        } else {
+                            let mut slices: [&[u8]; 33] = [&[]; 33];
+                            let mut count = 0usize;
+                            let mut batch_rem = item_rem.min(dst.remaining_mut());
+                            let mut scan_off = item_off;
+                            while batch_rem > 0 && count < slices.len() {
+                                let page_idx = scan_off >> 12;
+                                let in_page = scan_off & 4095;
+                                let chunk_len = batch_rem.min(4096 - in_page);
+                                let ptr = unsafe { p2v(frames.0[page_idx]).add(in_page) };
+                                slices[count] = unsafe { core::slice::from_raw_parts(ptr, chunk_len) };
+                                count += 1;
+                                scan_off += chunk_len;
+                                batch_rem -= chunk_len;
+                            }
+                            // SAFETY: the queued CowFrames keep every direct-map
+                            // slice pinned and immutable, including during PEEK.
+                            if count > 1 {
+                                unsafe { dst.write_staged_pages(&slices[..count]) }
+                                    .and_then(Result::ok)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(n) = batch.filter(|&n| n > 0) {
                             total += n;
                             item_off += n;
                             item_rem -= n;
                             if !peek {
                                 consumed_staged += n;
                             }
-                            batch_done = true;
-                        }
-                        if !batch_done {
+                        } else {
                             while item_rem > 0 && dst.remaining_mut() > 0 {
                                 let page_idx = item_off >> 12;
                                 let in_page = item_off & 4095;
@@ -675,7 +824,9 @@ impl Endpoint {
                         if !peek {
                             if item_rem == 0 {
                                 if let Some(StagedItem::Cow { frames, .. }) = stream.staged.pop_front() {
-                                    retired.push(frames);
+                                    if let Some(prev) = retired.0.replace(frames) {
+                                        retired.1.push(prev);
+                                    }
                                 }
                             } else {
                                 *offset = item_off;

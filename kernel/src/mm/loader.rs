@@ -194,6 +194,7 @@ struct ElfCacheEntry {
     entry_page: RefCell<[Option<ElfEntryPage>; 4]>,
     cache: CachedFile,
     data: Vec<u8>,
+    ldso: Option<String>,
     #[borrows(data)]
     #[covariant]
     elf: ELFHeaders<'this>,
@@ -206,31 +207,66 @@ impl ElfCacheEntry {
         let mut data = vec![0; 4096];
         let read = cache.read_at(&mut data[..], 0)?;
         data.truncate(read);
-        match ElfCacheEntry::try_new_or_recover::<AxError>(Default::default(), RefCell::new(Default::default()), cache.clone(), data, |data| {
-            let builder = ELFHeadersBuilder::new(data).map_err(map_elf_error)?;
-            let range = builder.ph_range();
-            if range.end as usize <= data.len() {
-                builder.build(&data[range.start as usize..range.end as usize])
+        let mut entry = match ElfCacheEntry::try_new_or_recover::<AxError>(
+            Default::default(),
+            RefCell::new(Default::default()),
+            cache.clone(),
+            data,
+            None,
+            |data| {
+                let builder = ELFHeadersBuilder::new(data).map_err(map_elf_error)?;
+                let range = builder.ph_range();
+                if range.end as usize <= data.len() {
+                    builder.build(&data[range.start as usize..range.end as usize])
+                } else {
+                    let mut buf = vec![0; (range.end - range.start) as usize];
+                    cache.read_at(&mut buf[..], range.start)?;
+                    builder.build(&buf)
+                }
+                .map_err(map_elf_error)
+            },
+        ) {
+            Ok(e) => e,
+            Err((_, heads)) => return Ok(Err(heads.data)),
+        };
+        let interp = entry
+            .borrow_elf()
+            .ph
+            .iter()
+            .find(|ph| ph.get_type() == Ok(xmas_elf::program::Type::Interp))
+            .map(|ph| (ph.offset, ph.file_size as usize));
+        if let Some((offset, size)) = interp {
+            let head = entry.borrow_data();
+            let ldso = if offset as usize <= head.len() && size <= head.len() - offset as usize {
+                let slice = &head[offset as usize..offset as usize + size];
+                CStr::from_bytes_with_nul(slice)
+                    .ok()
+                    .and_then(|cstr| cstr.to_str().ok())
+                    .map(ToOwned::to_owned)
+                    .ok_or(AxError::InvalidInput)?
             } else {
-                let mut buf = vec![0; (range.end - range.start) as usize];
-                cache.read_at(&mut buf[..], range.start)?;
-                builder.build(&buf)
-            }
-            .map_err(map_elf_error)
-        }) {
-            Ok(e) => Ok(Ok(e)),
-            Err((_, heads)) => Ok(Err(heads.data)),
+                let mut buf = vec![0; size];
+                let n = cache.read_at(&mut buf[..], offset)?;
+                assert_eq!(buf.len(), n);
+                CStr::from_bytes_with_nul(&buf)
+                    .ok()
+                    .and_then(|cstr| cstr.to_str().ok())
+                    .map(ToOwned::to_owned)
+                    .ok_or(AxError::InvalidInput)?
+            };
+            entry.with_ldso_mut(|slot| *slot = Some(ldso));
         }
+        Ok(Ok(entry))
     }
 }
 
-struct ElfLoader(LRUCache<ElfCacheEntry, 32>);
+struct ElfLoader(LRUCache<ElfCacheEntry, 32>, Option<(String, usize, Location)>);
 
 type LoadResult = Result<(VirtAddr, SmallVec<[AuxEntry; 12]>), Vec<u8>>;
 
 impl ElfLoader {
     const fn new() -> Self {
-        Self(LRUCache::new())
+        Self(LRUCache::new(), None)
     }
 
     fn load(&mut self, uspace: &mut AddrSpace, loc: &Location) -> AxResult<LoadResult> {
@@ -249,29 +285,20 @@ impl ElfLoader {
         map_trampoline(uspace)?;
 
         let entry = self.0.front().unwrap();
-        let ldso = if let Some(header) = entry
-            .borrow_elf()
-            .ph
-            .iter()
-            .find(|ph| ph.get_type() == Ok(xmas_elf::program::Type::Interp))
-        {
-            let cache = entry.borrow_cache();
-            let mut data = vec![0; header.file_size as usize];
-            let read = cache.read_at(&mut data[..], header.offset)?;
-            assert_eq!(data.len(), read);
-
-            let ldso = CStr::from_bytes_with_nul(&data)
-                .ok()
-                .and_then(|cstr| cstr.to_str().ok())
-                .ok_or(AxError::InvalidInput)?;
-            debug!("Loading dynamic linker: {ldso}");
-            Some(ldso.to_owned())
-        } else {
-            None
-        };
+        let ldso = entry.borrow_ldso().clone();
 
         let (elf, ldso) = if let Some(ldso) = ldso {
-            let loc = FS_CONTEXT.lock().resolve(ldso)?;
+            let epoch = axfs_ng_vfs::path_epoch();
+            let loc = if let Some((cached_path, cached_epoch, cached_loc)) = &self.1
+                && *cached_epoch == epoch
+                && cached_path == &ldso
+            {
+                cached_loc.clone()
+            } else {
+                let resolved = FS_CONTEXT.lock().resolve(&ldso)?;
+                self.1 = Some((ldso, epoch, resolved.clone()));
+                resolved
+            };
             if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
                 let e = ElfCacheEntry::load(loc)?.map_err(|_| AxError::InvalidInput)?;
                 self.0.insert(e);

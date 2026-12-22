@@ -33,6 +33,47 @@ fn edit_end(
     }
 }
 
+// Some allocators grow by equal-sized extents and only touch a
+// handful of metadata pages in each. Learn offsets from real faults,
+// never from speculative mappings. No physical addresses are retained.
+#[derive(Default)]
+struct HeapWrites {
+    start: usize,
+    len: usize,
+    observed: u64,
+    previous: u64,
+    credit: u8,
+    issued: bool,
+}
+
+impl HeapWrites {
+    fn extend(&mut self, start: usize, len: usize) -> u64 {
+        let contiguous = self.len == len && self.start + len == start;
+        self.start = start;
+        self.len = len;
+        let seen = core::mem::take(&mut self.observed);
+        if !contiguous {
+            self.previous = 0;
+            self.credit = 0;
+        } else if !self.issued {
+            // Prefer demand paging for dense growth or for tail writes,
+            // which already have a dedicated single-page strategy.
+            let n = seen.count_ones();
+            self.credit = if seen == self.previous && (2..=4).contains(&n)
+                && seen & (1 << (len / PAGE_SIZE_4K - 1)) == 0
+            { 4 } else { 0 };
+            self.previous = seen;
+        } else if seen != 0 {
+            self.credit = 0;
+            self.previous = 0;
+        }
+        self.issued = self.credit != 0;
+        if !self.issued { return 0; }
+        self.credit -= 1;
+        self.previous
+    }
+}
+
 /// The virtual memory address space.
 pub struct AddrSpace {
     va_range: VirtAddrRange,
@@ -41,6 +82,11 @@ pub struct AddrSpace {
     pt: PageTable,
     last_anon_fault: VirtAddr,
     anon_fault_streak: u8,
+    heap_writes: HeapWrites,
+    #[cfg(target_arch = "riscv64")]
+    brk_probe: VirtAddr,
+    #[cfg(target_arch = "riscv64")]
+    brk_prefetch_left: u8,
     #[cfg(target_arch = "loongarch64")]
     scattered_writes: u8,
     #[cfg(target_arch = "loongarch64")]
@@ -95,6 +141,11 @@ impl AddrSpace {
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
             last_anon_fault: VirtAddr::from(0),
             anon_fault_streak: 0,
+            heap_writes: HeapWrites::default(),
+            #[cfg(target_arch = "riscv64")]
+            brk_probe: VirtAddr::from(0),
+            #[cfg(target_arch = "riscv64")]
+            brk_prefetch_left: 0,
             #[cfg(target_arch = "loongarch64")]
             scattered_writes: 0,
             #[cfg(target_arch = "loongarch64")]
@@ -167,6 +218,35 @@ impl AddrSpace {
                 if cow.is_anonymous() && cow.page_size() == PageSize::Size4K)
     }
 
+    // Larger MADV_DONTNEED spans can have an untouched prefix. Check at
+    // most 128 entries without editing a PTE. Keep the same limit of 64
+    // slots for actual IRQ-off reclamation. Refusal is side-effect free.
+    pub(crate) fn try_sparse_anon_discard(
+        &mut self, start: VirtAddr, size: usize,
+    ) -> Option<AxResult<()>> {
+        if size > 128 * PAGE_SIZE_4K || self.validate_region(start, size).is_err() {
+            return None;
+        }
+        let area = self.areas.find(start)?;
+        if size > area.end() - start || area.size() >= PageSize::Size2M as usize {
+            return None;
+        }
+        let Backend::Cow(cow) = area.backend() else { return None };
+        if !cow.is_anonymous() || cow.page_size() != PageSize::Size4K {
+            return None;
+        }
+        let end = start + size;
+        // The caller keeps the address space locked across both walks.
+        // This includes non-present PTEs that may carry software state.
+        let Some((first, _)) = self.pt.next_occupied_run(start, end) else {
+            return Some(Ok(()));
+        };
+        if end - first > 64 * PAGE_SIZE_4K {
+            return None;
+        }
+        Some(cow.discard(VirtAddrRange::new(first, end), &mut self.pt.cursor()))
+    }
+
     pub fn find_area(&self, vaddr: VirtAddr) -> Option<&MemoryArea<Backend>> {
         self.areas.find(vaddr)
     }
@@ -210,6 +290,9 @@ impl AddrSpace {
 
         let area = MemoryArea::new(start, size, flags, backend);
         self.areas.map(area, &mut self.pt, false)?;
+        if self.mmap_hint == start {
+            self.mmap_hint = start + size;
+        }
         if populate {
             self.populate_area(start, size, flags)?;
         }
@@ -242,6 +325,23 @@ impl AddrSpace {
         }
     }
 
+    /// A queued batch is only a hint. Always check the current VMA and
+    /// validate PTEs under the address-space lock. A writable VMA with read-only
+    /// PTEs is required for a previously installed COW destination.
+    pub(super) fn matches_staged(&mut self, start: VirtAddr, frames: &[usize], rx: bool) -> bool {
+        let Some(area) = self.areas.find(start) else { return false };
+        let access = MappingFlags::USER | MappingFlags::READ;
+        if !area.flags().contains(access)
+            || frames.len() > (area.end() - start) / PAGE_SIZE_4K
+            || !matches!(area.backend(), Backend::Cow(cow) if cow.page_size() == PageSize::Size4K)
+            || (rx && (!area.flags().contains(MappingFlags::WRITE)
+                || area.flags().contains(MappingFlags::EXECUTE)))
+        {
+            return false;
+        }
+        self.pt.matches_readonly_4k(start, frames)
+    }
+
     /// Stage resident private 4K COW pages in `[va, va + len)` as read-only
     /// shared frames for zero-copy loopback transmission. Returns covered bytes.
     pub fn stage_tx_pages(&mut self, va: usize, len: usize, out: &mut alloc::vec::Vec<usize>) -> usize {
@@ -260,25 +360,19 @@ impl AddrSpace {
         let page_end = VirtAddr::from(va + len).align_up_4k().min(area.end());
         let max_end = page_start + 33 * PAGE_SIZE_4K;
         let end = page_end.min(max_end);
+        out.reserve_exact((end - page_start) / PAGE_SIZE_4K);
+        // Do not switch to a sibling using a stale writable translation
+        // before the cursor has flushed all the write protections.
+        let _guard = kernel_guard::NoPreempt::new();
         let mut pt = self.pt.cursor();
-        let mut cur = page_start;
-        while cur < end {
-            match pt.query(cur) {
-                Ok((frame, flags, PageSize::Size4K)) if flags.contains(MappingFlags::READ) => {
-                    if flags.contains(MappingFlags::WRITE)
-                        && pt.protect(cur, flags - MappingFlags::WRITE).is_err()
-                    {
-                        break;
-                    }
-                    if backend::cow::share_frame(frame).is_err() {
-                        break;
-                    }
-                    out.push(frame.as_usize());
-                    cur += PAGE_SIZE_4K;
-                }
-                _ => break,
+        pt.update_present_4k(page_start, end, |frame, flags| {
+            if !flags.contains(MappingFlags::USER | MappingFlags::READ) {
+                return None;
             }
-        }
+            backend::cow::share_frame(frame).ok()?;
+            out.push(frame.as_usize());
+            Some((frame, flags - MappingFlags::WRITE))
+        });
         if out.is_empty() {
             0
         } else {
@@ -286,14 +380,91 @@ impl AddrSpace {
         }
     }
 
+    /// Replace a prefix of resident private pages with read-only COW mappings.
+    /// Returns the number of complete pages installed.
+    ///
+    /// # Safety
+    /// Each source must be a whole kernel direct-mapped 4 KiB COW frame
+    /// pinned by an immutable staged TX reference until this call returns.
+    pub(super) unsafe fn map_staged_rx(&mut self, start: VirtAddr, pages: &[&[u8]]) -> usize {
+        if !axtask::SINGLE_CPU || !start.is_aligned_4k() || pages.len() > 33 {
+            return 0;
+        }
+        let Some(area) = self.areas.find(start) else { return 0 };
+        let access = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+        if !area.flags().contains(access) || area.flags().contains(MappingFlags::EXECUTE)
+            || !matches!(area.backend(), Backend::Cow(cow) if cow.page_size() == PageSize::Size4K)
+        {
+            return 0;
+        }
+        let limit = (area.end() - start) / PAGE_SIZE_4K;
+        let flags = area.flags() - MappingFlags::WRITE;
+        let _guard = kernel_guard::NoPreempt::new();
+        let mut pt = self.pt.cursor();
+        let mut retired = [PhysAddr::from(0usize); 33];
+        let mut changed = 0;
+        let mut done = 0;
+        let end = start + pages.len().min(limit) * PAGE_SIZE_4K;
+        pt.update_present_4k(start, end, |old, perm| {
+            if !perm.contains(MappingFlags::USER | MappingFlags::READ) {
+                return None;
+            }
+            let next = axhal::mem::virt_to_phys(VirtAddr::from(pages[done].as_ptr().addr()));
+            if old != next {
+                // The destination owns a reference independent of the queue.
+                backend::cow::share_frame(next).ok()?;
+                retired[changed] = old;
+                changed += 1;
+            } else if perm.contains(MappingFlags::WRITE) {
+                return None;
+            }
+            done += 1;
+            Some((next, if old == next { perm } else { flags }))
+        });
+        // Fence the entire batch before recycling any displaced frame.
+        drop(pt);
+        for &old in &retired[..changed] {
+            backend::cow::release_frame(old, PageSize::Size4K);
+        }
+        done
+    }
+
     /// Release one staged COW 4K frame.
     pub fn release_tx_frame(pa: PhysAddr) {
         backend::cow::release_frame(pa, PageSize::Size4K);
     }
 
+    // Some allocators write a boundary tag at every new heap top. After a
+    // demand write there, try one page per adjacent growth for a bounded
+    // window. A reservation-only stream cannot renew its own window.
+    #[cfg(target_arch = "riscv64")]
+    #[inline]
+    fn prefault_brk_tail(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) {
+        debug_assert!(!axhal::asm::irqs_enabled());
+        let page = start + (size - PAGE_SIZE_4K);
+        let previous = core::mem::replace(&mut self.brk_probe, page);
+        if previous + PAGE_SIZE_4K != start {
+            self.brk_prefetch_left = 0;
+            return;
+        }
+        if self.brk_prefetch_left == 0 { return; }
+        self.brk_prefetch_left -= 1;
+
+        // The extension has committed under this same address-space lock.
+        // Only install an empty 4K slot in an existing leaf table. If the
+        // table or spare frame is missing, normal demand paging takes over.
+        let Some(area) = self.areas.find(page) else { return };
+        let Backend::Cow(cow) = area.backend() else { return };
+        if cow.try_single_write(page, flags, &mut self.pt.cursor()) {
+            crate::profile::inc_pf_anon();
+            self.last_anon_fault = page;
+            self.anon_fault_streak = 0;
+        }
+    }
+
     /// Expand an anonymous 4K heap mapping, extending the adjacent heap VMA
     /// in-place when flags match to avoid VMA fragmentation across `brk` calls.
-    pub fn map_brk(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
+    pub fn map_brk<const NOWAIT: bool>(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
         self.validate_region(start, size)?;
 
         if self.areas.try_extend_prev(start, size, |prev| {
@@ -303,6 +474,34 @@ impl AddrSpace {
                     Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K
                 )
         })? {
+            #[cfg(target_arch = "riscv64")]
+            if NOWAIT && axtask::SINGLE_CPU && size < PageSize::Size2M as usize
+                && flags.contains(MappingFlags::WRITE)
+            {
+                self.prefault_brk_tail(start, size, flags);
+            }
+            if NOWAIT && axtask::SINGLE_CPU && (2 * PAGE_SIZE_4K..=64 * PAGE_SIZE_4K).contains(&size)
+                && flags.contains(MappingFlags::WRITE)
+            {
+                let mut mask = self.heap_writes.extend(start.as_usize(), size);
+                if mask != 0 && !axtask::future::has_realtime_timer()
+                    && let Some(area) = self.areas.find(start)
+                    && let Backend::Cow(cow) = area.backend()
+                {
+                    // Each probe checks the existing leaf for vacancy and
+                    // only consumes an already detached frame. Limit the
+                    // entire window to 16 speculative pages, then retrain.
+                    let mut pt = self.pt.cursor();
+                    while mask != 0 {
+                        let page = start + mask.trailing_zeros() as usize * PAGE_SIZE_4K;
+                        if !cow.try_single_write(page, flags, &mut pt) {
+                            break;
+                        }
+                        crate::profile::inc_pf_anon();
+                        mask &= mask - 1;
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -380,6 +579,15 @@ impl AddrSpace {
     /// are pinned by SharedPages, so the hint cannot reclaim those frames.
     pub fn discard_pages(&mut self, start: VirtAddr, size: usize) -> AxResult {
         self.validate_region(start, size)?;
+        // The same containment proof as prepare_edges: both boundaries
+        // lie in a single base-page VMA too small to hold a complete THP.
+        if size != 0 && let Some(area) = self.areas.find(start)
+            && size <= area.end() - start && area.size() < PageSize::Size2M as usize
+            && area.backend().page_size() == PageSize::Size4K
+            && let Backend::Cow(cow) = area.backend()
+        {
+            return cow.discard(VirtAddrRange::new(start, start + size), &mut self.pt.cursor());
+        }
         self.prepare_edges(start, size, None)?;
         let end = start + size;
         let mut pos = start;
@@ -412,6 +620,16 @@ impl AddrSpace {
         self.prepare_edges(start, size, None)?;
         self.areas.unmap(start, size, &mut self.pt)?;
         self.mmap_hint = self.mmap_hint.min(start);
+        if start.as_usize() < self.heap_writes.start + self.heap_writes.len
+            && (start + size).as_usize() > self.heap_writes.start
+        {
+            self.heap_writes = HeapWrites::default();
+        }
+        #[cfg(target_arch = "riscv64")]
+        if self.brk_probe >= start && self.brk_probe < start + size {
+            self.brk_probe = VirtAddr::from(0);
+            self.brk_prefetch_left = 0;
+        }
         if self.last_anon_fault >= start && self.last_anon_fault < start + size {
             self.last_anon_fault = VirtAddr::from(0);
             self.anon_fault_streak = 0;
@@ -553,6 +771,12 @@ impl AddrSpace {
         self.next_file_fault = None;
         self.file_window = 4;
         self.mmap_hint = self.base();
+        self.heap_writes = HeapWrites::default();
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.brk_probe = VirtAddr::from(0);
+            self.brk_prefetch_left = 0;
+        }
         self.last_anon_fault = VirtAddr::from(0);
         self.anon_fault_streak = 0;
         #[cfg(target_arch = "loongarch64")]
@@ -598,18 +822,36 @@ impl AddrSpace {
     }
 
     /// A single sparse write stays lazy. A sequential stream grows from
-    /// four to sixteen pages, without crossing an area boundary.
+    /// four to thirty-two pages, without crossing an area boundary.
+    /// On a large mapping a boundary-tag pair alone is weak evidence
+    /// of a stream. Wait for a third adjacent fault before clustering.
     fn anon_window(&self, page: VirtAddr, start: VirtAddr, end: VirtAddr) -> (bool, usize) {
         let sequential = self.last_anon_fault >= start
             && self.last_anon_fault.as_usize() != 0
             && page == self.last_anon_fault + PAGE_SIZE_4K;
-        let limit = if sequential { 4 << self.anon_fault_streak.min(2) } else { 1 };
+        let limit = if !sequential || (end - start > 256 * 1024 && self.anon_fault_streak == 0) {
+            1
+        } else {
+            4 << self.anon_fault_streak.min(3)
+        };
         (sequential, ((end - page) / PAGE_SIZE_4K).min(limit))
     }
 
-    fn note_anon_run(&mut self, page: VirtAddr, n: usize, sequential: bool) {
+    fn note_anon_run(&mut self, page: VirtAddr, n: usize, sequential: bool, write: bool) {
+        #[cfg(target_arch = "riscv64")]
+        if write && page == self.brk_probe {
+            self.brk_prefetch_left = 16;
+        }
+        let offset = page.as_usize().wrapping_sub(self.heap_writes.start);
+        if offset < self.heap_writes.len {
+            if !write || n > 1 {
+                self.heap_writes.observed = u64::MAX;
+            } else {
+                self.heap_writes.observed |= 1 << (offset / PAGE_SIZE_4K);
+            }
+        }
         self.last_anon_fault = page + (n - 1) * PAGE_SIZE_4K;
-        self.anon_fault_streak = if sequential && n > 1 {
+        self.anon_fault_streak = if sequential {
             self.anon_fault_streak.saturating_add(1)
         } else {
             0
@@ -650,7 +892,8 @@ impl AddrSpace {
             let stack = area.end().as_usize() == crate::config::USER_STACK_TOP;
             // Preserve huge-page admission and splitting on the regular path.
             if write && !stack && area.size() >= PageSize::Size2M as usize
-                && (!cfg!(target_arch = "riscv64") || self.thp_plan(page, area).is_some())
+                && (!cfg!(any(target_arch = "riscv64", target_arch = "loongarch64"))
+                    || self.thp_plan(page, area).is_some())
             {
                 return false;
             }
@@ -660,9 +903,22 @@ impl AddrSpace {
             #[cfg(target_arch = "loongarch64")]
             let mut sparse_block = None;
             #[cfg(target_arch = "loongarch64")]
+            let mut large_single = false;
+            #[cfg(target_arch = "loongarch64")]
             let limit = if write {
                 let base = page.align_down(16384usize);
-                if base >= area.start() && base + 16384 <= area.end()
+                let full = base >= area.start() && base + 16384 <= area.end();
+                if !stack && area.size() > 256 * 1024 && full {
+                    // Keep the heap prefix and established streams on the
+                    // grouped path. Two isolated stores are not a stream.
+                    if limit > 1 || (area.start().as_usize() == crate::config::USER_HEAP_BASE
+                            && base < area.start() + crate::config::USER_HEAP_SIZE)
+                    {
+                        return false;
+                    }
+                    large_single = true;
+                    1
+                } else if full
                     && (area.size() <= 256 * 1024 || stack
                         || area.start().as_usize() == crate::config::USER_HEAP_BASE)
                 {
@@ -682,12 +938,19 @@ impl AddrSpace {
                     limit.min((base + 16384 - page) / PAGE_SIZE_4K)
                 } else { limit }
             } else { limit };
-            let n = cow.try_anon_irq_off(page, limit, flags, access, &mut self.pt.cursor());
+            let n = if limit == 1 && write {
+                usize::from(cow.try_single_write(page, flags, &mut self.pt.cursor()))
+            } else {
+                cow.try_anon_irq_off(page, limit.min(16), flags, access, &mut self.pt.cursor())
+            };
             if n == 0 { return false; }
             #[cfg(feature = "profile")]
             if write && !stack { crate::profile::anon_write_fault(area.size()); }
             #[cfg(target_arch = "loongarch64")]
-            if let Some(base) = sparse_block {
+            if large_single {
+                self.scattered_writes = 0;
+                self.last_group_fault = page;
+            } else if let Some(base) = sparse_block {
                 if self.last_group_fault.align_down(16384usize) != base {
                     self.scattered_writes = self.scattered_writes.saturating_add(1);
                 }
@@ -696,7 +959,7 @@ impl AddrSpace {
                 self.last_group_fault = page;
             }
             for _ in 0..n { crate::profile::inc_pf_anon(); }
-            self.note_anon_run(page, n, sequential);
+            self.note_anon_run(page, n, sequential, write);
             return true;
         }
         if flags.contains(MappingFlags::WRITE) || !cow.has_snapshots() { return false; }
@@ -786,7 +1049,7 @@ impl AddrSpace {
                         // A second half touched out of order can still complete the
                         // 32 KiB TLB pair. Never map the other half speculatively.
                         let grouped = full
-                            && (mapped || stack_top || heap_prefix || same_pair
+                            && (mapped || stack_top || heap_prefix || (same_pair && (compact || max_pages > 1))
                                 || (compact && self.scattered_writes < 2));
                         if grouped && (mapped || fault_page != base)
                             && cow.populate_private_block(base, flags, &mut self.pt.cursor())
@@ -799,7 +1062,7 @@ impl AddrSpace {
                             // Fresh aligned first write: map a run in one leaf
                             // walk, stopping at any existing PTE in the block.
                             max_pages.max(4)
-                        } else if sequential && fault_page != base {
+                        } else if sequential && fault_page != base && max_pages < 8 {
                             max_pages.min((base + BLOCK - fault_page) / PAGE_SIZE_4K)
                         } else {
                             max_pages
@@ -825,7 +1088,7 @@ impl AddrSpace {
                                 && (cfg!(target_arch = "riscv64") || area.size() < THP)
                                 && axhal::asm::irqs_enabled()
                                 && !axtask::future::has_realtime_timer();
-                            self.note_anon_run(fault_page, n, sequential);
+                            self.note_anon_run(fault_page, n, sequential, access_flags.contains(MappingFlags::WRITE));
                             if replenish { axalloc::global_allocator().prezero_after_fault(); }
                             true
                         }

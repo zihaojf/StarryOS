@@ -610,6 +610,24 @@ impl Ext4Filesystem {
         fs.write_on_close(ino, data, offset).map_err(into_vfs_err)
     }
 
+    #[inline(always)]
+    pub(super) fn try_fill_staged<const NEW_PAGE: bool>(
+        &self, ino: u32, old: u64, end: u64, fill: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(mut fs) = self.try_lock() else { return false };
+        // Leave any required cache eviction to the ordinary growth path.
+        if self.metadata_absent.load(Ordering::Relaxed) != ino
+            || self.closed_mapping_ino.load(Ordering::Acquire) == ino
+        {
+            return false;
+        }
+        if NEW_PAGE {
+            fs.try_fill_staged_page(ino, old, end, fill)
+        } else {
+            fs.try_fill_reserved_tail(ino, old, end, fill)
+        }
+    }
+
     pub(crate) fn ensure_len_raw(&self, ino: u32, end: u64) -> VfsResult<()> {
         let mut fs = self.lock();
         fs.ensure_len(ino, end, || {
@@ -723,11 +741,11 @@ impl Ext4Filesystem {
 
     // Every writer holds inner, including rename and directory inode reuse.
     // Readers outside the lock use Acquire to validate their VFS snapshot.
-    #[inline]
+    #[inline(always)]
     pub(super) fn bump_namespace_epoch(&self, parent: u32) -> usize {
         let stripe = self.namespace_epoch(parent);
         let previous = stripe.load(Ordering::Relaxed);
-        stripe.store(previous.wrapping_add(1), Ordering::Release);
+        stripe.store(previous.wrapping_add(1), Ordering::Relaxed);
         previous
     }
 
@@ -740,15 +758,35 @@ impl Ext4Filesystem {
         previous
     }
 
-    #[inline]
-    pub(super) fn unlink_ephemeral_into(
+    #[inline(always)]
+    pub(super) fn try_unlink_ephemeral_direct(
+        &self,
+        parent_ino: u32,
+        key: axfs_ng_vfs::NameKey<'_>,
+    ) -> Option<usize> {
+        let mut fs = self.try_lock_uncached_parent(parent_ino)?;
+        let mut release = crate::highlevel::Release::default();
+        if !fs.retire_ephemeral(parent_ino, key, |batch, data, last| {
+            release.retire(batch, data, last);
+        }) {
+            return None;
+        }
+        let previous = self.bump_namespace_epoch(parent_ino);
+        drop(fs);
+        Some(previous)
+    }
+
+    // The IRQ-off caller already holds the directory cache. Keep a single
+    // name lookup and the same owner transfer for zero and nonzero payloads.
+    // The try-lock variant also proves that parent eviction is unnecessary.
+    #[inline(always)]
+    pub(super) fn unlink_ephemeral_into<const TRY_ONLY: bool>(
         &self,
         parent_ino: u32,
         edit: &mut axfs_ng_vfs::StagedUnlink<'_, '_>,
-        try_only: bool,
     ) {
-        let mut fs = if try_only {
-            let Some(guard) = self.inner.try_lock() else { return };
+        let mut fs = if TRY_ONLY {
+            let Some(guard) = self.try_lock_uncached_parent(parent_ino) else { return };
             guard
         } else {
             self.inner.lock()
@@ -759,7 +797,11 @@ impl Ext4Filesystem {
         }) {
             return;
         }
-        let previous = self.note_unlink(parent_ino);
+        let previous = if TRY_ONLY {
+            self.bump_namespace_epoch(parent_ino)
+        } else {
+            self.note_unlink(parent_ino)
+        };
         drop(fs);
         edit.commit(previous);
     }
@@ -775,6 +817,25 @@ impl Ext4Filesystem {
             self.bump_namespace_epoch(dst);
         }
         fs
+    }
+
+    #[inline]
+    pub(super) fn try_lock_uncached_parent(
+        &self, parent: u32,
+    ) -> Option<MutexGuard<'_, LwExt4Filesystem>> {
+        let fs = self.inner.try_lock()?;
+        // Eviction could block or free a cache entry. Require a previous
+        // eviction that is still valid under the same filesystem lock.
+        (parent != 0 && self.metadata_absent.load(Ordering::Relaxed) == parent)
+            .then_some(fs)
+    }
+
+    #[inline]
+    pub(super) fn try_lock_for_create(
+        &self, parent: u32, epoch: usize,
+    ) -> Option<MutexGuard<'_, LwExt4Filesystem>> {
+        let fs = self.try_lock_uncached_parent(parent)?;
+        (self.namespace_epoch(parent).load(Ordering::Relaxed) == epoch).then_some(fs)
     }
 
     pub(super) fn lock_for_create(
@@ -829,7 +890,8 @@ impl Ext4Filesystem {
     /// Cached by inode number so metadata survives transient pathname lookups.
     /// Cache hits can bypass the filesystem lock. A contended cache is a miss.
     pub(crate) fn cached_metadata(&self, ino: u32) -> Option<Metadata> {
-        self.metadata_cache.try_lock()?.get(&ino).cloned()
+        // Use `peek` so read-only fstat/statx calls do not mutate the LRU list.
+        self.metadata_cache.try_lock()?.peek(&ino).cloned()
     }
 
     pub(crate) fn cache_metadata(&self, ino: u32, metadata: &Metadata) {

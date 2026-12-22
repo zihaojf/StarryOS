@@ -199,7 +199,46 @@ pub enum Socket {
     Vsock(VsockSocket),
 }
 
+/// The next action after a short read found an empty loopback queue.
+pub enum LoopbackRead {
+    /// A reader is registered and must be released on resume.
+    Park,
+    /// No registration. Yield once, then retry with the pinned socket.
+    Retry,
+}
+
 impl Socket {
+    /// Try a bounded select snapshot without polling interfaces or
+    /// registering callbacks. A miss must use the normal readiness path.
+    #[inline]
+    pub fn try_select(&self, read: bool, write: bool) -> Option<(bool, bool)> {
+        match self {
+            Self::Tcp(t) => t.try_select(read, write),
+            Self::Udp(u) => u.try_select(read, write),
+            _ => None,
+        }
+    }
+
+    /// Try a connected UDP write or a full UDP read on one CPU. The
+    /// callback copies only the first resident fragment, without faulting.
+    #[inline]
+    pub fn try_udp_pages(
+        &self, va: usize, len: usize, write: bool, copy_head: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Option<()> {
+        if !axtask::SINGLE_CPU { return None; }
+        let Self::Udp(udp) = self else { return None };
+        udp.try_udp_pages(va, len, write, copy_head)
+    }
+
+    /// Try a whole, already resident TCP read or write on a single CPU.
+    /// Only exact private frame matches can bypass the normal I/O path.
+    #[inline]
+    pub fn try_staged_io(&self, va: usize, len: usize, write: bool) -> Option<()> {
+        if !axtask::SINGLE_CPU { return None; }
+        let Self::Tcp(tcp) = self else { return None };
+        tcp.try_staged_io(va, len, write)
+    }
+
     /// Read current socket readiness without polling the network interfaces.
     pub fn readiness(&self) -> IoEvents {
         match self {
@@ -209,20 +248,20 @@ impl Socket {
         }
     }
 
-    /// Enroll the sole short reader if loopback delivery is sufficient to
-    /// wake it. Wildcard UDP listeners keep their device-aware wait path.
+    /// Only loopback-exclusive sockets may park here. A wildcard reader
+    /// remains runnable and must use the device-aware path on a retry miss.
     ///
     /// # Safety
-    /// The caller must hold the UP IRQ/preemption guard from registration
-    /// through UserWait entry, pin this socket and finish the wait on resume.
-    pub unsafe fn reserve_loopback_read(&self, len: usize) -> bool {
+    /// Keep the socket pinned. For Park, hold the UP IRQ/preemption guard
+    /// from registration through UserWait entry and finish the wait on resume.
+    pub unsafe fn reserve_loopback_read(&self, len: usize) -> Option<LoopbackRead> {
         if !axtask::USER_WAIT_SUPPORTED {
-            return false;
+            return None;
         }
         match self {
-            Self::Tcp(tcp) => tcp.reserve_read(len),
+            Self::Tcp(tcp) => tcp.reserve_read(len).then_some(LoopbackRead::Park),
             Self::Udp(udp) => udp.reserve_read(len),
-            _ => false,
+            _ => None,
         }
     }
 
@@ -237,19 +276,21 @@ impl Socket {
     }
 
     /// Try one bounded send without waiting for locks or polling devices.
-    /// A miss has not published any bytes to the peer.
+    /// The callback must only copy resident data. A miss publishes no
+    /// bytes to the peer. Leave page-sized transfers to the regular path.
     pub fn try_send_loopback(
         &self,
-        data: &[u8],
+        len: usize,
         dest: Option<core::net::SocketAddrV4>,
         nonblock: bool,
+        copy: impl FnOnce(&mut [u8]) -> bool,
     ) -> Option<AxResult<usize>> {
-        if !axtask::SINGLE_CPU || !(1..=crate::general::SHORT_MESSAGE).contains(&data.len()) {
+        if !axtask::SINGLE_CPU || !(1..4096).contains(&len) {
             return None;
         }
         match self {
-            Self::Tcp(tcp) if dest.is_none() => tcp.try_send_local(data, nonblock),
-            Self::Udp(udp) => udp.try_send_local(data, dest),
+            Self::Tcp(tcp) if dest.is_none() => tcp.try_send_local(len, nonblock, copy),
+            Self::Udp(udp) => udp.try_send_local(len, dest, copy),
             _ => None,
         }
     }
@@ -262,7 +303,7 @@ impl Socket {
         flags: RecvFlags,
         copy: impl FnOnce(&[u8], SocketAddr) -> bool,
     ) -> Option<AxResult<usize>> {
-        if !axtask::SINGLE_CPU || !(1..=crate::general::SHORT_MESSAGE).contains(&len) {
+        if !axtask::SINGLE_CPU || !(1..4096).contains(&len) {
             return None;
         }
         match self {

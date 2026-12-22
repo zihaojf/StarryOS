@@ -10,6 +10,10 @@ use crate::{MappingBackend, MappingError, MappingResult, MemoryArea};
 /// A container that maintains memory mappings ([`MemoryArea`]).
 pub struct MemorySet<B: MappingBackend> {
     areas: BTreeMap<B::Addr, MemoryArea<B>>,
+    // An interval proved empty by a gap walk or a successful unmap.
+    // Protect/split never adds coverage. Every operation that may add
+    // coverage consumes this hint before modifying the tree.
+    gap: Cell<Option<(B::Addr, B::Addr)>>,
     last_find: Cell<Option<(B::Addr, B::Addr, usize)>>,
 }
 
@@ -19,6 +23,7 @@ impl<B: MappingBackend> MemorySet<B> {
         Self {
             areas: BTreeMap::new(),
             last_find: Cell::new(None),
+            gap: Cell::new(None),
         }
     }
 
@@ -90,6 +95,14 @@ impl<B: MappingBackend> MemorySet<B> {
         }
         let round_up = |addr: B::Addr| addr.checked_add(align - 1).map(|a| a.align_down(align));
         let scan_start = round_up(hint.max(limit.start))?;
+        if let Some((lo, hi)) = self.gap.get() {
+            if scan_start >= lo && scan_start.checked_add(size)
+                .is_some_and(|end| end <= hi && end <= limit.end)
+            {
+                return Some(scan_start);
+            }
+        }
+        let mut gap_end = limit.end;
         let mut candidate = scan_start;
         if let Some((_, area)) = self.areas.range(..scan_start).next_back() {
             candidate = round_up(area.end())?.max(scan_start);
@@ -99,11 +112,14 @@ impl<B: MappingBackend> MemorySet<B> {
         // search boundary while advancing the aligned candidate.
         for (&addr, area) in self.areas.range(scan_start..) {
             if candidate.checked_add(size).is_some_and(|end| end <= addr) {
+                gap_end = gap_end.min(addr);
                 break;
             }
             candidate = round_up(area.end())?;
         }
-        candidate.checked_add(size).filter(|&end| end <= limit.end).map(|_| candidate)
+        if candidate.checked_add(size)? > gap_end { return None; }
+        self.gap.set(Some((candidate, gap_end)));
+        Some(candidate)
     }
 
     /// Add a new memory mapping.
@@ -125,15 +141,21 @@ impl<B: MappingBackend> MemorySet<B> {
             return Err(MappingError::InvalidParam);
         }
 
-        if self.overlaps(area.va_range()) {
+        let gap = self.gap.take();
+        let vacant = gap.is_some_and(|(lo, hi)| lo <= area.start() && area.end() <= hi);
+        if !vacant && self.overlaps(area.va_range()) {
             if unmap_overlap {
                 self.unmap(area.start(), area.size(), page_table)?;
+                self.gap.set(None);
             } else {
                 return Err(MappingError::AlreadyExists);
             }
         }
 
         area.map_area(page_table)?;
+        if let Some((_, hi)) = gap.filter(|&(_, hi)| vacant && area.end() < hi) {
+            self.gap.set(Some((area.end(), hi)));
+        }
         assert!(self.areas.insert(area.start(), area).is_none());
         Ok(())
     }
@@ -142,6 +164,7 @@ impl<B: MappingBackend> MemorySet<B> {
     /// virtual address order. Used when cloning a populated address space:
     /// the backend must have installed any required PTEs before this call.
     pub fn append_mapped(&mut self, area: MemoryArea<B>) -> MappingResult {
+        self.gap.set(None);
         self.last_find.set(None);
         if area.va_range().is_empty() {
             return Err(MappingError::InvalidParam);
@@ -163,19 +186,23 @@ impl<B: MappingBackend> MemorySet<B> {
         size: usize,
         can_extend: impl FnOnce(&MemoryArea<B>) -> bool,
     ) -> MappingResult<bool> {
+        self.gap.set(None);
         self.last_find.set(None);
         let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
         if size == 0 {
             return Err(MappingError::InvalidParam);
         }
-        if let Some((&next_start, _)) = self.areas.range(start..).next() {
-            if next_start < end {
+        // The last key below end is either in the new interval or its
+        // only possible predecessor. A key at end is disjoint.
+        if let Some((&key, prev)) = self.areas.range_mut(..end).next_back() {
+            if key >= start {
                 return Err(MappingError::AlreadyExists);
             }
-        }
-        if let Some((_, prev)) = self.areas.range_mut(..start).next_back() {
             if prev.end() == start && can_extend(prev) {
                 prev.set_end(end);
+                // No node moves on a value update. All subsequent tree
+                // edits invalidate this hint before touching the map.
+                self.last_find.set(Some((key, end, prev as *const _ as usize)));
                 return Ok(true);
             }
         }
@@ -215,6 +242,7 @@ impl<B: MappingBackend> MemorySet<B> {
             entry.get().unmap_area(page_table)?;
             entry.remove();
             if next == end {
+                self.gap.set(Some((start, end)));
                 return Ok(());
             }
             cursor = next;
@@ -260,11 +288,13 @@ impl<B: MappingBackend> MemorySet<B> {
             }
         }
 
+        self.gap.set(Some((start, end)));
         Ok(())
     }
 
     /// Remove all memory areas and the underlying mappings.
     pub fn clear(&mut self, page_table: &mut B::PageTable) -> MappingResult {
+        self.gap.set(None);
         self.last_find.set(None);
         for (_, area) in self.areas.iter() {
             area.unmap_area(page_table)?;

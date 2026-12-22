@@ -17,6 +17,7 @@ pub(crate) enum FastCall {
     Done(axerrno::AxResult<isize>),
     DeliverSignal(axerrno::AxResult<isize>),
     Wait(super::ReadEndpoint),
+    YieldSocket(alloc::sync::Arc<crate::file::Socket>),
 }
 
 /// Only bounded, nonblocking operations are permitted here. None means
@@ -27,18 +28,10 @@ pub(crate) fn try_irq_off(
 ) -> Option<FastCall> {
     let nr = uctx.sysno();
     if nr == Sysno::sendto as usize || nr == Sysno::recvfrom as usize {
-        if !(1..=64).contains(&uctx.arg2()) {
+        if !(1..memory_addr::PAGE_SIZE_4K).contains(&uctx.arg2()) {
             return None;
         }
-        // SAFETY: pin the socket before touching any queue. The descriptor
-        // borrow ends before a receiver can be made runnable.
-        let file = unsafe {
-            local_descriptor(uctx.arg0() as i32, |fd| match fd {
-                DescriptorFile::Other(file) => Some(file.clone()),
-                _ => None,
-            })
-        }??;
-        return socket_io(&file.downcast_arc().ok()?, uctx, guard, true);
+        return socket_io(&pin_socket(uctx, guard)?, uctx, guard, true);
     }
     if nr == Sysno::read as usize || nr == Sysno::write as usize {
         let fd = uctx.arg0() as i32;
@@ -49,26 +42,20 @@ pub(crate) fn try_irq_off(
         // SAFETY: UP only. No sleeping, wakeup or fault handling under the
         // fd borrow. A suspended operation owns the original endpoint.
         let action = unsafe { local_descriptor(fd, |file| {
+            if let Some(regular) = file.as_file() {
+                return scalar_io(regular, nr == Sysno::write as usize, buf, len, guard);
+            }
             if let DescriptorFile::Other(file) = file {
-                if let Some(regular) = file.downcast_ref::<File>() {
-                    return scalar_io(regular, nr == Sysno::write as usize, buf, len, guard);
-                }
-                if (1..=64).contains(&len) && file.is::<crate::file::Socket>() {
+                let page = memory_addr::PAGE_SIZE_4K;
+                if ((1..page).contains(&len)
+                    || (5 * page..16 * page).contains(&len)
+                    || ((4 * page..=33 * page).contains(&len)
+                        && (len | buf.addr()).is_multiple_of(page)))
+                    && file.is::<crate::file::Socket>()
+                {
                     socket = Some(file.clone());
                 }
                 return None;
-            }
-            if let DescriptorFile::Ephemeral(handle) = file {
-                // Never pin or promote a file inside the local borrow. All
-                // loads have exception fixups, and a failed commit is inert.
-                if nr != Sysno::write as usize || !(512..=16 * 1024).contains(&len)
-                    || axtask::future::has_realtime_timer()
-                {
-                    return None;
-                }
-                let n = crate::mm::VmBytes::new(buf, len).take_resident_zeroes(guard)?;
-                let n = handle.try_write_zero_irq_off(n)?;
-                return Some(FastCall::Done(Ok(n as isize)));
             }
             let DescriptorFile::Pipe(pipe) = file else { return None };
             if !(1..=8).contains(&len) { return None; }
@@ -84,10 +71,29 @@ pub(crate) fn try_irq_off(
             }
         }) }?;
         if let Some(socket) = socket {
-            return socket_io(&socket.downcast_arc().ok()?, uctx, guard, true);
+            let pin = socket.downcast_arc::<crate::file::Socket>().ok()?;
+            if len >= memory_addr::PAGE_SIZE_4K {
+                let write = nr == Sysno::write as usize;
+                let page = memory_addr::PAGE_SIZE_4K;
+                if (len | buf.addr()).is_multiple_of(page)
+                    && pin.0.try_staged_io(buf.addr(), len, write).is_some()
+                {
+                    return Some(FastCall::Done(Ok(len as isize)));
+                }
+                let head = page - (buf.addr() & (page - 1));
+                let user = crate::mm::ResidentBuffer::new(buf, head, guard)?;
+                pin.0.try_udp_pages(buf.addr(), len, write, |chunk| {
+                    if write { user.load(chunk) } else { user.store(chunk) }
+                })?;
+                return Some(FastCall::Done(Ok(len as isize)));
+            }
+            return socket_io(&pin, uctx, guard, true);
         }
         if let Some(task) = reader { axtask::handoff_pipe_reader(task, guard); }
         return action;
+    }
+    if nr == Sysno::getsockopt as usize || nr == Sysno::setsockopt as usize {
+        return super::net::try_socket_option_irq_off(uctx, guard).map(FastCall::Done);
     }
     Some(FastCall::Done(if nr == Sysno::getppid as usize {
         sys_getppid()
@@ -154,57 +160,98 @@ pub(crate) fn try_irq_off(
             FUTEX_WAKE_PRIVATE if thr.proc_data.memory.read().futex_table.empty_irq_off(addr, guard) => Ok(0),
             _ => return None,
         }
-    } else if nr == Sysno::lseek as usize || nr == Sysno::readv as usize || nr == Sysno::writev as usize {
+    } else if nr == Sysno::lseek as usize {
         // SAFETY: only try-locks and bounded resident copies are allowed.
         let n = unsafe { local_descriptor(uctx.arg0() as i32, |fd| {
-            let DescriptorFile::Other(file) = fd else { return None };
-            let file = file.downcast_ref::<File>()?;
-            if nr == Sysno::lseek as usize {
-                let pos = match uctx.arg2() as i32 {
-                    0 => SeekFrom::Start(uctx.arg1() as _),
-                    1 => SeekFrom::Current(uctx.arg1() as _),
-                    2 => SeekFrom::End(uctx.arg1() as _),
-                    _ => return None,
-                };
-                return if file.direct_memory() {
-                    file.inner().try_memory_seek(pos).map(|p| p as isize)
-                } else {
-                    file.inner().try_cached_seek(pos).map(|p| p as isize)
-                };
-            }
-            vector_io(file, nr == Sysno::writev as usize, uctx.arg1(), uctx.arg2(), guard)
+            let file = fd.as_file()?;
+            resident_seek(file, uctx)
         }) }??;
         Ok(n)
-    } else if nr == Sysno::pread64 as usize || nr == Sysno::pwrite64 as usize {
-        let offset = uctx.arg3() as i64;
-        if offset < 0 { return None; }
-        let buf = uctx.arg1() as *mut u8;
-        let len = uctx.arg2();
-        let write = nr == Sysno::pwrite64 as usize;
-        // SAFETY: only try-locks and bounded resident copies are allowed.
-        let n = unsafe { local_descriptor(uctx.arg0() as i32, |fd| {
-            let DescriptorFile::Other(file) = fd else { return None };
-            let file = file.downcast_ref::<File>()?;
-            let copy = |off: usize, bytes: &mut [u8]| {
-                let ptr = buf.wrapping_add(off);
-                if write { read_resident_guarded(ptr, bytes, guard) }
-                else { write_resident_guarded(ptr, bytes, guard) }
-            };
-            if file.direct_memory() {
-                file.inner().try_resident_memory_io_at(write, len, offset as u64, copy)
-            } else {
-                file.inner().try_resident_cached_io(write, len, Some(offset as u64), copy)
-            }
-        }) }??;
-        Ok(n as isize)
     } else {
         return None;
     }))
 }
 
+#[inline]
+fn seek_from(uctx: &UserContext) -> Option<SeekFrom> {
+    Some(match uctx.arg2() as i32 {
+        0 => SeekFrom::Start(uctx.arg1() as _),
+        1 => SeekFrom::Current(uctx.arg1() as _),
+        2 => SeekFrom::End(uctx.arg1() as _),
+        _ => return None,
+    })
+}
+
+#[inline]
+fn resident_seek(file: &File, uctx: &UserContext) -> Option<isize> {
+    let pos = seek_from(uctx)?;
+    if file.direct_memory() {
+        file.inner().try_memory_seek(pos).map(|p| p as isize)
+    } else {
+        file.inner().try_cached_seek(pos).map(|p| p as isize)
+    }
+}
+
+// Keep memory-backed files on their own path. Lazy or ephemeral handles
+// can still use this probe after being opened, without resolving faults.
+fn resident_file_io(file: &File, uctx: &UserContext, guard: &NoPreemptIrqSave) -> Option<usize> {
+    if file.direct_memory() {
+        if uctx.sysno() == Sysno::lseek as usize {
+            return resident_seek(file, uctx).map(|n| n as usize);
+        }
+        if uctx.sysno() != Sysno::pread64 as usize { return None; }
+        let buf = uctx.arg1() as *mut u8;
+        let len = uctx.arg2();
+        use memory_addr::PAGE_SIZE_4K;
+        if len == 0 || len > PAGE_SIZE_4K - (buf.addr() & (PAGE_SIZE_4K - 1)) { return None; }
+        let at = u64::try_from(uctx.arg3() as i64).ok()?;
+        return file.inner().try_resident_memory_io_at(false, len, at, |off, dst| {
+            crate::mm::write_resident_top_level(buf.wrapping_add(off), dst, guard)
+        });
+    }
+    cached_file_io(&file.inner().resident()?, uctx, guard)
+}
+
+/// The caller passes only read, write, lseek, pread64 or pwrite64.
+#[inline(always)]
+pub(crate) fn cached_file_io(
+    file: &axfs::ResidentFile<'_>, uctx: &UserContext, guard: &NoPreemptIrqSave,
+) -> Option<usize> {
+    let nr = uctx.sysno();
+    if nr == Sysno::lseek as usize {
+        return file.try_cached_seek(seek_from(uctx)?).map(|n| n as usize);
+    }
+    let buf = uctx.arg1() as *mut u8;
+    let len = uctx.arg2();
+    let user = crate::mm::ResidentBuffer::new(buf, len, guard)?;
+    let at = if nr == Sysno::pread64 as usize || nr == Sysno::pwrite64 as usize {
+        Some(u64::try_from(uctx.arg3() as i64).ok()?)
+    } else { None };
+    if nr == Sysno::write as usize || nr == Sysno::pwrite64 as usize {
+        file.try_resident_write(len, at, |dst| user.load(dst))
+    } else {
+        file.try_resident_read(len, at, |src| user.store(src))
+    }
+}
+
 // Called after the fd borrow ends. The IP layer only tries queue locks and
 // receives commit only after copying the payload and optional source address.
-pub(super) fn socket_io(
+pub(crate) fn pin_socket(
+    uctx: &UserContext, _guard: &NoPreemptIrqSave,
+) -> Option<alloc::sync::Arc<crate::file::Socket>> {
+    if !axtask::SINGLE_CPU { return None; }
+    // SAFETY: pin the socket under the UP guard. The descriptor borrow
+    // ends before a receiver can be made runnable.
+    let file = unsafe {
+        local_descriptor(uctx.arg0() as i32, |fd| match fd {
+            DescriptorFile::Other(file) => Some(file.clone()),
+            _ => None,
+        })
+    }??;
+    file.downcast_arc().ok()
+}
+
+pub(crate) fn socket_io(
     pin: &alloc::sync::Arc<crate::file::Socket>,
     uctx: &UserContext,
     guard: &NoPreemptIrqSave,
@@ -217,6 +264,10 @@ pub(super) fn socket_io(
     let nr = uctx.sysno();
     let ptr = uctx.arg1() as *mut u8;
     let len = uctx.arg2();
+    // Recheck on resume. Never carry a user reference across a park, and
+    // leave queue state intact if either page needs a fault. The ordinary
+    // handler retries from the same message, including a partial copyout.
+    let user = crate::mm::ResidentBuffer::bounded(ptr, len, guard)?;
     let addressed = nr == Sysno::sendto as usize || nr == Sysno::recvfrom as usize;
     let flags = if addressed { uctx.arg3() as u32 } else { 0 };
     let addr = if addressed { uctx.arg4() } else { 0 };
@@ -240,11 +291,7 @@ pub(super) fn socket_io(
         } else {
             None
         };
-        let mut payload = [0; 64];
-        if !read_resident_guarded(ptr, &mut payload[..len], guard) {
-            return None;
-        }
-        socket.try_send_loopback(&payload[..len], dest, nonblock)?
+        socket.try_send_loopback(len, dest, nonblock, |dst| user.load(dst))?
     } else {
         if flags & !(MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) != 0 {
             return None;
@@ -267,7 +314,7 @@ pub(super) fn socket_io(
         }
         let result = socket.try_recv_loopback(len, opts, |data, peer| {
             let SocketAddr::V4(peer) = peer else { return false };
-            if !data.is_empty() && !write_resident_guarded(ptr, data, guard) {
+            if !data.is_empty() && !user.store(data) {
                 return false;
             }
             if addr == 0 {
@@ -283,12 +330,16 @@ pub(super) fn socket_io(
         if let Some(result) = result {
             result
         } else {
-            // SAFETY: only the initial UP user loop passes may_park. It
-            // transfers this guard and the pinned endpoint into UserWait.
-            if !may_park || nonblock || !unsafe { socket.reserve_loopback_read(len) } {
+            if !may_park || nonblock {
                 return None;
             }
-            return Some(FastCall::Wait(super::ReadEndpoint::Socket(pin.clone())));
+            // SAFETY: only the initial UP user loop passes may_park. It
+            // transfers the current guard into UserWait for Park only.
+            let action = unsafe { socket.reserve_loopback_read(len) }?;
+            return Some(match action {
+                axnet::LoopbackRead::Park => FastCall::Wait(super::ReadEndpoint::Socket(pin.clone())),
+                axnet::LoopbackRead::Retry => FastCall::YieldSocket(pin.clone()),
+            });
         }
     };
     Some(FastCall::Done(result.map(|n| n as isize)))
@@ -324,44 +375,142 @@ fn scalar_io(
     Some(FastCall::Done(result.map(|n| n as isize)))
 }
 
-// musl and other stdio implementations flush a short vector. Copy the
-// vector once, validate all lengths, and advance the shared cursor once.
-fn vector_io(
-    file: &File, write: bool, addr: usize, count: usize, guard: &NoPreemptIrqSave,
-) -> Option<isize> {
+// Short vectors are snapshotted once, with no user references surviving
+// the return to the ordinary handler. Never fault in pages or promote an
+// ephemeral file while borrowing a descriptor.
+#[inline(never)]
+fn resident_vector_io(uctx: &UserContext, guard: &NoPreemptIrqSave) -> Option<isize> {
+    use crate::mm::{read_resident_top_level, read_resident_words, write_resident_top_level, write_resident_words};
+    use memory_addr::PAGE_SIZE_4K;
+
+    let count = uctx.arg2();
     if !(1..=2).contains(&count) { return None; }
-    let mut raw = [0u8; 32];
-    let bytes = &mut raw[..count * 16];
-    if !read_resident_guarded(addr as _, bytes, guard) { return None; }
-    let mut vectors = [(0usize, 0usize); 2];
-    let mut len = 0usize;
-    for (slot, v) in vectors.iter_mut().zip(bytes.chunks_exact(16)) {
-        slot.0 = usize::from_ne_bytes(v[..8].try_into().ok()?);
-        slot.1 = usize::from_ne_bytes(v[8..].try_into().ok()?);
-        len = len.checked_add(slot.1)?;
+    let addr = uctx.arg1();
+    let mut raw = [0usize; 4];
+    let bytes = bytemuck::cast_slice_mut::<usize, u8>(&mut raw[..2 * count]);
+    let size = bytes.len();
+    if !read_resident_words(addr as _, bytes, guard) { return None; }
+    let [first, n, second, m] = raw;
+    // Reject negative iov_len values, wraparound, and large requests.
+    let len = n.checked_add(m)?;
+    if len == 0 || len > 4 * PAGE_SIZE_4K { return None; }
+    let fd = uctx.arg0() as i32;
+    if uctx.sysno() == Sysno::writev as usize {
+        // Coalesce only adjacent pieces, ignoring empty entries. One
+        // source page guarantees that an inaccessible source fails on
+        // the first load, before any byte in the file cache is changed.
+        let base = if n == 0 {
+            second
+        } else if m == 0 || first.checked_add(n)? == second {
+            first
+        } else {
+            return None;
+        };
+        if len > PAGE_SIZE_4K - (base & (PAGE_SIZE_4K - 1)) { return None; }
+        let write = |file: &File| {
+            if file.direct_memory() {
+                let written = file.inner().try_resident_memory_io(true, len, |off, dst| {
+                    read_resident_top_level((base as *const u8).wrapping_add(off), dst, guard)
+                })?;
+                crate::profile::memory_io();
+                return Some(written);
+            }
+            file.inner().try_resident_write(len, None, |dst| {
+                read_resident_top_level(base as _, dst, guard)
+            })
+        };
+        // SAFETY: a ready file can only try-lock, never initialize a slot.
+        let written = unsafe { local_descriptor(fd, |desc| match desc {
+            DescriptorFile::Fs(file) => write(file),
+            DescriptorFile::Other(file) => write(file.downcast_ref::<File>()?),
+            DescriptorFile::Ephemeral(slot) => slot.try_write_irq_off(write, |_| None),
+            _ => None,
+        }) }??;
+        return Some(written as isize);
     }
-    let copy = |mut off: usize, mut chunk: &mut [u8]| {
-        for &(base, size) in &vectors[..count] {
-            if off >= size { off -= size; continue; }
-            let ptr = base.wrapping_add(off) as *mut u8;
-            let n = chunk.len().min(size - off);
-            let ok = if write { read_resident_guarded(ptr, &mut chunk[..n], guard) }
-                else { write_resident_guarded(ptr, &chunk[..n], guard) };
-            if !ok { return false; }
-            chunk = &mut chunk[n..];
-            if chunk.is_empty() { break; }
-            off = 0;
+
+    // A read miss can be retried using the original iovec. Keep the
+    // descriptor array intact and do not allow wrapping vector offsets.
+    if (n != 0 && (overlaps(addr, size, first, n) || first.checked_add(n).is_none()))
+        || (m != 0 && (overlaps(addr, size, second, m) || second.checked_add(m).is_none()))
+    {
+        return None;
+    }
+    let copy = |off: usize, chunk: &mut [u8]| {
+        if off >= n {
+            return write_resident_top_level((second + (off - n)) as _, chunk, guard);
         }
-        chunk.is_empty()
+        let dst = (first + off) as *mut u8;
+        if chunk.len() <= n - off {
+            return write_resident_top_level(dst, chunk, guard);
+        }
+        let (a, b) = chunk.split_at(n - off);
+        write_resident_words(dst, a, guard) && write_resident_top_level(second as _, b, guard)
     };
-    let n = if file.direct_memory() {
-        let n = file.inner().try_resident_memory_io(write, len, copy)?;
-        crate::profile::memory_io();
-        n
+    // SAFETY: the UP guard spans the borrow and all fault-protected
+    // copies. A cache miss leaves the shared position unchanged.
+    let read = unsafe { local_descriptor(fd, |desc| {
+        let file = desc.as_file()?;
+        if file.direct_memory() {
+            let read = file.inner().try_resident_memory_io(false, len, copy)?;
+            crate::profile::memory_io();
+            Some(read)
+        } else {
+            file.inner().try_resident_cached_io(false, len, None, copy)
+        }
+    }) }??;
+    Some(read as isize)
+}
+
+// Simultaneous read/write sets fitting one native word. Probe under
+// one table borrow, without cloning files or invoking device callbacks.
+#[inline(never)]
+fn select_words(
+    uctx: &UserContext, guard: &NoPreemptIrqSave,
+) -> Option<axerrno::AxResult<isize>> {
+    use crate::mm::{read_resident_words, write_resident_words};
+    let (rd, wr) = (uctx.arg1(), uctx.arg2());
+    if (rd | wr) & 7 != 0 || rd == wr { return None; }
+    let load = |ptr: usize| {
+        let mut buf = [0; 8];
+        read_resident_words(ptr as _, &mut buf, guard).then(|| u64::from_ne_bytes(buf))
+    };
+    let (r, w) = (load(rd)?, load(wr)?);
+    let mask = u64::MAX >> (64 - uctx.arg0());
+    // SAFETY: interrupts and preemption are disabled on the single CPU.
+    // No reference escapes. Socket probes only try locks, never wait.
+    let (read, write) = unsafe {
+        crate::file::with_local_files(|table| {
+            let fixed = u64::from_ne_bytes(table.always_ready().as_bytes()[..8].try_into().unwrap());
+            let mut read = r & mask & fixed;
+            let mut write = w & mask & fixed;
+            let mut bits = (r | w) & mask & !fixed;
+            let mut budget = 16;
+            while bits != 0 {
+                if budget == 0 { return None; }
+                budget -= 1;
+                let i = bits.trailing_zeros() as usize;
+                let bit = 1u64 << i;
+                bits &= bits - 1;
+                let DescriptorFile::Other(file) = &table.get(i)?.inner else { return None };
+                let socket = file.downcast_ref::<crate::file::Socket>()?;
+                let (a, b) = socket.0.try_select(r & bit != 0, w & bit != 0)?;
+                if a { read |= bit; }
+                if b { write |= bit; }
+            }
+            Some((read, write))
+        })
+    }??;
+    if read | write == 0 || (read != r && write != w) { return None; }
+    // Always write the unchanged word first. If either aligned store
+    // faults, the ordinary handler can still read both original masks.
+    let store = |ptr: usize, bits: u64| write_resident_words(ptr as _, &bits.to_ne_bytes(), guard);
+    let ok = if r == read {
+        store(rd, read) && store(wr, write)
     } else {
-        file.inner().try_resident_cached_io(write, len, None, copy)?
+        store(wr, write) && store(rd, read)
     };
-    Some(n as isize)
+    ok.then_some(Ok((read.count_ones() + write.count_ones()) as isize))
 }
 
 // Only one resident read/write set. Dynamic descriptors may poll devices
@@ -377,6 +526,7 @@ fn try_pselect6_irq_off(
     }
     let ptr = match (uctx.arg1(), uctx.arg2()) {
         (0, p) | (p, 0) if p != 0 => p,
+        (r, w) if nfds <= 64 && r != 0 && w != 0 => 0,
         _ => return None,
     };
     let bytes = nfds.div_ceil(64) * 8;
@@ -401,6 +551,7 @@ fn try_pselect6_irq_off(
             return None;
         }
     }
+    if ptr == 0 { return select_words(uctx, guard); }
     let mut set = [0u8; 16];
     if !crate::mm::read_resident_words(ptr as _, &mut set[..bytes], guard) {
         return None;
@@ -428,49 +579,94 @@ pub(crate) fn try_complete_irq_off(
     guard: &NoPreemptIrqSave,
 ) -> Option<axerrno::AxResult<isize>> {
     let nr = uctx.sysno();
-    Some(if nr == Sysno::fstat as usize || nr == Sysno::statx as usize
-        || nr == linux_raw_sys::general::__NR_newfstatat as usize
-    {
-        super::fs::try_fstat_irq_off(uctx, guard)?
-    } else if nr == Sysno::unlinkat as usize {
-        if uctx.arg0() as i32 != linux_raw_sys::general::AT_FDCWD || uctx.arg2() != 0 {
-            return None;
+    Some(match nr {
+        n if n == Sysno::unlinkat as usize => {
+            if uctx.arg0() as i32 != linux_raw_sys::general::AT_FDCWD || uctx.arg2() != 0 {
+                return None;
+            }
+            crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
+                axfs::FS_CONTEXT.try_unlink_sibling_irq_off(path, sep)
+            })?
+            .map(|_| 0)
         }
-        crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
-            axfs::FS_CONTEXT.try_unlink_sibling_irq_off(path, sep)
-        })?
-        .map(|_| 0)
-    } else if nr == Sysno::rt_sigreturn as usize {
-        // SAFETY: the fixup reports success only after every byte is copied.
-        unsafe {
-            thr.signal.restore_irq_off(uctx, |src, dst| {
-                crate::mm::read_resident_uninit(src, dst, guard)
+        n if n == Sysno::close as usize => {
+            unsafe { crate::file::try_close_ephemeral_irq_off(uctx.arg0() as i32) }?
+        }
+        n if n == Sysno::fstat as usize
+            || n == Sysno::statx as usize
+            || n == linux_raw_sys::general::__NR_newfstatat as usize =>
+        {
+            super::fs::try_fstat_irq_off(uctx, guard)?
+        }
+        n if n == Sysno::rt_sigaction as usize => {
+            super::signal::try_rt_sigaction_irq_off(uctx, thr, guard)?
+        }
+        n if n == Sysno::rt_sigreturn as usize => {
+            // SAFETY: the fixup reports success only after every byte is copied.
+            unsafe {
+                thr.signal.restore_irq_off(uctx, |src, dst| {
+                    crate::mm::read_resident_uninit(src, dst, guard)
+                })?;
+            }
+            Ok(uctx.retval() as isize)
+        }
+        n if n == Sysno::kill as usize => {
+            let pid = uctx.arg0() as i32;
+            if pid <= 0 || pid as u32 != thr.proc_data.proc.pid() {
+                return None;
+            }
+            let sig = starry_signal::Signo::from_repr(u8::try_from(uctx.arg1() as u32).ok()?)?;
+            // The compact handler rejects pending, masked and special signals.
+            // On a miss the ordinary send path remains responsible for queueing.
+            thr.signal.try_deliver_user_irq_off(uctx, sig, |dst, src| {
+                crate::mm::write_resident_words(dst, src, guard)
             })?;
+            Ok(uctx.retval() as isize)
         }
-        Ok(uctx.retval() as isize)
-    } else if nr == Sysno::kill as usize {
-        let pid = uctx.arg0() as i32;
-        if pid <= 0 || pid as u32 != thr.proc_data.proc.pid() {
-            return None;
+        n if n == Sysno::write as usize || n == Sysno::pwrite64 as usize => {
+            let ptr = uctx.arg1() as *const u8;
+            let len = uctx.arg2();
+            let write = |file: &File| resident_file_io(file, uctx, guard);
+            // A pending zero run may span pages. Only advance the cursor
+            // when the entire nonfaulting scan succeeds.
+            let pending = |room: usize| {
+                if nr != Sysno::write as usize || len > room || len < 512
+                    || axtask::future::has_realtime_timer()
+                {
+                    return None;
+                }
+                crate::mm::VmBytes::new(ptr, len).take_resident_zeroes(guard)
+            };
+            // SAFETY: only bounded copies with exception fixups under the
+            // UP guard. A miss leaves the original arguments intact.
+            let n = unsafe { local_descriptor(uctx.arg0() as i32, |fd| match fd {
+                DescriptorFile::Ephemeral(handle) => handle.try_write_irq_off(write, pending),
+                _ => write(fd.as_file()?),
+            }) }??;
+            Ok(n as isize)
         }
-        let sig = starry_signal::Signo::from_repr(u8::try_from(uctx.arg1() as u32).ok()?)?;
-        // The compact handler rejects pending, masked and special signals.
-        // On a miss the ordinary send path remains responsible for queueing.
-        thr.signal.try_deliver_user_irq_off(uctx, sig, |dst, src| {
-            crate::mm::write_resident_words(dst, src, guard)
-        })?;
-        Ok(uctx.retval() as isize)
-    } else if nr == Sysno::rt_sigaction as usize {
-        super::signal::try_rt_sigaction_irq_off(uctx, thr, guard)?
-    } else if nr == Sysno::close as usize {
-        unsafe { crate::file::try_close_ephemeral_irq_off(uctx.arg0() as i32) }?
-    } else if nr == Sysno::brk as usize || nr == Sysno::mmap as usize
-        || nr == Sysno::munmap as usize || nr == Sysno::mprotect as usize || nr == Sysno::madvise as usize
-    {
-        super::mm::try_anon_syscall(uctx, &thr.proc_data, guard)?
-    } else if nr == Sysno::pselect6 as usize {
-        try_pselect6_irq_off(uctx, guard)?
-    } else {
-        return None;
+        n if n == Sysno::read as usize
+            || n == Sysno::lseek as usize
+            || n == Sysno::pread64 as usize =>
+        {
+            // SAFETY: same bounded descriptor borrow as for writes.
+            let n = unsafe { local_descriptor(uctx.arg0() as i32, |fd| {
+                resident_file_io(fd.as_file()?, uctx, guard)
+            }) }??;
+            Ok(n as isize)
+        }
+        n if n == Sysno::readv as usize || n == Sysno::writev as usize => {
+            Ok(resident_vector_io(uctx, guard)?)
+        }
+        n if n == Sysno::pselect6 as usize => try_pselect6_irq_off(uctx, guard)?,
+        n if n == Sysno::brk as usize
+            || n == Sysno::mmap as usize
+            || n == Sysno::munmap as usize
+            || n == Sysno::mprotect as usize
+            || n == Sysno::madvise as usize =>
+        {
+            super::mm::try_anon_syscall(uctx, &thr.proc_data, guard)?
+        }
+        _ => return None,
     })
 }

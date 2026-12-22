@@ -22,8 +22,66 @@ use super::{
     send_signal_to_process, send_signal_to_thread,
 };
 
-static TASK_TABLE: Lazy<SpinNoPreempt<HashMap<Pid, WeakAxTaskRef>>> =
-    Lazy::new(|| SpinNoPreempt::new(HashMap::new()));
+// New TIDs are allocated sequentially. Avoid hashing and tombstone
+// churn while the live IDs fit in the direct slots. Compare the full
+// ID on every access and keep collisions in the ordinary hash table.
+struct TaskDirectory {
+    slots: [Option<(Pid, WeakAxTaskRef)>; 256],
+    overflow: Option<HashMap<Pid, WeakAxTaskRef>>,
+}
+
+impl TaskDirectory {
+    #[inline]
+    fn insert(&mut self, tid: Pid, weak: WeakAxTaskRef) {
+        let slot = &mut self.slots[tid as u8 as usize];
+        if slot.as_ref().is_some_and(|(key, _)| *key == tid)
+            || (slot.is_none()
+                && !self.overflow.as_ref().is_some_and(|map| map.contains_key(&tid)))
+        {
+            *slot = Some((tid, weak));
+        } else {
+            self.overflow.get_or_insert_with(HashMap::new).insert(tid, weak);
+        }
+    }
+
+    fn get(&self, tid: &Pid) -> Option<&WeakAxTaskRef> {
+        match &self.slots[*tid as u8 as usize] {
+            Some((key, task)) if key == tid => Some(task),
+            _ => self.overflow.as_ref()?.get(tid),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, tid: &Pid) {
+        let slot = &mut self.slots[*tid as u8 as usize];
+        if slot.as_ref().is_some_and(|(key, _)| key == tid) {
+            *slot = None;
+        } else if let Some(map) = self.overflow.as_mut() {
+            map.remove(tid);
+        }
+    }
+
+    fn values(&self) -> impl Iterator<Item = &WeakAxTaskRef> {
+        self.slots.iter().flatten().map(|(_, w)| w)
+            .chain(self.overflow.iter().flat_map(|map| map.values()))
+    }
+
+    fn cleanup(&mut self) {
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|(_, w)| w.strong_count() == 0) {
+                *slot = None;
+            }
+        }
+        if let Some(map) = self.overflow.as_mut() {
+            map.retain(|_, w| w.strong_count() > 0);
+        }
+    }
+}
+
+static TASK_TABLE: SpinNoPreempt<TaskDirectory> = SpinNoPreempt::new(TaskDirectory {
+    slots: [const { None }; 256],
+    overflow: None,
+});
 
 static PROCESS_TABLE: SpinNoPreempt<WeakMap<Pid, Weak<ProcessData>>> =
     SpinNoPreempt::new(WeakMap::new());
@@ -39,7 +97,7 @@ static SESSION_TABLE: SpinNoPreempt<WeakMap<Pid, Weak<Session>>> =
 /// This function is intended to be used during memory leak analysis to remove
 /// possible noise caused by expired entries in the [`WeakMap`].
 pub fn cleanup_task_tables() {
-    TASK_TABLE.lock().retain(|_, v| v.strong_count() > 0);
+    TASK_TABLE.lock().cleanup();
     PROCESS_TABLE.lock().cleanup();
     PROCESS_GROUP_TABLE.lock().cleanup();
     SESSION_TABLE.lock().cleanup();

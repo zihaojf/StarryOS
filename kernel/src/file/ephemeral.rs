@@ -71,6 +71,30 @@ impl Drop for Ephemeral {
 }
 
 impl Ephemeral {
+    /// Drop the last local UP reference without atomic RMWs.
+    /// Caller must verify `can_close_local()` and hold `SINGLE_CPU && !irqs_enabled()`.
+    #[inline]
+    pub(super) fn drop_irq_off(self) {
+        debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+        let index = self.0;
+        let slot = &SLOTS[index];
+        let refs = slot.refs.load(Ordering::Relaxed);
+        if refs > 1 {
+            core::mem::forget(self);
+            slot.refs.store(refs - 1, Ordering::Relaxed);
+            return;
+        }
+        core::mem::forget(self);
+        slot.refs.store(0, Ordering::Relaxed);
+        let next = slot.generation.load(Ordering::Relaxed).wrapping_add(1);
+        slot.generation.store(next, Ordering::Release);
+        // SAFETY: last reference on UP with IRQs disabled.
+        unsafe { *slot.state.data_ptr() = None };
+        let free = &FREE[index / BITS];
+        let mask = free.load(Ordering::Relaxed);
+        free.store(mask | (1 << (index % BITS)), Ordering::Release);
+    }
+
     pub(super) fn can_close_local(&self) -> bool {
         let slot = &SLOTS[self.0];
         if slot.refs.load(Ordering::Relaxed) > 1 {
@@ -97,6 +121,48 @@ impl Ephemeral {
             }
         }
         None
+    }
+
+    #[inline]
+    fn reserve_irq_off() -> Option<Self> {
+        debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+        for (word, free) in FREE.iter().enumerate() {
+            let mask = free.load(Ordering::Relaxed);
+            if mask != 0 {
+                free.store(mask & (mask - 1), Ordering::Relaxed);
+                let index = word * BITS + mask.trailing_zeros() as usize;
+                SLOTS[index].refs.store(1, Ordering::Relaxed);
+                return Some(Self(index));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn try_create_irq_off(
+        parent: Location, name: &str, mode: axfs_ng_vfs::NodePermission, gid: u32,
+        flags: FileFlags,
+    ) -> Option<Self> {
+        let handle = Self::reserve_irq_off()?;
+        let slot = &SLOTS[handle.0];
+        let Some(file) = EphemeralFile::try_create_irq_off(
+            parent, name, mode, gid, flags, &slot.generation,
+        ) else {
+            // No ticket escaped and the slot is still empty. Undo reserve
+            // without retiring a generation for an unpublished description.
+            let index = handle.0;
+            core::mem::forget(handle);
+            slot.refs.store(0, Ordering::Relaxed);
+            let free = &FREE[index / BITS];
+            let mask = free.load(Ordering::Relaxed);
+            free.store(mask | (1 << (index % BITS)), Ordering::Release);
+            return None;
+        };
+        slot.room.store(file.write_room(), Ordering::Relaxed);
+        // SAFETY: reserve acquired this empty slot exclusively. Only the
+        // generation ticket is visible until the fd table publishes handle.
+        unsafe { *slot.state.data_ptr() = Some(State::Pending(file)) };
+        Some(handle)
     }
 
     pub(crate) fn create(
@@ -130,24 +196,33 @@ impl Ephemeral {
         self.promote(&mut SLOTS[self.0].state.lock())
     }
 
-    /// Called with a borrowed descriptor after verifying the entire user
-    /// range is zero. No promotion, allocation or waiting under the IRQ guard.
+    /// Complete a bounded write without promoting the slot or sleeping.
+    /// Only resident user accesses with exception fixups are allowed here.
     #[inline]
-    pub(crate) fn try_write_zero_irq_off(&self, len: usize) -> Option<usize> {
+    pub(crate) fn try_write_irq_off(
+        &self,
+        ready: impl FnOnce(&File) -> Option<usize>,
+        pending: impl FnOnce(usize) -> Option<usize>,
+    ) -> Option<usize> {
         debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
         let slot = &SLOTS[self.0];
-        // A waiter would own a separate reference. With just this fd,
-        // releasing the mutex cannot trigger a wakeup.
+        // A waiter would own another reference. Unlocking a singly owned
+        // slot cannot wake a task while the descriptor is borrowed.
         if slot.refs.load(Ordering::Relaxed) != 1 {
             return None;
         }
         let mut state = slot.state.try_lock()?;
-        let Some(State::Pending(file)) = &mut *state else { return None };
-        if !file.try_commit_zeroes(len) {
-            return None;
+        match state.as_mut()? {
+            State::Ready(file) => ready(file),
+            State::Pending(file) => {
+                let n = pending(file.write_room())?;
+                if !file.try_commit_zeroes(n) {
+                    return None;
+                }
+                slot.room.store(file.write_room(), Ordering::Relaxed);
+                Some(n)
+            }
         }
-        slot.room.store(file.write_room(), Ordering::Relaxed);
-        Some(len)
     }
 
     pub(super) fn write(&self, src: &mut VmBytes) -> AxResult<usize> {

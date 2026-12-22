@@ -38,6 +38,11 @@ impl<W: IoBufMut + ?Sized> IoBufMut for &mut W {
         (**self).write_page_batch(pages)
     }
 
+    unsafe fn write_staged_pages(&mut self, pages: &[&[u8]]) -> Option<crate::Result<usize>> {
+        // SAFETY: the caller holds the staged references for this call.
+        unsafe { (**self).write_staged_pages(pages) }
+    }
+
     fn direct_rx_target(&self) -> Option<(usize, usize)> { (**self).direct_rx_target() }
     fn advance_direct_rx(&mut self, n: usize) { (**self).advance_direct_rx(n); }
 

@@ -12,6 +12,11 @@ user_copy:
     _asm_extable .Lsingle_load, .Ltiny_fault1
     _asm_extable .Lsingle_store, .Ltiny_fault1
 .Lselect_copy:
+	or	$t3, $a0, $a1
+	andi	$t1, $t3, 31
+	sltui	$t2, $a2, 512
+	or	$t1, $t1, $t2
+	beqz	$t1, .Lvector_aligned
 	beqz	$a2, 3f
 	sltui	$t1, $a2, 8
 	bnez	$t1, .Ltiny_bytes
@@ -66,6 +71,8 @@ user_copy:
 .Laligned:
 	sltui	$t4, $a2, 256
 	bnez	$t4, .Laligned64
+	sltui	$t4, $a2, 512
+	bnez	$t4, .Lbulk256
 	// Use LASX (256-bit) or LSX (128-bit) vector loads/stores when available
 	// to cut guest instructions and QEMU TCG softmmu TLB probes by 2x-4x.
 	// Only borrow the vector registers while IRQs are already masked.
@@ -98,6 +105,14 @@ user_copy:
 	beqz	$a2, 3f
 	b	.Laligned64
 
+.Lvector_aligned:
+	csrrd	$t4, 0
+	andi	$t4, $t4, 4
+	bnez	$t4, .Lbulk256
+	li.w	$t4, 2
+	cpucfg	$t4, $t4
+	andi	$t5, $t4, 0x80
+	beqz	$t5, .Lcheck_lsx
 .global __user_vec_begin
 __user_vec_begin:
 .Llasx_copy:
@@ -311,6 +326,7 @@ __user_vec_end:
 	beqz	$t1, 4b
 	beqz	$a2, 3f
 
+.Lretry_bytes:
 1:	ld.b	$t0, $a1, 0
 2:	st.b	$t0, $a0, 0
 	addi.d	$a0, $a0, 1
@@ -369,6 +385,50 @@ __user_vec_end:
 	ld.d	$t3, $t1, 0
 	// The next aligned load is wholly within the requested range when
 	// at least 16 bytes remain. Keep a1/a2 at the first uncommitted byte.
+	// Eight joins consume 64 bytes and look ahead by at most seven.
+	// On a load fault retry the current word bytewise, preserving the
+	// exact prefix. On a store fault return the uncommitted count.
+	.macro joined_word prev, next, off
+.Ljoin_load_\@:
+	ld.d	\next, $t1, (\off+8)
+	srl.d	$t0, \prev, $t5
+	sll.d	$t2, \next, $t6
+	or	$t0, $t0, $t2
+.Ljoin_store_\@:
+	st.d	$t0, $a0, \off
+	_asm_extable .Ljoin_load_\@, .Ljoin_retry_\@
+	_asm_extable .Ljoin_store_\@, .Ljoin_stop_\@
+	.pushsection .text.unlikely,"ax"
+.Ljoin_retry_\@:
+	addi.d	$a0, $a0, \off
+	addi.d	$a1, $a1, \off
+	addi.d	$a2, $a2, -\off
+	b	.Lretry_bytes
+.Ljoin_stop_\@:
+	addi.d	$a0, $a2, -\off
+	jr	$ra
+	.popsection
+	.endm
+	sltui	$t7, $a2, 72
+	bnez	$t7, .Lnext_word
+.Ljoin_batch:
+	joined_word $t3, $t4, 0
+	joined_word $t4, $t3, 8
+	joined_word $t3, $t4, 16
+	joined_word $t4, $t3, 24
+	joined_word $t3, $t4, 32
+	joined_word $t4, $t3, 40
+	joined_word $t3, $t4, 48
+	joined_word $t4, $t3, 56
+	.purgem joined_word
+	addi.d	$t1, $t1, 64
+	addi.d	$a0, $a0, 64
+	addi.d	$a1, $a1, 64
+	addi.d	$a2, $a2, -64
+	sltui	$t7, $a2, 72
+	beqz	$t7, .Ljoin_batch
+	sltui	$t7, $a2, 16
+	bnez	$t7, .Lretry_bytes
 .Lnext_word:
 	ld.d	$t4, $t1, 8
 	srl.d	$t0, $t3, $t5

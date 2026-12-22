@@ -237,11 +237,20 @@ impl FileTable {
     pub(super) fn try_install_next(
         &mut self, limit: usize, entry: &mut Option<FileDescriptor>,
     ) -> Option<usize> {
+        self.try_install_next_with(limit, || entry.take())
+    }
+
+    /// Validate the exact vacant slot before committing a namespace edit.
+    /// Once the callback returns a descriptor, installation cannot fail.
+    #[inline]
+    pub(crate) fn try_install_next_with(
+        &mut self, limit: usize, make: impl FnOnce() -> Option<FileDescriptor>,
+    ) -> Option<usize> {
         let fd = self.next_fd;
         if fd >= limit.min(AX_FILE_LIMIT) || self.slots.get(fd)?.is_some() {
             return None;
         }
-        let file = entry.take()?;
+        let file = make()?;
         if file.cloexec { self.cloexec_count += 1; }
         self.always_ready.set(fd, file.inner.always_ready());
         self.occupied.set(fd, true);

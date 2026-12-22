@@ -268,6 +268,11 @@ impl Location {
         Arc::ptr_eq(&self.mountpoint, &other.mountpoint) && self.entry.ptr_eq(&other.entry)
     }
 
+    /// Conservative fast-path check without locking the child mount table.
+    pub fn may_be_mountpoint(&self) -> bool {
+        self.entry.covered()
+    }
+
     pub fn is_mountpoint(&self) -> bool {
         self.entry.covered()
             && self
@@ -343,6 +348,11 @@ impl Location {
     #[inline]
     pub fn try_unlink_ephemeral_leaf(&self, name: &str) -> Option<VfsResult<()>> {
         self.entry.as_dir().ok()?.try_unlink_ephemeral_leaf(name)
+    }
+
+    #[inline]
+    pub unsafe fn try_unlink_ephemeral_leaf_irq_off(&self, name: &str) -> Option<VfsResult<()>> {
+        unsafe { self.entry.as_dir().ok()?.try_unlink_ephemeral_leaf_irq_off(name) }
     }
 
     pub fn try_unlink_ephemeral(&self, name: &str) -> Option<VfsResult<()>> {

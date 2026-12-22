@@ -242,6 +242,9 @@ pub struct Thread {
     vfork: Option<Arc<VforkDone>>,
     /// Only a thread pidfd needs exit state that outlives the task.
     exit_watch: SpinNoIrq<Option<ThreadExitWatch>>,
+    // Only the clone creator (before registration) and the new task's
+    // entry point use this slot. Its storage follows the Thread allocation.
+    initial: SpinNoIrq<Option<(axhal::uspace::UserContext, usize)>>,
     /// Per-thread profiling state (zero-sized when `profile` feature is disabled).
     #[allow(dead_code)]
     pub(crate) profile: crate::profile::ThreadProfileState,
@@ -337,6 +340,7 @@ impl Thread {
             pipe_word: AtomicU64::new(0),
             pipe_len: AtomicU8::new(0),
             exit_watch: SpinNoIrq::new(None),
+            initial: SpinNoIrq::new(None),
             profile: crate::profile::ThreadProfileState::new(),
         });
         ThreadSlot(Some(slot))

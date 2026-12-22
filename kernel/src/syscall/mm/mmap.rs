@@ -157,6 +157,9 @@ pub(crate) fn try_anon_syscall(
         return Some(space.protect(start, length, prot.into()).map(|()| 0));
     }
     let discard = nr == Sysno::madvise as usize && ctx.arg2() as i32 == MADV_DONTNEED as i32;
+    if discard && length > 64 * 4096 {
+        return space.try_sparse_anon_discard(start, length).map(|r| r.map(|()| 0));
+    }
     if (!discard && nr != Sysno::munmap as usize) || !space.simple_anon_edit(start, length, discard) {
         return None;
     }

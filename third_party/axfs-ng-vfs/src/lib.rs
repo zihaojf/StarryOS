@@ -47,7 +47,7 @@ pub mod profile {
 pub type VfsError = axerrno::AxError;
 pub type VfsResult<T> = Result<T, VfsError>;
 
-use spin::{Mutex, MutexGuard};
+use spin::mutex::{SpinMutex as Mutex, SpinMutexGuard as MutexGuard};
 
 static PATH_EPOCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
 

@@ -1655,8 +1655,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "fs-name"
 version = "0.1.0"
 dependencies = [
- "hashbrown",
- "spin 0.10.0",
+ "foldhash",
 ]
 
 [[package]]
@@ -3030,8 +3029,6 @@ dependencies = [
 [[package]]
 name = "starry-process"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88fa031a95c25b7bcfe8883f9f53238c9053a2a89f790bb1a7c35d080c6d3b65"
 dependencies = [
  "kspin",
  "lazyinit",

@@ -1,11 +1,11 @@
-use alloc::{string::ToString, sync::Arc, vec::Vec};
+use alloc::{string::{String, ToString}, sync::Arc, vec::Vec};
 use core::ffi::c_char;
 
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
 use axhal::uspace::UserContext;
 use axtask::current;
-use starry_vm::vm_load_until_nul;
+use starry_vm::VmPtr;
 
 use crate::{
     config::USER_HEAP_BASE,
@@ -14,6 +14,22 @@ use crate::{
     task::{AsThread, ProcessMemory},
 };
 
+fn load_cstr_array(mut ptr: *const *const c_char) -> AxResult<Vec<String>> {
+    if ptr.is_null() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    loop {
+        let elem = ptr.vm_read()?;
+        if elem.is_null() {
+            break;
+        }
+        out.push(vm_load_string(elem)?);
+        ptr = unsafe { ptr.add(1) };
+    }
+    Ok(out)
+}
+
 pub fn sys_execve(
     uctx: &mut UserContext,
     path: *const c_char,
@@ -21,26 +37,8 @@ pub fn sys_execve(
     envp: *const *const c_char,
 ) -> AxResult<isize> {
     let path = vm_load_string(path)?;
-
-    let args = if argv.is_null() {
-        // Handle NULL argv (treat as empty array)
-        Vec::new()
-    } else {
-        vm_load_until_nul(argv)?
-            .into_iter()
-            .map(vm_load_string)
-            .collect::<Result<Vec<_>, _>>()?
-    };
-
-    let envs = if envp.is_null() {
-        // Handle NULL envp (treat as empty array)
-        Vec::new()
-    } else {
-        vm_load_until_nul(envp)?
-            .into_iter()
-            .map(vm_load_string)
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    let args = load_cstr_array(argv)?;
+    let envs = load_cstr_array(envp)?;
 
     debug!("sys_execve <= path: {path:?}, args: {args:?}, envs: {envs:?}");
 

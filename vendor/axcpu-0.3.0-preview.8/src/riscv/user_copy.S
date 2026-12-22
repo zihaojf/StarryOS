@@ -79,7 +79,15 @@ user_copy:
     .endr
 .Lgeneral_copy:
     mv      t0, t5
-
+    // Aligned bulk copies can enter the unrolled loop directly.
+    or      t1, a0, a1
+    andi    t1, t1, XLENB-1
+    bnez    t1, .Lcheck_prefix
+    li      t2, 32*XLENB
+    addi    t1, t0, -(32*XLENB)
+    bgeu    a2, t2, .Lword_copy256
+    j       .Lword_copy64
+.Lcheck_prefix:
     /*
      * Use byte copy only if too small.
      * XLENB holds 4 for RV32 and 8 for RV64
@@ -128,6 +136,41 @@ user_copy:
      */
     // Group reads before writes to avoid alternating conflicting translations.
     // Load faults replay this group; stores have already committed a prefix.
+    .macro copy_eight w0, w1, w2, w3, w4, w5, w6, w7
+7:  LDR a3, a1, \w0
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR a4, a1, \w1
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR a5, a1, \w2
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR a6, a1, \w3
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR a7, a1, \w4
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR t2, a1, \w5
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR t3, a1, \w6
+    _asm_extable 7b, .Lretry_group\w0
+7:  LDR t4, a1, \w7
+    _asm_extable 7b, .Lretry_group\w0
+8:  STR a3, a0, \w0
+    _asm_extable 8b, .Lword_fault\w0
+8:  STR a4, a0, \w1
+    _asm_extable 8b, .Lword_fault\w1
+8:  STR a5, a0, \w2
+    _asm_extable 8b, .Lword_fault\w2
+8:  STR a6, a0, \w3
+    _asm_extable 8b, .Lword_fault\w3
+8:  STR a7, a0, \w4
+    _asm_extable 8b, .Lword_fault\w4
+8:  STR t2, a0, \w5
+    _asm_extable 8b, .Lword_fault\w5
+8:  STR t3, a0, \w6
+    _asm_extable 8b, .Lword_fault\w6
+8:  STR t4, a0, \w7
+    _asm_extable 8b, .Lword_fault\w7
+    .endm
+
     .macro copy_four w0, w1, w2, w3
 7:  LDR a4, a1, \w0
     _asm_extable 7b, .Lretry_group\w0
@@ -148,17 +191,19 @@ user_copy:
     .endm
 
     sub     t1, t0, a0
-    li      t2, 16*XLENB
+    li      t2, 32*XLENB
     bltu    t1, t2, .Lword_copy64
-    addi    t1, t0, -(16*XLENB)
-.Lword_copy128:
-    copy_four 0, 1, 2, 3
-    copy_four 4, 5, 6, 7
-    copy_four 8, 9, 10, 11
-    copy_four 12, 13, 14, 15
-    addi    a0, a0, 16*XLENB
-    addi    a1, a1, 16*XLENB
-    bleu    a0, t1, .Lword_copy128
+    addi    t1, t0, -(32*XLENB)
+.Lword_copy256:
+    copy_eight 0, 1, 2, 3, 4, 5, 6, 7
+    copy_eight 8, 9, 10, 11, 12, 13, 14, 15
+    copy_eight 16, 17, 18, 19, 20, 21, 22, 23
+    copy_eight 24, 25, 26, 27, 28, 29, 30, 31
+    .purgem copy_eight
+    addi    a0, a0, 32*XLENB
+    addi    a1, a1, 32*XLENB
+    bleu    a0, t1, .Lword_copy256
+    beq     a0, t0, .Lout_copy_user
 
 .Lword_copy64:
     sub     t1, t0, a0
@@ -236,6 +281,41 @@ user_copy:
     /* Load the first word to combine with second word */
     fixup   LDR a5, a1, 0
 
+    // Carry each aligned lookahead word into the next shift. At either
+    // fault, the number of completed stores gives the committed prefix.
+    .macro shift_pair prev, next, i
+    srl     a4, \prev, t3
+7:  LDR     \next, a1, (\i+1)
+    _asm_extable 7b, .Lshift_fault\i
+    sll     a2, \next, t4
+    or      a2, a2, a4
+8:  STR     a2, a0, \i
+    _asm_extable 8b, .Lshift_fault\i
+    .endm
+    addi    t2, t1, -(8*XLENB)
+    bltu    t2, a0, 3f
+.Lshift_batch:
+    shift_pair a5, a6, 0
+    shift_pair a6, a5, 1
+    shift_pair a5, a6, 2
+    shift_pair a6, a5, 3
+    shift_pair a5, a6, 4
+    shift_pair a6, a5, 5
+    shift_pair a5, a6, 6
+    shift_pair a6, a5, 7
+    .purgem shift_pair
+    addi    a0, a0, 8*XLENB
+    addi    a1, a1, 8*XLENB
+    bleu    a0, t2, .Lshift_batch
+    beq     a0, t1, .Lshift_done
+    .pushsection .text.unlikely,"ax"
+    .irp i,0,1,2,3,4,5,6,7
+.Lshift_fault\i:
+    addi    a0, a0, \i*XLENB
+    sub     a0, t5, a0
+    ret
+    .endr
+    .popsection
 3:
     /* Main shifting copy
      *
@@ -254,6 +334,7 @@ user_copy:
     addi    a0, a0, XLENB
     bltu    a0, t1, 3b
 
+.Lshift_done:
     /* Revert src to original unaligned value  */
     add a1, a1, a3
 
@@ -276,7 +357,7 @@ user_copy:
 .Lout_copy_user:
     li  a0, 0
     ret
-    .irp grp,4,8,12
+    .irp grp,4,8,12,16,24
 .Lretry_group\grp:
     addi a0, a0, \grp*XLENB
     addi a1, a1, \grp*XLENB
@@ -290,7 +371,7 @@ user_copy:
 .Lerr_copy_user:
     sub a0, t5, a0
     ret
-    .irp word,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    .irp word,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
 .Lword_fault\word:
     addi a0, a0, \word*XLENB
     j .Lerr_copy_user

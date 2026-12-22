@@ -63,11 +63,17 @@ pub fn init(args: &[String], envs: &[String]) {
     }
     pseudofs::mount_all().expect("Failed to mount pseudofs");
     axnet::register_direct_rx(crate::mm::direct_rx_copy);
-    axnet::register_staged_tx(
-        crate::mm::stage_tx_pages,
-        crate::mm::release_tx_pages,
-        crate::mm::phys_frame_ptr,
-    );
+    // SAFETY: one-time registration before userspace starts. Staging
+    // write-protects private 4 KiB frames and holds a reference per entry
+    // until release. phys_frame_ptr translates the same kernel linear map.
+    unsafe {
+        axnet::register_staged_tx(
+            crate::mm::stage_tx_pages,
+            crate::mm::release_tx_pages,
+            crate::mm::phys_frame_ptr,
+            crate::mm::matches_staged,
+        );
+    }
     spawn_alarm_task();
 
     let loc = FS_CONTEXT

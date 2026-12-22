@@ -16,7 +16,12 @@ use crate::{Pid, ProcessGroup, Session};
 
 #[derive(Default)]
 pub(crate) struct ThreadGroup {
-    pub(crate) threads: BTreeSet<Pid>,
+    // The leader may outlive many batches of short-lived workers.
+    // Cache one contiguous window of worker IDs alongside the sparse set.
+    leader_present: bool,
+    first: Pid,
+    near: u64,
+    far: BTreeSet<Pid>,
     pub(crate) exit_code: i32,
     pub(crate) group_exited: bool,
 }
@@ -161,7 +166,28 @@ impl Process {
 impl Process {
     /// Adds a thread to this [`Process`] with the given thread ID.
     pub fn add_thread(self: &Arc<Self>, tid: Pid) {
-        self.tg.lock().threads.insert(tid);
+        self.add_thread_counted(tid);
+    }
+
+    /// Register a thread and snapshot the number of non-leader members.
+    pub fn add_thread_counted(self: &Arc<Self>, tid: Pid) -> usize {
+        let mut tg = self.tg.lock();
+        if tid == self.pid {
+            tg.leader_present = true;
+            return tg.near.count_ones() as usize + tg.far.len();
+        }
+        // Move the window only when both sets are empty. Thus a given ID
+        // always has exactly one representation, even across u32 wrap.
+        if tg.near == 0 && tg.far.is_empty() {
+            tg.first = tid;
+        }
+        let offset = tid.wrapping_sub(tg.first);
+        if offset < u64::BITS {
+            tg.near |= 1u64 << offset;
+        } else {
+            tg.far.insert(tid);
+        }
+        tg.near.count_ones() as usize + tg.far.len()
     }
 
     /// Removes a thread from this [`Process`] and sets the exit code if the
@@ -173,13 +199,37 @@ impl Process {
         if !tg.group_exited {
             tg.exit_code = exit_code;
         }
-        tg.threads.remove(&tid);
-        tg.threads.is_empty()
+        if tid == self.pid {
+            tg.leader_present = false;
+        } else {
+            let offset = tid.wrapping_sub(tg.first);
+            if offset < u64::BITS {
+                tg.near &= !(1u64 << offset);
+            } else {
+                tg.far.remove(&tid);
+            }
+        }
+        !tg.leader_present && tg.near == 0 && tg.far.is_empty()
     }
 
     /// Get all threads in this [`Process`].
     pub fn threads(&self) -> Vec<Pid> {
-        self.tg.lock().threads.iter().cloned().collect()
+        let tg = self.tg.lock();
+        let mut bits = tg.near;
+        let n = tg.leader_present as usize + bits.count_ones() as usize + tg.far.len();
+        let mut tids = Vec::with_capacity(n);
+        if tg.leader_present {
+            tids.push(self.pid);
+        }
+        while bits != 0 {
+            tids.push(tg.first.wrapping_add(bits.trailing_zeros()));
+            bits &= bits - 1;
+        }
+        tids.extend(tg.far.iter().copied());
+        drop(tg);
+        // Preserve the order previously supplied by BTreeSet.
+        tids.sort_unstable();
+        tids
     }
 
     /// Returns `true` if the [`Process`] is group exited.

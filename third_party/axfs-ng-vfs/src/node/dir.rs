@@ -4,7 +4,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use hashbrown::{HashSet, HashTable, hash_table::Entry};
+use hashbrown::{HashTable, hash_table::Entry};
 
 use super::{DirEntry, FileName, NameKey};
 use crate::{
@@ -39,21 +39,48 @@ struct DirChildren {
     // a name visible in either set. An epoch mismatch invalidates the proof.
     backend_only: usize,
     // readdir supplies names, but does not materialize their dentries.
-    listed: HashSet<String>,
+    // Keyed by NameKey::hash() so try_create_ephemeral reuses the hash.
+    listed: HashTable<String>,
     scan: Option<DirectoryScan>,
 }
 
 struct DirectoryScan {
     epoch: usize,
     next: u64,
-    names: HashSet<String>,
+    names: HashTable<String>,
+}
+
+enum DirCacheRef<'a> {
+    Guard(MutexGuard<'a, DirChildren>),
+    Local(&'a mut DirChildren),
+}
+
+impl Deref for DirCacheRef<'_> {
+    type Target = DirChildren;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Guard(g) => g,
+            Self::Local(r) => r,
+        }
+    }
+}
+
+impl DerefMut for DirCacheRef<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Guard(g) => g,
+            Self::Local(r) => r,
+        }
+    }
 }
 
 /// A staged name can be removed only while the directory still owns the
 /// cache miss. The backend consumes the guard on success. A rejected probe
 /// leaves it held for the ordinary lookup, including mount and pin checks.
 pub struct StagedUnlink<'dir, 'name> {
-    children: Option<MutexGuard<'dir, DirChildren>>,
+    children: Option<DirCacheRef<'dir>>,
     key: NameKey<'name>,
 }
 
@@ -68,14 +95,10 @@ impl<'name> StagedUnlink<'_, 'name> {
     #[inline]
     pub fn commit(&mut self, previous: usize) {
         let mut children = self.children.take().expect("duplicate unlink commit");
-        // Use the version the backend actually replaced under its mutation
-        // lock. An alias edit or stripe collision invalidates our snapshot.
-        let listed = !children.listed.is_empty() && children.listed.remove(self.key.text());
+        // Ephemeral creates already verified absence from `listed`; only
+        // `complete_at` and `backend_only` need updating here.
         if children.complete_at == Some(previous) {
-            // The caller already excluded dots and resident dentries.
-            if !listed {
-                children.backend_only -= 1;
-            }
+            children.backend_only -= 1;
             children.complete_at = Some(previous.wrapping_add(1));
         } else {
             children.complete_at = None;
@@ -111,8 +134,18 @@ impl DirChildren {
     }
 
     fn absent_from_snapshot(&self, name: &str, epoch: Option<usize>) -> bool {
-        epoch.is_some() && self.complete_at == epoch && name != DOT && name != DOTDOT
-            && !self.listed.contains(name)
+        self.absent_from_snapshot_key(NameKey::new(name), epoch)
+    }
+
+    #[inline]
+    fn absent_from_snapshot_key(&self, key: NameKey<'_>, epoch: Option<usize>) -> bool {
+        let name = key.text();
+        epoch.is_some()
+            && self.complete_at == epoch
+            && name != DOT
+            && name != DOTDOT
+            && (self.listed.is_empty()
+                || self.listed.find(key.hash(), |s| s == name).is_none())
     }
 
     // Only after a successful backend lookup on a cache miss, or removal
@@ -200,11 +233,19 @@ pub trait DirNodeOps: NodeOps {
         Ok(None)
     }
 
+    /// Nonblocking root-owned regular create. The backend must revalidate
+    /// the complete snapshot and check all staged names under one lock.
+    fn try_create_ephemeral(
+        &self, _name: &FileName, _mode: NodePermission, _gid: u32,
+        _epoch: usize, _generation: &'static core::sync::atomic::AtomicU64,
+    ) -> Option<u32> { None }
+
     /// Only consume an unobserved, closed regular file. On a miss leave
     /// the namespace intact for normal mount, type and pin checks.
     fn unlink_ephemeral(&self, _edit: &mut StagedUnlink<'_, '_>) {}
 
-    /// Non-blocking variant of [`unlink_ephemeral`] for IRQ-off fast paths.
+    /// Non-blocking unlink for IRQ-off callers. Only a backend whose
+    /// dentries pin inodes may commit this edit. Others leave it untouched.
     fn try_unlink_ephemeral(&self, _edit: &mut StagedUnlink<'_, '_>) {}
 
     /// A namespace version shared by every alias of this directory. Opt-in
@@ -463,7 +504,7 @@ impl DirNode {
             if cache.complete_at == Some(epoch) && cache.backend_only == 0 {
                 None
             } else if offset == 0 {
-                Some(DirectoryScan { epoch, next: 0, names: HashSet::new() })
+                Some(DirectoryScan { epoch, next: 0, names: HashTable::new() })
             } else {
                 cache.scan.take().filter(|scan| scan.epoch == epoch && scan.next == offset)
             }
@@ -477,7 +518,10 @@ impl DirNode {
             }
             scan.next = next;
             if name != DOT && name != DOTDOT {
-                scan.names.insert(name.to_owned());
+                let h = NameKey::new(name).hash();
+                if scan.names.find(h, |s| s == name).is_none() {
+                    scan.names.insert_unique(h, name.to_owned(), |s| NameKey::new(s).hash());
+                }
             }
             true
         })?;
@@ -525,9 +569,12 @@ impl DirNode {
                 // The backend returns the pre-edit epoch on success, so no
                 // separate namespace version read is needed before probing.
                 if children.backend_only != 0 {
-                    let mut edit = StagedUnlink { children: Some(children), key };
+                    let mut edit = StagedUnlink {
+                        children: Some(DirCacheRef::Guard(children)),
+                        key,
+                    };
                     self.ops.unlink_ephemeral(&mut edit);
-                    let Some(held) = edit.children else { return Ok(()) };
+                    let Some(DirCacheRef::Guard(held)) = edit.children else { return Ok(()) };
                     children = held;
                 }
             }
@@ -552,14 +599,71 @@ impl DirNode {
     #[inline]
     pub fn try_unlink_ephemeral_leaf(&self, name: &str) -> Option<VfsResult<()>> {
         let children = self.cache.try_lock()?;
-        if children.backend_only == 0 || !self.ops.dentry_pins_inode() {
+        if children.backend_only == 0 {
             return None;
         }
         let key = NameKey::new(name);
-        if children.get(key).is_some() {
+        if !children.entries.is_empty() && children.get(key).is_some() {
             return None;
         }
-        let mut edit = StagedUnlink { children: Some(children), key };
+        let mut edit = StagedUnlink {
+            children: Some(DirCacheRef::Guard(children)),
+            key,
+        };
+        self.ops.try_unlink_ephemeral(&mut edit);
+        edit.children.is_none().then_some(Ok(()))
+    }
+
+    /// Zero-atomic IRQ-off unlink with caller-provided concrete backend closure
+    /// (eliminates both `dyn DirNodeOps` vtable and `DirCacheRef::Guard` drop glue).
+    #[inline(always)]
+    pub unsafe fn try_unlink_ephemeral_with(
+        &self,
+        name: &str,
+        f: impl FnOnce(NameKey<'_>) -> Option<usize>,
+    ) -> Option<VfsResult<()>> {
+        if self.cache.is_locked() {
+            return None;
+        }
+        let children = unsafe { &mut *self.cache.as_mut_ptr() };
+        if children.backend_only == 0 {
+            return None;
+        }
+        let key = NameKey::new(name);
+        if !children.entries.is_empty() && children.get(key).is_some() {
+            return None;
+        }
+        let previous = f(key)?;
+        if children.complete_at == Some(previous) {
+            children.backend_only -= 1;
+            children.complete_at = Some(previous.wrapping_add(1));
+        } else {
+            children.complete_at = None;
+        }
+        Some(Ok(()))
+    }
+
+    /// Zero-atomic IRQ-off unlink for single-CPU callers with IRQs disabled.
+    /// # Safety
+    /// Caller must ensure single-CPU execution with interrupts and preemption
+    /// disabled for the entire duration of this call.
+    #[inline]
+    pub unsafe fn try_unlink_ephemeral_leaf_irq_off(&self, name: &str) -> Option<VfsResult<()>> {
+        if self.cache.is_locked() {
+            return None;
+        }
+        let children = unsafe { &mut *self.cache.as_mut_ptr() };
+        if children.backend_only == 0 {
+            return None;
+        }
+        let key = NameKey::new(name);
+        if !children.entries.is_empty() && children.get(key).is_some() {
+            return None;
+        }
+        let mut edit = StagedUnlink {
+            children: Some(DirCacheRef::Local(children)),
+            key,
+        };
         self.ops.try_unlink_ephemeral(&mut edit);
         edit.children.is_none().then_some(Ok(()))
     }
@@ -601,8 +705,10 @@ impl DirNode {
         if removed_key.is_none() {
             children.accounted(name, epoch);
         }
-        if !children.listed.is_empty() {
-            children.listed.remove(name);
+        if !children.listed.is_empty()
+            && let Ok(slot) = children.listed.find_entry(key.hash(), |s| s == name)
+        {
+            slot.remove();
         }
         children.advance(epoch);
         Ok(())
@@ -639,8 +745,10 @@ impl DirNode {
         self.ops.unlink_key(key).inspect(|_| {
             if is_dir { crate::invalidate_prefixes(); }
             Self::forget_entry(&mut children, name);
-            if !children.listed.is_empty() {
-                children.listed.remove(name);
+            if !children.listed.is_empty()
+                && let Ok(slot) = children.listed.find_entry(key.hash(), |s| s == name)
+            {
+                slot.remove();
             }
             children.advance(epoch);
         })
@@ -778,6 +886,92 @@ impl DirNode {
         self.open_locked(name, &mut self.cache.lock(), options)
     }
 
+    /// A negative snapshot covers disk names only. The backend decides
+    /// whether any pending entry already owns this name.
+    #[inline]
+    pub fn try_create_ephemeral(
+        &self, name: &str, mode: NodePermission, gid: u32,
+        generation: &'static core::sync::atomic::AtomicU64,
+    ) -> Option<(u32, FileName)> {
+        if name.is_empty() || name.len() > 16 || name.as_bytes().contains(&b'/') {
+            return None;
+        }
+        verify_entry_name(name).ok()?;
+        let mut children = self.cache.try_lock()?;
+        let epoch = self.ops.namespace_epoch()?;
+        let key = NameKey::new(name);
+        if children.get(key).is_some() || !children.absent_from_snapshot_key(key, Some(epoch)) {
+            return None;
+        }
+        // fs-name stores up to 16 bytes inline.
+        let component = key.owned();
+        let id = self.ops.try_create_ephemeral(&component, mode, gid, epoch, generation)?;
+        children.backend_only += 1;
+        children.advance(Some(epoch));
+        Some((id, component))
+    }
+
+    /// Zero-atomic IRQ-off create with caller-provided concrete backend closure
+    /// (eliminates both `dyn DirNodeOps` vtable calls).
+    #[inline(always)]
+    pub unsafe fn try_create_ephemeral_with(
+        &self,
+        name: &str,
+        namespace_epoch: usize,
+        f: impl FnOnce(&FileName) -> Option<u32>,
+    ) -> Option<(u32, FileName)> {
+        if name.is_empty() || name.len() > 16 || name.as_bytes().contains(&b'/') {
+            return None;
+        }
+        verify_entry_name(name).ok()?;
+        if self.cache.is_locked() {
+            return None;
+        }
+        let children = unsafe { &mut *self.cache.as_mut_ptr() };
+        let key = NameKey::new(name);
+        if (!children.entries.is_empty() && children.get(key).is_some())
+            || !children.absent_from_snapshot_key(key, Some(namespace_epoch))
+        {
+            return None;
+        }
+        let component = key.owned();
+        let id = f(&component)?;
+        children.backend_only += 1;
+        children.advance(Some(namespace_epoch));
+        Some((id, component))
+    }
+
+    /// Zero-atomic IRQ-off create for single-CPU callers with IRQs disabled.
+    /// # Safety
+    /// Caller must ensure single-CPU execution with interrupts and preemption
+    /// disabled for the entire duration of this call.
+    #[inline]
+    pub unsafe fn try_create_ephemeral_irq_off(
+        &self, name: &str, mode: NodePermission, gid: u32,
+        generation: &'static core::sync::atomic::AtomicU64,
+    ) -> Option<(u32, FileName)> {
+        if name.is_empty() || name.len() > 16 || name.as_bytes().contains(&b'/') {
+            return None;
+        }
+        verify_entry_name(name).ok()?;
+        if self.cache.is_locked() {
+            return None;
+        }
+        let children = unsafe { &mut *self.cache.as_mut_ptr() };
+        let epoch = self.ops.namespace_epoch()?;
+        let key = NameKey::new(name);
+        if (!children.entries.is_empty() && children.get(key).is_some())
+            || !children.absent_from_snapshot_key(key, Some(epoch))
+        {
+            return None;
+        }
+        let component = key.owned();
+        let id = self.ops.try_create_ephemeral(&component, mode, gid, epoch, generation)?;
+        children.backend_only += 1;
+        children.advance(Some(epoch));
+        Some((id, component))
+    }
+
     /// Try an exclusive regular-file create without allocating a dentry.
     pub fn create_ephemeral(
         &self, name: &str, options: &OpenOptions,
@@ -790,6 +984,39 @@ impl DirNode {
             return Ok(None);
         }
         let mut children = self.cache.lock();
+        if children.complete_at.is_none()
+            && children.backend_only == 0
+            && let Some(epoch) = self.ops.namespace_epoch()
+        {
+            drop(children);
+            const PREWARM_LIMIT: usize = 256;
+            let mut names = HashTable::new();
+            let mut overflow = false;
+            if self.ops.read_dir(0, &mut |entry_name: &str, _, _, _| {
+                if entry_name != DOT && entry_name != DOTDOT {
+                    if names.len() >= PREWARM_LIMIT {
+                        overflow = true;
+                        return false;
+                    }
+                    let h = NameKey::new(entry_name).hash();
+                    if names.find(h, |s| s == entry_name).is_none() {
+                        names.insert_unique(h, entry_name.to_owned(), |s| NameKey::new(s).hash());
+                    }
+                }
+                true
+            }).is_ok()
+                && !overflow
+                && self.ops.namespace_epoch() == Some(epoch)
+            {
+                children = self.cache.lock();
+                if children.complete_at.is_none() && children.backend_only == 0 {
+                    children.listed = names;
+                    children.complete_at = Some(epoch);
+                }
+            } else {
+                children = self.cache.lock();
+            }
+        }
         let key = NameKey::new(name);
         if children.get(key).is_some() {
             return Err(VfsError::AlreadyExists);

@@ -1,4 +1,4 @@
-use alloc::{sync::Arc, vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
     cell::Cell,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -67,6 +67,164 @@ impl Pollable for SendWait<'_> {
     }
 }
 
+// Large local datagrams keep the first page inline. A producer can
+// rewrite its header immediately without copying the rest of the packet.
+struct PageSuffix {
+    frames: crate::local_tcp::CowFrames,
+    p2v: crate::local_tcp::PhysToVirtFn,
+    len: usize,
+    // One snapshot per shared payload. Its final frame belongs to the
+    // receiver. Never install a partial source page in the destination.
+    delivered: spin::Once<Option<crate::local_tcp::CowFrames>>,
+}
+
+impl PageSuffix {
+    /// Snapshot only a previously delivered aligned suffix. A sibling can
+    /// write or remap between delivery and pinning. Validate AFTER taking
+    /// the immutable pins, including every byte of the partial last page.
+    fn snapshot(&self, va: usize, tail: &[u8]) -> Option<crate::local_tcp::CowFrames> {
+        let whole = self.len / 4096;
+        let (stage, p2v) = crate::local_tcp::staged_tx_fns()?;
+        let mut dst = crate::local_tcp::CowFrames(Vec::with_capacity(whole + 1));
+        if stage(va, self.len, &mut dst.0) != self.len
+            || dst.0.len() != whole + 1
+            || dst.0[..whole] != self.frames.0[..whole]
+        {
+            return None;
+        }
+
+        // SAFETY: dst retains this immutable 4K frame until the comparison
+        // finishes. Inspect only the received bytes, never the guard region.
+        let actual = unsafe { core::slice::from_raw_parts(p2v(dst.0[whole]), tail.len()) };
+        // SAFETY: every bit pattern is a valid usize. Both slices live in
+        // pinned frames. Compare full words and the exact remaining bytes.
+        let (a, words, b) = unsafe { actual.align_to::<usize>() };
+        let (c, expected, d) = unsafe { tail.align_to::<usize>() };
+        if a != c || b != d || words.len() != expected.len()
+            || !words.iter().zip(expected).all(|(x, y)| x == y)
+        {
+            return None;
+        }
+        Some(dst)
+    }
+}
+
+impl core::fmt::Debug for PageSuffix {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PageSuffix").field("len", &self.len).finish()
+    }
+}
+
+impl smol::LocalPayload for PageSuffix {
+    fn segment(&self, offset: usize) -> &[u8] {
+        assert!(offset < self.len);
+        let pa = self.frames.0[offset / 4096];
+        let skip = offset & 4095;
+        let count = (self.len - offset).min(4096 - skip);
+        // SAFETY: the COW owner holds this physical page immutable until
+        // the packet is materialized, consumed or the receiver closes.
+        unsafe { core::slice::from_raw_parts((self.p2v)(pa).add(skip), count) }
+    }
+}
+
+fn stage_suffix(
+    src: &impl IoBuf,
+    last: Option<&smol::LocalPayloadRef>,
+) -> Option<(usize, smol::LocalPayloadRef)> {
+    if !axtask::SINGLE_CPU || src.remaining() < 5 * 4096 { return None; }
+    let (va, len) = src.user_slice()?;
+    if len != src.remaining() { return None; }
+    let head = 4096 - (va & 4095);
+    let tail = len - head;
+    let start = va.checked_add(head)?;
+    // A write, remap, or permission change invalidates the hint. Check
+    // every sender page, including the one containing a partial tail.
+    if let Some(last) = last
+        && let Some(pages) = (last.as_ref() as &dyn core::any::Any).downcast_ref::<PageSuffix>()
+        && pages.len == tail
+        && pages.frames.matches_pages(start, tail.div_ceil(4096), false)
+    {
+        return Some((head, Arc::clone(last)));
+    }
+    let (stage, p2v) = crate::local_tcp::staged_tx_fns()?;
+    let mut frames = crate::local_tcp::CowFrames(Vec::with_capacity(tail.div_ceil(4096)));
+    if stage(start, tail, &mut frames.0) != tail {
+        // Drop any partially pinned prefix and leave the cursor untouched.
+        return None;
+    }
+    Some((head, Arc::new(PageSuffix { frames, p2v, len: tail, delivered: spin::Once::new() })))
+}
+
+fn write_parts(
+    dst: &mut (impl Write + IoBufMut), head: &[u8], len: usize, loan: &smol::LocalPayloadRef,
+) -> AxResult<usize> {
+    let suffix = loan.as_ref();
+    // Only a PageSuffix can supply immutable direct-map segments. The
+    // inline prefix belongs to the ring and must always be copied.
+    let staged = (suffix as &dyn core::any::Any).downcast_ref::<PageSuffix>();
+    if let Some(pages) = staged {
+        if dst.write(head)? != head.len() { return Err(AxError::BadAddress); }
+        let whole = pages.len / 4096;
+        // Check the actual destination after copying the inline head. A
+        // repeated receive can already own precisely these read-only pages.
+        if let Some((va, room)) = dst.direct_rx_target()
+            && room >= pages.len
+        {
+            // Revalidate every destination frame and the writable private
+            // VMA. Any COW fault, unmap or permission loss falls through.
+            if let Some(Some(saved)) = pages.delivered.get()
+                && saved.matches_pages(va, whole + 1, true)
+            {
+                dst.advance_direct_rx(pages.len);
+                return Ok(len);
+            }
+            if pages.frames.matches_pages(va, whole, true) {
+                let mapped = whole * 4096;
+                dst.advance_direct_rx(mapped);
+                if mapped < pages.len {
+                    let tail = suffix.segment(mapped);
+                    if dst.write(tail)? != tail.len() { return Err(AxError::BadAddress); }
+                    // Amortize pinning over multiple queued packets. A
+                    // failed capture cannot alter this successful receive.
+                    if tail.len() >= 2048 && pages.delivered.get().is_none()
+                        && Arc::strong_count(loan) >= 3
+                    {
+                        pages.delivered.call_once(|| pages.snapshot(va, tail));
+                    }
+                }
+                return Ok(len);
+            }
+        }
+    }
+    let mut chunks: [&[u8]; 17] = [&[]; 17];
+    chunks[0] = head;
+    let mut count = 1;
+    let mut off = 0;
+    while off < len - head.len() {
+        let part = suffix.segment(off);
+        chunks[count] = part;
+        count += 1;
+        off += part.len();
+    }
+    let start = if staged.is_some() {
+        // SAFETY: the checked PageSuffix owns each immutable COW frame
+        // until this call returns. Do not include the inline head.
+        if let Some(n) = unsafe { dst.write_staged_pages(&chunks[1..count]) } {
+            return if n? == len - head.len() { Ok(len) } else { Err(AxError::BadAddress) };
+        }
+        1
+    } else {
+        if let Some(n) = dst.write_page_batch(&chunks[..count]) {
+            return if n? == len { Ok(len) } else { Err(AxError::BadAddress) };
+        }
+        0
+    };
+    for part in &chunks[start..count] {
+        if dst.write(part)? != part.len() { return Err(AxError::BadAddress); }
+    }
+    Ok(len)
+}
+
 struct LocalPeer {
     generation: u64,
     source: IpEndpoint,
@@ -114,23 +272,39 @@ impl UdpSocket {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
     }
 
-    pub(crate) fn reserve_read(&self, len: usize) -> bool {
+    pub(crate) fn reserve_read(&self, len: usize) -> Option<crate::LoopbackRead> {
         if !self.general.can_handoff(len) {
-            return false;
+            return None;
         }
         let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
-        let Some(mut sockets) = SOCKET_SET.inner.try_lock() else { return false };
+        let mut sockets = SOCKET_SET.inner.try_lock()?;
         let socket = sockets.get_mut::<smol::Socket>(self.handle);
-        if !socket.is_open()
-            || socket.can_recv()
-            || (socket.endpoint().addr != Some(lo)
-                && !self.remote_endpoint().is_ok_and(|(peer, _)| peer.addr == lo))
-            || !self.reader.reserve()
-        {
-            return false;
+        if !socket.is_open() || socket.can_recv() {
+            return None;
+        }
+        let bound = socket.endpoint().addr;
+        if bound != Some(lo) {
+            let peer = *self.peer_addr.try_read()?;
+            if peer.is_none_or(|(p, _)| p.addr != lo) {
+                // The same one-turn hint used by recv(). Consume it before
+                // scheduling so a miss cannot repeat this yield. Never
+                // install a loopback-only waiter on a wildcard listener.
+                if bound.is_none() && peer.is_none()
+                    && self.local_peer.try_lock()?.as_ref().is_some_and(|p| {
+                        p.dest.addr == lo && p.generation == SOCKET_SET.udp_generation()
+                    })
+                    && self.general.take_local_send()
+                {
+                    return Some(crate::LoopbackRead::Retry);
+                }
+                return None;
+            }
+        }
+        if !self.reader.reserve() {
+            return None;
         }
         socket.register_recv_waker(&Waker::from(self.reader.clone()));
-        true
+        Some(crate::LoopbackRead::Park)
     }
 
     pub(crate) fn finish_read(&self) {
@@ -141,8 +315,9 @@ impl UdpSocket {
     // connect, removal or newly installed raw socket invalidates this hint.
     pub(crate) fn try_send_local(
         &self,
-        data: &[u8],
+        len: usize,
         dest: Option<core::net::SocketAddrV4>,
+        copy: impl FnOnce(&mut [u8]) -> bool,
     ) -> Option<AxResult<usize>> {
         let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
         let dst = match dest {
@@ -171,12 +346,12 @@ impl UdpSocket {
             local_address: Some(lo),
             meta: PacketMeta::default(),
         };
-        receiver.receive_local_with(data.len(), meta, |buf| {
-            buf.copy_from_slice(data);
-            Ok::<_, core::convert::Infallible>(())
-        })?.ok()?;
-        self.general.note_local_send();
-        Some(Ok(data.len()))
+        // A fixup leaves the slot, including any wrap padding, unpublished.
+        receiver.receive_local_with(len, meta, |buf| copy(buf).then_some(()).ok_or(()))?.ok()?;
+        if len <= crate::consts::STANDARD_MTU {
+            self.general.note_local_send();
+        }
+        Some(Ok(len))
     }
 
     pub(crate) fn try_recv_local(
@@ -198,23 +373,88 @@ impl UdpSocket {
                 .then_some(Err(AxError::WouldBlock));
         }
         // Arbitrary wake callbacks must run outside the IRQ-off fast path.
-        if !flags.contains(RecvFlags::PEEK) && LOCAL_SPACE.has_waiters() {
+        let peek = flags.contains(RecvFlags::PEEK);
+        if !peek && LOCAL_SPACE.has_waiters() {
             return None;
         }
-        let (data, meta) = socket.peek().ok()?;
-        if meta.endpoint.addr != lo || peer.is_some_and(|(p, _)| p != meta.endpoint) {
+        socket.try_recv_contiguous(peek, |data, meta| {
+            if meta.endpoint.addr != lo || peer.is_some_and(|(p, _)| p != meta.endpoint) {
+                return None;
+            }
+            let n = len.min(data.len());
+            if !copy(&data[..n], meta.endpoint.into()) {
+                return None;
+            }
+            Some(Ok(if flags.contains(RecvFlags::TRUNCATE) { data.len() } else { n }))
+        })
+    }
+
+    /// Fast path for a whole datagram. Only borrow immutable frames that
+    /// are still in the receiver FIFO, never create pins or new snapshots.
+    pub(crate) fn try_udp_pages(
+        &self, va: usize, len: usize, write: bool, copy_head: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Option<()> {
+        if !(5 * 4096..=LOOPBACK_MTU - 28).contains(&len)
+            || self.local_addr.try_read()?.is_none()
+        {
             return None;
         }
-        let size = data.len();
-        let n = len.min(size);
-        if !copy(&data[..n], meta.endpoint.into()) {
+        let head = 4096 - (va & 4095);
+        let start = va.checked_add(head)?;
+        let tail = len - head;
+        let count = tail.div_ceil(4096);
+        let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
+        let peer = *self.peer_addr.try_read()?;
+        let mut sockets = SOCKET_SET.inner.try_lock()?;
+        let sender = sockets.get::<smol::Socket>(self.handle);
+        if !sender.is_open() { return None; }
+        if !write {
+            if LOCAL_SPACE.has_waiters() { return None; }
+            let rx = sockets.get_mut::<smol::Socket>(self.handle);
+            return rx.try_read_local_parts(len, |buf, meta, payload| {
+                if buf.len() != head || meta.endpoint.addr != lo
+                    || peer.is_some_and(|(p, _)| p != meta.endpoint)
+                {
+                    return None;
+                }
+                let pages = (payload.as_ref() as &dyn core::any::Any).downcast_ref::<PageSuffix>()?;
+                if pages.len != tail { return None; }
+                // Partial pages can only match a receiver-owned snapshot.
+                let frames = if tail.is_multiple_of(4096) {
+                    &pages.frames
+                } else {
+                    pages.delivered.get()?.as_ref()?
+                };
+                (frames.matches_pages(start, count, true) && copy_head(buf)).then_some(())
+            });
+        }
+        let (dst, addr) = peer?;
+        let generation = SOCKET_SET.udp_generation();
+        if dst.addr != lo || addr != lo || dst.port == 0 || generation == u64::MAX
+            || sender.has_pending_send() || crate::device::LOOPBACK_POLL.has_waiters()
+        {
             return None;
         }
-        if !flags.contains(RecvFlags::PEEK) {
-            // The lock still excludes every other consumer of this queue.
-            socket.recv().expect("peeked datagram must still be queued");
-        }
-        Some(Ok(if flags.contains(RecvFlags::TRUNCATE) { size } else { n }))
+        let src = IpEndpoint::new(lo, sender.endpoint().port);
+        let handle = self.local_peer.try_lock()?.as_ref()
+            .filter(|p| p.matches(generation, src, dst) && p.blocked_size.is_none())?
+            .handle;
+        let receiver = sockets.get_mut::<smol::Socket>(handle);
+        if !receiver.can_extend_local_parts() { return None; }
+        let meta = UdpMetadata {
+            endpoint: src, local_address: Some(lo), meta: PacketMeta::default(),
+        };
+        receiver.receive_local_parts(len, meta, |buf, last| {
+            let payload = last.ok_or(())?;
+            let pages = (payload.as_ref() as &dyn core::any::Any)
+                .downcast_ref::<PageSuffix>().ok_or(())?;
+            if pages.len != tail || !pages.frames.matches_pages(start, count, false)
+                || !copy_head(&mut buf[..head])
+            {
+                return Err(());
+            }
+            Ok(Some((head, Arc::clone(payload))))
+        })?.ok()
     }
 
     fn try_local_send(
@@ -271,12 +511,14 @@ impl UdpSocket {
         let metadata = UdpMetadata {
             endpoint: source, local_address: Some(dest.addr), meta: PacketMeta::default(),
         };
-        let copied = match receiver.receive_local_with(size, metadata, |buf| {
-            let n = src.read(buf)?;
-            if n != size {
+        let copied = match receiver.receive_local_parts(size, metadata, |buf, last| {
+            let parts = stage_suffix(src, last);
+            let head = parts.as_ref().map_or(size, |(head, _)| *head);
+            if src.read(&mut buf[..head])? != head {
                 return Err(AxError::InvalidInput);
             }
-            Ok(())
+            if head != size { src.advance_user(size - head); }
+            Ok(parts)
         }) {
             Some(res) => res,
             None => {
@@ -542,6 +784,23 @@ impl SocketOps for UdpSocket {
                 } else if !socket.can_recv() {
                     Err(AxError::WouldBlock)
                 } else {
+                    if !options.flags.contains(RecvFlags::PEEK)
+                        && socket.has_local_parts()
+                        && dst.direct_rx_target().is_some()
+                        && let Some((head, len, meta, pages)) = socket.take_local_parts(capacity)
+                    {
+                        dequeued = true;
+                        if expected_remote.is_some_and(|expected| {
+                            (!expected.addr.is_unspecified() && expected.addr != meta.endpoint.addr)
+                                || (expected.port != 0 && expected.port != meta.endpoint.port)
+                        }) {
+                            return Err(AxError::WouldBlock);
+                        }
+                        if let Some(remote_addr) = from.as_deref_mut() {
+                            *remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
+                        }
+                        return write_parts(&mut dst, head, len, &pages);
+                    }
                     let result = if options.flags.contains(RecvFlags::PEEK) {
                         socket.peek().map(|(data, meta)| (data, *meta))
                     } else {
@@ -644,6 +903,21 @@ impl SocketOps for UdpSocket {
 }
 
 impl UdpSocket {
+    pub(crate) fn try_select(&self, read: bool, write: bool) -> Option<(bool, bool)> {
+        if self.local_addr.try_read()?.is_none() { return Some((false, false)); }
+        let sockets = SOCKET_SET.inner.try_lock()?;
+        let socket = sockets.get::<smol::Socket>(self.handle);
+        let readable = read && socket.can_recv();
+        if !write || !socket.can_send() { return Some((readable, false)); }
+        let writable = self.local_peer.try_lock()?.as_ref().is_none_or(|peer| {
+            peer.generation != SOCKET_SET.udp_generation()
+                || peer.blocked_size.is_none_or(|size| {
+                    sockets.get::<smol::Socket>(peer.handle).can_receive_local(size)
+                })
+        });
+        Some((readable, writable))
+    }
+
     pub(crate) fn readiness(&self) -> IoEvents {
         if self.local_addr.read().is_none() {
             return IoEvents::empty();

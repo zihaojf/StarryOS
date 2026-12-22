@@ -49,7 +49,15 @@ fn flags_to_options(flags: u32) -> OpenOptions {
 }
 
 fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
-    let f: Arc<dyn FileLike> = match result {
+    fn opened<T: FileLike>(file: T, flags: u32) -> AxResult<Arc<T>> {
+        let file = Arc::new(file);
+        if flags & O_NONBLOCK != 0 {
+            file.set_nonblocking(true)?;
+        }
+        Ok(file)
+    }
+
+    let descriptor = match result {
         OpenResult::File(mut file) => {
             // /dev/xx handling
             if file.location().node_type() != NodeType::RegularFile
@@ -103,15 +111,11 @@ fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
             if flags & (O_SYNC | O_DSYNC) != 0 && file.location().filesystem().name() == "ext4" {
                 file.set_sync_writes(true);
             }
-            Arc::new(File::new(file))
+            DescriptorFile::Fs(opened(File::new(file), flags)?)
         }
-        OpenResult::Dir(dir) => Arc::new(Directory::new(dir)),
+        OpenResult::Dir(dir) => DescriptorFile::Other(opened(Directory::new(dir), flags)?),
     };
-    if flags & O_NONBLOCK != 0 {
-        f.set_nonblocking(true)?;
-    }
-    // Both OpenResult variants above wrap a File or Directory.
-    add_descriptor(DescriptorFile::Other(f), flags & O_CLOEXEC != 0)
+    add_descriptor(descriptor, flags & O_CLOEXEC != 0)
 }
 
 enum OpenTarget {
@@ -119,9 +123,8 @@ enum OpenTarget {
     Ephemeral(Ephemeral),
 }
 
-fn create_regular(
-    parent: Location, name: &str, opts: &axfs_ng_vfs::OpenOptions, flags: u32,
-) -> AxResult<OpenTarget> {
+#[inline]
+fn simple_create_access(flags: u32) -> Option<FileFlags> {
     const SIMPLE: u32 = O_ACCMODE | O_CREAT | O_TRUNC | O_EXCL | O_CLOEXEC | O_LARGEFILE | O_NOFOLLOW;
     let access = match flags & O_ACCMODE {
         O_RDONLY => FileFlags::READ,
@@ -129,7 +132,13 @@ fn create_regular(
         O_RDWR => FileFlags::READ | FileFlags::WRITE,
         _ => FileFlags::empty(),
     };
-    let parent = if flags & !SIMPLE == 0 && !access.is_empty() {
+    (flags & !SIMPLE == 0 && !access.is_empty()).then_some(access)
+}
+
+fn create_regular(
+    parent: Location, name: &str, opts: &axfs_ng_vfs::OpenOptions, flags: u32,
+) -> AxResult<OpenTarget> {
+    let parent = if let Some(access) = simple_create_access(flags) {
         match Ephemeral::create(parent, name, opts, access)? {
             Ok(handle) => return Ok(OpenTarget::Ephemeral(handle)),
             Err(parent) => parent,
@@ -138,6 +147,49 @@ fn create_regular(
         parent
     };
     parent.open_file(name, opts).map(OpenTarget::Location)
+}
+
+/// Only a new regular file can complete here. Existing names, including
+/// symlinks, always retry sys_openat for EXCL, TRUNC and access semantics.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub(crate) fn try_create_irq_off(
+    uctx: &axhal::uspace::UserContext, thread: &crate::task::Thread,
+    guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<isize> {
+    let flags = uctx.arg2() as u32;
+    if flags & O_CREAT == 0 || uctx.arg0() as i32 != AT_FDCWD
+        || !axtask::SINGLE_CPU || axtask::future::has_realtime_timer()
+    {
+        return None;
+    }
+    let access = simple_create_access(flags)?;
+    // These NoPreemptRwLocks have no spin or wait path on UP.
+    let gid = {
+        let cred = thread.credentials.read();
+        if cred.uid.effective != 0 { return None; }
+        cred.gid.effective
+    };
+    crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
+        let name = &path[sep.map_or(0, |n| n + 1)..];
+        if name.is_empty() || name.len() > 16 { return None; }
+        let parent = FS_CONTEXT.try_create_parent_irq_off(path, sep)?;
+        // As in AccessIdentity::check_location, root has W_OK | X_OK
+        // for any directory. as_dir() below rejects other types.
+        let mode = NodePermission::from_bits_truncate(
+            (uctx.arg3() as u32 & !thread.proc_data.umask()) as u16,
+        );
+        let limit = thread.proc_data.rlim.read()[RLIMIT_NOFILE].current;
+        let handle = thread.file_table.try_write()?;
+        let mut table = handle.try_write()?;
+        let fd = table.try_install_next_with(limit as usize, || {
+            let file = Ephemeral::try_create_irq_off(parent, name, mode, gid, access)?;
+            Some(crate::file::FileDescriptor {
+                inner: DescriptorFile::Ephemeral(file),
+                cloexec: flags & O_CLOEXEC != 0,
+            })
+        })?;
+        Some(fd as isize)
+    })
 }
 
 /// Open or create a file.

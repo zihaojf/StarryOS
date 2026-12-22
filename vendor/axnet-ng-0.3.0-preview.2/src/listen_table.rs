@@ -41,6 +41,7 @@ struct ListenTableEntryInner {
     syn_queue: VecDeque<Pending>,
     backlog: usize,
     incoming: PollSet,
+    last_local: bool,
 }
 
 impl ListenTableEntryInner {
@@ -50,6 +51,7 @@ impl ListenTableEntryInner {
             syn_queue: VecDeque::with_capacity(backlog),
             backlog,
             incoming: PollSet::new(),
+            last_local: false,
         }
     }
 }
@@ -144,11 +146,25 @@ impl ListenTable {
         true
     }
 
+    // No remote TCP state needs inspecting for an empty backlog.
+    pub(crate) fn idle_listener(&self, port: u16) -> Option<()> {
+        self.tcp[port as usize].try_lock()?.as_ref()?.syn_queue.is_empty().then_some(())
+    }
+
     pub fn can_accept(&self, port: u16) -> AxResult<bool> {
         let sockets = SOCKET_SET.inner.lock();
         let table = self.tcp[port as usize].lock();
         let entry = table.as_ref().ok_or(AxError::InvalidInput)?;
         Ok(entry.syn_queue.iter().any(|pending| pending.ready(&sockets)))
+    }
+
+    /// Consume one hint only on an empty backlog. Never bypass a queued
+    /// SYN, hold the listener across a yield or replace the real wait.
+    pub(crate) fn take_local_turn(&self, port: u16) -> bool {
+        let Some(mut table) = self.tcp[port as usize].try_lock() else { return false };
+        table.as_mut().is_some_and(|entry| {
+            entry.syn_queue.is_empty() && core::mem::take(&mut entry.last_local)
+        })
     }
 
     pub fn accept(&self, port: u16) -> AxResult<Pending> {
@@ -161,6 +177,7 @@ impl ListenTable {
             .position(|pending| pending.ready(&sockets))
             .ok_or(AxError::WouldBlock)?;
         let pending = queue.remove(idx).unwrap();
+        entry.last_local = matches!(&pending, Pending::Local(_));
         drop(table);
         if let Pending::Remote(handle) = &pending {
             if sockets.get::<tcp::Socket>(*handle).state() == State::Closed {

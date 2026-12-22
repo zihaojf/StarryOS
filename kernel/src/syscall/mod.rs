@@ -1,5 +1,5 @@
 mod fast;
-pub(crate) use fast::{FastCall, try_complete_irq_off, try_irq_off};
+pub(crate) use fast::{pin_socket, socket_io, FastCall, cached_file_io, try_complete_irq_off, try_irq_off};
 mod fs;
 mod io_mpx;
 mod ipc;
@@ -40,6 +40,51 @@ impl PendingRead {
         Self { endpoint, _accounting: accounting }
     }
 
+    // A wildcard UDP socket is never registered with a local-only
+    // waiter. Keep this schedulable retry separate from the context-switch
+    // path, where a socket always owns a real reader registration.
+    #[inline(never)]
+    pub(crate) fn yield_socket(
+        socket: alloc::sync::Arc<crate::file::Socket>, _accounting: crate::profile::SyscallGuard,
+        uctx: &mut UserContext, irq: &mut Option<kernel_guard::NoPreemptIrqSave>,
+    ) {
+        drop(irq.take());
+        axtask::yield_now();
+        *irq = Some(kernel_guard::NoPreemptIrqSave::new());
+        Self::finish_socket(socket, uctx, irq);
+    }
+
+    #[inline]
+    fn finish_socket(
+        socket: alloc::sync::Arc<crate::file::Socket>, uctx: &mut UserContext,
+        irq: &mut Option<kernel_guard::NoPreemptIrqSave>,
+    ) {
+        if let Some(guard) = irq.as_ref()
+            && alloc::sync::Arc::strong_count(&socket) > 1
+            && !axtask::current().user_return_pending()
+            && let Some(FastCall::Done(result)) = fast::socket_io(&socket, uctx, guard, false)
+        {
+            set_result(uctx, result);
+            return;
+        }
+        drop(irq.take());
+        // A sibling may have closed and reused the original fd.
+        // On a signal, cold user page or lost race, keep using the
+        // socket pinned before sleeping.
+        let buf = uctx.arg1() as *mut u8;
+        let len = uctx.arg2();
+        let from = uctx.sysno() == Sysno::recvfrom as usize;
+        let result = net::recv_impl(
+            &socket,
+            crate::mm::VmBytesMut::new(buf, len),
+            if from { uctx.arg3() as _ } else { 0 },
+            crate::mm::UserPtr::from(if from { uctx.arg4() } else { 0 }),
+            crate::mm::UserPtr::from(if from { uctx.arg5() } else { 0 }),
+            None,
+        );
+        set_result(uctx, result);
+    }
+
     #[inline]
     pub(crate) fn complete(
         self, thread: &crate::task::Thread, uctx: &mut UserContext,
@@ -51,28 +96,7 @@ impl PendingRead {
             ReadEndpoint::Pipe(pipe) => pipe,
             ReadEndpoint::Socket(socket) => {
                 socket.0.finish_loopback_read();
-                if let Some(guard) = irq.as_ref()
-                    && alloc::sync::Arc::strong_count(&socket) > 1
-                    && !axtask::current().user_return_pending()
-                    && let Some(FastCall::Done(result)) = fast::socket_io(&socket, uctx, guard, false)
-                {
-                    set_result(uctx, result);
-                    return;
-                }
-                drop(irq.take());
-                // A sibling may have closed and reused the original fd.
-                // On a signal, cold user page or lost race, keep using the
-                // socket pinned before sleeping.
-                let from = uctx.sysno() == Sysno::recvfrom as usize;
-                let result = net::recv_impl(
-                    &socket,
-                    crate::mm::VmBytesMut::new(buf, len),
-                    if from { uctx.arg3() as _ } else { 0 },
-                    crate::mm::UserPtr::from(if from { uctx.arg4() } else { 0 }),
-                    crate::mm::UserPtr::from(if from { uctx.arg5() } else { 0 }),
-                    None,
-                );
-                set_result(uctx, result);
+                Self::finish_socket(socket, uctx, irq);
                 return;
             }
         };

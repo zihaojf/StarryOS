@@ -11,6 +11,10 @@ impl WakerRegistration {
         Self { waker: None }
     }
 
+    pub(crate) fn is_registered(&self) -> bool {
+        self.waker.is_some()
+    }
+
     /// Register a waker. Overwrites the previous waker, if any.
     pub fn register(&mut self, w: &Waker) {
         match self.waker {

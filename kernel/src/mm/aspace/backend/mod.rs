@@ -60,11 +60,19 @@ impl FrameRun {
     fn take(&mut self, va: VirtAddr, available: usize) -> Option<PhysAddr> {
         if self.left != 0 && self.next_va != va.as_usize() { *self = Self::default(); }
         if self.left == 0 {
-            let pages = 4;
-            if available < pages || va.as_usize() % (pages * PAGE_SIZE_4K) != 0 {
+            if available < 4 || va.as_usize() % (4 * PAGE_SIZE_4K) != 0 {
                 return None;
             }
-            self.next_pa = alloc_frame_block()?.as_usize();
+            // A larger allocation still consists of independently owned
+            // base pages. Fragmentation falls back to a single TLB group.
+            let mut pages = 1 << available.min(32).ilog2();
+            self.next_pa = loop {
+                if pages == 4 { break alloc_frame_block()?.as_usize(); }
+                if let Some(addr) = global_allocator().alloc_splittable_pages(pages, UsageKind::VirtMem) {
+                    break virt_to_phys(VirtAddr::from(addr)).as_usize();
+                }
+                pages /= 2;
+            };
             self.next_va = va.as_usize();
             self.left = pages;
         }
