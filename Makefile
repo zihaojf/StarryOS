@@ -66,6 +66,19 @@ all: rv la
 kernel-rv: rv
 kernel-la: la
 
+# Verification runs for make all (including the default goal). Individual
+# development targets keep working while vendored code is being edited.
+.PHONY: vendor-snapshot verify-vendor
+vendor-snapshot:
+	@python3 scripts/vendor_recovery.py snapshot
+
+verify-vendor:
+	@python3 scripts/vendor_recovery.py verify
+
+ifneq ($(filter all,$(or $(MAKECMDGOALS),all)),)
+prepare: verify-vendor
+endif
+
 # The submission process drops hidden files/directories, so `.cargo/config.toml`
 # and the `.cargo-checksum.json` files of the vendored crates are recreated here
 # from their visible copies.
