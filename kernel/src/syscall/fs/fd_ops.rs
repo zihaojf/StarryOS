@@ -165,7 +165,7 @@ pub(crate) fn try_create_irq_off(
     let access = simple_create_access(flags)?;
     // These NoPreemptRwLocks have no spin or wait path on UP.
     let gid = {
-        let cred = thread.credentials.read();
+        let cred = unsafe { thread.credentials.read_irq_off(guard) };
         if cred.uid.effective != 0 { return None; }
         cred.gid.effective
     };
@@ -175,7 +175,7 @@ pub(crate) fn try_create_irq_off(
         let mode = NodePermission::from_bits_truncate(
             (uctx.arg3() as u32 & !thread.proc_data.umask()) as u16,
         );
-        let limit = thread.proc_data.rlim.read()[RLIMIT_NOFILE].current;
+        let limit = unsafe { thread.proc_data.rlim.read_irq_off(guard) }[RLIMIT_NOFILE].current;
         let make = || {
             let file = Ephemeral::try_create_irq_off(parent, name, mode, gid, access)?;
             Some(crate::file::FileDescriptor {

@@ -18,13 +18,14 @@ use crate::{
 
 /// Complete only descriptor queries with an immediately available snapshot.
 /// Misses retry the ordinary syscall with all its arguments intact.
+#[inline]
 pub(crate) fn try_fstat_irq_off(
     uctx: &axhal::uspace::UserContext,
     guard: &kernel_guard::NoPreemptIrqSave,
 ) -> Option<AxResult<isize>> {
     use crate::{
         file::local_descriptor,
-        mm::{read_resident_top_level, write_resident_top_level},
+        mm::write_resident_top_level,
     };
     use linux_raw_sys::general::{AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW, STATX__RESERVED};
     use memory_addr::PAGE_SIZE_4K;
@@ -57,10 +58,43 @@ pub(crate) fn try_fstat_irq_off(
         if flags & !(AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW) != AT_EMPTY_PATH {
             return None;
         }
-        let path = uctx.arg1() as *const u8;
-        let mut first = [0u8];
-        if !path.is_null() && (!read_resident_top_level(path, &mut first, guard) || first[0] != 0) {
-            return None;
+        let path = uctx.arg1();
+        if path != 0 {
+            if crate::mm::check_access(path, 1).is_err() {
+                return None;
+            }
+            let byte: isize;
+            #[cfg(target_arch = "riscv64")]
+            unsafe {
+                core::arch::asm!(
+                    "2: lbu {b}, 0({addr})",
+                    "j 4f",
+                    "3: li {b}, -1",
+                    "4:",
+                    ".pushsection __ex_table, \"a\"", ".balign 8",
+                    ".quad 2b, 3b", ".popsection",
+                    addr = in(reg) path,
+                    b = out(reg) byte,
+                    options(nostack),
+                );
+            }
+            #[cfg(target_arch = "loongarch64")]
+            unsafe {
+                core::arch::asm!(
+                    "2: ld.bu {b}, {addr}, 0",
+                    "b 4f",
+                    "3: addi.d {b}, $zero, -1",
+                    "4:",
+                    ".pushsection __ex_table, \"a\"", ".balign 8",
+                    ".quad 2b, 3b", ".popsection",
+                    addr = in(reg) path,
+                    b = out(reg) byte,
+                    options(nostack),
+                );
+            }
+            if byte != 0 {
+                return None;
+            }
         }
         dst
     };

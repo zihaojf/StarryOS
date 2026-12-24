@@ -3,6 +3,15 @@
 .global exception_entry_base
 exception_entry_base:
     csrwr   $sp, KSAVE_KSP
+    bnez    $sp, .Ltrap_entry
+
+    csrrd   $sp, KSAVE_KSP
+    addi.d  $sp, $sp, -{trapframe_size}
+    b       .Ltrap_entry
+
+.balign 4096
+exception_entry_fast:
+    csrwr   $sp, KSAVE_KSP
     bnez    $sp, .Lexit_user_check
 
     csrrd   $sp, KSAVE_KSP
@@ -18,9 +27,25 @@ exception_entry_base:
     addi.d  $t1, $t1, -11
     bnez    $t1, .Lexit_user_slow
     LDD     $t1, $sp, 0
-    LDD     $t2, $t1, 13
-    beqz    $t2, .Lexit_user_slow
 
+    // Ultra-fast in-assembly __NR_getppid (173) when ctx[0] >= 0.
+    addi.d  $t0, $a7, -173
+    bnez    $t0, .Lfast_call
+    LDD     $t0, $t1, 14
+    LDD     $t0, $t0, 0
+    blt     $t0, $zero, .Lfast_call
+    move    $a0, $t0
+    csrrd   $t0, LA_CSR_ERA
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    csrwr   $sp, KSAVE_KSP
+    ertn
+
+.Lfast_call:
+    LDD     $t2, $t1, 13
     // Fast syscall path: save only caller-saved user registers + sp/tp/r21 + prmd/era.
     // Saving prmd/era before calling handler preserves them across nested __ex_table faults.
     // User callee-saved fp, s0..s8 remain live and are preserved by C ABI.
@@ -89,6 +114,8 @@ exception_entry_base:
     ertn
 
 .Lfast_fallback:
+    la.abs  $t0, exception_entry_base
+    csrwr   $t0, 0xc
     LDD     $t0, $sp, 15
     STD     $fp, $t0, 22
     STD     $s0, $t0, 23
@@ -105,6 +132,8 @@ exception_entry_base:
     b       .Lpop_kernel_regs
 
 .Lexit_user_slow:
+    la.abs  $t0, exception_entry_base
+    csrwr   $t0, 0xc
     LDD     $t0, $sp, 12
     LDD     $t1, $sp, 13
     LDD     $t2, $sp, 14
@@ -184,8 +213,25 @@ loongarch_idle_pc:
 
 .global enter_user
 enter_user:
-    move    $a1, $zero
-    move    $a2, $zero
+    addi.d  $sp, $sp, -16 * 8
+    STD     $ra, $sp, 0
+    STD     $tp, $sp, 1
+    STD     $fp, $sp, 2
+    STD     $r21,$sp, 3
+    STD     $s0, $sp, 4
+    STD     $s1, $sp, 5
+    STD     $s2, $sp, 6
+    STD     $s3, $sp, 7
+    STD     $s4, $sp, 8
+    STD     $s5, $sp, 9
+    STD     $s6, $sp, 10
+    STD     $s7, $sp, 11
+    STD     $s8, $sp, 12
+    STD     $sp, $a0, 0
+    move    $sp, $a0
+    csrwr   $a0, KSAVE_KSP
+    b       .Ltrap_return
+
 .global enter_user_fast
 enter_user_fast:
     addi.d  $sp, $sp, -16 * 8
@@ -207,6 +253,8 @@ enter_user_fast:
     STD     $a0, $sp, 15
 
     STD     $sp, $a0, 0
+    la.abs  $t0, exception_entry_fast
+    csrwr   $t0, 0xc
     move    $sp, $a0
     csrwr   $a0, KSAVE_KSP
 

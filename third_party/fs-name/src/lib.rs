@@ -11,6 +11,12 @@ use foldhash::fast::FixedState;
 // FixedState is const-initialized, avoiding Lazy's atomic/fence on every call.
 const HASHER: FixedState = FixedState::with_seed(0x9e37_79b9_7f4a_7c15);
 
+#[inline(always)]
+fn hash_short(word: u64) -> u64 {
+    let h = word.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ (h >> 32)
+}
+
 /// A borrowed name and its digest. Only constructors in this crate can pair them.
 #[derive(Clone, Copy)]
 pub struct NameKey<'a> {
@@ -40,32 +46,48 @@ impl<'a> NameKey<'a> {
         *out = leaf.to_le_bytes();
         // SAFETY: bad excludes every high bit preceding the first NUL.
         let text = unsafe { core::str::from_utf8_unchecked(&out[..len]) };
-        let mut state = HASHER.build_hasher();
-        state.write_u64(leaf);
-        Some(Self { text, hash: state.finish(), short: leaf, verified: true })
+        Some(Self { text, hash: hash_short(leaf), short: leaf, verified: true })
+    }
+
+    /// Fast variant of `from_ascii_leaf` for unlink bursts that avoids
+    /// materializing `&str` or writing to a stack buffer.
+    #[inline(always)]
+    pub fn from_ascii_leaf_short(word: u64) -> Option<(u8, u64, u64)> {
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let nul = word.wrapping_sub(ONES) & !word & HIGH;
+        if nul == 0 { return None; }
+        let before = nul.wrapping_sub(1) & !nul;
+        let len = (((before & HIGH) >> 7).wrapping_mul(ONES) >> 56) as u8;
+        let slash = word ^ (ONES * u64::from(b'/'));
+        let bad = word | (slash.wrapping_sub(ONES) & !slash);
+        if len == 0 || bad & before & HIGH != 0 { return None; }
+        let leaf = word & before;
+        if leaf == 0x2e || leaf == 0x2e2e { return None; }
+        Some((len, leaf, hash_short(leaf)))
     }
 
     #[inline(always)]
     pub fn new(text: &'a str) -> Self {
-        let mut state = HASHER.build_hasher();
         // Short components are common in temporary and build directories.
         // Pack their complete spelling once; use an aligned word load at 8 bytes.
         let bytes = text.as_bytes();
         let len = bytes.len();
-        let mut short = 0u64;
         if len <= 8 {
-            if len == 8 && bytes.as_ptr().addr() & 7 == 0 {
-                short = unsafe { bytes.as_ptr().cast::<u64>().read().to_le() };
+            let short = if len == 8 && bytes.as_ptr().addr() & 7 == 0 {
+                unsafe { bytes.as_ptr().cast::<u64>().read().to_le() }
             } else {
+                let mut w = 0u64;
                 for &byte in bytes.iter().rev() {
-                    short = (short << 8) | u64::from(byte);
+                    w = (w << 8) | u64::from(byte);
                 }
-            }
-            state.write_u64(short);
-        } else {
-            state.write(bytes);
+                w
+            };
+            return Self { text, hash: hash_short(short), short, verified: false };
         }
-        Self { text, hash: state.finish(), short, verified: false }
+        let mut state = HASHER.build_hasher();
+        state.write(bytes);
+        Self { text, hash: state.finish(), short: 0, verified: false }
     }
 
     #[inline(always)]
@@ -167,6 +189,12 @@ impl FileName {
                 && u64::from_le(word) == key.short,
             _ => self.as_str() == key.text,
         }
+    }
+
+    #[inline(always)]
+    pub fn matches_short(&self, len: u8, word: u64, hash: u64) -> bool {
+        if self.hash != hash { return false; }
+        matches!(self.text, Text::Short { len: l, word: w } if l == len && u64::from_le(w) == word)
     }
 
     #[inline(always)]

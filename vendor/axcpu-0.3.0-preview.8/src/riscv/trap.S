@@ -15,6 +15,17 @@
 
 trap_vector_base:
     csrrw sp, sscratch, sp
+    bnez sp, .Lexit_user
+    csrr sp, sscratch
+    addi sp, sp, -{trapframe_size}
+    SAVE_TRAP_FRAME
+    mv      a0, sp
+    la      ra, .Ltrap_return
+    j       riscv_trap_handler
+
+.balign 4
+trap_vector_fast:
+    csrrw sp, sscratch, sp
     bnez sp, .Lexit_user_check
     csrr sp, sscratch
     addi sp, sp, -{trapframe_size}
@@ -31,9 +42,25 @@ trap_vector_base:
     addi    t1, t0, -8
     bnez    t1, .Lexit_user_slow
     LDR     t1, sp, 0
-    LDR     t2, t1, 15
-    beqz    t2, .Lexit_user_slow
 
+    // Ultra-fast in-assembly __NR_getppid (173) when ctx[0] >= 0.
+    addi    t0, a7, -173
+    bnez    t0, .Lfast_call
+    LDR     t0, t1, 16
+    LDR     t0, t0, 0
+    bltz    t0, .Lfast_call
+    mv      a0, t0
+    csrr    t0, sepc
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    csrrw   sp, sscratch, sp
+    sret
+
+.Lfast_call:
+    LDR     t2, t1, 15
     // Fast syscall path: save only caller-saved user registers + sp/gp/tp + sepc/sstatus.
     // Saving sepc/sstatus before calling handler preserves them across nested __ex_table faults.
     // User callee-saved s0..s11 remain live and are preserved by C ABI.
@@ -97,6 +124,8 @@ trap_vector_base:
     sret
 
 .Lfast_fallback:
+    la      t0, trap_vector_base
+    csrw    stvec, t0
     LDR     t0, sp, 17
     STR     s0, t0, 8
     STR     s1, t0, 9
@@ -114,6 +143,8 @@ trap_vector_base:
     j       .Lpop_kernel_regs
 
 .Lexit_user_slow:
+    la      t0, trap_vector_base
+    csrw    stvec, t0
     LDR     t0, sp, 5
     LDR     t1, sp, 6
     LDR     t2, sp, 7
@@ -168,6 +199,10 @@ enter_user_fast:
     STR     a0, sp, 17
 
     STR     sp, a0, 0
+    beqz    a1, 1f
+    la      t0, trap_vector_fast
+    csrw    stvec, t0
+1:
     mv      sp, a0
     csrw    sscratch, sp
 

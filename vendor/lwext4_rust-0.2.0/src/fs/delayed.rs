@@ -57,6 +57,22 @@ impl DirectoryNames {
     }
 
     #[inline(always)]
+    fn find_short(&self, len: u8, word: u64, hash: u64) -> Option<(usize, &NamedInode)> {
+        let cap = self.buckets.len();
+        debug_assert!(cap.is_power_of_two());
+        let mask = cap - 1;
+        let mut i = hash as usize & mask;
+        loop {
+            // SAFETY: `cap` is a non-zero power of two and `i <= mask < cap`.
+            match unsafe { self.buckets.get_unchecked(i) } {
+                Bucket::Live(e) if e.name.matches_short(len, word, hash) => return Some((i, e)),
+                Bucket::Empty => return None,
+                _ => i = (i + 1) & mask,
+            }
+        }
+    }
+
+    #[inline(always)]
     fn find(&self, key: NameKey<'_>) -> Option<(usize, &NamedInode)> {
         if self.len == 0 { return None; }
         let cap = self.buckets.len();
@@ -160,6 +176,26 @@ impl DirectoryNames {
             } else {
                 self.resize(cap)?;
             }
+        }
+    }
+
+    #[inline(always)]
+    fn erase_short(&mut self, index: usize) {
+        let cap = self.buckets.len();
+        self.len -= 1;
+        // SAFETY: `cap` is a non-zero power of two and `index < cap`.
+        let next_empty = matches!(unsafe { self.buckets.get_unchecked((index + 1) & (cap - 1)) }, Bucket::Empty);
+        let replacement = if next_empty {
+            self.used -= 1;
+            Bucket::Empty
+        } else {
+            Bucket::Deleted
+        };
+        // Caller proved `e.name` is `Text::Short`, which has no heap drop glue.
+        let old = mem::replace(unsafe { self.buckets.get_unchecked_mut(index) }, replacement);
+        mem::forget(old);
+        if cap > 4096 && self.len == cap / 8 {
+            let _ = self.resize(cap / 4);
         }
     }
 
@@ -843,6 +879,38 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         (p.attr.ino == name.id).then_some(name.id)
     }
 
+    /// Ultra-fast short-name retirement for pinned unlink bursts.
+    #[inline(always)]
+    pub fn try_retire_private_zero_short(
+        &mut self, parent: u32, len: u8, word: u64, hash: u64,
+    ) -> Option<()> {
+        let d = &mut self.delayed;
+        let dir = &mut d.names.current;
+        if dir.parent != parent || dir.len <= 1 { return None; }
+        let (index, entry) = dir.find_short(len, word, hash)?;
+        let (id, slot) = (entry.id, entry.slot);
+        if slot.0 > d.nodes.mask { return None; }
+        let cell = d.nodes.cell(slot);
+        let node = cell.as_ref()?;
+        let (generation, ticket) = node.pins.creator?;
+        if node.attr.ino != id || node.allocated || node.pins.file.is_some()
+            || !matches!(node.data, Payload::Zero(_))
+            || !node.pins.writeback.ptr_eq(&Weak::new())
+            || generation.load(core::sync::atomic::Ordering::Relaxed) == ticket
+        {
+            return None;
+        }
+        d.reserved.release(node);
+        // SAFETY: `node` has been verified unallocated, creator-only, zero
+        // payload, and empty writeback Weak — no drop glue needed.
+        unsafe { core::ptr::write(cell, None) };
+        dir.erase_short(index);
+        d.nodes.detach(slot);
+        d.nodes.len -= 1;
+        d.unallocated -= 1;
+        Some(())
+    }
+
     /// Retire a closed, ownerless zero run without invoking a storage
     /// callback. Never take the last name: it may have to drain owners
     /// left in the mount's retirement batch by earlier unlinks.
@@ -1032,7 +1100,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if self.low_space(4) {
             return Ok(None);
         }
-        if RESIDENT {
+        let resident_slot = if RESIDENT {
             let nodes = &self.delayed.nodes;
             let n = ((FIRST + self.delayed.next) & nodes.mask) as usize;
             // reserve() can grow the slab or allocate an overflow slot.
@@ -1043,10 +1111,14 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             {
                 return Ok(None);
             }
-        } else if self.delayed.nodes.len >= self.delayed.file_limit
-            && let Some(id) = self.delayed.oldest() {
-            self.materialize_for(id, MaterializeReason::FileLimit)?;
-        }
+            n
+        } else {
+            if self.delayed.nodes.len >= self.delayed.file_limit
+                && let Some(id) = self.delayed.oldest() {
+                self.materialize_for(id, MaterializeReason::FileLimit)?;
+            }
+            0
+        };
         if self.delayed.disk.len() >= self.delayed.file_limit {
             return Ok(None);
         }
@@ -1101,27 +1173,59 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         } else {
             Payload::Bytes(Vec::new())
         };
-        let (position, record) = self.delayed.nodes.reserve(id);
+        let (position, record) = if RESIDENT {
+            let pos = Slot(resident_slot as u32);
+            self.delayed.nodes.len += 1;
+            // SAFETY: RESIDENT checked `blocks[resident_slot / SLOTS].records[resident_slot % SLOTS]`
+            // is in-bounds and `None` above.
+            let rec = unsafe {
+                self.delayed.nodes.blocks
+                    .get_unchecked_mut(resident_slot / SLOTS)
+                    .records
+                    .get_unchecked_mut(resident_slot % SLOTS)
+            };
+            (pos, rec)
+        } else {
+            self.delayed.nodes.reserve(id)
+        };
         // ext4_dir_entry_2 has an eight-byte header and four-byte alignment.
         let dirent_len = (8 + name_len as u16).next_multiple_of(4);
         self.delayed.reserved.dir_bytes += u64::from(dirent_len);
-        *record = Some(Pending {
-            parent,
-            name_hash: name.hash(),
-            dirent_len,
-            attr,
-            pins,
-            data,
-            allocated: false,
-        });
-        if matches!(names.buckets[index], Bucket::Empty) {
+        if RESIDENT {
+            // SAFETY: `record` was verified `None` above; skip drop glue.
+            unsafe {
+                core::ptr::write(
+                    record,
+                    Some(Pending {
+                        parent,
+                        name_hash: name.hash(),
+                        dirent_len,
+                        attr,
+                        pins,
+                        data,
+                        allocated: false,
+                    }),
+                );
+            }
+        } else {
+            *record = Some(Pending {
+                parent,
+                name_hash: name.hash(),
+                dirent_len,
+                attr,
+                pins,
+                data,
+                allocated: false,
+            });
+        }
+        // SAFETY: vacant()/resident_vacancy() return an in-bounds Empty or Deleted bucket.
+        let bucket = unsafe { names.buckets.get_unchecked_mut(index) };
+        if matches!(bucket, Bucket::Empty) {
             names.used += 1;
         }
-        // SAFETY: vacant()/resident_vacancy() only return Empty or Deleted
-        // buckets, which carry no drop glue.
         unsafe {
             core::ptr::write(
-                &mut names.buckets[index],
+                bucket,
                 Bucket::Live(NamedInode { id, slot: position, name: name.clone() }),
             );
         }

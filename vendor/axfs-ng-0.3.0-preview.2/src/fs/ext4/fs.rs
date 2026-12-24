@@ -759,6 +759,39 @@ impl Ext4Filesystem {
     }
 
     #[inline(always)]
+    pub(super) fn advance_namespace_epoch(&self, parent: u32, delta: usize) {
+        let stripe = self.namespace_epoch(parent);
+        let previous = stripe.load(Ordering::Relaxed);
+        stripe.store(previous.wrapping_add(delta), Ordering::Relaxed);
+    }
+
+    /// Borrow `&mut LwExt4Filesystem` directly for a pinned UP IRQ-off unlink burst.
+    #[inline(always)]
+    pub(super) unsafe fn try_borrow_burst_fs(
+        &self,
+        parent_ino: u32,
+    ) -> Option<(usize, &mut LwExt4Filesystem)> {
+        if self.inner.is_locked()
+            || parent_ino == 0
+            || self.metadata_absent.load(Ordering::Relaxed) != parent_ino
+        {
+            return None;
+        }
+        let epoch = self.namespace_epoch(parent_ino).load(Ordering::Relaxed);
+        Some((epoch, unsafe { &mut *self.inner.as_mut_ptr() }))
+    }
+
+    #[inline(always)]
+    pub(super) unsafe fn try_append_ephemeral_zeroes_irq_off(
+        &self, id: u32, offset: usize, len: usize,
+    ) -> bool {
+        if self.inner.is_locked() {
+            return false;
+        }
+        unsafe { &mut *self.inner.as_mut_ptr() }.try_append_ephemeral_zeroes(id, offset, len)
+    }
+
+    #[inline(always)]
     pub(super) fn try_unlink_ephemeral_direct(
         &self,
         parent_ino: u32,

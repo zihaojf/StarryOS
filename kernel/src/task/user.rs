@@ -57,7 +57,7 @@ fn run_user_task(mut uctx: UserContext, set_child_tid: usize) {
     info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
     #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
-    let mut fast_trap = true;
+    let mut fast_trap = false;
 
     axtask::run_user_loop(|completed| {
         let curr = axtask::current();
@@ -103,7 +103,7 @@ fn run_user_task(mut uctx: UserContext, set_child_tid: usize) {
                     continue;
                 }
             };
-            if !probed {
+            if !probed && thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
                 set_timer_state(&curr, thr, TimerState::Kernel);
             }
             match reason {
@@ -281,7 +281,7 @@ fn try_unlinkat_irq_off(
 fn try_user_query_irq_off(
     curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
     guard: &NoPreemptIrqSave,
-) -> Result<bool, UserExit> {
+) -> Result<u8, UserExit> {
     use syscalls::Sysno;
     let nr = uctx.sysno();
     // Stream devices require neither a file position nor a page-cache
@@ -289,7 +289,7 @@ fn try_user_query_irq_off(
     if (nr == Sysno::read as usize || nr == Sysno::write as usize) && uctx.arg2() <= 64 {
         use crate::file::{DescriptorFile, local_descriptor};
         if return_pending(curr, thr) || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
-            return Ok(false);
+            return Ok(0);
         }
         // SAFETY: UP with interrupts disabled. Device identity and flags
         // are immutable. A missing destination page takes the normal path.
@@ -329,13 +329,13 @@ fn try_user_query_irq_off(
             let n = uctx.arg2();
             uctx.set_retval(n);
             axtask::handoff_pipe_reader(task, guard);
-            return if return_pending(curr, thr) { Err(UserExit::Pending) } else { Ok(true) };
+            return if return_pending(curr, thr) { Err(UserExit::Pending) } else { Ok(2) };
         }
-        let Some(Some(done)) = result else { return Ok(false) };
+        let Some(Some(done)) = result else { return Ok(0) };
         crate::profile::record_syscall_entry(true);
         let _prof = crate::profile::SyscallGuard::enter(nr);
         crate::syscall::set_result(uctx, done.map(|n| n as isize));
-        return Ok(true);
+        return Ok(1);
     }
     let val = if nr == Sysno::getppid as usize {
         thr.proc_data.proc.parent_pid().unwrap_or(0) as isize
@@ -344,17 +344,17 @@ fn try_user_query_irq_off(
     } else if nr == Sysno::gettid as usize {
         curr.id().as_u64() as isize
     } else {
-        return Ok(false);
+        return Ok(0);
     };
     if return_pending(curr, thr)
         || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
     {
-        return Ok(false);
+        return Ok(0);
     }
     crate::profile::record_syscall_entry(true);
     let _prof = crate::profile::SyscallGuard::enter(nr);
     uctx.set_retval(val as usize);
-    Ok(true)
+    Ok(1)
 }
 
 enum UserExit {
@@ -449,11 +449,13 @@ fn fast_result(res: axerrno::AxResult<isize>) -> axhal::uspace::FastSyscallRet {
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+#[repr(C)]
 struct UnlinkBurstCtx<'a> {
+    fast_ppid: usize,
     curr: &'a axtask::CurrentTask,
     thr: &'a super::Thread,
     guard: &'a NoPreemptIrqSave,
-    pin: &'a axfs::ResidentUnlink<'a>,
+    burst: *mut axfs::UnlinkBurst<'a>,
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
@@ -477,14 +479,16 @@ unsafe extern "C" fn unlink_burst_dispatch(
     let Some(load) = crate::mm::resident_path_reader(a1, ctx.guard) else {
         return miss;
     };
-    let Some(res) = (unsafe { ctx.pin.try_unlink(load) }) else {
+    let Some(res) = (unsafe { (*ctx.burst).try_unlink(load) }) else {
         return miss;
     };
     fast_result(res.map(|_| 0))
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+#[repr(C)]
 struct FastSyscallCtx<'a> {
+    fast_ppid: usize,
     curr: &'a axtask::CurrentTask,
     thr: &'a super::Thread,
     guard: &'a NoPreemptIrqSave,
@@ -626,10 +630,20 @@ fn run_unlink_calls(
             crate::syscall::set_result(uctx, res);
         }
         #[cfg(not(feature = "profile"))]
-        let reason = {
-            let burst_ctx = UnlinkBurstCtx { curr, thr, guard, pin: &pin };
-            // SAFETY: the UP guard remains live. No lock crosses entry.
+        let reason = if let Some(mut burst) = unsafe { pin.try_begin_burst() } {
+            let burst_ctx = UnlinkBurstCtx {
+                fast_ppid: usize::MAX,
+                curr,
+                thr,
+                guard,
+                burst: &raw mut burst,
+            };
+            // SAFETY: the UP guard remains live. `burst` commits on drop
+            // immediately after `run_irq_off_fast` returns.
             unsafe { uctx.run_irq_off_fast(unlink_burst_dispatch, (&raw const burst_ctx) as usize) }
+        } else {
+            // SAFETY: the UP guard remains live. No lock crosses entry.
+            unsafe { uctx.run_irq_off() }
         };
         #[cfg(feature = "profile")]
         let reason = {
@@ -675,6 +689,33 @@ fn run_file_calls(
     }
 }
 
+#[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+#[inline(never)]
+fn run_user_fast_trap(
+    curr: &axtask::CurrentTask,
+    thr: &super::Thread,
+    uctx: &mut UserContext,
+    guard: &NoPreemptIrqSave,
+) -> ReturnReason {
+    let fast_ppid = if return_pending(curr, thr)
+        || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        usize::MAX
+    } else {
+        thr.proc_data.proc.parent_pid().unwrap_or(0) as usize
+    };
+    let fast_ctx = FastSyscallCtx {
+        fast_ppid,
+        curr,
+        thr,
+        guard,
+        uctx: uctx as *mut UserContext,
+    };
+    // SAFETY: the saved guard covers every entry. A user IRQ is
+    // delivered normally and exits this loop before scheduling.
+    unsafe { uctx.run_irq_off_fast(fast_syscall_dispatch, (&raw const fast_ctx) as usize) }
+}
+
 #[inline(always)]
 fn run_user(
     curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
@@ -689,17 +730,8 @@ fn run_user(
             let guard = irq.as_ref().unwrap();
             #[cfg(not(feature = "profile"))]
             let reason = if *fast_trap {
-                let fast_ctx = FastSyscallCtx {
-                    curr,
-                    thr,
-                    guard,
-                    uctx: uctx as *mut UserContext,
-                };
-                // SAFETY: the saved guard covers every entry. A user IRQ is
-                // delivered normally and exits this loop before scheduling.
-                unsafe {
-                    uctx.run_irq_off_fast(fast_syscall_dispatch, (&raw const fast_ctx) as usize)
-                }
+                *fast_trap = false;
+                run_user_fast_trap(curr, thr, uctx, guard)
             } else {
                 // SAFETY: the saved guard covers every entry.
                 unsafe { uctx.run_irq_off() }
@@ -728,14 +760,6 @@ fn run_user(
                     continue;
                 }
                 return UserExit::Trap(reason);
-            }
-            #[cfg(not(feature = "profile"))]
-            {
-                let nr = uctx.sysno();
-                *fast_trap = !(nr == Sysno::read as usize
-                    || nr == Sysno::write as usize
-                    || nr == Sysno::kill as usize
-                    || nr == Sysno::rt_sigreturn as usize);
             }
             if uctx.sysno() == Sysno::sendto as usize || uctx.sysno() == Sysno::recvfrom as usize {
                 if !(1..memory_addr::PAGE_SIZE_4K).contains(&uctx.arg2()) {
@@ -786,8 +810,15 @@ fn run_user(
             // run_file_calls may have reached a different syscall.
             let nr = uctx.sysno();
             match try_user_query_irq_off(curr, thr, uctx, guard) {
-                Ok(true) => continue,
-                Ok(false) => {}
+                Ok(1) => {
+                    #[cfg(not(feature = "profile"))]
+                    {
+                        *fast_trap = true;
+                    }
+                    continue;
+                }
+                Ok(2) => continue,
+                Ok(_) => {}
                 Err(exit) => return exit,
             }
 
@@ -811,6 +842,10 @@ fn run_user(
                 {
                     crate::profile::record_syscall_entry(true);
                     crate::syscall::set_result(uctx, res);
+                    #[cfg(not(feature = "profile"))]
+                    {
+                        *fast_trap = true;
+                    }
                     if return_pending(curr, thr) {
                         return UserExit::Pending;
                     }
@@ -881,6 +916,10 @@ fn run_user(
                 {
                     crate::profile::record_syscall_entry(true);
                     crate::syscall::set_result(uctx, res);
+                    #[cfg(not(feature = "profile"))]
+                    {
+                        *fast_trap = true;
+                    }
                     continue;
                 }
                 return UserExit::Retry(accounting);
@@ -891,6 +930,10 @@ fn run_user(
                 {
                     crate::profile::record_syscall_entry(true);
                     crate::syscall::set_result(uctx, res);
+                    #[cfg(not(feature = "profile"))]
+                    {
+                        *fast_trap = true;
+                    }
                     continue;
                 }
                 return UserExit::Retry(accounting);
@@ -903,6 +946,10 @@ fn run_user(
                 if let Some(res) = crate::syscall::try_fstat_irq_off(uctx, guard) {
                     crate::profile::record_syscall_entry(true);
                     crate::syscall::set_result(uctx, res);
+                    #[cfg(not(feature = "profile"))]
+                    {
+                        *fast_trap = true;
+                    }
                     continue;
                 }
                 return UserExit::Retry(accounting);
@@ -914,6 +961,10 @@ fn run_user(
                 crate::profile::record_syscall_entry(true);
                 if let Some(fd) = crate::syscall::try_create_irq_off(uctx, thr, guard) {
                     crate::syscall::set_result(uctx, Ok(fd));
+                    #[cfg(not(feature = "profile"))]
+                    {
+                        *fast_trap = true;
+                    }
                     continue;
                 }
                 drop(irq.take());
@@ -949,6 +1000,10 @@ fn run_user(
             };
             crate::profile::record_syscall_entry(true);
             crate::syscall::set_result(uctx, result);
+            #[cfg(not(feature = "profile"))]
+            if nr == Sysno::pselect6 as usize {
+                *fast_trap = true;
+            }
             if (nr == Sysno::kill as usize || nr == Sysno::rt_sigreturn as usize)
                 && return_pending(curr, thr)
             {

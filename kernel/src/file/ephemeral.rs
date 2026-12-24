@@ -185,9 +185,9 @@ impl Ephemeral {
             return None;
         };
         slot.room.store(file.write_room(), Ordering::Relaxed);
-        // SAFETY: reserve acquired this empty slot exclusively. Only the
-        // generation ticket is visible until the fd table publishes handle.
-        unsafe { slot.replace_exclusive(Some(file)) };
+        // SAFETY: reserve acquired this empty slot exclusively. Write directly
+        // into the empty `Option<State>` without an extra intermediate `Option`.
+        unsafe { slot.state.data_ptr().write(Some(State::Pending(file))) };
         Some(handle)
     }
 
@@ -234,15 +234,15 @@ impl Ephemeral {
         let slot = &SLOTS[self.0];
         // A waiter would own another reference. Unlocking a singly owned
         // slot cannot wake a task while the descriptor is borrowed.
-        if slot.refs.load(Ordering::Relaxed) != 1 {
+        if slot.refs.load(Ordering::Relaxed) != 1 || slot.state.is_locked() {
             return None;
         }
-        let mut state = slot.state.try_lock()?;
-        match state.as_mut()? {
+        // SAFETY: UP with IRQs disabled, singly owned slot, and state is unlocked.
+        match unsafe { &mut *slot.state.data_ptr() }.as_mut()? {
             State::Ready(file) => ready(file),
             State::Pending(file) => {
                 let n = pending(file.write_room())?;
-                if !file.try_commit_zeroes(n) {
+                if !unsafe { file.try_commit_zeroes_irq_off(n) } {
                     return None;
                 }
                 slot.room.store(file.write_room(), Ordering::Relaxed);

@@ -108,6 +108,13 @@ impl<T> NoPreemptRwLock<T> {
         Self(spin::RwLock::new(val))
     }
 
+    #[inline(always)]
+    pub unsafe fn read_irq_off(&self, _guard: &kernel_guard::NoPreemptIrqSave) -> &T {
+        debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+        // SAFETY: Single-CPU with preemption and IRQs disabled; no writer can run.
+        unsafe { &*self.0.as_mut_ptr() }
+    }
+
     #[inline]
     pub fn read(&self) -> NoPreemptRwLockReadGuard<'_, T> {
         let _no_preempt = kernel_guard::NoPreempt::new();

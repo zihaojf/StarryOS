@@ -42,6 +42,19 @@ pub(crate) fn try_irq_off(
         // SAFETY: UP only. No sleeping, wakeup or fault handling under the
         // fd borrow. A suspended operation owns the original endpoint.
         let action = unsafe { local_descriptor(fd, |file| {
+            if let DescriptorFile::Pipe(pipe) = file {
+                if !(1..=8).contains(&len) { return None; }
+                if nr == Sysno::write as usize {
+                    reader = pipe.write_irq_off(buf, len, guard)?;
+                    return Some(FastCall::Done(Ok(len as isize)));
+                }
+                return match pipe.read_irq_off(buf, len, guard) {
+                    Ok(LocalRead::Wait(pin)) => Some(FastCall::Wait(super::ReadEndpoint::Pipe(pin))),
+                    Ok(LocalRead::Copied(n)) => Some(FastCall::Done(Ok(n as isize))),
+                    Err(e) => Some(FastCall::Done(Err(e))),
+                    _ => None,
+                };
+            }
             if let Some(regular) = file.as_file() {
                 return scalar_io(regular, nr == Sysno::write as usize, buf, len, guard);
             }
@@ -57,18 +70,7 @@ pub(crate) fn try_irq_off(
                 }
                 return None;
             }
-            let DescriptorFile::Pipe(pipe) = file else { return None };
-            if !(1..=8).contains(&len) { return None; }
-            if nr == Sysno::write as usize {
-                reader = pipe.write_irq_off(buf, len, guard)?;
-                return Some(FastCall::Done(Ok(len as isize)));
-            }
-            match pipe.read_irq_off(buf, len, guard) {
-                Ok(LocalRead::Wait(pin)) => Some(FastCall::Wait(super::ReadEndpoint::Pipe(pin))),
-                Ok(LocalRead::Copied(n)) => Some(FastCall::Done(Ok(n as isize))),
-                Err(e) => Some(FastCall::Done(Err(e))),
-                _ => None,
-            }
+            None
         }) }?;
         if let Some(socket) = socket {
             let pin = socket.downcast_arc::<crate::file::Socket>().ok()?;

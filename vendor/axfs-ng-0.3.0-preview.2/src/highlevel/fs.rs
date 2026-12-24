@@ -360,7 +360,70 @@ pub struct ResidentUnlink<'a> {
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub struct UnlinkBurst<'a> {
+    parent: &'a Prefix,
+    inode: &'a crate::fs::ext4::Inode,
+    parent_ino: u32,
+    backend_only: &'a mut usize,
+    complete_at: &'a mut Option<usize>,
+    fs: &'a mut crate::fs::ext4::LwExt4Filesystem,
+    removed: usize,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl UnlinkBurst<'_> {
+    #[inline(always)]
+    pub unsafe fn try_unlink(&mut self, load: impl FnMut(usize) -> Option<u64>) -> Option<VfsResult<()>> {
+        if *self.backend_only - self.removed <= 1 {
+            return None;
+        }
+        let (len, word, hash) = self.parent.read_leaf_short(load)?;
+        self.fs.try_retire_private_zero_short(self.parent_ino, len, word, hash)?;
+        self.removed += 1;
+        Some(Ok(()))
+    }
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl Drop for UnlinkBurst<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.removed != 0 {
+            *self.backend_only -= self.removed;
+            if let Some(ep) = self.complete_at.as_mut() {
+                *ep = ep.wrapping_add(self.removed);
+            }
+            self.inode.advance_namespace_epoch(self.removed);
+        }
+    }
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 impl ResidentUnlink<'_> {
+    /// Hoist all invariant checks (epoch, lock state, empty dcache, parent_ino)
+    /// once before entering a fast-trap unlink burst.
+    ///
+    /// # Safety
+    /// Stay on UP with preemption and IRQs disabled until the returned
+    /// `UnlinkBurst` is dropped. No other VFS operation may run meanwhile.
+    #[inline(always)]
+    pub unsafe fn try_begin_burst(&self) -> Option<UnlinkBurst<'_>> {
+        if self.parent.epoch != axfs_ng_vfs::path_epoch() {
+            return None;
+        }
+        let (parent_ino, epoch, fs) = unsafe { self.inode.try_borrow_burst_fs()? };
+        let (backend_only, complete_at) = unsafe { self.dir.try_borrow_burst_children(epoch)? };
+        Some(UnlinkBurst {
+            parent: self.parent,
+            inode: self.inode,
+            parent_ino,
+            backend_only,
+            complete_at,
+            fs,
+            removed: 0,
+        })
+    }
+
     /// # Safety
     /// Stay on UP with preemption and IRQs disabled since pinning. Do not
     /// change root or cwd. The loader must not block or reenter the VFS.
@@ -375,6 +438,45 @@ impl ResidentUnlink<'_> {
 }
 
 impl Prefix {
+    /// Burst-mode variant of `read_leaf`: caller already verified `path_epoch`
+    /// once on burst entry, and skips materializing `&str` or `[u8; 8]`.
+    #[inline(always)]
+    fn read_leaf_short(&self, mut load: impl FnMut(usize) -> Option<u64>) -> Option<(u8, u64, u64)> {
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let n = self.path.len() + 1;
+        if n > 56 { return None; }
+        let i = n / 8;
+        let mut word = 'probe: {
+            macro_rules! probe {
+                ($j:literal) => {{
+                    let word = load($j)?;
+                    if i == $j { break 'probe word; }
+                    if word != self.words[$j] { return None; }
+                }};
+            }
+            probe!(0);
+            probe!(1);
+            probe!(2);
+            probe!(3);
+            probe!(4);
+            probe!(5);
+            probe!(6);
+            load(7)?
+        };
+        let shift = (n & 7) * 8;
+        if shift != 0 {
+            let mask = (1u64 << shift) - 1;
+            if word & mask != self.words[i] { return None; }
+            let zeros = word.wrapping_sub(ONES) & !word & HIGH;
+            word >>= shift;
+            if zeros == 0 {
+                word |= load(i + 1)? << (64 - shift);
+            }
+        }
+        axfs_ng_vfs::NameKey::from_ascii_leaf_short(word)
+    }
+
     /// The prefix was resolved without symlinks. Compare every byte through
     /// the separator, then accept one short ASCII component from the same
     /// loads. Never read the next word after a terminator or a fault.

@@ -872,6 +872,18 @@ impl EphemeralFile {
         copy_initial(src, size).map(Some)
     }
 
+    /// UP IRQ-off variant of `try_commit_zeroes` that avoids taking the ext4 spinlock.
+    #[inline(always)]
+    pub unsafe fn try_commit_zeroes_irq_off(&mut self, len: usize) -> bool {
+        if len == 0 || len > self.write_room()
+            || !unsafe { Self::directory(&self.parent).try_append_ephemeral_zeroes_irq_off(self.id, self.offset, len) }
+        {
+            return false;
+        }
+        self.offset += len;
+        true
+    }
+
     /// Consume only a verified zero run. A busy filesystem or a lost
     /// creator claim leaves both the shared offset and inode untouched.
     #[inline]

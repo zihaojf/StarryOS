@@ -51,6 +51,19 @@ impl Inode {
     }
 
     #[inline(always)]
+    pub(crate) unsafe fn try_borrow_burst_fs(
+        &self,
+    ) -> Option<(u32, usize, &mut super::util::LwExt4Filesystem)> {
+        let (epoch, fs) = unsafe { self.fs.try_borrow_burst_fs(self.ino)? };
+        Some((self.ino, epoch, fs))
+    }
+
+    #[inline(always)]
+    pub(crate) fn advance_namespace_epoch(&self, delta: usize) {
+        self.fs.advance_namespace_epoch(self.ino, delta);
+    }
+
+    #[inline(always)]
     pub(crate) fn try_unlink_ephemeral_direct(&self, key: NameKey<'_>) -> Option<usize> {
         self.fs.try_unlink_ephemeral_direct(self.ino, key)
     }
@@ -98,6 +111,13 @@ impl Inode {
     pub(crate) fn try_append_ephemeral_zeroes(&self, id: u32, offset: usize, len: usize) -> bool {
         let Some(mut fs) = self.fs.try_lock() else { return false };
         fs.try_append_ephemeral_zeroes(id, offset, len)
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn try_append_ephemeral_zeroes_irq_off(
+        &self, id: u32, offset: usize, len: usize,
+    ) -> bool {
+        unsafe { self.fs.try_append_ephemeral_zeroes_irq_off(id, offset, len) }
     }
 
     #[inline(always)]

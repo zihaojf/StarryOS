@@ -7,6 +7,7 @@ mod util;
 use axdriver::{AxBlockDevice, prelude::BlockDriverOps};
 pub use fs::*;
 pub use inode::*;
+pub(crate) use util::LwExt4Filesystem;
 use core::ops::Range;
 use alloc::vec::Vec;
 use lwext4_rust::{BlockDevice, Ext4Error, Ext4Result, EXT4_DEV_BSIZE, ffi::EIO};

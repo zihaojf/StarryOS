@@ -19,29 +19,43 @@ fn main() {
         // Keep glibc fully static, with a linker-generated unwind index.
         // GCC's -static selects crtbeginT, which scans the FDEs at startup.
         // Let the regular non-PIE CRT use PT_GNU_EH_FRAME for on-demand lookup.
-        let link_flags: &[&str] = if libc == "glibc" {
-            &[
-                "-no-pie",
-                "-static-libgcc",
-                "-Wl,-Bstatic,--no-dynamic-linker,--eh-frame-hdr",
-            ]
-        } else {
-            &["-static"]
+        // Wrap libc/libgcc in --start-group/--end-group for GCC 11 cross-linkers
+        // where libgcc_eh.a references dl_iterate_phdr from libc.a, and fall back
+        // to plain -static if a toolchain rejects the custom link flags.
+        let build_with = |prefix: &[&str], suffix: &[&str]| {
+            Command::new(compiler)
+                .args(prefix)
+                .args([
+                    "-O2",
+                    "-s",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                    "-Wl,--gc-sections",
+                    "scripts/lmbench_hello.c",
+                    "-o",
+                ])
+                .arg(&output)
+                .args(suffix)
+                .status()
+                .unwrap_or_else(|err| panic!("cannot build lmbench hello with {compiler}: {err}"))
         };
-        let status = Command::new(compiler)
-            .args(link_flags)
-            .args([
-                "-O2",
-                "-s",
-                "-ffunction-sections",
-                "-fdata-sections",
-                "-Wl,--gc-sections",
-                "scripts/lmbench_hello.c",
-                "-o",
-            ])
-            .arg(&output)
-            .status()
-            .unwrap_or_else(|err| panic!("cannot build lmbench hello with {compiler}: {err}"));
+        let status = if libc == "glibc" {
+            let st = build_with(
+                &[
+                    "-no-pie",
+                    "-static-libgcc",
+                    "-Wl,-Bstatic,--no-dynamic-linker,--eh-frame-hdr",
+                ],
+                &["-Wl,--start-group", "-lc", "-lgcc", "-lgcc_eh", "-Wl,--end-group"],
+            );
+            if st.success() {
+                st
+            } else {
+                build_with(&["-static"], &[])
+            }
+        } else {
+            build_with(&["-static"], &[])
+        };
         assert!(status.success(), "{compiler} failed to build lmbench hello");
     }
 

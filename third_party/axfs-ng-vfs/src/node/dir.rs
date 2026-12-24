@@ -615,6 +615,27 @@ impl DirNode {
         edit.children.is_none().then_some(Ok(()))
     }
 
+    /// Borrow `DirChildren` directly for a pinned UP IRQ-off unlink burst.
+    /// Caller must ensure single-CPU IRQ-off exclusion and commit the removed
+    /// count before releasing the borrow.
+    #[inline(always)]
+    pub unsafe fn try_borrow_burst_children(
+        &self,
+        expected_epoch: usize,
+    ) -> Option<(&mut usize, &mut Option<usize>)> {
+        if self.cache.is_locked() {
+            return None;
+        }
+        let children = unsafe { &mut *self.cache.as_mut_ptr() };
+        if children.backend_only <= 1
+            || !children.entries.is_empty()
+            || children.complete_at != Some(expected_epoch)
+        {
+            return None;
+        }
+        Some((&mut children.backend_only, &mut children.complete_at))
+    }
+
     /// Zero-atomic IRQ-off unlink with caller-provided concrete backend closure
     /// (eliminates both `dyn DirNodeOps` vtable and `DirCacheRef::Guard` drop glue).
     #[inline(always)]
