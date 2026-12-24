@@ -30,7 +30,7 @@ exception_entry_fast:
 
     // Ultra-fast in-assembly __NR_getppid (173) when ctx[0] >= 0.
     addi.d  $t0, $a7, -173
-    bnez    $t0, .Lfast_call
+    bnez    $t0, .Lfast_check_write
     LDD     $t0, $t1, 14
     LDD     $t0, $t0, 0
     blt     $t0, $zero, .Lfast_call
@@ -43,6 +43,77 @@ exception_entry_fast:
     LDD     $t2, $sp, 14
     csrwr   $sp, KSAVE_KSP
     ertn
+
+.Lfast_check_write:
+    // Ultra-fast in-assembly __NR_write (64) to /dev/null or /dev/zero (len <= 64).
+    addi.d  $t0, $a7, -64
+    bnez    $t0, .Lfast_check_read
+    LDD     $t0, $t1, 14
+    LDD     $t0, $t0, 1
+    bne     $a0, $t0, .Lfast_call
+    sltui   $t0, $a2, 65
+    beqz    $t0, .Lfast_call
+    beqz    $a1, .Lfast_call
+    srli.d  $t0, $a1, 38
+    bnez    $t0, .Lfast_call
+    move    $a0, $a2
+    csrrd   $t0, LA_CSR_ERA
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    csrwr   $sp, KSAVE_KSP
+    ertn
+
+.Lfast_check_read:
+    // Ultra-fast in-assembly __NR_read (63) from /dev/zero (len == 1).
+    addi.d  $t0, $a7, -63
+    bnez    $t0, .Lfast_call
+    LDD     $t0, $t1, 14
+    LDD     $t0, $t0, 2
+    bne     $a0, $t0, .Lfast_call
+    addi.d  $t0, $a2, -1
+    bnez    $t0, .Lfast_call
+    srli.d  $t0, $a1, 38
+    bnez    $t0, .Lfast_call
+    csrrd   $t0, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $t0, $sp, 3
+    csrrd   $t0, LA_CSR_PRMD
+    STD     $t0, $sp, 32
+    csrrd   $t0, LA_CSR_ERA
+    STD     $t0, $sp, 33
+    move    $t2, $sp
+    move    $sp, $t1
+2:
+    st.b    $zero, $a1, 0
+    move    $sp, $t2
+    move    $t0, $sp
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t0, $sp, 33
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    addi.d  $a0, $zero, 1
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $sp, $sp, 3
+    ertn
+.Lfast_read_fault:
+    move    $sp, $t2
+    LDD     $t0, $sp, 32
+    csrwr   $t0, LA_CSR_PRMD
+    LDD     $t0, $sp, 33
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 3
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t1, $sp, 0
+    b       .Lfast_call
+.pushsection __ex_table, "a"
+.balign 8
+.quad 2b, .Lfast_read_fault
+.popsection
 
 .Lfast_call:
     LDD     $t2, $t1, 13

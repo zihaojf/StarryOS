@@ -165,6 +165,30 @@ impl Ephemeral {
     }
 
     #[inline]
+    pub(crate) fn has_free_slot() -> bool {
+        FREE.iter().any(|free| free.load(Ordering::Relaxed) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn from_burst_irq_off(
+        parent: Location,
+        name: axfs_ng_vfs::FileName,
+        id: u32,
+        flags: FileFlags,
+        offset: usize,
+        attach: impl FnOnce(&'static AtomicU64),
+    ) -> Self {
+        let handle = Self::reserve_irq_off().expect("prechecked free ephemeral slot");
+        let slot = &SLOTS[handle.0];
+        attach(&slot.generation);
+        let file = EphemeralFile::from_burst(parent, name, id, flags, offset);
+        slot.room.store(file.write_room(), Ordering::Relaxed);
+        // SAFETY: reserve acquired this empty slot exclusively.
+        unsafe { slot.state.data_ptr().write(Some(State::Pending(file))) };
+        handle
+    }
+
+    #[inline]
     pub(crate) fn try_create_irq_off(
         parent: Location, name: axfs_ng_vfs::NameKey<'_>, mode: axfs_ng_vfs::NodePermission, gid: u32,
         flags: FileFlags,

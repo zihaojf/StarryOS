@@ -156,6 +156,11 @@ pub struct FileName {
 
 impl FileName {
     #[inline(always)]
+    pub const fn from_short(len: u8, word: u64, hash: u64) -> Self {
+        Self { text: Text::Short { len, word: word.to_le() }, hash }
+    }
+
+    #[inline(always)]
     pub fn len(&self) -> usize {
         match &self.text {
             Text::Short { len, .. } | Text::Inline { len, .. } => usize::from(*len),

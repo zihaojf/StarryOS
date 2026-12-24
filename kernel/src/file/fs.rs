@@ -141,6 +141,20 @@ impl File {
 
     /// Null and zero discard writes without reading any user pages. Use
     /// the device identity captured at open, including for dup and O_PATH.
+    #[inline(always)]
+    pub(crate) fn is_discard_device(&self) -> bool {
+        self.device != StreamDevice::Other
+            && !self.inner.is_path()
+            && self.inner.flags().contains(axfs::FileFlags::WRITE)
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_zero_device(&self) -> bool {
+        self.device == StreamDevice::Zero
+            && !self.inner.is_path()
+            && self.inner.flags().contains(axfs::FileFlags::READ)
+    }
+
     pub(crate) fn discard(&self, buf: *const u8, len: usize) -> Option<AxResult<usize>> {
         if self.device == StreamDevice::Other { return None; }
         if self.inner.is_path() || !self.inner.flags().contains(axfs::FileFlags::WRITE) {

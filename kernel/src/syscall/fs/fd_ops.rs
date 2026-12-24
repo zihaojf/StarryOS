@@ -124,7 +124,7 @@ enum OpenTarget {
 }
 
 #[inline]
-fn simple_create_access(flags: u32) -> Option<FileFlags> {
+pub(crate) fn simple_create_access(flags: u32) -> Option<FileFlags> {
     const SIMPLE: u32 = O_ACCMODE | O_CREAT | O_TRUNC | O_EXCL | O_CLOEXEC | O_LARGEFILE | O_NOFOLLOW;
     let access = match flags & O_ACCMODE {
         O_RDONLY => FileFlags::READ,

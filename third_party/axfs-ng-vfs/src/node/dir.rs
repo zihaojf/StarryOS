@@ -619,6 +619,24 @@ impl DirNode {
     /// Caller must ensure single-CPU IRQ-off exclusion and commit the removed
     /// count before releasing the borrow.
     #[inline(always)]
+    pub unsafe fn try_borrow_create_burst_children(
+        &self,
+        expected_epoch: usize,
+    ) -> Option<(&mut usize, &mut Option<usize>)> {
+        if self.cache.is_locked() {
+            return None;
+        }
+        let children = unsafe { &mut *self.cache.as_mut_ptr() };
+        if !children.entries.is_empty()
+            || !children.listed.is_empty()
+            || children.complete_at != Some(expected_epoch)
+        {
+            return None;
+        }
+        Some((&mut children.backend_only, &mut children.complete_at))
+    }
+
+    #[inline(always)]
     pub unsafe fn try_borrow_burst_children(
         &self,
         expected_epoch: usize,

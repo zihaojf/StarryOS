@@ -827,6 +827,19 @@ impl EphemeralFile {
         Ok(Ok(Self { parent, name, id, flags, offset: 0 }))
     }
 
+    /// Construct an `EphemeralFile` from an already-staged burst file when exiting
+    /// a `CreateBurst` while the file is still open.
+    #[inline]
+    pub fn from_burst(
+        parent: Location,
+        name: axfs_ng_vfs::FileName,
+        id: u32,
+        flags: FileFlags,
+        offset: usize,
+    ) -> Self {
+        Self { parent, name, id, flags, offset }
+    }
+
     /// Caller verified root credentials and a newly created simple file.
     #[inline]
     pub fn try_create_irq_off(

@@ -127,6 +127,27 @@ impl DirectoryNames {
     // Probe an existing table only. Never reuse a tombstone until the
     // terminating empty bucket proves there is no later duplicate.
     #[inline(always)]
+    fn resident_vacancy_short(&self, len: u8, word: u64, hash: u64) -> Option<usize> {
+        let cap = self.buckets.len();
+        if self.len >= cap / 2 { return None; }
+        debug_assert!(cap.is_power_of_two());
+        let mask = cap - 1;
+        let mut first = None;
+        let mut i = hash as usize & mask;
+        for _ in 0..8 {
+            // SAFETY: `cap` is a non-zero power of two and `i <= mask < cap`.
+            match unsafe { self.buckets.get_unchecked(i) } {
+                Bucket::Live(e) if e.name.matches_short(len, word, hash) => return None,
+                Bucket::Deleted if first.is_none() => first = Some(i),
+                Bucket::Empty => return first.or((self.used < cap - cap / 4).then_some(i)),
+                _ => {}
+            }
+            i = (i + 1) & mask;
+        }
+        None
+    }
+
+    #[inline(always)]
     fn resident_vacancy(&self, key: NameKey<'_>) -> Option<usize> {
         let cap = self.buckets.len();
         if self.len >= cap / 2 { return None; }
@@ -194,7 +215,7 @@ impl DirectoryNames {
         // Caller proved `e.name` is `Text::Short`, which has no heap drop glue.
         let old = mem::replace(unsafe { self.buckets.get_unchecked_mut(index) }, replacement);
         mem::forget(old);
-        if cap > 4096 && self.len == cap / 8 {
+        if cap > 16384 && self.len == cap / 8 {
             let _ = self.resize(cap / 4);
         }
     }
@@ -514,6 +535,17 @@ impl<P> PendingNodes<P> {
     }
 
     #[inline(always)]
+    unsafe fn cell_unchecked(&mut self, slot: Slot) -> &mut Option<Pending<P>> {
+        let i = slot.0 as usize;
+        unsafe {
+            self.blocks
+                .get_unchecked_mut(i / SLOTS)
+                .records
+                .get_unchecked_mut(i % SLOTS)
+        }
+    }
+
+    #[inline(always)]
     fn cell(&mut self, slot: Slot) -> &mut Option<Pending<P>> {
         let i = slot.0 as usize;
         &mut self.blocks[i / SLOTS].records[i % SLOTS]
@@ -604,6 +636,15 @@ impl<P> PendingNodes<P> {
     }
 
     #[inline(always)]
+    unsafe fn detach_unchecked(&mut self, slot: Slot) {
+        let Links { prev, next } = unsafe { *self.links.get_unchecked(slot.link()) };
+        unsafe {
+            self.links.get_unchecked_mut(prev as usize).next = next;
+            self.links.get_unchecked_mut(next as usize).prev = prev;
+        }
+    }
+
+    #[inline(always)]
     fn detach(&mut self, slot: Slot) {
         let Links { prev, next } = self.links[slot.link()];
         self.links[prev as usize].next = next;
@@ -613,11 +654,14 @@ impl<P> PendingNodes<P> {
     #[inline(always)]
     fn append(&mut self, slot: Slot, data: bool) {
         let head = data as usize;
-        let prev = self.links[head].prev;
         let i = slot.link();
-        self.links[i] = Links { prev, next: head as u32 };
-        self.links[prev as usize].next = i as u32;
-        self.links[head].prev = i as u32;
+        // SAFETY: `head < 2`, `i < self.links.len()`, and `prev` is a valid ring link.
+        unsafe {
+            let prev = self.links.get_unchecked(head).prev;
+            *self.links.get_unchecked_mut(i) = Links { prev, next: head as u32 };
+            self.links.get_unchecked_mut(prev as usize).next = i as u32;
+            self.links.get_unchecked_mut(head).prev = i as u32;
+        }
     }
 
     #[inline]
@@ -890,13 +934,19 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let (index, entry) = dir.find_short(len, word, hash)?;
         let (id, slot) = (entry.id, entry.slot);
         if slot.0 > d.nodes.mask { return None; }
-        let cell = d.nodes.cell(slot);
+        // SAFETY: `slot.0 <= mask` and every live entry in `dir` belongs to an
+        // already-allocated primary block and links range.
+        let cell = unsafe { d.nodes.cell_unchecked(slot) };
         let node = cell.as_ref()?;
-        let (generation, ticket) = node.pins.creator?;
+        let creator_live = matches!(
+            node.pins.creator,
+            Some((generation, ticket))
+                if generation.load(core::sync::atomic::Ordering::Relaxed) == ticket
+        );
         if node.attr.ino != id || node.allocated || node.pins.file.is_some()
             || !matches!(node.data, Payload::Zero(_))
             || !node.pins.writeback.ptr_eq(&Weak::new())
-            || generation.load(core::sync::atomic::Ordering::Relaxed) == ticket
+            || creator_live
         {
             return None;
         }
@@ -905,7 +955,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         // payload, and empty writeback Weak — no drop glue needed.
         unsafe { core::ptr::write(cell, None) };
         dir.erase_short(index);
-        d.nodes.detach(slot);
+        unsafe { d.nodes.detach_unchecked(slot) };
         d.nodes.len -= 1;
         d.unallocated -= 1;
         Some(())
@@ -925,11 +975,15 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if slot.0 > d.nodes.mask { return None; }
         let cell = d.nodes.cell(slot);
         let node = cell.as_ref()?;
-        let (generation, ticket) = node.pins.creator?;
+        let creator_live = matches!(
+            node.pins.creator,
+            Some((generation, ticket))
+                if generation.load(core::sync::atomic::Ordering::Relaxed) == ticket
+        );
         if node.attr.ino != id || node.allocated || node.pins.file.is_some()
             || !matches!(node.data, Payload::Zero(_))
             || !node.pins.writeback.ptr_eq(&Weak::new())
-            || generation.load(core::sync::atomic::Ordering::Relaxed) == ticket
+            || creator_live
         {
             return None;
         }
@@ -1070,6 +1124,147 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
 
     /// The caller revalidated the snapshot under the filesystem lock.
     /// A miss cannot allocate, publish a name, or consume a generation.
+    #[inline(always)]
+    pub fn burst_now(&self) -> core::time::Duration {
+        H::now().unwrap_or_default()
+    }
+
+    /// Burst-mode create for short (`<= 8` byte) ASCII names in an already-verified
+    /// resident directory. Leaves `pins.creator = None` until materialized on exit.
+    #[inline(always)]
+    pub fn try_stage_burst_short(
+        &mut self,
+        parent: u32,
+        len: u8,
+        word: u64,
+        hash: u64,
+        mode: u32,
+        gid: u32,
+        now: core::time::Duration,
+    ) -> Option<u32> {
+        if self.inner.read_only
+            || len == 0
+            || u32::from_le(self.inner.sb.inodes_count) >= FIRST
+            || self.delayed.next == FIRST - 1
+            || self.low_space(4)
+            || self.delayed.disk.len() >= self.delayed.file_limit
+            || self.delayed.unallocated >= u32::from_le(self.inner.sb.free_inodes_count)
+        {
+            return None;
+        }
+        let nodes = &self.delayed.nodes;
+        let resident_slot = ((FIRST + self.delayed.next) & nodes.mask) as usize;
+        if nodes.len >= self.delayed.file_limit
+            || !nodes.blocks.get(resident_slot / SLOTS)
+                .and_then(|b| b.records.get(resident_slot % SLOTS))
+                .is_some_and(Option::is_none)
+        {
+            return None;
+        }
+        let names = &mut self.delayed.names.current;
+        if names.parent != parent {
+            return None;
+        }
+        let index = names.resident_vacancy_short(len, word, hash)?;
+        let id = FIRST + self.delayed.next;
+        self.delayed.next += 1;
+        let attr = FileAttr {
+            ino: id,
+            nlink: 1,
+            mode: 0o100000 | (mode & 0o7777),
+            node_type: InodeType::RegularFile,
+            uid: 0,
+            gid,
+            block_size: get_block_size(&self.inner.sb) as _,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            ..Default::default()
+        };
+        let position = Slot(resident_slot as u32);
+        self.delayed.nodes.len += 1;
+        let dirent_len = (8 + len as u16).next_multiple_of(4);
+        self.delayed.reserved.dir_bytes += u64::from(dirent_len);
+        // SAFETY: `resident_slot` was verified in-bounds and `None` above.
+        unsafe {
+            let record = self.delayed.nodes.blocks
+                .get_unchecked_mut(resident_slot / SLOTS)
+                .records
+                .get_unchecked_mut(resident_slot % SLOTS);
+            core::ptr::write(
+                record,
+                Some(Pending {
+                    parent,
+                    name_hash: hash,
+                    dirent_len,
+                    attr,
+                    pins: InodePins::default(),
+                    data: Payload::Zero(0),
+                    allocated: false,
+                }),
+            );
+            let bucket = names.buckets.get_unchecked_mut(index);
+            if matches!(bucket, Bucket::Empty) {
+                names.used += 1;
+            }
+            core::ptr::write(
+                bucket,
+                Bucket::Live(NamedInode {
+                    id,
+                    slot: position,
+                    name: FileName::from_short(len, word, hash),
+                }),
+            );
+        }
+        names.len += 1;
+        self.delayed.unallocated += 1;
+        self.delayed.nodes.append(position, false);
+        Some(id)
+    }
+
+    /// Burst-mode zero-fill append for the currently open burst file.
+    #[inline(always)]
+    pub fn try_append_burst_zeroes(
+        &mut self,
+        id: u32,
+        offset: usize,
+        len: usize,
+        now: core::time::Duration,
+    ) -> bool {
+        let Some(end) = offset.checked_add(len) else { return false };
+        if len == 0 || self.check_growth(offset as u64, end as u64).is_err() {
+            return false;
+        }
+        let delayed = &mut self.delayed;
+        let Some(slot) = delayed.nodes.position(id) else { return false };
+        let p = delayed.nodes.at_mut(slot);
+        if p.allocated || p.pins.file.is_some() || p.attr.size != offset as u64 {
+            return false;
+        }
+        let Payload::Zero(prefix) = &mut p.data else { return false };
+        if *prefix != offset {
+            return false;
+        }
+        *prefix = end;
+        delayed.reserved.resize(&mut p.attr, end as u64);
+        p.attr.mtime = now;
+        p.attr.ctime = now;
+        true
+    }
+
+    /// Attach a creator generation ticket when materializing an open burst file on exit.
+    #[inline]
+    pub fn attach_burst_creator(
+        &mut self,
+        id: u32,
+        generation: &'static core::sync::atomic::AtomicU64,
+    ) {
+        if let Some(slot) = self.delayed.nodes.position(id) {
+            let ticket = generation.load(core::sync::atomic::Ordering::Relaxed);
+            self.delayed.nodes.at_mut(slot).pins.creator = Some((generation, ticket));
+        }
+    }
+
     pub fn try_defer_ephemeral(
         &mut self, parent: u32, name: &FileName, mode: u32, gid: u32,
         generation: &'static core::sync::atomic::AtomicU64,

@@ -399,7 +399,89 @@ impl Drop for UnlinkBurst<'_> {
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub struct CreateBurst<'a> {
+    parent: &'a Prefix,
+    inode: &'a crate::fs::ext4::Inode,
+    parent_ino: u32,
+    backend_only: &'a mut usize,
+    complete_at: &'a mut Option<usize>,
+    fs: &'a mut crate::fs::ext4::LwExt4Filesystem,
+    now: core::time::Duration,
+    created: usize,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl CreateBurst<'_> {
+    #[inline(always)]
+    pub unsafe fn try_stage(
+        &mut self,
+        load: impl FnMut(usize) -> Option<u64>,
+        mode: u32,
+        gid: u32,
+    ) -> Option<(u32, u8, u64, u64)> {
+        let (len, word, hash) = self.parent.read_leaf_short(load)?;
+        let id = self.fs.try_stage_burst_short(self.parent_ino, len, word, hash, mode, gid, self.now)?;
+        self.created += 1;
+        Some((id, len, word, hash))
+    }
+
+    #[inline(always)]
+    pub fn try_append_zeroes(&mut self, id: u32, offset: usize, len: usize) -> bool {
+        self.fs.try_append_burst_zeroes(id, offset, len, self.now)
+    }
+
+    #[inline]
+    pub fn attach_creator(&mut self, id: u32, generation: &'static core::sync::atomic::AtomicU64) {
+        self.fs.attach_burst_creator(id, generation);
+    }
+
+    #[inline]
+    pub fn parent_location(&self) -> Location {
+        self.parent.dir.clone()
+    }
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl Drop for CreateBurst<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.created != 0 {
+            *self.backend_only += self.created;
+            if let Some(ep) = self.complete_at.as_mut() {
+                *ep = ep.wrapping_add(self.created);
+            }
+            self.inode.advance_namespace_epoch(self.created);
+        }
+    }
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 impl ResidentUnlink<'_> {
+    /// Hoist all invariant checks once before entering a fast-trap create burst.
+    ///
+    /// # Safety
+    /// Stay on UP with preemption and IRQs disabled until the returned
+    /// `CreateBurst` is dropped. No other VFS operation may run meanwhile.
+    #[inline(always)]
+    pub unsafe fn try_begin_create_burst(&self) -> Option<CreateBurst<'_>> {
+        if self.parent.epoch != axfs_ng_vfs::path_epoch() {
+            return None;
+        }
+        let (parent_ino, epoch, fs) = unsafe { self.inode.try_borrow_burst_fs()? };
+        let (backend_only, complete_at) = unsafe { self.dir.try_borrow_create_burst_children(epoch)? };
+        let now = fs.burst_now();
+        Some(CreateBurst {
+            parent: self.parent,
+            inode: self.inode,
+            parent_ino,
+            backend_only,
+            complete_at,
+            fs,
+            now,
+            created: 0,
+        })
+    }
+
     /// Hoist all invariant checks (epoch, lock state, empty dcache, parent_ino)
     /// once before entering a fast-trap unlink burst.
     ///

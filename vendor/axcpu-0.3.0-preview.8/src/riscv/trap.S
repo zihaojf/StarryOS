@@ -45,7 +45,7 @@ trap_vector_fast:
 
     // Ultra-fast in-assembly __NR_getppid (173) when ctx[0] >= 0.
     addi    t0, a7, -173
-    bnez    t0, .Lfast_call
+    bnez    t0, .Lfast_check_write
     LDR     t0, t1, 16
     LDR     t0, t0, 0
     bltz    t0, .Lfast_call
@@ -58,6 +58,75 @@ trap_vector_fast:
     LDR     t2, sp, 7
     csrrw   sp, sscratch, sp
     sret
+
+.Lfast_check_write:
+    // Ultra-fast in-assembly __NR_write (64) to /dev/null or /dev/zero (len <= 64).
+    addi    t0, a7, -64
+    bnez    t0, .Lfast_check_read
+    LDR     t0, t1, 16
+    LDR     t0, t0, 1
+    bne     a0, t0, .Lfast_call
+    sltiu   t0, a2, 65
+    beqz    t0, .Lfast_call
+    beqz    a1, .Lfast_call
+    srli    t0, a1, 38
+    bnez    t0, .Lfast_call
+    mv      a0, a2
+    csrr    t0, sepc
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    csrrw   sp, sscratch, sp
+    sret
+
+.Lfast_check_read:
+    // Ultra-fast in-assembly __NR_read (63) from /dev/zero (len == 1).
+    addi    t0, a7, -63
+    bnez    t0, .Lfast_call
+    LDR     t0, t1, 16
+    LDR     t0, t0, 2
+    bne     a0, t0, .Lfast_call
+    addi    t0, a2, -1
+    bnez    t0, .Lfast_call
+    srli    t0, a1, 38
+    bnez    t0, .Lfast_call
+    csrrw   t0, sscratch, zero
+    STR     t0, sp, 2
+    csrr    t0, sepc
+    STR     t0, sp, 32
+    csrr    t0, sstatus
+    STR     t0, sp, 33
+    mv      t2, sp
+    mv      sp, t1
+2:
+    sb      zero, 0(a1)
+    mv      sp, t2
+    csrw    sscratch, sp
+    LDR     t0, sp, 32
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    li      a0, 1
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    LDR     sp, sp, 2
+    sret
+.Lfast_read_fault:
+    mv      sp, t2
+    LDR     t0, sp, 32
+    csrw    sepc, t0
+    LDR     t0, sp, 33
+    csrw    sstatus, t0
+    LDR     t0, sp, 2
+    csrw    sscratch, t0
+    LDR     t1, sp, 0
+    j       .Lfast_call
+.pushsection __ex_table, "a"
+.balign 8
+.quad 2b, .Lfast_read_fault
+.popsection
 
 .Lfast_call:
     LDR     t2, t1, 15

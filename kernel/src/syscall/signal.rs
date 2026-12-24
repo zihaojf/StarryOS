@@ -155,6 +155,72 @@ fn action_changed(
     { a != b }
 }
 
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline]
+pub(crate) unsafe fn snapshot_sigaction_irq_off(
+    thr: &crate::task::Thread,
+    sig: u32,
+    act_ptr: usize,
+    guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<([u8; size_of::<kernel_sigaction>()], [u8; size_of::<kernel_sigaction>()])> {
+    let signo = parse_signo(sig).ok()?;
+    if matches!(signo, Signo::SIGKILL | Signo::SIGSTOP) {
+        return None;
+    }
+    let out_bytes: [u8; size_of::<kernel_sigaction>()] = unsafe {
+        thr.proc_data.signal.try_with_actions_mut_irq_off(|actions| {
+            let old: kernel_sigaction = actions[signo].clone().into();
+            unsafe { core::mem::transmute(old) }
+        })
+    }?;
+    let in_bytes = if let Some(ptr) = (act_ptr as *const kernel_sigaction).nullable() {
+        let mut bytes = [0u8; size_of::<kernel_sigaction>()];
+        if crate::mm::read_resident_words(ptr.cast(), &mut bytes, guard) {
+            bytes
+        } else {
+            out_bytes
+        }
+    } else {
+        out_bytes
+    };
+    Some((in_bytes, out_bytes))
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn try_cached_rt_sigaction_irq_off(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    cached_sig: u32,
+    cached_in: &[u8; size_of::<kernel_sigaction>()],
+    cached_out: &[u8; size_of::<kernel_sigaction>()],
+    guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<AxResult<isize>> {
+    if a0 as u32 != cached_sig || check_sigset_size(a3).is_err() {
+        return None;
+    }
+    let act_ptr = a1 as *const kernel_sigaction;
+    if let Some(act_ptr) = act_ptr.nullable() {
+        let mut bytes = [0u8; size_of::<kernel_sigaction>()];
+        if !crate::mm::read_resident_words(act_ptr.cast(), &mut bytes, guard) {
+            return None;
+        }
+        if action_changed(&bytes, cached_in) && action_changed(&bytes, cached_out) {
+            return None;
+        }
+    }
+    let oldact_ptr = a2 as *mut kernel_sigaction;
+    if let Some(dst) = oldact_ptr.nullable()
+        && !crate::mm::write_resident_words(dst.cast(), cached_out, guard)
+    {
+        return None;
+    }
+    Some(Ok(0))
+}
+
 pub(crate) fn try_rt_sigaction_irq_off(
     uctx: &axhal::uspace::UserContext,
     thr: &crate::task::Thread,

@@ -156,22 +156,21 @@ impl ProcessSignalManager {
                         *action = SignalAction::default();
                     }
                 }
+            } else if !arc
+                .iter()
+                .any(|a| matches!(a.disposition, SignalDisposition::Ignore))
+            {
+                actions.0 = None;
             } else {
-                let mut has_ignore = false;
                 let arr = array::from_fn(|i| {
                     let a = &arc[i];
                     if matches!(a.disposition, SignalDisposition::Ignore) {
-                        has_ignore = true;
                         a.clone()
                     } else {
                         SignalAction::default()
                     }
                 });
-                if has_ignore {
-                    *arc = Arc::new(arr);
-                } else {
-                    actions.0 = None;
-                }
+                *arc = Arc::new(arr);
             }
             return;
         }

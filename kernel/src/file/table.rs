@@ -240,6 +240,15 @@ impl FileTable {
         self.try_install_next_with(limit, || entry.take())
     }
 
+    #[inline]
+    pub(crate) fn peek_next_free(&self, limit: usize) -> Option<usize> {
+        let fd = self.next_fd;
+        if fd >= limit.min(AX_FILE_LIMIT) || self.slots.get(fd)?.is_some() {
+            return None;
+        }
+        Some(fd)
+    }
+
     /// Validate the exact vacant slot before committing a namespace edit.
     /// Once the callback returns a descriptor, installation cannot fail.
     #[inline]

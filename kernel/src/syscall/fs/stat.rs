@@ -16,6 +16,133 @@ use crate::{
     task::AsThread,
 };
 
+/// Snapshot a resident `stat` or `statx` image for fast-trap bursts.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline]
+pub(crate) unsafe fn snapshot_fstat_irq_off(
+    fd: i32,
+    extended: bool,
+    out: &mut [u8; core::mem::size_of::<statx>()],
+) -> Option<usize> {
+    if !axtask::SINGLE_CPU || fd < 0 {
+        return None;
+    }
+    let snapshot = unsafe {
+        crate::file::local_descriptor(fd, |entry| {
+            let metadata = entry.as_file()?.inner().try_metadata()?;
+            Some(metadata_to_kstat(&metadata))
+        })
+    }??;
+    if extended {
+        let value = statx::from(snapshot);
+        let len = core::mem::size_of::<statx>();
+        let bytes = unsafe {
+            core::slice::from_raw_parts(core::ptr::from_ref(&value).cast::<u8>(), len)
+        };
+        out[..len].copy_from_slice(bytes);
+        Some(len)
+    } else {
+        let value = stat::from(snapshot);
+        let len = core::mem::size_of::<stat>();
+        let bytes = unsafe {
+            core::slice::from_raw_parts(core::ptr::from_ref(&value).cast::<u8>(), len)
+        };
+        out[..len].copy_from_slice(bytes);
+        Some(len)
+    }
+}
+
+/// Write a pre-snapshotted `stat`/`statx` image to user memory for `fstat`/`statx`/`fstatat`.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn try_write_cached_fstat(
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    cached_fd: i32,
+    cached_extended: bool,
+    cached_bytes: &[u8],
+    guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<AxResult<isize>> {
+    use linux_raw_sys::general::{AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW, STATX__RESERVED};
+    use memory_addr::PAGE_SIZE_4K;
+    use syscalls::Sysno;
+
+    if a0 as i32 != cached_fd {
+        return None;
+    }
+    let extended = nr == Sysno::statx as usize;
+    if extended != cached_extended {
+        return None;
+    }
+    let dst = if nr == Sysno::fstat as usize {
+        a1
+    } else {
+        #[cfg(target_arch = "riscv64")]
+        let at = Sysno::newfstatat;
+        #[cfg(target_arch = "loongarch64")]
+        let at = Sysno::fstatat;
+        let (flags, dst) = if extended {
+            if a3 as u32 & STATX__RESERVED != 0 { return None; }
+            (a2 as u32, a4)
+        } else if nr == at as usize {
+            (a3 as u32, a2)
+        } else {
+            return None;
+        };
+        if flags & !(AT_NO_AUTOMOUNT | AT_SYMLINK_NOFOLLOW) != AT_EMPTY_PATH {
+            return None;
+        }
+        if a1 != 0 {
+            if crate::mm::check_access(a1, 1).is_err() {
+                return None;
+            }
+            let byte: isize;
+            #[cfg(target_arch = "riscv64")]
+            unsafe {
+                core::arch::asm!(
+                    "2: lbu {b}, 0({addr})",
+                    "j 4f",
+                    "3: li {b}, -1",
+                    "4:",
+                    ".pushsection __ex_table, \"a\"", ".balign 8",
+                    ".quad 2b, 3b", ".popsection",
+                    addr = in(reg) a1,
+                    b = out(reg) byte,
+                    options(nostack),
+                );
+            }
+            #[cfg(target_arch = "loongarch64")]
+            unsafe {
+                core::arch::asm!(
+                    "2: ld.bu {b}, {addr}, 0",
+                    "b 4f",
+                    "3: addi.d {b}, $zero, -1",
+                    "4:",
+                    ".pushsection __ex_table, \"a\"", ".balign 8",
+                    ".quad 2b, 3b", ".popsection",
+                    addr = in(reg) a1,
+                    b = out(reg) byte,
+                    options(nostack),
+                );
+            }
+            if byte != 0 {
+                return None;
+            }
+        }
+        dst
+    };
+    let len = cached_bytes.len();
+    if dst & 7 != 0 || (dst & (PAGE_SIZE_4K - 1)) > PAGE_SIZE_4K - len {
+        return None;
+    }
+    crate::mm::write_resident_top_level(dst as *mut u8, cached_bytes, guard).then_some(Ok(0))
+}
+
 /// Complete only descriptor queries with an immediately available snapshot.
 /// Misses retry the ordinary syscall with all its arguments intact.
 #[inline]
