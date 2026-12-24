@@ -2,6 +2,29 @@ use memory_addr::VirtAddr;
 
 use crate::{trap::PageFaultFlags, uspace::ExceptionInfo, TrapFrame};
 
+/// Return value of an in-place fast syscall handler invoked directly from trap assembly.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FastSyscallRet {
+    /// Syscall return value placed in user `a0` when `handled != 0`.
+    pub retval: usize,
+    /// Non-zero if the syscall completed in place; zero to fall back to full TrapFrame.
+    pub handled: usize,
+}
+
+/// Fast syscall callback invoked directly from trap assembly with user callee-saved
+/// registers live and preserved by the C calling convention.
+pub type FastSyscallFn = unsafe extern "C" fn(
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    nr: usize,
+    ctx: usize,
+) -> FastSyscallRet;
+
 /// A reason as to why the control of the CPU is returned from
 /// the user space to the kernel.
 #[derive(Debug, Clone, Copy)]

@@ -91,20 +91,34 @@ impl SharedFsContext {
     /// Hold the UP interrupt and preemption guard. The loader must only
     /// perform fault-contained little-endian word loads. It must never
     /// schedule or reenter the filesystem while the prefix is borrowed.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn try_recent_create_parent<'a>(
         &self, load: impl FnMut(usize) -> Option<u64>, out: &'a mut [u8; 8],
     ) -> Option<(Location, axfs_ng_vfs::NameKey<'a>)> {
-        let guard = self.published.try_lock()?;
+        if self.published.is_locked() { return None; }
+        // SAFETY: UP with preemption and IRQs disabled, and `published` is unlocked.
+        let guard = unsafe { &*self.published.as_mut_ptr() };
         let parent = guard.recent.as_deref()?;
         let key = parent.read_leaf(load, out)?;
         Some((parent.dir.clone(), key))
     }
 
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    /// Pin the recent directory once. The publication lock must be released
+    /// before the callback, which may make several independent edits.
+    #[inline]
+    pub fn with_recent_unlink<R>(&self, f: impl FnOnce(ResidentUnlink<'_>) -> R) -> Option<R> {
+        let parent = self.published.try_lock()?.recent.clone()?;
+        if !parent.ext4_fast { return None; }
+        let dir = parent.dir.entry().as_dir().ok()?;
+        let inode = dir.downcast_ref::<crate::fs::ext4::Inode>()?;
+        Some(f(ResidentUnlink { parent: &parent, dir, inode }))
+    }
+
     /// # Safety
     /// Run only on UP with preemption and IRQs disabled. The loader must
     /// not block, schedule, reenter the filesystem or modify the directory.
-    #[inline]
+    #[inline(always)]
     pub unsafe fn try_recent_unlink(
         &self, load: impl FnMut(usize) -> Option<u64>,
     ) -> Option<VfsResult<()>> {
@@ -337,6 +351,29 @@ struct Prefix {
     words: [u64; 7],
 }
 
+/// Immutable directory references for consecutive resident path probes.
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+pub struct ResidentUnlink<'a> {
+    parent: &'a Prefix,
+    dir: &'a axfs_ng_vfs::DirNode,
+    inode: &'a crate::fs::ext4::Inode,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl ResidentUnlink<'_> {
+    /// # Safety
+    /// Stay on UP with preemption and IRQs disabled since pinning. Do not
+    /// change root or cwd. The loader must not block or reenter the VFS.
+    #[inline(always)]
+    pub unsafe fn try_unlink(&self, load: impl FnMut(usize) -> Option<u64>) -> Option<VfsResult<()>> {
+        let mut data = [0; 8];
+        // Recheck the epoch, the entire prefix and the leaf on every call.
+        let leaf = self.parent.read_leaf(load, &mut data)?;
+        // SAFETY: the caller retains UP exclusion through this single edit.
+        unsafe { self.dir.try_unlink_ephemeral_with(leaf, |key| self.inode.try_unlink_ephemeral_direct(key)) }
+    }
+}
+
 impl Prefix {
     /// The prefix was resolved without symlinks. Compare every byte through
     /// the separator, then accept one short ASCII component from the same
@@ -350,10 +387,25 @@ impl Prefix {
         let n = self.path.len() + 1;
         if n > 56 || self.epoch != axfs_ng_vfs::path_epoch() { return None; }
         let i = n / 8;
-        for j in 0..i {
-            if load(j)? != self.words[j] { return None; }
-        }
-        let mut word = load(i)?;
+        // Probe in order at fixed offsets. A prefix word must match before
+        // the next user load, including when the next word is on another page.
+        let mut word = 'probe: {
+            macro_rules! probe {
+                ($j:literal) => {{
+                    let word = load($j)?;
+                    if i == $j { break 'probe word; }
+                    if word != self.words[$j] { return None; }
+                }};
+            }
+            probe!(0);
+            probe!(1);
+            probe!(2);
+            probe!(3);
+            probe!(4);
+            probe!(5);
+            probe!(6);
+            load(7)?
+        };
         let shift = (n & 7) * 8;
         if shift != 0 {
             let mask = (1u64 << shift) - 1;

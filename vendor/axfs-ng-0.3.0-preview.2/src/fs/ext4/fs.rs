@@ -764,7 +764,56 @@ impl Ext4Filesystem {
         parent_ino: u32,
         key: axfs_ng_vfs::NameKey<'_>,
     ) -> Option<usize> {
-        let mut fs = self.try_lock_uncached_parent(parent_ino)?;
+        if self.inner.is_locked()
+            || parent_ino == 0
+            || self.metadata_absent.load(Ordering::Relaxed) != parent_ino
+        {
+            return None;
+        }
+        // SAFETY: only called from UP IRQ-off `try_unlink_ephemeral_with`
+        // while `self.inner` is unlocked; `try_retire_private_zero` cannot
+        // block, drop external locks, or reenter the filesystem.
+        let fs = unsafe { &mut *self.inner.as_mut_ptr() };
+        if fs.try_retire_private_zero(parent_ino, key).is_some() {
+            return Some(self.bump_namespace_epoch(parent_ino));
+        }
+        let fs = self.try_lock_uncached_parent(parent_ino)?;
+        self.retire_with_storage(fs, parent_ino, key)
+    }
+
+    #[inline(always)]
+    pub(super) fn try_create_ephemeral_direct_unlocked(
+        &self,
+        parent_ino: u32,
+        name: &axfs_ng_vfs::FileName,
+        mode: u32,
+        gid: u32,
+        epoch: usize,
+        generation: &'static core::sync::atomic::AtomicU64,
+    ) -> Option<u32> {
+        if self.inner.is_locked()
+            || parent_ino == 0
+            || self.metadata_absent.load(Ordering::Relaxed) != parent_ino
+            || self.namespace_epoch(parent_ino).load(Ordering::Relaxed) != epoch
+        {
+            return None;
+        }
+        // SAFETY: only called from UP IRQ-off `try_create_ephemeral_with`
+        // while `self.inner` is unlocked; `try_defer_ephemeral` is bounded
+        // and nonblocking.
+        let fs = unsafe { &mut *self.inner.as_mut_ptr() };
+        let id = fs.try_defer_ephemeral(parent_ino, name, mode, gid, generation)?;
+        self.bump_namespace_epoch(parent_ino);
+        Some(id)
+    }
+
+    #[inline(never)]
+    fn retire_with_storage(
+        &self,
+        mut fs: MutexGuard<'_, LwExt4Filesystem>,
+        parent_ino: u32,
+        key: axfs_ng_vfs::NameKey<'_>,
+    ) -> Option<usize> {
         let mut release = crate::highlevel::Release::default();
         if !fs.retire_ephemeral(parent_ino, key, |batch, data, last| {
             release.retire(batch, data, last);

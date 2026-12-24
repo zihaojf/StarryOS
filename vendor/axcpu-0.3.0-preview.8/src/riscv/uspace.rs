@@ -16,7 +16,7 @@ use riscv::{
 
 use crate::{trap::PageFaultFlags, GeneralRegisters, TrapFrame};
 
-pub use crate::uspace_common::{ExceptionKind, ReturnReason};
+pub use crate::uspace_common::{ExceptionKind, FastSyscallFn, FastSyscallRet, ReturnReason};
 
 /// Context to enter user space.
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +112,58 @@ impl UserContext {
             #[cfg(feature = "fp-simd")]
             if !entered_lazy {
                 // Record the hardware FS before handling a preempting IRQ.
+                super::context::note_user_fs(self.sstatus.fs());
+            }
+            if raw == E::UserEnvCall as usize {
+                self.sepc += 4;
+                break ReturnReason::Syscall;
+            }
+            if let Some(reason) = self.handle_non_syscall(raw) {
+                break reason;
+            }
+        }
+    }
+
+    /// Run to the next trap, dispatching eligible syscalls in place via `handler`
+    /// without spilling/reloading kernel or user callee-saved registers.
+    ///
+    /// # Safety
+    /// Same as [`Self::run_irq_off`], plus `handler` must follow the C ABI and
+    /// never switch tasks, enable interrupts, or mutate `uctx` directly.
+    #[inline(always)]
+    pub unsafe fn run_irq_off_fast(
+        &mut self,
+        handler: FastSyscallFn,
+        ctx: usize,
+    ) -> ReturnReason {
+        debug_assert!(!crate::asm::irqs_enabled());
+        extern "C" {
+            fn enter_user_fast(
+                uctx: &mut UserContext,
+                handler: FastSyscallFn,
+                ctx: usize,
+            ) -> usize;
+        }
+
+        loop {
+            #[cfg(feature = "fp-simd")]
+            let entered_lazy = {
+                let pending = super::context::pending_fp_restore();
+                if pending != 0 {
+                    return unsafe { self.run_irq_off() };
+                }
+                if self.sstatus.fs() == FS::Initial
+                    && super::context::live_fs(crate::asm::local_asids_enabled()) != FS::Initial
+                {
+                    unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                    crate::FpState::clear();
+                    unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                }
+                false
+            };
+            let raw = unsafe { enter_user_fast(self, handler, ctx) };
+            #[cfg(feature = "fp-simd")]
+            if !entered_lazy {
                 super::context::note_user_fs(self.sstatus.fs());
             }
             if raw == E::UserEnvCall as usize {

@@ -97,13 +97,13 @@ impl FileBackend {
         let flags = if self.0.cache.in_memory() { flags } else { flags - MappingFlags::WRITE };
         let Some(base) = u32::try_from((first - self.0.start) / PAGE_SIZE_4K)
             .ok().and_then(|index| self.0.offset_page.checked_add(index)) else { return 0 };
-        self.0.cache.with_resident_frames(base, |next| {
+        self.0.cache.with_resident_frames(base, |frames| {
             let mut mapped = 0;
             while mapped < count {
                 let addr = first + mapped * PAGE_SIZE_4K;
                 let mut cold = false;
                 let result = pt.map_4k_run(addr, count - mapped, flags, || {
-                    let frame = next();
+                    let frame = frames.next_frame();
                     cold = frame.is_none();
                     frame
                 });

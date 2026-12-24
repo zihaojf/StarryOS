@@ -59,6 +59,28 @@ int main(void) {
     memset(bad,1,4096);
     assert(write(f,bad+4080,32) == -1 && errno==EFAULT);
     assert(lseek(f,0,SEEK_CUR)==4096 && !fstat(f,&st) && st.st_size==4096);
+    /* Nonadjacent spans, a chunk boundary inside a span, and a
+       failed second span must all preserve the shared file cursor. */
+    int other = dup(f);
+    assert(other >= 0);
+    for (int i = 0; i < 24; ++i) {
+        size_t a = i % 2 ? 17 : 1024, b = 1025 - a;
+        struct iovec parts[] = {{input + 4000, a}, {input + 91, b}};
+        long off = 4096 + i * 1025;
+        assert(writev(other, parts, 2) == 1025);
+        assert(lseek(f, 0, SEEK_CUR) == off + 1025);
+        assert(pread(f, output, 1025, off) == 1025);
+        assert(!memcmp(output, input + 4000, a));
+        assert(!memcmp(output + a, input + 91, b));
+    }
+    long before = lseek(f, 0, SEEK_CUR);
+    struct iovec fail[] = {{input, 19}, {bad + 4096, 1}};
+    ssize_t rc = writev(other, fail, 2);
+    assert(rc == 19 || (rc == -1 && errno == EFAULT));
+    long after = before + (rc > 0 ? rc : 0);
+    assert(lseek(f, 0, SEEK_CUR) == after && fstat(f, &st) == 0 && st.st_size == after);
+    assert(write(f, "ok", 2) == 2 && pread(other, output, 2, after) == 2);
+    assert(!memcmp(output, "ok", 2) && close(other) == 0);
     assert(!munmap(bad,8192));
     assert(pwrite(f,"end",3,N)==3);
     assert(pread(f,output,4096,N-4096)==4096);

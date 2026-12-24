@@ -3,10 +3,111 @@
 .global exception_entry_base
 exception_entry_base:
     csrwr   $sp, KSAVE_KSP
-    bnez    $sp, .Ltrap_entry
+    bnez    $sp, .Lexit_user_check
 
     csrrd   $sp, KSAVE_KSP
     addi.d  $sp, $sp, -{trapframe_size}
+    b       .Ltrap_entry
+
+.Lexit_user_check:
+    STD     $t0, $sp, 12
+    STD     $t1, $sp, 13
+    STD     $t2, $sp, 14
+    csrrd   $t0, 0x5
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d  $t1, $t1, -11
+    bnez    $t1, .Lexit_user_slow
+    LDD     $t1, $sp, 0
+    LDD     $t2, $t1, 13
+    beqz    $t2, .Lexit_user_slow
+
+    // Fast syscall path: save only caller-saved user registers + sp/tp/r21 + prmd/era.
+    // Saving prmd/era before calling handler preserves them across nested __ex_table faults.
+    // User callee-saved fp, s0..s8 remain live and are preserved by C ABI.
+    csrrd   $t0, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $ra, $sp, 1
+    STD     $tp, $sp, 2
+    STD     $t0, $sp, 3
+    csrrd   $t0, LA_CSR_PRMD
+    STD     $t0, $sp, 32
+    csrrd   $t0, LA_CSR_ERA
+    STD     $t0, $sp, 33
+    STD     $a0, $sp, 4
+    STD     $a1, $sp, 5
+    STD     $a2, $sp, 6
+    STD     $a3, $sp, 7
+    STD     $a4, $sp, 8
+    STD     $a5, $sp, 9
+    STD     $a6, $sp, 10
+    STD     $a7, $sp, 11
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    STD     $t6, $sp, 18
+    STD     $t7, $sp, 19
+    STD     $t8, $sp, 20
+    STD     $r21, $sp, 21
+
+    move    $sp, $t1
+    LDD     $tp, $sp, 1
+    LDD     $r21, $sp, 3
+    move    $a6, $a7
+    LDD     $a7, $sp, 14
+    jirl    $ra, $t2, 0
+    beqz    $a1, .Lfast_fallback
+
+    // Handled in place: restore saved prmd, advance saved era, and resume user.
+    LDD     $t0, $sp, 15
+    move    $sp, $t0
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t1, $sp, 32
+    csrwr   $t1, LA_CSR_PRMD
+    LDD     $t1, $sp, 33
+    addi.d  $t1, $t1, 4
+    csrwr   $t1, LA_CSR_ERA
+    LDD     $ra, $sp, 1
+    LDD     $tp, $sp, 2
+    LDD     $a1, $sp, 5
+    LDD     $a2, $sp, 6
+    LDD     $a3, $sp, 7
+    LDD     $a4, $sp, 8
+    LDD     $a5, $sp, 9
+    LDD     $a6, $sp, 10
+    LDD     $a7, $sp, 11
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    LDD     $t6, $sp, 18
+    LDD     $t7, $sp, 19
+    LDD     $t8, $sp, 20
+    LDD     $r21, $sp, 21
+    LDD     $sp, $sp, 3
+    ertn
+
+.Lfast_fallback:
+    LDD     $t0, $sp, 15
+    STD     $fp, $t0, 22
+    STD     $s0, $t0, 23
+    STD     $s1, $t0, 24
+    STD     $s2, $t0, 25
+    STD     $s3, $t0, 26
+    STD     $s4, $t0, 27
+    STD     $s5, $t0, 28
+    STD     $s6, $t0, 29
+    STD     $s7, $t0, 30
+    STD     $s8, $t0, 31
+    STD     $r0, $t0, 0
+    addi.d  $a0, $zero, 1
+    b       .Lpop_kernel_regs
+
+.Lexit_user_slow:
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
 
 .Ltrap_entry:
     PUSH_GENERAL_REGS
@@ -51,6 +152,8 @@ exception_entry_base:
 .Lexit_user:
     LDD     $sp, $a0, 0
     STD     $r0, $a0, 0
+    move    $a0, $zero
+.Lpop_kernel_regs:
     LDD     $ra, $sp, 0
     LDD     $tp, $sp, 1
     LDD     $fp, $sp, 2
@@ -65,7 +168,7 @@ exception_entry_base:
     LDD     $s7, $sp, 11
     LDD     $s8, $sp, 12
 
-    addi.d  $sp, $sp, 14 * 8
+    addi.d  $sp, $sp, 16 * 8
     ret
 
 .global loongarch_idle_once
@@ -81,7 +184,11 @@ loongarch_idle_pc:
 
 .global enter_user
 enter_user:
-    addi.d  $sp, $sp, -14 * 8
+    move    $a1, $zero
+    move    $a2, $zero
+.global enter_user_fast
+enter_user_fast:
+    addi.d  $sp, $sp, -16 * 8
     STD     $ra, $sp, 0
     STD     $tp, $sp, 1
     STD     $fp, $sp, 2
@@ -95,6 +202,9 @@ enter_user:
     STD     $s6, $sp, 10
     STD     $s7, $sp, 11
     STD     $s8, $sp, 12
+    STD     $a1, $sp, 13
+    STD     $a2, $sp, 14
+    STD     $a0, $sp, 15
 
     STD     $sp, $a0, 0
     move    $sp, $a0

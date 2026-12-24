@@ -229,6 +229,8 @@ impl ElfCacheEntry {
             Ok(e) => e,
             Err((_, heads)) => return Ok(Err(heads.data)),
         };
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        cache.warm_elf_pages();
         let interp = entry
             .borrow_elf()
             .ph

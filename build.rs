@@ -16,10 +16,22 @@ fn main() {
                 continue;
             }
         };
+        // Keep glibc fully static, with a linker-generated unwind index.
+        // GCC's -static selects crtbeginT, which scans the FDEs at startup.
+        // Let the regular non-PIE CRT use PT_GNU_EH_FRAME for on-demand lookup.
+        let link_flags: &[&str] = if libc == "glibc" {
+            &[
+                "-no-pie",
+                "-static-libgcc",
+                "-Wl,-Bstatic,--no-dynamic-linker,--eh-frame-hdr",
+            ]
+        } else {
+            &["-static"]
+        };
         let status = Command::new(compiler)
+            .args(link_flags)
             .args([
                 "-O2",
-                "-static",
                 "-s",
                 "-ffunction-sections",
                 "-fdata-sections",

@@ -997,6 +997,42 @@ const DIRECT_PAGES: usize = 512;
 static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 const LEN_UNKNOWN: u64 = u64::MAX;
 
+/// Sequential resident-frame cursor over a locked [`PageMap`].
+pub struct ResidentFrames<'a> {
+    direct: &'a mut [Option<PageCache>],
+    overflow: &'a mut BTreeMap<u32, PageCache>,
+    next_pn: u32,
+    direct_idx: usize,
+}
+
+impl ResidentFrames<'_> {
+    /// Returns the next consecutive resident physical frame address, or `None`
+    /// at the first missing page.
+    #[inline(always)]
+    pub fn next_frame(&mut self) -> Option<PhysAddr> {
+        let paddr = if self.direct_idx < self.direct.len() {
+            let slot = &mut self.direct[self.direct_idx];
+            self.direct_idx += 1;
+            self.next_pn = self.next_pn.wrapping_add(1);
+            slot.as_mut().map(PageCache::mapping_paddr)
+        } else {
+            let pn = self.next_pn;
+            if (pn as usize) < DIRECT_PAGES {
+                return None;
+            }
+            self.next_pn = pn.checked_add(1)?;
+            self.overflow.get_mut(&pn).map(PageCache::mapping_paddr)
+        };
+        #[cfg(feature = "profile")]
+        if paddr.is_some() {
+            crate::profile::inc_page_cache_hit();
+        } else {
+            crate::profile::inc_page_cache_miss();
+        }
+        paddr
+    }
+}
+
 /// Flat direct-indexed page map for the first 2 MiB (`pn < 512`) with a
 /// `BTreeMap` overflow for larger offsets. Eliminates hashing and LRU list
 /// splicing on the hot 1 KiB–4 KiB read/write path.
@@ -1838,7 +1874,7 @@ impl CachedFile {
     /// On a cold read-only executable fault, include nearby pages on
     /// either side. Leave page table permissions and partial pages to the
     /// normal fault path. A failed speculative read publishes nothing.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     pub fn read_around_exec(&self, offset: u64) {
         const WINDOW: u32 = 16;
         if self.in_memory { return; }
@@ -1864,6 +1900,37 @@ impl CachedFile {
             let n = 1u32 << n.ilog2();
             let base = first.max(pn.saturating_sub(n / 2)).min(last - (n - 1));
             self.read_cache_run(file, &mut cache, base, disk, n as usize);
+        }
+    }
+
+    /// Warm whole pages of a moderately sized ext4 ELF file into `PageCache`
+    /// on first load so subsequent faults do not trigger cold disk reads.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    pub fn warm_elf_pages(&self) {
+        const MAX_WARM_BYTES: u64 = 2 * 1024 * 1024;
+        const CHUNK_PAGES: usize = 128;
+        if self.in_memory {
+            return;
+        }
+        let Ok(file) = self.inner.entry().as_file() else { return };
+        if file.filesystem().name() != "ext4" {
+            return;
+        }
+        let mut cache = self.shared.page_cache.lock();
+        let disk = self.shared.on_disk_len.load(Ordering::Acquire);
+        if disk == LEN_UNKNOWN || disk == 0 || disk > MAX_WARM_BYTES {
+            return;
+        }
+        let total_pages = (disk / PAGE_SIZE as u64) as u32;
+        let mut pn = 0u32;
+        while pn < total_pages {
+            if cache.get_mut(pn).is_some() {
+                pn += 1;
+                continue;
+            }
+            if !self.read_cache_run(file, &mut cache, pn, disk, CHUNK_PAGES) {
+                pn += 1;
+            }
         }
     }
 
@@ -2032,25 +2099,23 @@ impl CachedFile {
     pub fn with_resident_frames<R>(
         &self,
         first: u32,
-        map: impl FnOnce(&mut dyn FnMut() -> Option<PhysAddr>) -> R,
+        map: impl FnOnce(&mut ResidentFrames<'_>) -> R,
     ) -> R {
         if self.in_memory {
             self.materialize_memory();
         }
         let mut guard = self.shared.page_cache.lock();
-        let mut next = Some(first);
-        map(&mut || {
-            let pn = next?;
-            next = pn.checked_add(1);
-            let page = guard.get_mut(pn);
-            #[cfg(feature = "profile")]
-            if page.is_some() {
-                crate::profile::inc_page_cache_hit();
-            } else {
-                crate::profile::inc_page_cache_miss();
-            }
-            page.map(PageCache::mapping_paddr)
-        })
+        let idx = first as usize;
+        let guard_ref = &mut *guard;
+        let direct = guard_ref.direct.as_mut_slice();
+        let direct_rem = if idx < direct.len() { &mut direct[idx..] } else { &mut [] };
+        let mut frames = ResidentFrames {
+            direct: direct_rem,
+            overflow: &mut guard_ref.overflow,
+            next_pn: first,
+            direct_idx: 0,
+        };
+        map(&mut frames)
     }
 
     /// Invokes `f` with the cached page at `pn`, or `None` if it is not cached.

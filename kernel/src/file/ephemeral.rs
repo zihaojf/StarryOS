@@ -28,6 +28,32 @@ struct Slot {
 }
 
 impl Slot {
+    /// Replace a private or retired slot. RV64 otherwise lowers the
+    /// assignment to an extra memcpy even when clearing the discriminant.
+    ///
+    /// # Safety
+    /// The caller must have exclusive access until this returns. Only an
+    /// empty slot can receive a new description.
+    #[inline(always)]
+    unsafe fn replace_exclusive(&self, pending: Option<EphemeralFile>) {
+        let state = self.state.data_ptr();
+        // SAFETY: the free bit is still clear and no other owner can access
+        // the payload. Drop the old description before reuse.
+        unsafe {
+            if cfg!(target_arch = "riscv64") {
+                match pending {
+                    Some(file) => state.write(Some(State::Pending(file))),
+                    None => {
+                        core::ptr::drop_in_place(state);
+                        state.write(None);
+                    }
+                }
+            } else {
+                *state = pending.map(State::Pending);
+            }
+        }
+    }
+
     const fn new() -> Self {
         Self {
             refs: AtomicUsize::new(0),
@@ -64,7 +90,7 @@ impl Drop for Ephemeral {
             let next = slot.generation.load(Ordering::Relaxed).wrapping_add(1);
             slot.generation.store(next, Ordering::Release);
             // Retire the creator ticket before dropping a promoted inode.
-            unsafe { *slot.state.data_ptr() = None };
+            unsafe { slot.replace_exclusive(None) };
             FREE[self.0 / BITS].fetch_or(1 << (self.0 % BITS), Ordering::Release);
         }
     }
@@ -87,12 +113,12 @@ impl Ephemeral {
         core::mem::forget(self);
         slot.refs.store(0, Ordering::Relaxed);
         let next = slot.generation.load(Ordering::Relaxed).wrapping_add(1);
-        slot.generation.store(next, Ordering::Release);
+        slot.generation.store(next, Ordering::Relaxed);
         // SAFETY: last reference on UP with IRQs disabled.
-        unsafe { *slot.state.data_ptr() = None };
+        unsafe { slot.replace_exclusive(None) };
         let free = &FREE[index / BITS];
         let mask = free.load(Ordering::Relaxed);
-        free.store(mask | (1 << (index % BITS)), Ordering::Release);
+        free.store(mask | (1 << (index % BITS)), Ordering::Relaxed);
     }
 
     pub(super) fn can_close_local(&self) -> bool {
@@ -155,13 +181,13 @@ impl Ephemeral {
             slot.refs.store(0, Ordering::Relaxed);
             let free = &FREE[index / BITS];
             let mask = free.load(Ordering::Relaxed);
-            free.store(mask | (1 << (index % BITS)), Ordering::Release);
+            free.store(mask | (1 << (index % BITS)), Ordering::Relaxed);
             return None;
         };
         slot.room.store(file.write_room(), Ordering::Relaxed);
         // SAFETY: reserve acquired this empty slot exclusively. Only the
         // generation ticket is visible until the fd table publishes handle.
-        unsafe { *slot.state.data_ptr() = Some(State::Pending(file)) };
+        unsafe { slot.replace_exclusive(Some(file)) };
         Some(handle)
     }
 
@@ -177,7 +203,7 @@ impl Ephemeral {
         slot.room.store(file.write_room(), Ordering::Relaxed);
         // SAFETY: reserve acquired the free bit. The new handle is still
         // private and the filesystem only has a generation ticket.
-        unsafe { *slot.state.data_ptr() = Some(State::Pending(file)) };
+        unsafe { slot.replace_exclusive(Some(file)) };
         Ok(Ok(handle))
     }
 

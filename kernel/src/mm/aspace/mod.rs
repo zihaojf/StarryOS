@@ -132,6 +132,9 @@ impl AddrSpace {
     }
 
     /// Creates a new empty address space.
+    // Let callers initialize the empty inline page-table buffers directly
+    // in their final storage instead of moving them through a Result.
+    #[inline(always)]
     pub fn new_empty(base: VirtAddr, size: usize) -> AxResult<Self> {
         backend::init_frame_counters()?;
         Ok(Self {
@@ -1115,7 +1118,9 @@ impl AddrSpace {
                     && !flags.contains(MappingFlags::WRITE) && page_size == PageSize::Size4K {
                     let base = VirtAddr::from(vaddr.as_usize() & !0x3fff);
                     if base >= area.start() && base + 16384 <= area.end()
-                        && cow.prefault_elf_block(base, flags, &mut self.pt.cursor())
+                        && cow.prefault_elf_block(
+                            base, flags, access_flags.contains(MappingFlags::USER), &mut self.pt.cursor(),
+                        )
                     {
                         return true;
                     }

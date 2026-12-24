@@ -30,6 +30,18 @@ struct DirectoryNames {
     buckets: Vec<Bucket>,
 }
 
+impl Drop for DirectoryNames {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            // SAFETY: when `len == 0`, every bucket is `Empty` or `Deleted`,
+            // neither of which holds a `NamedInode` or requires drop glue.
+            unsafe {
+                self.buckets.set_len(0);
+            }
+        }
+    }
+}
+
 impl DirectoryNames {
     fn new(parent: u32) -> Self {
         Self { parent, len: 0, used: 0, buckets: Vec::new() }
@@ -47,10 +59,13 @@ impl DirectoryNames {
     #[inline(always)]
     fn find(&self, key: NameKey<'_>) -> Option<(usize, &NamedInode)> {
         if self.len == 0 { return None; }
-        let mask = self.buckets.len() - 1;
+        let cap = self.buckets.len();
+        debug_assert!(cap.is_power_of_two());
+        let mask = cap - 1;
         let mut i = key.hash() as usize & mask;
         loop {
-            match &self.buckets[i] {
+            // SAFETY: `cap` is a non-zero power of two and `i <= mask < cap`.
+            match unsafe { self.buckets.get_unchecked(i) } {
                 Bucket::Live(e) if e.name.matches(key) => return Some((i, e)),
                 Bucket::Empty => return None,
                 _ => i = (i + 1) & mask,
@@ -99,16 +114,19 @@ impl DirectoryNames {
     fn resident_vacancy(&self, key: NameKey<'_>) -> Option<usize> {
         let cap = self.buckets.len();
         if self.len >= cap / 2 { return None; }
+        debug_assert!(cap.is_power_of_two());
+        let mask = cap - 1;
         let mut first = None;
-        let mut i = key.hash() as usize & (cap - 1);
+        let mut i = key.hash() as usize & mask;
         for _ in 0..8 {
-            match &self.buckets[i] {
+            // SAFETY: `cap` is a non-zero power of two and `i <= mask < cap`.
+            match unsafe { self.buckets.get_unchecked(i) } {
                 Bucket::Live(e) if e.name.matches(key) => return None,
                 Bucket::Deleted if first.is_none() => first = Some(i),
                 Bucket::Empty => return first.or((self.used < cap - cap / 4).then_some(i)),
                 _ => {}
             }
-            i = (i + 1) & (cap - 1);
+            i = (i + 1) & mask;
         }
         None
     }
@@ -162,7 +180,7 @@ impl DirectoryNames {
         } else {
             mem::forget(old);
         }
-        if cap > (if warm { 512 } else { 32 }) && self.len == cap / 8 {
+        if cap > (if warm { 4096 } else { 32 }) && self.len == cap / 8 {
             let _ = self.resize(cap / 4);
         }
     }
@@ -825,6 +843,36 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         (p.attr.ino == name.id).then_some(name.id)
     }
 
+    /// Retire a closed, ownerless zero run without invoking a storage
+    /// callback. Never take the last name: it may have to drain owners
+    /// left in the mount's retirement batch by earlier unlinks.
+    #[inline(always)]
+    pub fn try_retire_private_zero(&mut self, parent: u32, key: NameKey<'_>) -> Option<()> {
+        let d = &mut self.delayed;
+        let dir = &mut d.names.current;
+        if dir.parent != parent || dir.len <= 1 { return None; }
+        let (index, entry) = dir.find(key)?;
+        let (id, slot) = (entry.id, entry.slot);
+        // A cookie can outlive its inode or refer to trimmed overflow storage.
+        if slot.0 > d.nodes.mask { return None; }
+        let cell = d.nodes.cell(slot);
+        let node = cell.as_ref()?;
+        let (generation, ticket) = node.pins.creator?;
+        if node.attr.ino != id || node.allocated || node.pins.file.is_some()
+            || !matches!(node.data, Payload::Zero(_))
+            || !node.pins.writeback.ptr_eq(&Weak::new())
+            || generation.load(core::sync::atomic::Ordering::Relaxed) == ticket
+        {
+            return None;
+        }
+        // Same ownership proof as unlink_name, with no intervening extractor.
+        d.reserved.release(node);
+        mem::forget(cell.take());
+        dir.erase(index, true);
+        d.retire(slot, id, 0, false);
+        Some(())
+    }
+
     /// Transfer a closed private file directly to the mount's retirement
     /// batch. The caller publishes the directory change before disposing
     /// of a completed batch. A failed claim leaves both owners untouched.
@@ -969,9 +1017,10 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         &mut self, parent: u32, name: &FileName, mode: u32, owner: Option<(u32, u32)>,
         absent: bool, publish: impl FnOnce(&mut InodePins, &FileAttr) -> T,
     ) -> Ext4Result<Option<T>> {
+        let name_len = name.len();
         if self.inner.read_only
-            || name.as_str().is_empty()
-            || name.as_str().len() > 255
+            || name_len == 0
+            || name_len > 255
             || u32::from_le(self.inner.sb.inodes_count) >= FIRST
             || self.delayed.next == FIRST - 1
         {
@@ -1054,7 +1103,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         };
         let (position, record) = self.delayed.nodes.reserve(id);
         // ext4_dir_entry_2 has an eight-byte header and four-byte alignment.
-        let dirent_len = (8 + name.as_str().len() as u16).next_multiple_of(4);
+        let dirent_len = (8 + name_len as u16).next_multiple_of(4);
         self.delayed.reserved.dir_bytes += u64::from(dirent_len);
         *record = Some(Pending {
             parent,

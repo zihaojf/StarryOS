@@ -137,7 +137,7 @@ impl DirChildren {
         self.absent_from_snapshot_key(NameKey::new(name), epoch)
     }
 
-    #[inline]
+    #[inline(always)]
     fn absent_from_snapshot_key(&self, key: NameKey<'_>, epoch: Option<usize>) -> bool {
         let name = key.text();
         epoch.is_some()
@@ -156,6 +156,7 @@ impl DirChildren {
         }
     }
 
+    #[inline(always)]
     fn advance(&mut self, previous: Option<usize>) {
         if self.complete_at == previous {
             self.complete_at = previous.map(|v| v.wrapping_add(1));
@@ -920,23 +921,27 @@ impl DirNode {
         f: impl FnOnce(&FileName) -> Option<u32>,
     ) -> Option<(u32, FileName)> {
         let name = key.text();
-        if name.is_empty() || name.len() > 16 || name.as_bytes().contains(&b'/') {
-            return None;
+        if !key.is_verified_leaf() {
+            if name.is_empty() || name.len() > 16 || name.as_bytes().contains(&b'/') {
+                return None;
+            }
+            verify_entry_name(name).ok()?;
         }
-        verify_entry_name(name).ok()?;
         if self.cache.is_locked() {
             return None;
         }
         let children = unsafe { &mut *self.cache.as_mut_ptr() };
-        if (!children.entries.is_empty() && children.get(key).is_some())
-            || !children.absent_from_snapshot_key(key, Some(namespace_epoch))
+        if children.complete_at != Some(namespace_epoch)
+            || (!children.entries.is_empty() && children.get(key).is_some())
+            || (!children.listed.is_empty()
+                && children.listed.find(key.hash(), |s| s == name).is_some())
         {
             return None;
         }
         let component = key.owned();
         let id = f(&component)?;
         children.backend_only += 1;
-        children.advance(Some(namespace_epoch));
+        children.complete_at = Some(namespace_epoch.wrapping_add(1));
         Some((id, component))
     }
 

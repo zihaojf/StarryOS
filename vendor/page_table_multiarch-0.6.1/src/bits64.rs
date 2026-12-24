@@ -65,6 +65,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     /// Creates a new page table instance or returns the error.
     ///
     /// It will allocate a new page for the root page table.
+    #[inline(always)]
     pub fn try_new() -> PagingResult<Self> {
         let root_paddr = Self::alloc_table()?;
         Ok(Self {
@@ -247,6 +248,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     /// Gets a cursor to modify the page table.
     ///
     /// The TLB will be flushed automatically when the cursor is dropped.
+    #[inline(always)]
     pub fn cursor(&mut self) -> PageTable64Cursor<'_, M, PTE, H> {
         // Every software modification to a private leaf goes through a
         // cursor. Invalidate even if a caller will touch an unrelated range.
@@ -711,6 +713,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Deref
 }
 
 impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor<'a, M, PTE, H> {
+    #[inline(always)]
     fn new(inner: &'a mut PageTable64<M, PTE, H>) -> Self {
         Self {
             inner,
@@ -867,6 +870,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         let idx = p1_index(vaddr_usize);
         let avail = (ENTRY_COUNT - idx).min(max_pages);
         let mut mapped = 0;
+        let mut template = PTE::new_page(PhysAddr::from(0), flags, false);
         for (i, entry) in p1[idx..idx + avail].iter_mut().enumerate() {
             if !entry.is_unused() {
                 if i == 0 {
@@ -880,7 +884,8 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                 }
                 break;
             };
-            *entry = GenericPTE::new_page(frame.align_down(PageSize::Size4K), flags, false);
+            template.set_paddr(frame.align_down(PageSize::Size4K));
+            *entry = template;
             if M::FLUSH_ON_MAP {
                 Self::queue_flush(&mut self.flusher, (vaddr_usize + i * PAGE_SIZE_4K).into());
             }

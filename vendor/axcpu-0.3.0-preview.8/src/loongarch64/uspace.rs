@@ -10,7 +10,7 @@ use memory_addr::VirtAddr;
 
 use crate::{trap::PageFaultFlags, TrapFrame};
 
-pub use crate::uspace_common::{ExceptionKind, ReturnReason};
+pub use crate::uspace_common::{ExceptionKind, FastSyscallFn, FastSyscallRet, ReturnReason};
 
 /// Context to enter user space.
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +82,44 @@ impl UserContext {
         }
 
         unsafe { enter_user(self) };
+
+        let estat = estat::read();
+
+        match estat.cause() {
+            Trap::Exception(Exception::Syscall) => {
+                self.era += 4;
+                ReturnReason::Syscall
+            }
+            cause => Self::handle_non_syscall(cause),
+        }
+    }
+
+    /// Run to the next trap, dispatching eligible syscalls in place via `handler`
+    /// without spilling/reloading kernel or user callee-saved registers.
+    ///
+    /// # Safety
+    /// Same as [`Self::run_irq_off`], plus `handler` must follow the C ABI and
+    /// never switch tasks, enable interrupts, or mutate `uctx` directly.
+    #[inline(always)]
+    pub unsafe fn run_irq_off_fast(
+        &mut self,
+        handler: FastSyscallFn,
+        ctx: usize,
+    ) -> ReturnReason {
+        debug_assert!(!crate::asm::irqs_enabled());
+        extern "C" {
+            fn enter_user_fast(
+                uctx: &mut UserContext,
+                handler: FastSyscallFn,
+                ctx: usize,
+            ) -> usize;
+        }
+
+        let from_fast_syscall = unsafe { enter_user_fast(self, handler, ctx) };
+        if from_fast_syscall != 0 {
+            self.era += 4;
+            return ReturnReason::Syscall;
+        }
 
         let estat = estat::read();
 

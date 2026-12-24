@@ -206,6 +206,31 @@ static void namespaces(void) {
     for (int i = 0; i < 3; ++i) assert(rmdir(dirs[i]) == 0);
 }
 
+/* A batch can hold real data before a run of ownerless zero files.
+   Reuse the names immediately and keep one old zero inode open. */
+static void mixed_zero_unlinks(void) {
+    _Alignas(8) char paths[4][32] = {"mix/data", "mix/a", "mix/b", "mix/end"};
+    assert(mkdir("mix", 0700) == 0);
+    for (int round = 0; round < 8; ++round) {
+        put(paths[0], page, 0x80 + round);
+        put(paths[1], page, 0);
+        put(paths[2], 1024, 0);
+        put(paths[3], page, 0);
+        for (int i = 0; i < 4; ++i) assert(unlink(paths[i]) == 0);
+        assert(unlink(paths[1]) == -1 && errno == ENOENT);
+
+        int old = create(paths[1], page, 0);
+        put(paths[2], page, 0);
+        assert(unlink(paths[1]) == 0);
+        put(paths[1], 1024, 0x41 + round);
+        check_fd(old, page, 0);
+        assert(close(old) == 0);
+        check(paths[1], 1024, 0x41 + round);
+        assert(unlink(paths[1]) == 0 && unlink(paths[2]) == 0);
+    }
+    assert(rmdir("mix") == 0);
+}
+
 static void pins(void) {
     int fd = create("same", page, 0x61);
     int old = dup(fd);
@@ -378,8 +403,15 @@ static void paths(void) {
     assert(unlink(end - len - 1) == 0);
     /* Force an aligned load at the page end. Ignore garbage after NUL. */
     char *last = end - 8;
+    /* A fault in the continuation word must not supply a terminator.
+       Check both a live victim and creation of an otherwise absent name. */
+    put("paths/xy", 31, 7);
     memcpy(last, "paths/xy", 8);
     assert(syscall(SYS_unlinkat, AT_FDCWD, last, 0) == -1 && errno == EFAULT);
+    check("paths/xy", 31, 7);
+    assert(unlink("paths/xy") == 0);
+    assert(open(last, O_CREAT | O_EXCL | O_WRONLY, 0600) == -1 && errno == EFAULT);
+    assert(open("paths/xy", O_RDONLY) == -1 && errno == ENOENT);
     last[7] = 0;
     put(last, 1, 9);
     assert(unlink(last) == 0);
@@ -409,6 +441,7 @@ int main(void) {
     reuse();
     pressure();
     namespaces();
+    mixed_zero_unlinks();
     pins();
     parents();
     paths();

@@ -17,6 +17,7 @@ pub struct NameKey<'a> {
     text: &'a str,
     hash: u64,
     short: u64,
+    verified: bool,
 }
 
 impl<'a> NameKey<'a> {
@@ -41,7 +42,7 @@ impl<'a> NameKey<'a> {
         let text = unsafe { core::str::from_utf8_unchecked(&out[..len]) };
         let mut state = HASHER.build_hasher();
         state.write_u64(leaf);
-        Some(Self { text, hash: state.finish(), short: leaf })
+        Some(Self { text, hash: state.finish(), short: leaf, verified: true })
     }
 
     #[inline(always)]
@@ -64,7 +65,12 @@ impl<'a> NameKey<'a> {
         } else {
             state.write(bytes);
         }
-        Self { text, hash: state.finish(), short }
+        Self { text, hash: state.finish(), short, verified: false }
+    }
+
+    #[inline(always)]
+    pub fn is_verified_leaf(self) -> bool {
+        self.verified
     }
 
     #[inline]
@@ -101,11 +107,22 @@ impl<'a> NameKey<'a> {
 
 const INLINE: usize = 16;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Text {
     Short { len: u8, word: u64 },
     Inline { len: u8, bytes: [u8; INLINE] },
     Shared(Arc<str>),
+}
+
+impl Clone for Text {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        match *self {
+            Self::Short { len, word } => Self::Short { len, word },
+            Self::Inline { len, bytes } => Self::Inline { len, bytes },
+            Self::Shared(ref s) => Self::Shared(Arc::clone(s)),
+        }
+    }
 }
 
 /// Immutable spelling shared by the index, dentry and delayed inode.
@@ -116,13 +133,25 @@ pub struct FileName {
 }
 
 impl FileName {
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match &self.text {
+            Text::Short { len, .. } | Text::Inline { len, .. } => usize::from(*len),
+            Text::Shared(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     #[inline]
     pub fn key(&self) -> NameKey<'_> {
         let short = match self.text {
             Text::Short { word, .. } => u64::from_le(word),
             _ => 0,
         };
-        NameKey { text: self.as_str(), hash: self.hash, short }
+        NameKey { text: self.as_str(), hash: self.hash, short, verified: false }
     }
 
     #[inline]

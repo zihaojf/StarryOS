@@ -181,7 +181,8 @@ pub(crate) fn try_rt_sigaction_irq_off(
     } else {
         None
     };
-    thr.proc_data.signal.try_with_actions_mut(|actions| {
+    // SAFETY: caller holds UP `NoPreemptIrqSave` guard.
+    unsafe { thr.proc_data.signal.try_with_actions_mut_irq_off(|actions| {
         // RV64 and LA64 expose three complete words without padding.
         // Compare the actual ABI image, never user pointers or a cached
         // address. A changed action still takes the usual COW path.
@@ -200,7 +201,7 @@ pub(crate) fn try_rt_sigaction_irq_off(
             actions[signo] = act.into();
         }
         Some(Ok(0))
-    })?
+    }) }?
 }
 
 pub fn sys_rt_sigpending(set: *mut SignalSet, sigsetsize: usize) -> AxResult<isize> {

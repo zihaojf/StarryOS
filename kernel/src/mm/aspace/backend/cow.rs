@@ -823,7 +823,9 @@ impl CowBackend {
     }
 
     #[cfg(target_arch = "loongarch64")]
-    pub(crate) fn prefault_elf_block(&self, base: VirtAddr, flags: MappingFlags, pt: &mut PageTableCursor) -> bool {
+    pub(crate) fn prefault_elf_block(
+        &self, base: VirtAddr, flags: MappingFlags, from_user: bool, pt: &mut PageTableCursor,
+    ) -> bool {
         let Some(backing) = &self.file else { return false; };
         if backing.elf_pages.is_none() || base < self.start { return false; }
         let Some(offset) = backing.file_start.checked_add((base - self.start) as u64) else { return false; };
@@ -857,6 +859,14 @@ impl CowBackend {
             let resident = self.map_ro_file_followers::<false>(base + first * 4096, count, flags, pt);
             if resident == count {
                 continue;
+            }
+            // The resident lookup has dropped its cache and snapshot locks.
+            // Warm complete executable pages only on the sleepable user fault
+            // path. Keep the original demand reads for misses and short files.
+            if from_user && flags.contains(MappingFlags::EXECUTE)
+                && axhal::asm::irqs_enabled() && !axtask::future::has_realtime_timer()
+            {
+                cache.read_around_exec(off + resident as u64 * 4096);
             }
             for j in resident..count {
                 if cache.read_at(&mut [0u8; 1][..], off + j as u64 * 4096) != Ok(1) {

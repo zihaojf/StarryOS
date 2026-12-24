@@ -375,6 +375,38 @@ fn scalar_io(
     Some(FastCall::Done(result.map(|n| n as isize)))
 }
 
+// Snapshot a short trailer in a machine word. A failed user load cannot
+// expose a partial append: direct memory files publish EOF and the cursor
+// only after every chunk has been copied.
+#[inline(never)]
+fn append_word_tail(
+    fd: i32, first: usize, n: usize, second: usize, m: usize, guard: &NoPreemptIrqSave,
+) -> Option<isize> {
+    use crate::mm::read_resident_top_level;
+
+    let mut word = [0u8; size_of::<usize>()];
+    let trailer = word.get_mut(..m)?;
+    // SAFETY: only borrow a ready file. No allocation or page resolution
+    // while the UP guard and descriptor borrow are live.
+    unsafe { local_descriptor(fd, |desc| {
+        let file = desc.as_file()?;
+        if !file.direct_memory() || !read_resident_top_level(second as _, trailer, guard) {
+            return None;
+        }
+        let written = file.inner().try_resident_memory_io(true, n + m, |off, dst| {
+            let (head, tail) = dst.split_at_mut(n.saturating_sub(off).min(dst.len()));
+            if !head.is_empty() && !read_resident_top_level((first + off) as _, head, guard) {
+                return false;
+            }
+            let start = off.saturating_sub(n);
+            tail.copy_from_slice(&trailer[start..start + tail.len()]);
+            true
+        })?;
+        crate::profile::memory_io();
+        Some(written as isize)
+    }) }?
+}
+
 // Short vectors are snapshotted once, with no user references surviving
 // the return to the ordinary handler. Never fault in pages or promote an
 // ephemeral file while borrowing a descriptor.
@@ -403,6 +435,8 @@ fn resident_vector_io(uctx: &UserContext, guard: &NoPreemptIrqSave) -> Option<is
             second
         } else if m == 0 || first.checked_add(n)? == second {
             first
+        } else if m <= size_of::<usize>() {
+            return append_word_tail(fd, first, n, second, m, guard);
         } else {
             return None;
         };
@@ -580,27 +614,6 @@ pub(crate) fn try_complete_irq_off(
 ) -> Option<axerrno::AxResult<isize>> {
     let nr = uctx.sysno();
     Some(match nr {
-        n if n == Sysno::unlinkat as usize => {
-            if uctx.arg0() as i32 != linux_raw_sys::general::AT_FDCWD || uctx.arg2() != 0 {
-                return None;
-            }
-            crate::mm::with_resident_path_words(uctx.arg1() as _, guard, |path, sep| {
-                axfs::FS_CONTEXT.try_unlink_sibling_irq_off(path, sep)
-            })?
-            .map(|_| 0)
-        }
-        n if n == Sysno::close as usize => {
-            unsafe { crate::file::try_close_ephemeral_irq_off(thr, uctx.arg0() as i32, guard) }?
-        }
-        n if n == Sysno::fstat as usize
-            || n == Sysno::statx as usize
-            || n == linux_raw_sys::general::__NR_newfstatat as usize =>
-        {
-            super::fs::try_fstat_irq_off(uctx, guard)?
-        }
-        n if n == Sysno::rt_sigaction as usize => {
-            super::signal::try_rt_sigaction_irq_off(uctx, thr, guard)?
-        }
         n if n == Sysno::rt_sigreturn as usize => {
             // SAFETY: the fixup reports success only after every byte is copied.
             unsafe {

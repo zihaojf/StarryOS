@@ -107,6 +107,27 @@ impl ProcessSignalManager {
         Some(f(&mut actions))
     }
 
+    /// Borrow mutable signal actions without re-saving IRQ state.
+    ///
+    /// # Safety
+    /// Caller must run on a single CPU with preemption and IRQs disabled.
+    #[inline(always)]
+    pub unsafe fn try_with_actions_mut_irq_off<R>(
+        &self,
+        f: impl FnOnce(&mut SignalActions) -> R,
+    ) -> Option<R> {
+        if self.actions.is_locked() {
+            return None;
+        }
+        // SAFETY: UP with IRQs and preemption disabled and lock is unheld.
+        let table = unsafe { &*self.actions.as_mut_ptr() };
+        if table.is_locked() {
+            return None;
+        }
+        let actions = unsafe { &mut *table.as_mut_ptr() };
+        Some(f(actions))
+    }
+
     #[inline]
     pub fn with_actions_mut<R>(&self, f: impl FnOnce(&mut SignalActions) -> R) -> R {
         let table = self.actions.lock();

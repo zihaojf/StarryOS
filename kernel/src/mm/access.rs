@@ -683,10 +683,34 @@ pub(crate) fn resident_path_reader(
     start: usize, _guard: &kernel_guard::NoPreemptIrqSave,
 ) -> Option<impl FnMut(usize) -> Option<u64> + '_> {
     if start & 7 != 0 || check_access(start, 64).is_err() { return None; }
-    Some(move |i| {
+    Some(move |i: usize| {
         if i >= 8 { return None; }
-        // SAFETY: checked the full aligned range and this word's index.
-        unsafe { load_user_word(start + 8 * i).ok() }
+        // Only used by Prefix::read_leaf. A fault yields eight 0xff bytes:
+        // none can match a UTF-8 prefix, terminate a name, or be accepted
+        // as ASCII. A continuation word is only loaded after a NUL-free
+        // word, so a fault there cannot turn a partial name into a hit.
+        let word: u64;
+        // SAFETY: checked the entire aligned range and this word's index.
+        // The UP guard remains live and the exception table covers the load.
+        macro_rules! probe {
+            ($load:literal, $jump:literal, $fault:literal) => {
+                unsafe {
+                    core::arch::asm!(
+                        $load, $jump, $fault, "4:",
+                        ".pushsection __ex_table, \"a\"", ".balign 8",
+                        ".quad 2b, 3b", ".popsection",
+                        addr = in(reg) start + 8 * i,
+                        word = out(reg) word,
+                        options(nostack),
+                    );
+                }
+            };
+        }
+        #[cfg(target_arch = "riscv64")]
+        probe!("2: ld {word}, 0({addr})", "j 4f", "3: li {word}, -1");
+        #[cfg(target_arch = "loongarch64")]
+        probe!("2: ld.d {word}, {addr}, 0", "b 4f", "3: addi.d {word}, $zero, -1");
+        Some(word)
     })
 }
 

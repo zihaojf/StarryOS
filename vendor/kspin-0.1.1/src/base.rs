@@ -162,6 +162,11 @@ impl<G: BaseGuard, T: ?Sized> BaseSpinLock<G, T> {
         self.lock.store(false, Ordering::Release);
     }
 
+    #[inline(always)]
+    pub fn as_mut_ptr(&self) -> *mut T {
+        self.data.get()
+    }
+
     /// Returns a mutable reference to the underlying data.
     ///
     /// Since this call borrows the [`BaseSpinLock`] mutably, and a mutable reference is guaranteed to be exclusive in

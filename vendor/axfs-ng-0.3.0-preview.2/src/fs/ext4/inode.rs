@@ -64,15 +64,14 @@ impl Inode {
         epoch: usize,
         generation: &'static AtomicU64,
     ) -> Option<u32> {
-        let mut fs = self.fs.try_lock_for_create(self.ino, epoch)?;
         let gid = match self.setgid.load(Ordering::Relaxed) {
             0 => return None,
             1 => gid,
             cached => (cached - 2) as u32,
         };
-        let id = fs.try_defer_ephemeral(self.ino, name, mode.bits() as _, gid, generation)?;
-        self.fs.bump_namespace_epoch(self.ino);
-        Some(id)
+        self.fs.try_create_ephemeral_direct_unlocked(
+            self.ino, name, mode.bits() as _, gid, epoch, generation,
+        )
     }
 
     // First cache publication and first write compete for this fact. Direct
