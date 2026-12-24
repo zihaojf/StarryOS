@@ -15,6 +15,8 @@ pub struct MemorySet<B: MappingBackend> {
     // coverage consumes this hint before modifying the tree.
     gap: Cell<Option<(B::Addr, B::Addr)>>,
     last_find: Cell<Option<(B::Addr, B::Addr, usize)>>,
+    // (start, end, next_area_start, &mut MemoryArea) for O(1) sequential brk growth.
+    extend_hint: Cell<Option<(B::Addr, B::Addr, Option<B::Addr>, usize)>>,
 }
 
 impl<B: MappingBackend> MemorySet<B> {
@@ -24,6 +26,7 @@ impl<B: MappingBackend> MemorySet<B> {
             areas: BTreeMap::new(),
             last_find: Cell::new(None),
             gap: Cell::new(None),
+            extend_hint: Cell::new(None),
         }
     }
 
@@ -137,6 +140,7 @@ impl<B: MappingBackend> MemorySet<B> {
         unmap_overlap: bool,
     ) -> MappingResult {
         self.last_find.set(None);
+        self.extend_hint.set(None);
         if area.va_range().is_empty() {
             return Err(MappingError::InvalidParam);
         }
@@ -166,6 +170,7 @@ impl<B: MappingBackend> MemorySet<B> {
     pub fn append_mapped(&mut self, area: MemoryArea<B>) -> MappingResult {
         self.gap.set(None);
         self.last_find.set(None);
+        self.extend_hint.set(None);
         if area.va_range().is_empty() {
             return Err(MappingError::InvalidParam);
         }
@@ -192,21 +197,40 @@ impl<B: MappingBackend> MemorySet<B> {
         if size == 0 {
             return Err(MappingError::InvalidParam);
         }
+        if let Some((key, prev_end, next_start, ptr)) = self.extend_hint.get() {
+            if prev_end == start && next_start.is_none_or(|n| end <= n) {
+                // SAFETY: no mutation occurred since `extend_hint` was recorded.
+                let prev = unsafe { &mut *(ptr as *mut MemoryArea<B>) };
+                if can_extend(prev) {
+                    prev.set_end(end);
+                    self.extend_hint.set(Some((key, end, next_start, ptr)));
+                    self.last_find.set(Some((key, end, ptr)));
+                    return Ok(true);
+                }
+                self.extend_hint.set(None);
+                return Ok(false);
+            }
+        }
+        self.extend_hint.set(None);
         // The last key below end is either in the new interval or its
         // only possible predecessor. A key at end is disjoint.
-        if let Some((&key, prev)) = self.areas.range_mut(..end).next_back() {
+        let (key, prev_ptr) = if let Some((&key, prev)) = self.areas.range_mut(..end).next_back() {
             if key >= start {
                 return Err(MappingError::AlreadyExists);
             }
             if prev.end() == start && can_extend(prev) {
                 prev.set_end(end);
-                // No node moves on a value update. All subsequent tree
-                // edits invalidate this hint before touching the map.
-                self.last_find.set(Some((key, end, prev as *const _ as usize)));
-                return Ok(true);
+                (key, prev as *const _ as usize)
+            } else {
+                return Ok(false);
             }
-        }
-        Ok(false)
+        } else {
+            return Ok(false);
+        };
+        let next_start = self.areas.range(end..).next().map(|(&k, _)| k);
+        self.extend_hint.set(Some((key, end, next_start, prev_ptr)));
+        self.last_find.set(Some((key, end, prev_ptr)));
+        Ok(true)
     }
 
     /// Remove memory mappings within the given address range.
@@ -222,6 +246,7 @@ impl<B: MappingBackend> MemorySet<B> {
         page_table: &mut B::PageTable,
     ) -> MappingResult {
         self.last_find.set(None);
+        self.extend_hint.set(None);
         let range =
             AddrRange::try_from_start_size(start, size).ok_or(MappingError::InvalidParam)?;
         if range.is_empty() {
@@ -296,6 +321,7 @@ impl<B: MappingBackend> MemorySet<B> {
     pub fn clear(&mut self, page_table: &mut B::PageTable) -> MappingResult {
         self.gap.set(None);
         self.last_find.set(None);
+        self.extend_hint.set(None);
         for (_, area) in self.areas.iter() {
             area.unmap_area(page_table)?;
         }
@@ -375,6 +401,7 @@ impl<B: MappingBackend> MemorySet<B> {
         page_table: &mut B::PageTable,
     ) -> MappingResult {
         self.last_find.set(None);
+        self.extend_hint.set(None);
         let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
         if size == 0 {
             return Ok(());

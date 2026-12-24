@@ -531,6 +531,21 @@ impl Endpoint {
         Some(Ok(n))
     }
 
+    /// Lock the TX ring once for an in-assembly UP IRQ-off `sendto` burst.
+    #[inline]
+    pub fn try_begin_tx_burst(&self) -> Option<LocalTcpTxBurst<'_>> {
+        let channel = self.tx();
+        let mut stream = channel.stream.try_lock()?;
+        if stream.fin || stream.read_closed || stream.staged_bytes != 0 {
+            return None;
+        }
+        let (ptr, room) = stream.bytes.contiguous_free_slice();
+        if room < 512 {
+            return None;
+        }
+        Some(LocalTcpTxBurst { channel, stream, ptr, room })
+    }
+
     pub fn try_recv(
         &self,
         len: usize,
@@ -887,6 +902,29 @@ impl Endpoint {
         }
         if how.has_read() {
             self.rx().close(true);
+        }
+    }
+}
+
+pub struct LocalTcpTxBurst<'a> {
+    channel: &'a Channel,
+    stream: axsync::MutexGuard<'a, Stream>,
+    ptr: *mut u8,
+    room: usize,
+}
+
+impl LocalTcpTxBurst<'_> {
+    #[inline(always)]
+    pub fn buf_and_room(&self) -> (*mut u8, usize) {
+        (self.ptr, self.room)
+    }
+
+    #[inline]
+    pub fn commit(mut self, written: usize) {
+        if written != 0 {
+            self.stream.bytes.commit_enqueue(written);
+            drop(self.stream);
+            self.channel.notify_readers();
         }
     }
 }

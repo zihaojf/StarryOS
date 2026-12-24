@@ -201,7 +201,7 @@ impl DirectoryNames {
     }
 
     #[inline(always)]
-    fn erase_short(&mut self, index: usize) {
+    fn erase_short_no_shrink(&mut self, index: usize) {
         let cap = self.buckets.len();
         self.len -= 1;
         // SAFETY: `cap` is a non-zero power of two and `index < cap`.
@@ -215,7 +215,12 @@ impl DirectoryNames {
         // Caller proved `e.name` is `Text::Short`, which has no heap drop glue.
         let old = mem::replace(unsafe { self.buckets.get_unchecked_mut(index) }, replacement);
         mem::forget(old);
-        if cap > 16384 && self.len == cap / 8 {
+    }
+
+    #[inline(always)]
+    fn maybe_shrink(&mut self) {
+        let cap = self.buckets.len();
+        if cap > 16384 && self.len <= cap / 8 {
             let _ = self.resize(cap / 4);
         }
     }
@@ -924,13 +929,32 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     }
 
     /// Ultra-fast short-name retirement for pinned unlink bursts.
+    /// Check whether `names.current` is currently focused on `parent` with at least 2 entries.
+    #[inline(always)]
+    pub fn can_unlink_burst(&self, parent: u32) -> bool {
+        let dir = &self.delayed.names.current;
+        dir.parent == parent && dir.len > 1
+    }
+
+    /// Commit deferred counts and optional table shrink at the end of an `UnlinkBurst`.
+    #[inline]
+    pub fn finish_unlink_burst(&mut self, removed: usize) {
+        if removed != 0 {
+            self.delayed.nodes.len -= removed;
+            self.delayed.unallocated -= removed as u32;
+            self.delayed.names.current.maybe_shrink();
+        }
+    }
+
+    /// Leaf-function burst unlink: caller already verified `dir.parent == parent`
+    /// once on burst entry and calls `finish_unlink_burst(removed)` on drop.
     #[inline(always)]
     pub fn try_retire_private_zero_short(
-        &mut self, parent: u32, len: u8, word: u64, hash: u64,
+        &mut self, len: u8, word: u64, hash: u64,
     ) -> Option<()> {
         let d = &mut self.delayed;
         let dir = &mut d.names.current;
-        if dir.parent != parent || dir.len <= 1 { return None; }
+        if dir.len <= 1 { return None; }
         let (index, entry) = dir.find_short(len, word, hash)?;
         let (id, slot) = (entry.id, entry.slot);
         if slot.0 > d.nodes.mask { return None; }
@@ -954,10 +978,8 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         // SAFETY: `node` has been verified unallocated, creator-only, zero
         // payload, and empty writeback Weak — no drop glue needed.
         unsafe { core::ptr::write(cell, None) };
-        dir.erase_short(index);
+        dir.erase_short_no_shrink(index);
         unsafe { d.nodes.detach_unchecked(slot) };
-        d.nodes.len -= 1;
-        d.unallocated -= 1;
         Some(())
     }
 

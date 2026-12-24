@@ -74,6 +74,11 @@ pub fn init(args: &[String], envs: &[String]) {
             crate::mm::matches_staged,
         );
     }
+    #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+    axhal::uspace::init_fast_clock(
+        axhal::time::ticks_to_nanos(1),
+        axhal::time::epochoffset_nanos(),
+    );
     spawn_alarm_task();
 
     let loc = FS_CONTEXT

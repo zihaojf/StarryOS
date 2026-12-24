@@ -127,6 +127,10 @@ impl TcpSocket {
         self.local.get()?.try_staged_io(va, len, write)
     }
 
+    pub(crate) fn try_begin_tx_burst(&self) -> Option<crate::local_tcp::LocalTcpTxBurst<'_>> {
+        self.local.get()?.try_begin_tx_burst()
+    }
+
     pub(crate) fn reserve_read(&self, len: usize) -> bool {
         self.general.can_handoff(len) && self.local.get().is_some_and(Endpoint::reserve_read)
     }

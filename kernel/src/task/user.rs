@@ -376,6 +376,56 @@ fn is_file_op(nr: usize) -> bool {
         || nr == Sysno::pread64 as usize || nr == Sysno::pwrite64 as usize
 }
 
+#[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+#[repr(C)]
+struct SocketBurstCtx<'a> {
+    fast_ppid: usize,
+    dev_null_fd: usize,
+    dev_zero_fd: usize,
+    burst_close_fd: usize,
+    sigaction_sig: usize,
+    sigaction_in: [u64; 3],
+    sigaction_out: [u64; 3],
+    burst_file_fd: usize,
+    sock_tx_ptr: *mut u8,
+    sock_tx_room: usize,
+    sock_tx_written: usize,
+    _pad15: usize,
+    burst_flags: u64,
+    curr: &'a axtask::CurrentTask,
+    thr: &'a super::Thread,
+    guard: &'a NoPreemptIrqSave,
+    uctx: *mut UserContext,
+    pin: &'a Arc<crate::file::Socket>,
+    fd: i32,
+}
+
+#[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+unsafe extern "C" fn socket_burst_dispatch(
+    a0: usize, _a1: usize, a2: usize, _a3: usize, _a4: usize, _a5: usize, nr: usize, ctx_ptr: usize,
+) -> axhal::uspace::FastSyscallRet {
+    use syscalls::Sysno;
+    let miss = axhal::uspace::FastSyscallRet { retval: 0, handled: 0 };
+    let ctx = unsafe { &*(ctx_ptr as *const SocketBurstCtx<'_>) };
+    if ctx.burst_flags & 4 != 0
+        || return_pending(ctx.curr, ctx.thr)
+        || ctx.thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return miss;
+    }
+    if a0 as i32 != ctx.fd
+        || (nr != Sysno::sendto as usize && nr != Sysno::recvfrom as usize)
+        || !(1..memory_addr::PAGE_SIZE_4K).contains(&a2)
+    {
+        return miss;
+    }
+    let uctx = unsafe { &*ctx.uctx };
+    let Some(FastCall::Done(res)) = crate::syscall::socket_io(ctx.pin, uctx, ctx.guard, false) else {
+        return miss;
+    };
+    fast_result(res)
+}
+
 /// Keep one socket pin across consecutive trap returns on a single CPU.
 /// No table borrow, user buffer or queue lock crosses a return. The first
 /// interrupt, possible reschedule, other fd or unrelated syscall ends the
@@ -424,6 +474,51 @@ fn run_socket_calls(
             set_timer_state(curr, thr, TimerState::Kernel);
             return Err(UserExit::Pending);
         }
+        #[cfg(not(feature = "profile"))]
+        let reason = if !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
+            let tx_burst = if uctx.sysno() == Sysno::sendto as usize && uctx.arg2() >= 512 {
+                pin.0.try_begin_tx_burst()
+            } else {
+                None
+            };
+            let (bfd, tx_ptr, tx_room, bflags) = match &tx_burst {
+                Some(b) => {
+                    let (p, r) = b.buf_and_room();
+                    (fd as usize, p, r, 4u64)
+                }
+                None => (usize::MAX, core::ptr::null_mut(), 0, 0u64),
+            };
+            let mut burst_ctx = SocketBurstCtx {
+                fast_ppid: usize::MAX,
+                dev_null_fd: usize::MAX,
+                dev_zero_fd: usize::MAX,
+                burst_close_fd: usize::MAX,
+                sigaction_sig: 0,
+                sigaction_in: [0; 3],
+                sigaction_out: [0; 3],
+                burst_file_fd: bfd,
+                sock_tx_ptr: tx_ptr,
+                sock_tx_room: tx_room,
+                sock_tx_written: 0,
+                _pad15: 0,
+                burst_flags: bflags,
+                curr,
+                thr,
+                guard,
+                uctx: uctx as *mut UserContext,
+                pin: &pin,
+                fd,
+            };
+            // SAFETY: the UP guard still excludes kernel preemption.
+            let r = unsafe { uctx.run_irq_off_fast(socket_burst_dispatch, (&raw mut burst_ctx) as usize) };
+            if let Some(b) = tx_burst {
+                b.commit(burst_ctx.sock_tx_written);
+            }
+            r
+        } else {
+            unsafe { uctx.run_irq_off() }
+        };
+        #[cfg(feature = "profile")]
         let reason = {
             let _user = crate::profile::UserGuard::enter();
             // SAFETY: the UP guard still excludes kernel preemption.
@@ -454,6 +549,11 @@ struct UnlinkBurstCtx<'a> {
     fast_ppid: usize,
     dev_null_fd: usize,
     dev_zero_fd: usize,
+    burst_close_fd: usize,
+    sigaction_sig: usize,
+    sigaction_in: [u64; 3],
+    sigaction_out: [u64; 3],
+    burst_file_fd: usize,
     curr: &'a axtask::CurrentTask,
     thr: &'a super::Thread,
     guard: &'a NoPreemptIrqSave,
@@ -500,6 +600,11 @@ struct CreateBurstCtx<'a> {
     fast_ppid: usize,
     dev_null_fd: usize,
     dev_zero_fd: usize,
+    burst_close_fd: usize,
+    sigaction_sig: usize,
+    sigaction_in: [u64; 3],
+    sigaction_out: [u64; 3],
+    burst_file_fd: usize,
     curr: &'a axtask::CurrentTask,
     thr: &'a super::Thread,
     guard: &'a NoPreemptIrqSave,
@@ -517,13 +622,17 @@ unsafe extern "C" fn create_burst_dispatch(
     use linux_raw_sys::general::{AT_FDCWD, O_CLOEXEC, O_CREAT};
     use syscalls::Sysno;
     let miss = axhal::uspace::FastSyscallRet { retval: 0, handled: 0 };
-    let ctx = unsafe { &*(ctx_ptr as *const CreateBurstCtx<'_>) };
+    let ctx = unsafe { &mut *(ctx_ptr as *mut CreateBurstCtx<'_>) };
     let active = unsafe { &mut *ctx.active };
+    if ctx.burst_close_fd == usize::MAX {
+        *active = None;
+    }
     if nr == Sysno::close as usize {
         if let Some(open) = active.as_ref()
             && a0 == open.fd
         {
             *active = None;
+            ctx.burst_close_fd = usize::MAX;
             return axhal::uspace::FastSyscallRet { retval: 0, handled: 1 };
         }
         return miss;
@@ -558,6 +667,7 @@ unsafe extern "C" fn create_burst_dispatch(
             offset: 0,
             cloexec: flags & O_CLOEXEC != 0,
         });
+        ctx.burst_close_fd = ctx.free_fd;
         return axhal::uspace::FastSyscallRet { retval: ctx.free_fd, handled: 1 };
     }
     if nr == Sysno::write as usize {
@@ -626,10 +736,15 @@ fn run_create_calls(
             offset: 0,
             cloexec: flags & O_CLOEXEC != 0,
         });
-        let burst_ctx = CreateBurstCtx {
+        let mut burst_ctx = CreateBurstCtx {
             fast_ppid: usize::MAX,
             dev_null_fd: usize::MAX,
             dev_zero_fd: usize::MAX,
+            burst_close_fd: free_fd,
+            sigaction_sig: 0,
+            sigaction_in: [0; 3],
+            sigaction_out: [0; 3],
+            burst_file_fd: usize::MAX,
             curr,
             thr,
             guard,
@@ -641,8 +756,11 @@ fn run_create_calls(
         };
         // SAFETY: UP guard remains live; `active` is materialized before `burst` drops.
         let reason = unsafe {
-            uctx.run_irq_off_fast(create_burst_dispatch, (&raw const burst_ctx) as usize)
+            uctx.run_irq_off_fast(create_burst_dispatch, (&raw mut burst_ctx) as usize)
         };
+        if burst_ctx.burst_close_fd == usize::MAX {
+            active = None;
+        }
         if let Some(open) = active.take() {
             let parent_loc = burst.parent_location();
             let name = axfs_ng_vfs::FileName::from_short(open.len, open.word, open.hash);
@@ -677,6 +795,11 @@ struct FastSyscallCtx<'a> {
     fast_ppid: usize,
     dev_null_fd: usize,
     dev_zero_fd: usize,
+    burst_close_fd: usize,
+    sigaction_sig: usize,
+    sigaction_in: [u64; 3],
+    sigaction_out: [u64; 3],
+    burst_file_fd: usize,
     curr: &'a axtask::CurrentTask,
     thr: &'a super::Thread,
     guard: &'a NoPreemptIrqSave,
@@ -685,9 +808,6 @@ struct FastSyscallCtx<'a> {
     fstat_extended: bool,
     fstat_len: usize,
     fstat_bytes: core::mem::MaybeUninit<[u8; core::mem::size_of::<linux_raw_sys::general::statx>()]>,
-    sigaction_sig: u32,
-    sigaction_in: [u8; core::mem::size_of::<linux_raw_sys::general::kernel_sigaction>()],
-    sigaction_out: [u8; core::mem::size_of::<linux_raw_sys::general::kernel_sigaction>()],
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
@@ -700,6 +820,13 @@ unsafe extern "C" fn fast_syscall_dispatch(
     if return_pending(ctx.curr, ctx.thr)
         || ctx.thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
     {
+        return miss;
+    }
+    if nr == Sysno::pselect6 as usize {
+        let uctx = unsafe { &mut *ctx.uctx };
+        if let Some(res) = crate::syscall::try_complete_irq_off(uctx, ctx.thr, ctx.guard) {
+            return fast_result(res);
+        }
         return miss;
     }
     if nr == Sysno::getppid as usize {
@@ -728,6 +855,12 @@ unsafe extern "C" fn fast_syscall_dispatch(
         }
         return miss;
     }
+    if nr == Sysno::clock_gettime as usize {
+        if let Some(res) = crate::syscall::try_clock_gettime_irq_off(a0 as u32, a1, ctx.guard) {
+            return fast_result(res);
+        }
+        return miss;
+    }
     if nr == Sysno::write as usize || nr == Sysno::read as usize {
         if a2 <= 64 {
             let done = unsafe {
@@ -743,23 +876,44 @@ unsafe extern "C" fn fast_syscall_dispatch(
             if let Some(Some(res)) = done {
                 return fast_result(res.map(|n| n as isize));
             }
-            return miss;
         }
-        if nr == Sysno::write as usize && (65..=16 * 1024).contains(&a2) {
-            if ctx.fstat_fd >= 0 {
-                return miss;
-            }
-            let uctx = unsafe { &mut *ctx.uctx };
-            if let Some(res) = crate::syscall::try_complete_irq_off(uctx, ctx.thr, ctx.guard) {
-                return fast_result(res);
-            }
+        let uctx = unsafe { &mut *ctx.uctx };
+        if ((nr == Sysno::write as usize && (65..=16 * 1024).contains(&a2) && ctx.fstat_fd < 0)
+            || (nr == Sysno::read as usize && (65..=memory_addr::PAGE_SIZE_4K).contains(&a2)))
+            && let Some(res) = crate::syscall::try_complete_irq_off(uctx, ctx.thr, ctx.guard)
+        {
+            return fast_result(res);
+        }
+        if let Some(res) = crate::syscall::try_socket_nonblock_irq_off(uctx, ctx.guard) {
+            return fast_result(res);
+        }
+        return miss;
+    }
+    if nr == Sysno::sendto as usize || nr == Sysno::recvfrom as usize {
+        let uctx = unsafe { &*ctx.uctx };
+        if let Some(res) = crate::syscall::try_socket_nonblock_irq_off(uctx, ctx.guard) {
+            return fast_result(res);
+        }
+        return miss;
+    }
+    if nr == Sysno::pread64 as usize
+        || (nr == Sysno::pwrite64 as usize && ctx.fstat_fd < 0)
+        || nr == Sysno::lseek as usize
+        || nr == Sysno::readv as usize
+        || (nr == Sysno::writev as usize && ctx.fstat_fd < 0)
+    {
+        let uctx = unsafe { &mut *ctx.uctx };
+        if let Some(res) = crate::syscall::try_complete_irq_off(uctx, ctx.thr, ctx.guard) {
+            return fast_result(res);
         }
         return miss;
     }
     if nr == Sysno::rt_sigaction as usize {
         if ctx.sigaction_sig != 0 {
+            let in_b: [u8; 24] = unsafe { core::mem::transmute(ctx.sigaction_in) };
+            let out_b: [u8; 24] = unsafe { core::mem::transmute(ctx.sigaction_out) };
             if let Some(res) = crate::syscall::try_cached_rt_sigaction_irq_off(
-                a0, a1, a2, a3, ctx.sigaction_sig, &ctx.sigaction_in, &ctx.sigaction_out, ctx.guard,
+                a0, a1, a2, a3, ctx.sigaction_sig as u32, &in_b, &out_b, ctx.guard,
             ) {
                 return fast_result(res);
             }
@@ -855,6 +1009,11 @@ fn run_unlink_calls(
                 fast_ppid: usize::MAX,
                 dev_null_fd: usize::MAX,
                 dev_zero_fd: usize::MAX,
+                burst_close_fd: usize::MAX,
+                sigaction_sig: 0,
+                sigaction_in: [0; 3],
+                sigaction_out: [0; 3],
+                burst_file_fd: usize::MAX,
                 curr,
                 thr,
                 guard,
@@ -879,6 +1038,58 @@ fn run_unlink_calls(
     }).unwrap_or(Ok(()))
 }
 
+#[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+#[repr(C)]
+struct FileBurstCtx<'a> {
+    fast_ppid: usize,
+    dev_null_fd: usize,
+    dev_zero_fd: usize,
+    burst_close_fd: usize,
+    sigaction_sig: usize,
+    sigaction_in: [u64; 3],
+    sigaction_out: [u64; 3],
+    burst_file_fd: usize,
+    burst_file_pos: *mut u64,
+    burst_file_len: u64,
+    burst_pages_ptr: *mut usize,
+    burst_pages_len: usize,
+    burst_file_flags: u64,
+    curr: &'a axtask::CurrentTask,
+    thr: &'a super::Thread,
+    guard: &'a NoPreemptIrqSave,
+    uctx: *mut UserContext,
+    burst: *mut axfs::ResidentFileBurst<'a>,
+    fd: i32,
+}
+
+#[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+unsafe extern "C" fn file_burst_dispatch(
+    a0: usize, _a1: usize, _a2: usize, _a3: usize, _a4: usize, _a5: usize, nr: usize, ctx_ptr: usize,
+) -> axhal::uspace::FastSyscallRet {
+    use syscalls::Sysno;
+    let miss = axhal::uspace::FastSyscallRet { retval: 0, handled: 0 };
+    let ctx = unsafe { &mut *(ctx_ptr as *mut FileBurstCtx<'_>) };
+    if return_pending(ctx.curr, ctx.thr)
+        || ctx.thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return miss;
+    }
+    if a0 as i32 == ctx.fd && (is_file_op(nr) || nr == Sysno::readv as usize) {
+        let uctx = unsafe { &*ctx.uctx };
+        let burst = unsafe { &mut *ctx.burst };
+        if let Some(n) = crate::syscall::cached_file_burst_io(burst, uctx, ctx.guard) {
+            if nr == Sysno::write as usize || nr == Sysno::pwrite64 as usize {
+                let pages = unsafe { &mut *(ctx.burst_pages_ptr as *mut [usize; 256]) };
+                let (new_len, new_n) = burst.asm_refresh_tail(pages, ctx.burst_pages_len);
+                ctx.burst_file_len = new_len;
+                ctx.burst_pages_len = new_n;
+            }
+            return axhal::uspace::FastSyscallRet { retval: n, handled: 1 };
+        }
+    }
+    miss
+}
+
 /// Consume consecutive calls on one UP file description. No cursor, page
 /// or lock survives re-entry. An interrupt exits before scheduling, and the
 /// pin drops before any unrelated syscall (including close and dup) runs.
@@ -888,15 +1099,68 @@ fn run_file_calls(
     curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
     guard: &NoPreemptIrqSave, cache: &axfs::ResidentFile<'_>,
 ) -> Result<(), UserExit> {
+    use syscalls::Sysno;
     let fd = uctx.arg0() as i32;
     loop {
         if return_pending(curr, thr) || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
             return Err(UserExit::Trap(ReturnReason::Syscall));
         }
+        #[cfg(not(feature = "profile"))]
+        if let Some(mut burst) = cache.try_begin_burst() {
+            let Some(n) = crate::syscall::cached_file_burst_io(&mut burst, uctx, guard) else {
+                drop(burst);
+                return Err(UserExit::Retry(crate::profile::SyscallGuard::enter(uctx.sysno())));
+            };
+            uctx.set_retval(n);
+            let mut page_ptrs = [0usize; 256];
+            let (pos_ptr, file_len, pages_len, file_flags) = burst.asm_snapshot(&mut page_ptrs);
+            let mut burst_ctx = FileBurstCtx {
+                fast_ppid: usize::MAX,
+                dev_null_fd: usize::MAX,
+                dev_zero_fd: usize::MAX,
+                burst_close_fd: usize::MAX,
+                sigaction_sig: 0,
+                sigaction_in: [0; 3],
+                sigaction_out: [0; 3],
+                burst_file_fd: fd as usize,
+                burst_file_pos: pos_ptr,
+                burst_file_len: file_len,
+                burst_pages_ptr: page_ptrs.as_mut_ptr(),
+                burst_pages_len: pages_len,
+                burst_file_flags: file_flags,
+                curr,
+                thr,
+                guard,
+                uctx: uctx as *mut UserContext,
+                burst: &raw mut burst,
+                fd,
+            };
+            // SAFETY: UP guard remains live; `burst` drops immediately after return.
+            let reason = unsafe {
+                uctx.run_irq_off_fast(file_burst_dispatch, (&raw mut burst_ctx) as usize)
+            };
+            burst.finish_asm_dirty(burst_ctx.burst_file_flags, burst_ctx.burst_pages_len);
+            drop(burst);
+            if !matches!(reason, ReturnReason::Syscall) { return Err(UserExit::Trap(reason)); }
+            let next_nr = uctx.sysno();
+            if uctx.arg0() as i32 != fd || (!is_file_op(next_nr) && next_nr != Sysno::readv as usize) {
+                return Ok(());
+            }
+            continue;
+        }
         {
             let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
-            let Some(n) = crate::syscall::cached_file_io(cache, uctx, guard) else {
-                return Err(UserExit::Retry(accounting));
+            let nr = uctx.sysno();
+            let n = if nr == Sysno::readv as usize {
+                let Some(Ok(n)) = crate::syscall::try_complete_irq_off(uctx, thr, guard) else {
+                    return Err(UserExit::Retry(accounting));
+                };
+                n as usize
+            } else {
+                let Some(n) = crate::syscall::cached_file_io(cache, uctx, guard) else {
+                    return Err(UserExit::Retry(accounting));
+                };
+                n
             };
             crate::profile::record_syscall_entry(true);
             uctx.set_retval(n);
@@ -907,7 +1171,10 @@ fn run_file_calls(
             unsafe { uctx.run_irq_off() }
         };
         if !matches!(reason, ReturnReason::Syscall) { return Err(UserExit::Trap(reason)); }
-        if uctx.arg0() as i32 != fd || !is_file_op(uctx.sysno()) { return Ok(()); }
+        let next_nr = uctx.sysno();
+        if uctx.arg0() as i32 != fd || (!is_file_op(next_nr) && next_nr != Sysno::readv as usize) {
+            return Ok(());
+        }
     }
 }
 
@@ -935,9 +1202,9 @@ fn run_user_fast_trap(
     let mut fstat_len: usize = 0;
     let mut fstat_bytes =
         core::mem::MaybeUninit::<[u8; core::mem::size_of::<linux_raw_sys::general::statx>()]>::uninit();
-    let mut sigaction_sig: u32 = 0;
-    let mut sigaction_in = [0u8; core::mem::size_of::<linux_raw_sys::general::kernel_sigaction>()];
-    let mut sigaction_out = [0u8; core::mem::size_of::<linux_raw_sys::general::kernel_sigaction>()];
+    let mut sigaction_sig: usize = 0;
+    let mut sigaction_in = [0u64; 3];
+    let mut sigaction_out = [0u64; 3];
     if can_fast && hint_fd >= 0 {
         let nr = uctx.sysno();
         if nr == Sysno::write as usize || nr == Sysno::read as usize {
@@ -973,15 +1240,20 @@ fn run_user_fast_trap(
                 crate::syscall::snapshot_sigaction_irq_off(thr, hint_fd as u32, uctx.arg1(), guard)
             }
         {
-            sigaction_sig = hint_fd as u32;
-            sigaction_in = in_b;
-            sigaction_out = out_b;
+            sigaction_sig = hint_fd as usize;
+            sigaction_in = unsafe { core::mem::transmute::<[u8; 24], [u64; 3]>(in_b) };
+            sigaction_out = unsafe { core::mem::transmute::<[u8; 24], [u64; 3]>(out_b) };
         }
     }
     let fast_ctx = FastSyscallCtx {
         fast_ppid,
         dev_null_fd,
         dev_zero_fd,
+        burst_close_fd: usize::MAX,
+        sigaction_sig,
+        sigaction_in,
+        sigaction_out,
+        burst_file_fd: usize::MAX,
         curr,
         thr,
         guard,
@@ -990,9 +1262,6 @@ fn run_user_fast_trap(
         fstat_extended,
         fstat_len,
         fstat_bytes,
-        sigaction_sig,
-        sigaction_in,
-        sigaction_out,
     };
     // SAFETY: the saved guard covers every entry. A user IRQ is
     // delivered normally and exits this loop before scheduling.
@@ -1078,7 +1347,9 @@ fn run_user(
                 if return_pending(curr, thr) { return UserExit::Pending; }
                 continue;
             }
-            if is_file_op(uctx.sysno()) && (uctx.sysno() == Sysno::lseek as usize || uctx.arg2() > 64) {
+            if (is_file_op(uctx.sysno()) && (uctx.sysno() == Sysno::lseek as usize || uctx.arg2() > 64))
+                || uctx.sysno() == Sysno::readv as usize
+            {
                 // SAFETY: the table borrow under UP exclusion only clones
                 // an existing Arc. No reference to the table escapes.
                 let pin = unsafe {

@@ -239,6 +239,14 @@ impl Socket {
         tcp.try_staged_io(va, len, write)
     }
 
+    /// Lock the local TCP TX ring once across an in-assembly UP IRQ-off `sendto` burst.
+    #[inline]
+    pub fn try_begin_tx_burst(&self) -> Option<crate::local_tcp::LocalTcpTxBurst<'_>> {
+        if !axtask::SINGLE_CPU { return None; }
+        let Self::Tcp(tcp) = self else { return None };
+        tcp.try_begin_tx_burst()
+    }
+
     /// Read current socket readiness without polling the network interfaces.
     pub fn readiness(&self) -> IoEvents {
         match self {

@@ -145,15 +145,21 @@ pub fn sys_setitimer(
 
     let thr = curr.as_thread();
     crate::task::poll_timer(&curr);
-    let (old, armed) = thr.time.borrow_mut().set_itimer(ty, interval, remained);
-    if armed {
+    let (old, cpu_armed, real_armed) = {
+        let mut time = thr.time.borrow_mut();
+        let (old, _) = time.set_itimer(ty, interval, remained);
+        (old, time.any_cpu_armed(), time.real_armed())
+    };
+    if cpu_armed || real_armed {
         thr.timer_state.store(
             crate::task::TimerState::Kernel as u8,
             core::sync::atomic::Ordering::Relaxed,
         );
     }
     thr.timers_armed
-        .store(armed, core::sync::atomic::Ordering::Relaxed);
+        .store(cpu_armed, core::sync::atomic::Ordering::Relaxed);
+    thr.real_timer_armed
+        .store(real_armed, core::sync::atomic::Ordering::Relaxed);
     if ty == ITimerType::Real {
         crate::task::arm_real_timer(&curr, remained);
     }

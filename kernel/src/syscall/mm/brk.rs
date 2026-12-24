@@ -16,7 +16,7 @@ pub fn sys_brk(addr: usize) -> AxResult<isize> {
 
 pub(crate) fn adjust_brk<const NOWAIT: bool>(memory: &ProcessMemory, addr: usize) -> Option<isize> {
     let old = memory.get_heap_top();
-    if !(USER_HEAP_BASE..=USER_HEAP_BASE + USER_HEAP_SIZE_MAX).contains(&addr) {
+    if addr == old || !(USER_HEAP_BASE..=USER_HEAP_BASE + USER_HEAP_SIZE_MAX).contains(&addr) {
         return Some(old as isize);
     }
     // The loader already mapped the initial heap. Updates inside it do not

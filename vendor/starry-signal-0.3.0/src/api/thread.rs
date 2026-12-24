@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use core::{
     alloc::Layout,
     mem::offset_of,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use axcpu::uspace::UserContext;
@@ -133,6 +133,7 @@ pub struct ThreadSignalManager {
 
     has_pending_local: AtomicBool,
     possibly_has_signal: AtomicBool,
+    child_idx: AtomicUsize,
 }
 
 /// Exclusively owned, empty allocation. No signal masks, queued signals,
@@ -149,8 +150,19 @@ impl ThreadSignalManager {
     pub fn retire(mut this: Arc<Self>) -> Option<SignalSlot> {
         {
             let mut children = this.proc.children.lock();
-            if let Some(i) = children.iter().rposition(|(_, w)| w.as_ptr() == Arc::as_ptr(&this)) {
+            let idx = this.child_idx.load(Ordering::Relaxed);
+            let pos = if idx < children.len() && children[idx].1.as_ptr() == Arc::as_ptr(&this) {
+                Some(idx)
+            } else {
+                children.iter().rposition(|(_, w)| w.as_ptr() == Arc::as_ptr(&this))
+            };
+            if let Some(i) = pos {
                 children.swap_remove(i);
+                if let Some((_, moved)) = children.get(i)
+                    && let Some(moved) = moved.upgrade()
+                {
+                    moved.child_idx.store(i, Ordering::Relaxed);
+                }
             }
         }
         Arc::get_mut(&mut this)?;
@@ -176,14 +188,27 @@ impl ThreadSignalManager {
 
             has_pending_local: AtomicBool::new(false),
             possibly_has_signal: AtomicBool::new(false),
+            child_idx: AtomicUsize::new(usize::MAX),
         });
         // SAFETY: all fields were written above, and no weak handle has
         // been handed out to the new incarnation yet.
         let this = unsafe { storage.assume_init() };
         let mut children = proc.children.lock();
         if children.len() >= 16 && children.len() == children.capacity() {
-            children.retain(|(_, w)| w.strong_count() > 0);
+            let mut i = 0;
+            while i < children.len() {
+                if children[i].1.strong_count() == 0 {
+                    children.swap_remove(i);
+                } else {
+                    if let Some(t) = children[i].1.upgrade() {
+                        t.child_idx.store(i, Ordering::Relaxed);
+                    }
+                    i += 1;
+                }
+            }
         }
+        let idx = children.len();
+        this.child_idx.store(idx, Ordering::Relaxed);
         children.push((tid, Arc::downgrade(&this)));
         this
     }

@@ -65,7 +65,7 @@ trap_vector_fast:
     bnez    t0, .Lfast_check_read
     LDR     t0, t1, 16
     LDR     t0, t0, 1
-    bne     a0, t0, .Lfast_call
+    bne     a0, t0, .Lfast_check_file_burst
     sltiu   t0, a2, 65
     beqz    t0, .Lfast_call
     beqz    a1, .Lfast_call
@@ -84,10 +84,10 @@ trap_vector_fast:
 .Lfast_check_read:
     // Ultra-fast in-assembly __NR_read (63) from /dev/zero (len == 1).
     addi    t0, a7, -63
-    bnez    t0, .Lfast_call
+    bnez    t0, .Lfast_check_close
     LDR     t0, t1, 16
     LDR     t0, t0, 2
-    bne     a0, t0, .Lfast_call
+    bne     a0, t0, .Lfast_check_file_burst
     addi    t0, a2, -1
     bnez    t0, .Lfast_call
     srli    t0, a1, 38
@@ -127,6 +127,471 @@ trap_vector_fast:
 .balign 8
 .quad 2b, .Lfast_read_fault
 .popsection
+
+.Lfast_check_close:
+    // Ultra-fast in-assembly __NR_close (57) for active CreateBurst fd.
+    addi    t0, a7, -57
+    bnez    t0, .Lfast_check_sigaction
+    LDR     t0, t1, 16
+    LDR     t2, t0, 3
+    bne     a0, t2, .Lfast_call
+    li      t2, -1
+    STR     t2, t0, 3
+    li      a0, 0
+    csrr    t0, sepc
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    csrrw   sp, sscratch, sp
+    sret
+
+.Lfast_check_sigaction:
+    // Ultra-fast in-assembly __NR_rt_sigaction (134) for unchanged signal action.
+    addi    t0, a7, -134
+    bnez    t0, .Lfast_check_clock_gettime
+    addi    t0, a3, -8
+    bnez    t0, .Lfast_call
+    LDR     t0, t1, 16
+    LDR     t2, t0, 4
+    bne     a0, t2, .Lfast_call
+    beqz    a1, .Lfast_sig_chk_a2
+    andi    t2, a1, 7
+    bnez    t2, .Lfast_call
+    srli    t2, a1, 38
+    bnez    t2, .Lfast_call
+    slli    t2, a1, 52
+    srli    t2, t2, 55
+    sltiu   t2, t2, 510
+    beqz    t2, .Lfast_call
+.Lfast_sig_chk_a2:
+    beqz    a2, .Lfast_sig_run
+    andi    t2, a2, 7
+    bnez    t2, .Lfast_call
+    srli    t2, a2, 38
+    bnez    t2, .Lfast_call
+    slli    t2, a2, 52
+    srli    t2, t2, 55
+    sltiu   t2, t2, 510
+    beqz    t2, .Lfast_call
+.Lfast_sig_run:
+    STR     t3, sp, 28
+    STR     t4, sp, 29
+    csrrw   t2, sscratch, zero
+    STR     t2, sp, 2
+    csrr    t2, sepc
+    STR     t2, sp, 32
+    csrr    t2, sstatus
+    STR     t2, sp, 33
+    mv      t2, sp
+    mv      sp, t1
+    beqz    a1, .Lfast_sig_write
+3:  ld      t3, 0(a1)
+    LDR     t4, t0, 5
+    bne     t3, t4, .Lfast_sig_fault
+4:  ld      t3, 8(a1)
+    LDR     t4, t0, 6
+    bne     t3, t4, .Lfast_sig_fault
+5:  ld      t3, 16(a1)
+    LDR     t4, t0, 7
+    bne     t3, t4, .Lfast_sig_fault
+.Lfast_sig_write:
+    beqz    a2, .Lfast_sig_done
+    LDR     t3, t0, 8
+6:  sd      t3, 0(a2)
+    LDR     t3, t0, 9
+7:  sd      t3, 8(a2)
+    LDR     t3, t0, 10
+8:  sd      t3, 16(a2)
+.Lfast_sig_done:
+    mv      sp, t2
+    csrw    sscratch, sp
+    LDR     t0, sp, 32
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    li      a0, 0
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     sp, sp, 2
+    sret
+.Lfast_sig_fault:
+    mv      sp, t2
+    LDR     t0, sp, 32
+    csrw    sepc, t0
+    LDR     t0, sp, 33
+    csrw    sstatus, t0
+    LDR     t0, sp, 2
+    csrw    sscratch, t0
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t1, sp, 0
+    j       .Lfast_call
+.pushsection __ex_table, "a"
+.balign 8
+.quad 3b, .Lfast_sig_fault
+.quad 4b, .Lfast_sig_fault
+.quad 5b, .Lfast_sig_fault
+.quad 6b, .Lfast_sig_fault
+.quad 7b, .Lfast_sig_fault
+.quad 8b, .Lfast_sig_fault
+.popsection
+
+.Lfast_check_clock_gettime:
+    // Ultra-fast in-assembly __NR_clock_gettime (113) for monotonic/realtime clocks.
+    addi    t0, a7, -113
+    bnez    t0, .Lfast_check_file_burst
+    LDR     t0, t1, 16
+    LDR     t0, t0, 0
+    bltz    t0, .Lfast_call
+    sltiu   t0, a0, 7
+    beqz    t0, .Lfast_call
+    addi    t0, a0, -2
+    beqz    t0, .Lfast_call
+    addi    t0, a0, -3
+    beqz    t0, .Lfast_call
+    beqz    a1, .Lfast_call
+    andi    t2, a1, 7
+    bnez    t2, .Lfast_call
+    srli    t2, a1, 38
+    bnez    t2, .Lfast_call
+    slli    t2, a1, 52
+    srli    t2, t2, 55
+    sltiu   t2, t2, 511
+    beqz    t2, .Lfast_call
+    la      t0, FAST_CLOCK_NANOS_PER_TICK
+    ld      t0, 0(t0)
+    beqz    t0, .Lfast_call
+    STR     t3, sp, 28
+    STR     t4, sp, 29
+    csrrw   t2, sscratch, zero
+    STR     t2, sp, 2
+    csrr    t2, sepc
+    STR     t2, sp, 32
+    csrr    t2, sstatus
+    STR     t2, sp, 33
+    mv      t2, sp
+    mv      sp, t1
+    rdtime  t3
+    mul     t3, t3, t0
+    beqz    a0, .Lfast_clk_wall
+    addi    t4, a0, -5
+    bnez    t4, .Lfast_clk_div
+.Lfast_clk_wall:
+    la      t4, FAST_CLOCK_WALL_OFFSET_NS
+    ld      t4, 0(t4)
+    add     t3, t3, t4
+.Lfast_clk_div:
+    li      t4, 1000000000
+    divu    t0, t3, t4
+    remu    t3, t3, t4
+9:  sd      t0, 0(a1)
+10: sd      t3, 8(a1)
+    mv      sp, t2
+    csrw    sscratch, sp
+    LDR     t0, sp, 32
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    li      a0, 0
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     sp, sp, 2
+    sret
+.Lfast_clk_fault:
+    mv      sp, t2
+    LDR     t0, sp, 32
+    csrw    sepc, t0
+    LDR     t0, sp, 33
+    csrw    sstatus, t0
+    LDR     t0, sp, 2
+    csrw    sscratch, t0
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t1, sp, 0
+    j       .Lfast_call
+.pushsection __ex_table, "a"
+.balign 8
+.quad 9b, .Lfast_clk_fault
+.quad 10b, .Lfast_clk_fault
+.popsection
+
+.Lfast_check_file_burst:
+    // Ultra-fast in-assembly lseek(62)/read(63)/write(64)/pread64(67)/pwrite64(68)
+    // and LocalTcp sendto(206) for an active burst (ctx[11] == fd).
+    LDR     t0, t1, 16
+    LDR     t2, t0, 11
+    bne     a0, t2, .Lfast_call
+    addi    t2, a7, -62
+    bnez    t2, .Lfast_file_chk_sendto
+    // lseek(fd, offset, SEEK_SET=0 or SEEK_CUR=1) on file burst
+    LDR     t2, t0, 16
+    andi    t2, t2, 3
+    beqz    t2, .Lfast_call
+    LDR     t2, t0, 12
+    beqz    t2, .Lfast_call
+    beqz    a2, .Lfast_lseek_set
+    addi    t0, a2, -1
+    bnez    t0, .Lfast_call
+    ld      t0, 0(t2)
+    add     t0, t0, a1
+    bltz    t0, .Lfast_call
+    sd      t0, 0(t2)
+    mv      a0, t0
+    j       .Lfast_lseek_ret
+.Lfast_lseek_set:
+    bltz    a1, .Lfast_call
+    sd      a1, 0(t2)
+    mv      a0, a1
+.Lfast_lseek_ret:
+    csrr    t0, sepc
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    csrrw   sp, sscratch, sp
+    sret
+
+.Lfast_file_chk_sendto:
+    addi    t2, a7, -206
+    bnez    t2, .Lfast_file_rw
+    // LocalTcp sendto(fd, buf, len, flags: MSG_DONTWAIT/MSG_NOSIGNAL, addr==NULL || addrlen==0)
+    LDR     t2, t0, 16
+    andi    t2, t2, 4
+    beqz    t2, .Lfast_call
+    li      t2, ~0x4040
+    and     t2, a3, t2
+    bnez    t2, .Lfast_call
+    beqz    a4, 1f
+    bnez    a5, .Lfast_call
+1:
+    beqz    a2, .Lfast_call
+    li      t2, 4096
+    bltu    t2, a2, .Lfast_call
+    LDR     t2, t0, 13
+    bltu    t2, a2, .Lfast_call
+    beqz    a1, .Lfast_call
+    add     t2, a1, a2
+    bltu    t2, a1, .Lfast_call
+    srli    t2, t2, 38
+    bnez    t2, .Lfast_call
+    csrrw   t2, sscratch, zero
+    STR     ra, sp, 1
+    STR     t2, sp, 2
+    csrr    t2, sepc
+    STR     t2, sp, 32
+    csrr    t2, sstatus
+    STR     t2, sp, 33
+    STR     a0, sp, 10
+    STR     a1, sp, 11
+    STR     a2, sp, 12
+    STR     a3, sp, 13
+    STR     a4, sp, 14
+    STR     a5, sp, 15
+    STR     a6, sp, 16
+    STR     a7, sp, 17
+    STR     t3, sp, 28
+    STR     t4, sp, 29
+    STR     t5, sp, 30
+    STR     t6, sp, 31
+    mv      sp, t1
+    LDR     a0, t0, 12
+    call    user_copy
+    bnez    a0, .Lfast_file_fault
+    LDR     t2, sp, 17
+    LDR     t0, sp, 16
+    LDR     a2, t2, 12
+    LDR     t3, t0, 12
+    add     t3, t3, a2
+    STR     t3, t0, 12
+    LDR     t3, t0, 13
+    sub     t3, t3, a2
+    STR     t3, t0, 13
+    LDR     t3, t0, 14
+    add     t3, t3, a2
+    STR     t3, t0, 14
+    j       .Lfast_file_done
+
+.Lfast_file_rw:
+    // Only 63(read), 64(write), 67(pread64), 68(pwrite64)
+    addi    t2, a7, -63
+    beqz    t2, .Lfast_file_is_read
+    addi    t2, a7, -64
+    beqz    t2, .Lfast_file_is_write
+    addi    t2, a7, -67
+    beqz    t2, .Lfast_file_is_pread
+    addi    t2, a7, -68
+    bnez    t2, .Lfast_call
+.Lfast_file_is_pwrite:
+    bltz    a3, .Lfast_call
+.Lfast_file_is_write:
+    LDR     t2, t0, 16
+    andi    t2, t2, 2
+    beqz    t2, .Lfast_call
+    j       .Lfast_file_chk_buf
+.Lfast_file_is_pread:
+    bltz    a3, .Lfast_call
+.Lfast_file_is_read:
+    LDR     t2, t0, 16
+    andi    t2, t2, 1
+    beqz    t2, .Lfast_call
+.Lfast_file_chk_buf:
+    beqz    a2, .Lfast_call
+    li      t2, 4096
+    bltu    t2, a2, .Lfast_call
+    beqz    a1, .Lfast_call
+    srli    t2, a1, 38
+    bnez    t2, .Lfast_call
+    slli    t2, a1, 52
+    srli    t2, t2, 52
+    add     t2, t2, a2
+    li      t0, 4096
+    bltu    t0, t2, .Lfast_call
+    LDR     t0, t1, 16
+    // Save caller-saved registers clobbered by user_copy + sepc/sstatus/user sp
+    csrrw   t2, sscratch, zero
+    STR     ra, sp, 1
+    STR     t2, sp, 2
+    csrr    t2, sepc
+    STR     t2, sp, 32
+    csrr    t2, sstatus
+    STR     t2, sp, 33
+    STR     a0, sp, 10
+    STR     a1, sp, 11
+    STR     a2, sp, 12
+    STR     a3, sp, 13
+    STR     a4, sp, 14
+    STR     a5, sp, 15
+    STR     a6, sp, 16
+    STR     a7, sp, 17
+    STR     t3, sp, 28
+    STR     t4, sp, 29
+    STR     t5, sp, 30
+    STR     t6, sp, 31
+    mv      sp, t1
+    // Compute offset into t3
+    addi    t2, a7, -67
+    bgez    t2, .Lfast_file_use_a3
+    LDR     t3, t0, 12
+    beqz    t3, .Lfast_file_fault
+    ld      t3, 0(t3)
+    j       .Lfast_file_chk_off
+.Lfast_file_use_a3:
+    mv      t3, a3
+.Lfast_file_chk_off:
+    // Check offset + len <= burst_file_len and single 4K page
+    add     t4, t3, a2
+    bltu    t4, t3, .Lfast_file_fault
+    LDR     t5, t0, 13
+    bltu    t5, t4, .Lfast_file_fault
+    slli    t4, t3, 52
+    srli    t4, t4, 52
+    add     t4, t4, a2
+    li      t5, 4096
+    bltu    t5, t4, .Lfast_file_fault
+    // Lookup page_ptr = burst_pages_ptr[offset >> 12]
+    srli    t4, t3, 12
+    LDR     t5, t0, 15
+    bgeu    t4, t5, .Lfast_file_fault
+    LDR     t5, t0, 14
+    slli    t4, t4, 3
+    add     t5, t5, t4
+    ld      t4, 0(t5)
+    beqz    t4, .Lfast_file_fault
+    slli    t5, t3, 52
+    srli    t5, t5, 52
+    add     t4, t4, t5
+    // Set up user_copy(dst=a0, src=a1, len=a2)
+    andi    t5, a7, 1
+    bnez    t5, .Lfast_file_do_read
+    // write (64) or pwrite64 (68): dst = kptr(t4), src = ubuf(a1)
+    mv      a0, t4
+    j       .Lfast_file_call_copy
+.Lfast_file_do_read:
+    // read (63) or pread64 (67): dst = ubuf(a1), src = kptr(t4)
+    mv      a0, a1
+    mv      a1, t4
+.Lfast_file_call_copy:
+    call    user_copy
+    bnez    a0, .Lfast_file_fault
+    // Success! Reload TrapFrame (t2), ctx (t0), len (a2), nr (a7)
+    LDR     t2, sp, 17
+    LDR     t0, sp, 16
+    LDR     a2, t2, 12
+    LDR     a7, t2, 17
+    addi    t3, a7, -67
+    bgez    t3, .Lfast_file_mark_dirty
+    LDR     t3, t0, 12
+    ld      t4, 0(t3)
+    add     t4, t4, a2
+    sd      t4, 0(t3)
+.Lfast_file_mark_dirty:
+    LDR     t3, t0, 16
+    andi    t4, a7, 1
+    bnez    t4, .Lfast_file_dirty_rd
+    ori     t3, t3, 0x300
+    j       .Lfast_file_store_dirty
+.Lfast_file_dirty_rd:
+    ori     t3, t3, 0x100
+.Lfast_file_store_dirty:
+    STR     t3, t0, 16
+.Lfast_file_done:
+    // Return len in a0, advance sepc by 4, restore saved regs
+    mv      a0, a2
+    mv      sp, t2
+    csrw    sscratch, sp
+    LDR     t0, sp, 32
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    LDR     t0, sp, 33
+    csrw    sstatus, t0
+    LDR     ra, sp, 1
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    LDR     a1, sp, 11
+    LDR     a2, sp, 12
+    LDR     a3, sp, 13
+    LDR     a4, sp, 14
+    LDR     a5, sp, 15
+    LDR     a6, sp, 16
+    LDR     a7, sp, 17
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+    LDR     t6, sp, 31
+    LDR     sp, sp, 2
+    sret
+.Lfast_file_fault:
+    LDR     t2, sp, 17
+    mv      sp, t2
+    LDR     t0, sp, 32
+    csrw    sepc, t0
+    LDR     t0, sp, 33
+    csrw    sstatus, t0
+    LDR     t0, sp, 2
+    csrw    sscratch, t0
+    LDR     ra, sp, 1
+    LDR     a0, sp, 10
+    LDR     a1, sp, 11
+    LDR     a2, sp, 12
+    LDR     a3, sp, 13
+    LDR     a4, sp, 14
+    LDR     a5, sp, 15
+    LDR     a6, sp, 16
+    LDR     a7, sp, 17
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+    LDR     t6, sp, 31
+    LDR     t1, sp, 0
+    j       .Lfast_call
 
 .Lfast_call:
     LDR     t2, t1, 15

@@ -10,7 +10,9 @@ use memory_addr::VirtAddr;
 
 use crate::{trap::PageFaultFlags, TrapFrame};
 
-pub use crate::uspace_common::{ExceptionKind, FastSyscallFn, FastSyscallRet, ReturnReason};
+pub use crate::uspace_common::{
+    ExceptionKind, FastSyscallFn, FastSyscallRet, ReturnReason, init_fast_clock,
+};
 
 /// Context to enter user space.
 #[derive(Debug, Clone, Copy)]

@@ -16,7 +16,9 @@ use riscv::{
 
 use crate::{trap::PageFaultFlags, GeneralRegisters, TrapFrame};
 
-pub use crate::uspace_common::{ExceptionKind, FastSyscallFn, FastSyscallRet, ReturnReason};
+pub use crate::uspace_common::{
+    ExceptionKind, FastSyscallFn, FastSyscallRet, ReturnReason, init_fast_clock,
+};
 
 /// Context to enter user space.
 #[derive(Debug, Clone, Copy)]

@@ -250,6 +250,15 @@ impl TimeManager {
     pub(crate) fn any_armed(&self) -> bool {
         self.itimers.iter().any(|timer| timer.remained_ns != 0)
     }
+
+    pub(crate) fn any_cpu_armed(&self) -> bool {
+        self.itimers[ITimerType::Virtual as usize].remained_ns != 0
+            || self.itimers[ITimerType::Prof as usize].remained_ns != 0
+    }
+
+    pub(crate) fn real_armed(&self) -> bool {
+        self.itimers[ITimerType::Real as usize].remained_ns != 0
+    }
 }
 
 async fn alarm_task() {
@@ -298,7 +307,8 @@ pub fn spawn_alarm_task() {
         // whole interval. Only armed timers need a deadline check on ticks.
         let task = axtask::current();
         if let Some(thr) = task.try_as_thread()
-            && thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+            && (thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+                || thr.real_timer_armed.load(core::sync::atomic::Ordering::Relaxed))
         {
             poll_timer(&task);
         }

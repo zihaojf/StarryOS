@@ -50,10 +50,10 @@ pub struct PageTable64<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     // allocation. None selects the recursive walk for larger trees.
     owned_tables: Option<ArrayVec<TableFrame, 24>>,
     root_dirty: u32,
-    // One exact match per address space. No frame pointers or references
-    // are retained. An empty list represents an invalid proof.
-    verified_start: usize,
-    verified_frames: ArrayVec<usize, 33>,
+    // Up to 4 exact matches per address space (e.g. parallel TCP streams).
+    // ArrayVec::new() leaves storage uninitialized, so try_new() only zeroes len.
+    verified_next: u8,
+    verified: [(usize, ArrayVec<usize, 33>); 4],
     #[cfg(feature = "copy-from")]
     borrowed_entries: bitmaps::Bitmap<ENTRY_COUNT>,
     #[cfg(feature = "copy-from")]
@@ -72,8 +72,13 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             root_paddr,
             owned_tables: Some(ArrayVec::new()),
             root_dirty: 0,
-            verified_start: 0,
-            verified_frames: ArrayVec::new(),
+            verified_next: 0,
+            verified: [
+                (0, ArrayVec::new()),
+                (0, ArrayVec::new()),
+                (0, ArrayVec::new()),
+                (0, ArrayVec::new()),
+            ],
             #[cfg(feature = "copy-from")]
             borrowed_entries: bitmaps::Bitmap::new(),
             #[cfg(feature = "copy-from")]
@@ -111,7 +116,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         // Shared subtrees may be edited through a different root. Never
         // retain a proof for them. Restrict this slot to one leaf table.
         let mut private = !frames.is_empty()
-            && frames.len() <= self.verified_frames.capacity()
+            && frames.len() <= 33
             && frames.len() <= ENTRY_COUNT - p1_index(addr);
         #[cfg(feature = "copy-from")]
         {
@@ -119,17 +124,24 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             private &= !self.borrowed_entries.get(root_index)
                 && !self.lent_subtrees.load(core::sync::atomic::Ordering::Acquire);
         }
-        if private && self.verified_start == addr
-            && self.verified_frames.len() == frames.len()
-            && self.verified_frames.iter().zip(frames).all(|(a, b)| a == b)
+        if private
+            && self.verified.iter().any(|(start, cached)| {
+                *start == addr && cached.as_slice() == frames
+            })
         {
             return true;
         }
         if !self.walk_readonly_4k(start, frames) { return false; }
         if private {
-            self.verified_frames.clear();
-            self.verified_frames.try_extend_from_slice(frames).unwrap();
-            self.verified_start = addr;
+            let slot = self.verified.iter().position(|(s, c)| *s == addr || c.is_empty())
+                .unwrap_or_else(|| {
+                    let i = (self.verified_next & 3) as usize;
+                    self.verified_next = self.verified_next.wrapping_add(1);
+                    i
+                });
+            self.verified[slot].0 = addr;
+            self.verified[slot].1.clear();
+            self.verified[slot].1.try_extend_from_slice(frames).unwrap();
         }
         true
     }
@@ -252,7 +264,12 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     pub fn cursor(&mut self) -> PageTable64Cursor<'_, M, PTE, H> {
         // Every software modification to a private leaf goes through a
         // cursor. Invalidate even if a caller will touch an unrelated range.
-        self.verified_frames.clear();
+        for (start, cached) in &mut self.verified {
+            if !cached.is_empty() {
+                *start = 0;
+                cached.clear();
+            }
+        }
         PageTable64Cursor::new(self)
     }
 }

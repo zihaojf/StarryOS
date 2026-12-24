@@ -3225,6 +3225,285 @@ impl ResidentFile<'_> {
         self.file.mark_access(3);
         Some(len)
     }
+
+    /// Lock the file position and page cache once across a UP IRQ-off burst.
+    /// No other task can run while the burst guard is live, and any exit
+    /// releases both locks and flushes the deferred timestamp update.
+    #[cfg(feature = "ext4")]
+    #[inline]
+    pub fn try_begin_burst(&self) -> Option<ResidentFileBurst<'_>> {
+        if self.file.sync_writes {
+            return None;
+        }
+        let cached_len = self.cache.shared.cached_len.load(Ordering::Acquire);
+        if cached_len == LEN_UNKNOWN {
+            return None;
+        }
+        let pos = match self.file.position.as_ref() {
+            Some(m) => Some(m.try_lock()?),
+            None => None,
+        };
+        let pages = self.cache.shared.page_cache.try_lock()?;
+        Some(ResidentFileBurst {
+            file: self.file,
+            cache: self.cache,
+            pos,
+            pages,
+            cached_len,
+            dirty_access: 0,
+        })
+    }
+}
+
+/// Locked position + page-cache guard for consecutive UP IRQ-off file ops.
+#[cfg(feature = "ext4")]
+pub struct ResidentFileBurst<'a> {
+    file: &'a File,
+    cache: &'a CachedFile,
+    pos: Option<axsync::MutexGuard<'a, u64>>,
+    pages: axsync::MutexGuard<'a, PageMap>,
+    cached_len: u64,
+    dirty_access: u8,
+}
+
+#[cfg(feature = "ext4")]
+impl ResidentFileBurst<'_> {
+    #[inline(always)]
+    pub fn try_seek(&mut self, pos: SeekFrom) -> Option<u64> {
+        let p = self.pos.as_mut()?;
+        let next = match pos {
+            SeekFrom::Start(v) => v,
+            SeekFrom::Current(delta) => p.checked_add_signed(delta)?,
+            SeekFrom::End(delta) => self.cached_len.checked_add_signed(delta)?,
+        };
+        **p = next;
+        Some(next)
+    }
+
+    #[inline(always)]
+    pub fn try_read(
+        &mut self, len: usize, at: Option<u64>, copy: impl FnOnce(&[u8]) -> bool,
+    ) -> Option<usize> {
+        if len == 0 || len > PAGE_SIZE || !self.file.flags.contains(FileFlags::READ) {
+            return None;
+        }
+        let offset = match at {
+            Some(off) => off,
+            None => **self.pos.as_ref()?,
+        };
+        if offset >= self.cached_len {
+            return Some(0);
+        }
+        let count = (self.cached_len - offset).min(len as u64) as usize;
+        let start = offset as usize & (PAGE_SIZE - 1);
+        let end = start + count;
+        if end > PAGE_SIZE {
+            return None;
+        }
+        let pn = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
+        let page = self.pages.get_mut(pn)?;
+        if !copy(&page.bytes()[start..end]) {
+            return None;
+        }
+        if let Some(p) = self.pos.as_mut()
+            && at.is_none()
+        {
+            **p = offset + count as u64;
+            self.dirty_access |= 1;
+        }
+        Some(count)
+    }
+
+    #[inline(always)]
+    pub fn try_read_multi(
+        &mut self, len: usize, mut copy: impl FnMut(usize, &[u8]) -> bool,
+    ) -> Option<usize> {
+        if len == 0 || len > 4 * PAGE_SIZE || !self.file.flags.contains(FileFlags::READ) {
+            return None;
+        }
+        let offset = **self.pos.as_ref()?;
+        if offset >= self.cached_len {
+            return Some(0);
+        }
+        let count = (self.cached_len - offset).min(len as u64) as usize;
+        let first_pn = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
+        let last_pn = u32::try_from((offset + count as u64 - 1) / PAGE_SIZE as u64).ok()?;
+        // Pre-verify all pages are resident before copying any bytes.
+        for pn in first_pn..=last_pn {
+            if self.pages.get_mut(pn).is_none() {
+                return None;
+            }
+        }
+        let mut done = 0usize;
+        let mut cur_off = offset as usize;
+        while done < count {
+            let pn = (cur_off / PAGE_SIZE) as u32;
+            let page_off = cur_off & (PAGE_SIZE - 1);
+            let chunk = (count - done).min(PAGE_SIZE - page_off);
+            let page = self.pages.get_mut(pn)?;
+            if !copy(done, &page.bytes()[page_off..page_off + chunk]) {
+                return None;
+            }
+            done += chunk;
+            cur_off += chunk;
+        }
+        if let Some(p) = self.pos.as_mut() {
+            **p = offset + count as u64;
+            self.dirty_access |= 1;
+        }
+        Some(count)
+    }
+
+    #[inline(always)]
+    pub fn try_write(
+        &mut self, len: usize, at: Option<u64>, fill: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Option<usize> {
+        if len == 0
+            || len > PAGE_SIZE
+            || self.file.flags.contains(FileFlags::APPEND)
+            || !self.file.flags.contains(FileFlags::WRITE)
+        {
+            return None;
+        }
+        let offset = match at {
+            Some(off) => off,
+            None => **self.pos.as_ref()?,
+        };
+        let start = offset as usize & (PAGE_SIZE - 1);
+        if len > PAGE_SIZE - start {
+            return None;
+        }
+        let end = offset.checked_add(len as u64)?;
+        let pn = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
+        let old = self.cached_len;
+        if end > old {
+            if offset != old {
+                return None;
+            }
+            let inode = self.cache.staged.as_deref()?;
+            if start == 0 {
+                if old == 0
+                    || len == PAGE_SIZE
+                    || pn as usize >= DIRECT_PAGES
+                    || self.pages.direct.len() != pn as usize
+                    || self.pages.direct.len() == self.pages.direct.capacity()
+                    || self.pages.is_full()
+                    || old < self.cache.shared.on_disk_len.load(Ordering::Acquire)
+                {
+                    return None;
+                }
+                if !inode.try_fill_staged::<true>(old, end, || {
+                    let Some(addr) = global_allocator().try_take_file_page() else {
+                        return false;
+                    };
+                    let mut page = unsafe { PageCache::from_raw(addr, false) };
+                    if !fill(&mut page.data()[..len]) {
+                        return false;
+                    }
+                    page.dirty = true;
+                    self.pages.direct.push(Some(page));
+                    self.pages.count += 1;
+                    true
+                }) {
+                    return None;
+                }
+                #[cfg(feature = "profile")]
+                crate::profile::inc_page_cache_miss();
+            } else {
+                let page = self.pages.get_mut(pn)?;
+                if !inode.try_fill_staged::<false>(old, end, || {
+                    fill(&mut page.data()[start..start + len])
+                }) {
+                    return None;
+                }
+                page.dirty = true;
+            }
+            self.cached_len = end;
+            self.cache.shared.cached_len.store(end, Ordering::Release);
+        } else {
+            let page = self.pages.get_mut(pn)?;
+            if !fill(&mut page.data()[start..start + len]) {
+                return None;
+            }
+            page.dirty = true;
+        }
+        if let Some(p) = self.pos.as_mut()
+            && at.is_none()
+        {
+            **p = end;
+        }
+        self.dirty_access |= 3;
+        Some(len)
+    }
+
+    /// Snapshot direct page pointers and position pointer for in-assembly
+    /// `lseek`/`read`/`write`/`pread64`/`pwrite64` during a UP IRQ-off burst.
+    #[inline]
+    pub fn asm_snapshot(&mut self, out_pages: &mut [usize; 256]) -> (*mut u64, u64, usize, u64) {
+        let pos_ptr = match self.pos.as_mut() {
+            Some(p) => &mut **p as *mut u64,
+            None => core::ptr::null_mut(),
+        };
+        let n = self.pages.direct.len().min(out_pages.len());
+        for (dst, slot) in out_pages[..n].iter_mut().zip(self.pages.direct[..n].iter_mut()) {
+            *dst = match slot.as_mut() {
+                Some(page) => page.data().as_mut_ptr() as usize,
+                None => 0,
+            };
+        }
+        let mut flags = 0u64;
+        if self.file.flags.contains(FileFlags::READ) {
+            flags |= 1;
+        }
+        if self.file.flags.contains(FileFlags::WRITE) && !self.file.flags.contains(FileFlags::APPEND) {
+            flags |= 2;
+        }
+        (pos_ptr, self.cached_len, n, flags)
+    }
+
+    /// O(1) incremental refresh after a write extends EOF or appends a page.
+    #[inline]
+    pub fn asm_refresh_tail(
+        &mut self, out_pages: &mut [usize; 256], old_pages_len: usize,
+    ) -> (u64, usize) {
+        let n = self.pages.direct.len().min(out_pages.len());
+        if n > old_pages_len {
+            for i in old_pages_len..n {
+                out_pages[i] = match self.pages.direct[i].as_mut() {
+                    Some(page) => page.data().as_mut_ptr() as usize,
+                    None => 0,
+                };
+            }
+        }
+        (self.cached_len, n)
+    }
+
+    /// Sync dirty flags recorded by in-assembly file I/O before dropping the burst.
+    #[inline]
+    pub fn finish_asm_dirty(&mut self, flags: u64, pages_len: usize) {
+        if flags & 0x200 != 0 {
+            self.dirty_access |= 3;
+            let n = pages_len.min(self.pages.direct.len());
+            for slot in &mut self.pages.direct[..n] {
+                if let Some(page) = slot.as_mut() {
+                    page.dirty = true;
+                }
+            }
+        } else if flags & 0x100 != 0 {
+            self.dirty_access |= 1;
+        }
+    }
+}
+
+#[cfg(feature = "ext4")]
+impl Drop for ResidentFileBurst<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(feature = "times")]
+        if self.dirty_access != 0 {
+            self.file.mark_access(self.dirty_access);
+        }
+    }
 }
 
 impl File {

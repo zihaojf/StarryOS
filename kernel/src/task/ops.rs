@@ -203,15 +203,15 @@ fn charge_elapsed(task: &TaskInner, thr: &Thread) {
         return;
     };
     let state = TimerState::from_u8(thr.timer_state.load(Ordering::Relaxed));
-    let armed = thr.timers_armed.load(Ordering::Relaxed);
+    let armed = thr.timers_armed.load(Ordering::Relaxed)
+        || thr.real_timer_armed.load(Ordering::Relaxed);
     let fired = time.poll_with_state(state, armed);
     if fired == 0 {
         return;
     }
     let remaining = time.real_remaining();
-    if !time.any_armed() {
-        thr.timers_armed.store(false, Ordering::Relaxed);
-    }
+    thr.timers_armed.store(time.any_cpu_armed(), Ordering::Relaxed);
+    thr.real_timer_armed.store(time.real_armed(), Ordering::Relaxed);
     drop(time);
     if fired & (1 << ITimerType::Real as u8) != 0 {
         arm_real_timer(task, remaining);

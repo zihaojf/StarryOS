@@ -50,7 +50,7 @@ exception_entry_fast:
     bnez    $t0, .Lfast_check_read
     LDD     $t0, $t1, 14
     LDD     $t0, $t0, 1
-    bne     $a0, $t0, .Lfast_call
+    bne     $a0, $t0, .Lfast_check_file_burst
     sltui   $t0, $a2, 65
     beqz    $t0, .Lfast_call
     beqz    $a1, .Lfast_call
@@ -69,10 +69,10 @@ exception_entry_fast:
 .Lfast_check_read:
     // Ultra-fast in-assembly __NR_read (63) from /dev/zero (len == 1).
     addi.d  $t0, $a7, -63
-    bnez    $t0, .Lfast_call
+    bnez    $t0, .Lfast_check_close
     LDD     $t0, $t1, 14
     LDD     $t0, $t0, 2
-    bne     $a0, $t0, .Lfast_call
+    bne     $a0, $t0, .Lfast_check_file_burst
     addi.d  $t0, $a2, -1
     bnez    $t0, .Lfast_call
     srli.d  $t0, $a1, 38
@@ -114,6 +114,478 @@ exception_entry_fast:
 .balign 8
 .quad 2b, .Lfast_read_fault
 .popsection
+
+.Lfast_check_close:
+    // Ultra-fast in-assembly __NR_close (57) for active CreateBurst fd.
+    addi.d  $t0, $a7, -57
+    bnez    $t0, .Lfast_check_sigaction
+    LDD     $t0, $t1, 14
+    LDD     $t2, $t0, 3
+    bne     $a0, $t2, .Lfast_call
+    addi.d  $t2, $zero, -1
+    STD     $t2, $t0, 3
+    move    $a0, $zero
+    csrrd   $t0, LA_CSR_ERA
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    csrwr   $sp, KSAVE_KSP
+    ertn
+
+.Lfast_check_sigaction:
+    // Ultra-fast in-assembly __NR_rt_sigaction (134) for unchanged signal action.
+    addi.d  $t0, $a7, -134
+    bnez    $t0, .Lfast_check_clock_gettime
+    addi.d  $t0, $a3, -8
+    bnez    $t0, .Lfast_call
+    LDD     $t0, $t1, 14
+    LDD     $t2, $t0, 4
+    bne     $a0, $t2, .Lfast_call
+    beqz    $a1, .Lfast_sig_chk_a2
+    andi    $t2, $a1, 7
+    bnez    $t2, .Lfast_call
+    srli.d  $t2, $a1, 38
+    bnez    $t2, .Lfast_call
+    bstrpick.d $t2, $a1, 11, 3
+    sltui   $t2, $t2, 510
+    beqz    $t2, .Lfast_call
+.Lfast_sig_chk_a2:
+    beqz    $a2, .Lfast_sig_run
+    andi    $t2, $a2, 7
+    bnez    $t2, .Lfast_call
+    srli.d  $t2, $a2, 38
+    bnez    $t2, .Lfast_call
+    bstrpick.d $t2, $a2, 11, 3
+    sltui   $t2, $t2, 510
+    beqz    $t2, .Lfast_call
+.Lfast_sig_run:
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    csrrd   $t2, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $t2, $sp, 3
+    csrrd   $t2, LA_CSR_PRMD
+    STD     $t2, $sp, 32
+    csrrd   $t2, LA_CSR_ERA
+    STD     $t2, $sp, 33
+    move    $t2, $sp
+    move    $sp, $t1
+    beqz    $a1, .Lfast_sig_write
+3:  ld.d    $t3, $a1, 0
+    LDD     $t4, $t0, 5
+    bne     $t3, $t4, .Lfast_sig_fault
+4:  ld.d    $t3, $a1, 8
+    LDD     $t4, $t0, 6
+    bne     $t3, $t4, .Lfast_sig_fault
+5:  ld.d    $t3, $a1, 16
+    LDD     $t4, $t0, 7
+    bne     $t3, $t4, .Lfast_sig_fault
+.Lfast_sig_write:
+    beqz    $a2, .Lfast_sig_done
+    LDD     $t3, $t0, 8
+6:  st.d    $t3, $a2, 0
+    LDD     $t3, $t0, 9
+7:  st.d    $t3, $a2, 8
+    LDD     $t3, $t0, 10
+8:  st.d    $t3, $a2, 16
+.Lfast_sig_done:
+    move    $sp, $t2
+    move    $t0, $sp
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t0, $sp, 33
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    move    $a0, $zero
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $sp, $sp, 3
+    ertn
+.Lfast_sig_fault:
+    move    $sp, $t2
+    LDD     $t0, $sp, 32
+    csrwr   $t0, LA_CSR_PRMD
+    LDD     $t0, $sp, 33
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 3
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t1, $sp, 0
+    b       .Lfast_call
+.pushsection __ex_table, "a"
+.balign 8
+.quad 3b, .Lfast_sig_fault
+.quad 4b, .Lfast_sig_fault
+.quad 5b, .Lfast_sig_fault
+.quad 6b, .Lfast_sig_fault
+.quad 7b, .Lfast_sig_fault
+.quad 8b, .Lfast_sig_fault
+.popsection
+
+.Lfast_check_clock_gettime:
+    // Ultra-fast in-assembly __NR_clock_gettime (113) for monotonic/realtime clocks.
+    addi.d  $t0, $a7, -113
+    bnez    $t0, .Lfast_check_file_burst
+    LDD     $t0, $t1, 14
+    LDD     $t0, $t0, 0
+    blt     $t0, $zero, .Lfast_call
+    sltui   $t0, $a0, 7
+    beqz    $t0, .Lfast_call
+    addi.d  $t0, $a0, -2
+    beqz    $t0, .Lfast_call
+    addi.d  $t0, $a0, -3
+    beqz    $t0, .Lfast_call
+    beqz    $a1, .Lfast_call
+    andi    $t2, $a1, 7
+    bnez    $t2, .Lfast_call
+    srli.d  $t2, $a1, 38
+    bnez    $t2, .Lfast_call
+    bstrpick.d $t2, $a1, 11, 3
+    sltui   $t2, $t2, 511
+    beqz    $t2, .Lfast_call
+    la.pcrel $t0, FAST_CLOCK_NANOS_PER_TICK
+    ld.d    $t0, $t0, 0
+    beqz    $t0, .Lfast_call
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    csrrd   $t2, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $t2, $sp, 3
+    csrrd   $t2, LA_CSR_PRMD
+    STD     $t2, $sp, 32
+    csrrd   $t2, LA_CSR_ERA
+    STD     $t2, $sp, 33
+    move    $t2, $sp
+    move    $sp, $t1
+    rdtime.d $t3, $zero
+    mul.d   $t3, $t3, $t0
+    beqz    $a0, .Lfast_clk_wall
+    addi.d  $t4, $a0, -5
+    bnez    $t4, .Lfast_clk_div
+.Lfast_clk_wall:
+    la.pcrel $t4, FAST_CLOCK_WALL_OFFSET_NS
+    ld.d    $t4, $t4, 0
+    add.d   $t3, $t3, $t4
+.Lfast_clk_div:
+    li.d    $t4, 1000000000
+    div.du  $t0, $t3, $t4
+    mod.du  $t3, $t3, $t4
+9:  st.d    $t0, $a1, 0
+10: st.d    $t3, $a1, 8
+    move    $sp, $t2
+    move    $t0, $sp
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t0, $sp, 33
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    move    $a0, $zero
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $sp, $sp, 3
+    ertn
+.Lfast_clk_fault:
+    move    $sp, $t2
+    LDD     $t0, $sp, 32
+    csrwr   $t0, LA_CSR_PRMD
+    LDD     $t0, $sp, 33
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 3
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t1, $sp, 0
+    b       .Lfast_call
+.pushsection __ex_table, "a"
+.balign 8
+.quad 9b, .Lfast_clk_fault
+.quad 10b, .Lfast_clk_fault
+.popsection
+
+.Lfast_check_file_burst:
+    // Ultra-fast in-assembly lseek(62)/read(63)/write(64)/pread64(67)/pwrite64(68)
+    // and LocalTcp sendto(206) for an active burst (ctx[11] == fd).
+    LDD     $t0, $t1, 14
+    LDD     $t2, $t0, 11
+    bne     $a0, $t2, .Lfast_call
+    addi.d  $t2, $a7, -62
+    bnez    $t2, .Lfast_file_chk_sendto
+    // lseek(fd, offset, SEEK_SET=0 or SEEK_CUR=1) on file burst
+    LDD     $t2, $t0, 16
+    andi    $t2, $t2, 3
+    beqz    $t2, .Lfast_call
+    LDD     $t2, $t0, 12
+    beqz    $t2, .Lfast_call
+    beqz    $a2, .Lfast_lseek_set
+    addi.d  $t0, $a2, -1
+    bnez    $t0, .Lfast_call
+    ld.d    $t0, $t2, 0
+    add.d   $t0, $t0, $a1
+    blt     $t0, $zero, .Lfast_call
+    st.d    $t0, $t2, 0
+    move    $a0, $t0
+    b       .Lfast_lseek_ret
+.Lfast_lseek_set:
+    blt     $a1, $zero, .Lfast_call
+    st.d    $a1, $t2, 0
+    move    $a0, $a1
+.Lfast_lseek_ret:
+    csrrd   $t0, LA_CSR_ERA
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    csrwr   $sp, KSAVE_KSP
+    ertn
+
+.Lfast_file_chk_sendto:
+    addi.d  $t2, $a7, -206
+    bnez    $t2, .Lfast_file_rw
+    // LocalTcp sendto(fd, buf, len, flags: MSG_DONTWAIT/MSG_NOSIGNAL, addr==NULL || addrlen==0)
+    LDD     $t2, $t0, 16
+    andi    $t2, $t2, 4
+    beqz    $t2, .Lfast_call
+    li.d    $t2, ~0x4040
+    and     $t2, $a3, $t2
+    bnez    $t2, .Lfast_call
+    beqz    $a4, 1f
+    bnez    $a5, .Lfast_call
+1:
+    beqz    $a2, .Lfast_call
+    li.d    $t2, 4096
+    bltu    $t2, $a2, .Lfast_call
+    LDD     $t2, $t0, 13
+    bltu    $t2, $a2, .Lfast_call
+    beqz    $a1, .Lfast_call
+    add.d   $t2, $a1, $a2
+    bltu    $t2, $a1, .Lfast_call
+    srli.d  $t2, $t2, 38
+    bnez    $t2, .Lfast_call
+    csrrd   $t2, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $ra, $sp, 1
+    STD     $t2, $sp, 3
+    csrrd   $t2, LA_CSR_PRMD
+    STD     $t2, $sp, 32
+    csrrd   $t2, LA_CSR_ERA
+    STD     $t2, $sp, 33
+    STD     $a0, $sp, 4
+    STD     $a1, $sp, 5
+    STD     $a2, $sp, 6
+    STD     $a3, $sp, 7
+    STD     $a4, $sp, 8
+    STD     $a5, $sp, 9
+    STD     $a6, $sp, 10
+    STD     $a7, $sp, 11
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    STD     $t6, $sp, 18
+    STD     $t7, $sp, 19
+    STD     $t8, $sp, 20
+    move    $sp, $t1
+    LDD     $a0, $t0, 12
+    bl      user_copy
+    bnez    $a0, .Lfast_file_fault
+    LDD     $t2, $sp, 15
+    LDD     $t0, $sp, 14
+    LDD     $a2, $t2, 6
+    LDD     $t3, $t0, 12
+    add.d   $t3, $t3, $a2
+    STD     $t3, $t0, 12
+    LDD     $t3, $t0, 13
+    sub.d   $t3, $t3, $a2
+    STD     $t3, $t0, 13
+    LDD     $t3, $t0, 14
+    add.d   $t3, $t3, $a2
+    STD     $t3, $t0, 14
+    b       .Lfast_file_done
+
+.Lfast_file_rw:
+    addi.d  $t2, $a7, -63
+    beqz    $t2, .Lfast_file_is_read
+    addi.d  $t2, $a7, -64
+    beqz    $t2, .Lfast_file_is_write
+    addi.d  $t2, $a7, -67
+    beqz    $t2, .Lfast_file_is_pread
+    addi.d  $t2, $a7, -68
+    bnez    $t2, .Lfast_call
+.Lfast_file_is_pwrite:
+    blt     $a3, $zero, .Lfast_call
+.Lfast_file_is_write:
+    LDD     $t2, $t0, 16
+    andi    $t2, $t2, 2
+    beqz    $t2, .Lfast_call
+    b       .Lfast_file_chk_buf
+.Lfast_file_is_pread:
+    blt     $a3, $zero, .Lfast_call
+.Lfast_file_is_read:
+    LDD     $t2, $t0, 16
+    andi    $t2, $t2, 1
+    beqz    $t2, .Lfast_call
+.Lfast_file_chk_buf:
+    beqz    $a2, .Lfast_call
+    li.d    $t2, 4096
+    bltu    $t2, $a2, .Lfast_call
+    beqz    $a1, .Lfast_call
+    srli.d  $t2, $a1, 38
+    bnez    $t2, .Lfast_call
+    bstrpick.d $t2, $a1, 11, 0
+    add.d   $t2, $t2, $a2
+    li.d    $t0, 4096
+    bltu    $t0, $t2, .Lfast_call
+    LDD     $t0, $t1, 14
+    // Save caller-saved registers clobbered by user_copy + prmd/era/user sp
+    csrrd   $t2, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $ra, $sp, 1
+    STD     $t2, $sp, 3
+    csrrd   $t2, LA_CSR_PRMD
+    STD     $t2, $sp, 32
+    csrrd   $t2, LA_CSR_ERA
+    STD     $t2, $sp, 33
+    STD     $a0, $sp, 4
+    STD     $a1, $sp, 5
+    STD     $a2, $sp, 6
+    STD     $a3, $sp, 7
+    STD     $a4, $sp, 8
+    STD     $a5, $sp, 9
+    STD     $a6, $sp, 10
+    STD     $a7, $sp, 11
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    STD     $t6, $sp, 18
+    STD     $t7, $sp, 19
+    STD     $t8, $sp, 20
+    move    $sp, $t1
+    // Compute offset into $t3
+    addi.d  $t2, $a7, -67
+    bge     $t2, $zero, .Lfast_file_use_a3
+    LDD     $t3, $t0, 12
+    beqz    $t3, .Lfast_file_fault
+    ld.d    $t3, $t3, 0
+    b       .Lfast_file_chk_off
+.Lfast_file_use_a3:
+    move    $t3, $a3
+.Lfast_file_chk_off:
+    add.d   $t4, $t3, $a2
+    bltu    $t4, $t3, .Lfast_file_fault
+    LDD     $t5, $t0, 13
+    bltu    $t5, $t4, .Lfast_file_fault
+    bstrpick.d $t4, $t3, 11, 0
+    add.d   $t4, $t4, $a2
+    li.d    $t5, 4096
+    bltu    $t5, $t4, .Lfast_file_fault
+    // Lookup page_ptr = burst_pages_ptr[offset >> 12]
+    srli.d  $t4, $t3, 12
+    LDD     $t5, $t0, 15
+    bgeu    $t4, $t5, .Lfast_file_fault
+    LDD     $t5, $t0, 14
+    slli.d  $t4, $t4, 3
+    add.d   $t5, $t5, $t4
+    ld.d    $t4, $t5, 0
+    beqz    $t4, .Lfast_file_fault
+    bstrpick.d $t5, $t3, 11, 0
+    add.d   $t4, $t4, $t5
+    // Set up user_copy(dst=$a0, src=$a1, len=$a2)
+    andi    $t5, $a7, 1
+    bnez    $t5, .Lfast_file_do_read
+    // write (64) or pwrite64 (68): dst = kptr($t4), src = ubuf($a1)
+    move    $a0, $t4
+    b       .Lfast_file_call_copy
+.Lfast_file_do_read:
+    // read (63) or pread64 (67): dst = ubuf($a1), src = kptr($t4)
+    move    $a0, $a1
+    move    $a1, $t4
+.Lfast_file_call_copy:
+    bl      user_copy
+    bnez    $a0, .Lfast_file_fault
+    // Success! Reload TrapFrame ($t2), ctx ($t0), len ($a2), nr ($a7)
+    LDD     $t2, $sp, 15
+    LDD     $t0, $sp, 14
+    LDD     $a2, $t2, 6
+    LDD     $a7, $t2, 11
+    addi.d  $t3, $a7, -67
+    bge     $t3, $zero, .Lfast_file_mark_dirty
+    LDD     $t3, $t0, 12
+    ld.d    $t4, $t3, 0
+    add.d   $t4, $t4, $a2
+    st.d    $t4, $t3, 0
+.Lfast_file_mark_dirty:
+    LDD     $t3, $t0, 16
+    andi    $t4, $a7, 1
+    bnez    $t4, .Lfast_file_dirty_rd
+    ori     $t3, $t3, 0x300
+    b       .Lfast_file_store_dirty
+.Lfast_file_dirty_rd:
+    ori     $t3, $t3, 0x100
+.Lfast_file_store_dirty:
+    STD     $t3, $t0, 16
+.Lfast_file_done:
+    // Return len in $a0, advance ERA by 4, restore saved regs
+    move    $a0, $a2
+    move    $sp, $t2
+    move    $t0, $sp
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t0, $sp, 32
+    csrwr   $t0, LA_CSR_PRMD
+    LDD     $t0, $sp, 33
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $ra, $sp, 1
+    LDD     $a1, $sp, 5
+    LDD     $a2, $sp, 6
+    LDD     $a3, $sp, 7
+    LDD     $a4, $sp, 8
+    LDD     $a5, $sp, 9
+    LDD     $a6, $sp, 10
+    LDD     $a7, $sp, 11
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    LDD     $t6, $sp, 18
+    LDD     $t7, $sp, 19
+    LDD     $t8, $sp, 20
+    LDD     $sp, $sp, 3
+    ertn
+.Lfast_file_fault:
+    LDD     $t2, $sp, 15
+    move    $sp, $t2
+    LDD     $t0, $sp, 32
+    csrwr   $t0, LA_CSR_PRMD
+    LDD     $t0, $sp, 33
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 3
+    csrwr   $t0, KSAVE_KSP
+    LDD     $ra, $sp, 1
+    LDD     $a0, $sp, 4
+    LDD     $a1, $sp, 5
+    LDD     $a2, $sp, 6
+    LDD     $a3, $sp, 7
+    LDD     $a4, $sp, 8
+    LDD     $a5, $sp, 9
+    LDD     $a6, $sp, 10
+    LDD     $a7, $sp, 11
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    LDD     $t6, $sp, 18
+    LDD     $t7, $sp, 19
+    LDD     $t8, $sp, 20
+    LDD     $t1, $sp, 0
+    b       .Lfast_call
 
 .Lfast_call:
     LDD     $t2, $t1, 13

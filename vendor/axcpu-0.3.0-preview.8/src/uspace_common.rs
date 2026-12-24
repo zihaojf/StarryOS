@@ -1,6 +1,21 @@
+use core::sync::atomic::{AtomicU64, Ordering};
 use memory_addr::VirtAddr;
 
 use crate::{trap::PageFaultFlags, uspace::ExceptionInfo, TrapFrame};
+
+/// Nanoseconds per hardware timer tick for in-assembly `clock_gettime`.
+#[unsafe(no_mangle)]
+pub static FAST_CLOCK_NANOS_PER_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// Wall-clock offset (ns) added to monotonic nanoseconds for `CLOCK_REALTIME`.
+#[unsafe(no_mangle)]
+pub static FAST_CLOCK_WALL_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Initialize the hardware timer parameters used by in-assembly `clock_gettime`.
+pub fn init_fast_clock(nanos_per_tick: u64, wall_offset_ns: u64) {
+    FAST_CLOCK_WALL_OFFSET_NS.store(wall_offset_ns, Ordering::Relaxed);
+    FAST_CLOCK_NANOS_PER_TICK.store(nanos_per_tick, Ordering::Release);
+}
 
 /// Return value of an in-place fast syscall handler invoked directly from trap assembly.
 #[repr(C)]

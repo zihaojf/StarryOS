@@ -225,6 +225,7 @@ pub struct Thread {
     pub timer_state: AtomicU8,
     /// Whether any interval timer (`ITIMER_*`) is armed on this thread.
     pub timers_armed: AtomicBool,
+    pub real_timer_armed: AtomicBool,
     /// Indicates whether the thread is currently accessing user memory.
     accessing_user_memory: AtomicBool,
     /// The OOM score adjustment value.
@@ -342,6 +343,7 @@ impl Thread {
             exit: AtomicBool::new(false),
             timer_state: AtomicU8::new(TimerState::Kernel as u8),
             timers_armed: AtomicBool::new(false),
+            real_timer_armed: AtomicBool::new(false),
             oom_score_adj: AtomicI32::new(200),
             accessing_user_memory: AtomicBool::new(false),
             pipe_word: AtomicU64::new(0),

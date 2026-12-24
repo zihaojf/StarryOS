@@ -210,6 +210,26 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         (size, result)
     }
 
+    /// Returns a raw pointer and contiguous byte capacity at the write head
+    /// without advancing `length`. Pair with [`commit_enqueue`].
+    #[inline]
+    pub fn contiguous_free_slice(&mut self) -> (*mut T, usize) {
+        if self.length == 0 {
+            self.read_at = 0;
+        }
+        let write_at = self.get_idx(self.length);
+        let max_size = self.contiguous_window();
+        (self.storage[write_at..write_at + max_size].as_mut_ptr(), max_size)
+    }
+
+    /// Commits `size` bytes previously written into the slice returned by
+    /// [`contiguous_free_slice`].
+    #[inline]
+    pub fn commit_enqueue(&mut self, size: usize) {
+        debug_assert!(size <= self.contiguous_window());
+        self.length += size;
+    }
+
     /// Enqueue a slice of elements up to the given size into the buffer,
     /// and return a reference to them.
     ///

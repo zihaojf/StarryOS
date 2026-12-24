@@ -13,8 +13,8 @@ user_copy:
     _asm_extable .Lsingle_store, .Ltiny_fault1
 .Lselect_copy:
 	or	$t3, $a0, $a1
-	andi	$t1, $t3, 31
-	sltui	$t2, $a2, 512
+	andi	$t1, $t3, 7
+	sltui	$t2, $a2, 256
 	or	$t1, $t1, $t2
 	beqz	$t1, .Lvector_aligned
 	beqz	$a2, 3f

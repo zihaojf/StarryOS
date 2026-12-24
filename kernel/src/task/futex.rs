@@ -120,12 +120,18 @@ impl WaitQueue {
             if !parked || (!curr.is_park_woken(seq) && curr.cancel_park(seq)) {
                 {
                     let mut queue = self.queue.lock();
-                    queue.retain(|entry| {
-                        // Park sequence numbers are local to each task.
-                        !matches!(entry, WaiterEntry::Direct { task, seq: s, .. }
-                            if *s == seq && task.as_ptr() == Arc::as_ptr(&curr))
-                            && entry.is_live()
-                    });
+                    let curr_ptr = Arc::as_ptr(&curr);
+                    let is_self = |entry: &WaiterEntry| {
+                        matches!(entry, WaiterEntry::Direct { task, seq: s, .. }
+                            if *s == seq && task.as_ptr() == curr_ptr)
+                    };
+                    if queue.front().is_some_and(is_self) {
+                        queue.pop_front();
+                    } else if queue.back().is_some_and(is_self) {
+                        queue.pop_back();
+                    } else if let Some(i) = queue.iter().position(is_self) {
+                        queue.remove(i);
+                    }
                     self.waiter_count.store(queue.len(), Ordering::Release);
                 }
                 if curr.take_interrupt() {
@@ -188,35 +194,56 @@ impl WaitQueue {
         let mut overflow = Vec::new();
         let mut inline_len = 0;
         let mut woke = 0;
-        queue.retain(|entry| {
-            if woke >= count || (entry.bitset() & mask) == 0 {
-                return entry.is_live();
+        while woke < count {
+            let Some(WaiterEntry::Direct { task, seq, bitset }) = queue.front() else {
+                break;
+            };
+            if bitset & mask == 0 {
+                break;
             }
-            match entry {
-                WaiterEntry::Direct { task, seq, .. } => {
-                    let Some(task) = task.upgrade() else {
-                        return false;
-                    };
-                    if task.complete_park(*seq) {
-                        woke += 1;
-                        if inline_len < to_unblock.len() {
-                            to_unblock[inline_len] = Some(task);
-                            inline_len += 1;
-                        } else {
-                            overflow.push(task);
+            let ready = task.upgrade().filter(|task| task.complete_park(*seq));
+            queue.pop_front();
+            if let Some(task) = ready {
+                woke += 1;
+                if inline_len < to_unblock.len() {
+                    to_unblock[inline_len] = Some(task);
+                    inline_len += 1;
+                } else {
+                    overflow.push(task);
+                }
+            }
+        }
+        if woke < count && !queue.is_empty() {
+            queue.retain(|entry| {
+                if woke >= count || (entry.bitset() & mask) == 0 {
+                    return entry.is_live();
+                }
+                match entry {
+                    WaiterEntry::Direct { task, seq, .. } => {
+                        let Some(task) = task.upgrade() else {
+                            return false;
+                        };
+                        if task.complete_park(*seq) {
+                            woke += 1;
+                            if inline_len < to_unblock.len() {
+                                to_unblock[inline_len] = Some(task);
+                                inline_len += 1;
+                            } else {
+                                overflow.push(task);
+                            }
                         }
+                        false
                     }
-                    false
+                    WaiterEntry::Event(event, _) => {
+                        let Some(event) = event.upgrade() else {
+                            return false;
+                        };
+                        woke += event.notify(1);
+                        false
+                    }
                 }
-                WaiterEntry::Event(event, _) => {
-                    let Some(event) = event.upgrade() else {
-                        return false;
-                    };
-                    woke += event.notify(1);
-                    false
-                }
-            }
-        });
+            });
+        }
         self.waiter_count.store(queue.len(), Ordering::Release);
         drop(queue);
         for slot in &mut to_unblock[..inline_len] {

@@ -1,5 +1,8 @@
 mod fast;
-pub(crate) use fast::{pin_socket, socket_io, FastCall, cached_file_io, try_complete_irq_off, try_irq_off};
+pub(crate) use fast::{
+    FastCall, cached_file_burst_io, cached_file_io, pin_socket, socket_io,
+    try_clock_gettime_irq_off, try_complete_irq_off, try_irq_off, try_socket_nonblock_irq_off,
+};
 mod fs;
 mod io_mpx;
 mod ipc;

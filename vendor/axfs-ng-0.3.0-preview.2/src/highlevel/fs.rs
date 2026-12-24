@@ -363,22 +363,59 @@ pub struct ResidentUnlink<'a> {
 pub struct UnlinkBurst<'a> {
     parent: &'a Prefix,
     inode: &'a crate::fs::ext4::Inode,
-    parent_ino: u32,
     backend_only: &'a mut usize,
     complete_at: &'a mut Option<usize>,
     fs: &'a mut crate::fs::ext4::LwExt4Filesystem,
+    remaining: usize,
     removed: usize,
+    prefix_idx: usize,
+    prefix_shift: usize,
+    prefix_mask: u64,
+    w0: u64,
+    w1: u64,
+    w2: u64,
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 impl UnlinkBurst<'_> {
     #[inline(always)]
-    pub unsafe fn try_unlink(&mut self, load: impl FnMut(usize) -> Option<u64>) -> Option<VfsResult<()>> {
-        if *self.backend_only - self.removed <= 1 {
+    pub unsafe fn try_unlink(&mut self, mut load: impl FnMut(usize) -> Option<u64>) -> Option<VfsResult<()>> {
+        if self.remaining == 0 {
             return None;
         }
-        let (len, word, hash) = self.parent.read_leaf_short(load)?;
-        self.fs.try_retire_private_zero_short(self.parent_ino, len, word, hash)?;
+        let (len, word, hash) = if self.prefix_idx <= 2 {
+            const HIGH: u64 = 0x8080_8080_8080_8080;
+            const ONES: u64 = 0x0101_0101_0101_0101;
+            let mut w = match self.prefix_idx {
+                0 => load(0)?,
+                1 => {
+                    if load(0)? != self.w0 { return None; }
+                    load(1)?
+                }
+                _ => {
+                    if load(0)? != self.w0 || load(1)? != self.w1 { return None; }
+                    load(2)?
+                }
+            };
+            if self.prefix_shift != 0 {
+                let expected = match self.prefix_idx {
+                    0 => self.w0,
+                    1 => self.w1,
+                    _ => self.w2,
+                };
+                if (w & self.prefix_mask) != expected { return None; }
+                let zeros = w.wrapping_sub(ONES) & !w & HIGH;
+                w >>= self.prefix_shift;
+                if zeros == 0 {
+                    w |= load(self.prefix_idx + 1)? << (64 - self.prefix_shift);
+                }
+            }
+            axfs_ng_vfs::NameKey::from_ascii_leaf_short(w)?
+        } else {
+            self.parent.read_leaf_short(load)?
+        };
+        self.fs.try_retire_private_zero_short(len, word, hash)?;
+        self.remaining -= 1;
         self.removed += 1;
         Some(Ok(()))
     }
@@ -389,6 +426,7 @@ impl Drop for UnlinkBurst<'_> {
     #[inline]
     fn drop(&mut self) {
         if self.removed != 0 {
+            self.fs.finish_unlink_burst(self.removed);
             *self.backend_only -= self.removed;
             if let Some(ep) = self.complete_at.as_mut() {
                 *ep = ep.wrapping_add(self.removed);
@@ -494,15 +532,29 @@ impl ResidentUnlink<'_> {
             return None;
         }
         let (parent_ino, epoch, fs) = unsafe { self.inode.try_borrow_burst_fs()? };
+        if !fs.can_unlink_burst(parent_ino) {
+            return None;
+        }
         let (backend_only, complete_at) = unsafe { self.dir.try_borrow_burst_children(epoch)? };
+        let remaining = (*backend_only).saturating_sub(1);
+        let n = self.parent.path.len() + 1;
+        let prefix_idx = n / 8;
+        let prefix_shift = (n & 7) * 8;
+        let prefix_mask = if prefix_shift != 0 { (1u64 << prefix_shift) - 1 } else { 0 };
         Some(UnlinkBurst {
             parent: self.parent,
             inode: self.inode,
-            parent_ino,
             backend_only,
             complete_at,
             fs,
+            remaining,
             removed: 0,
+            prefix_idx,
+            prefix_shift,
+            prefix_mask,
+            w0: self.parent.words[0],
+            w1: self.parent.words[1],
+            w2: self.parent.words[2],
         })
     }
 
