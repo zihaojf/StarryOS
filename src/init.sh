@@ -149,20 +149,6 @@ GROUP
     fi
 }
 
-# Fix ENOUGH=5000 (standard lmbench 5ms interval) to avoid QEMU TCG jitter
-# degrading into 100ms/1s calibration windows, while keeping TIMING_O/LOOP_O measured.
-calibrate_lmbench() {
-    ENOUGH=5000
-    export ENOUGH
-    TIMING_O=$($BB timeout -s KILL 120 ./lmbench_all timing_o) || return 1
-    case "$TIMING_O" in ''|*[!0-9.]*) return 1 ;; esac
-    export TIMING_O
-    LOOP_O=$($BB timeout -s KILL 120 ./lmbench_all loop_o) || return 1
-    case "$LOOP_O" in ''|*[!0-9.]*) return 1 ;; esac
-    export LOOP_O
-    echo "#### StarryOS: lmbench calibration ENOUGH=$ENOUGH TIMING_O=$TIMING_O LOOP_O=$LOOP_O ####"
-}
-
 # With icount shift=3, CPU-bound libc cases can take ~10 guest seconds.
 # Set runtest's per-case deadline separately from the suite watchdog.
 # Expand the image's lists without changing their order or case arguments.
@@ -230,13 +216,8 @@ run_testcode() {
     echo "#### StarryOS: running $dir/$script ####"
     if [ "$script" = "lmbench_testcode.sh" ] && [ -n "$BB" ]; then
         (
-            # Match upstream config-run: calibrate once per libc, then share
-            # the measured values. Keep official commands and repetitions.
+            # Let lmbench use native automatic calibration.
             unset ENOUGH TIMING_O LOOP_O
-            if ! calibrate_lmbench; then
-                echo "#### StarryOS: lmbench calibration unavailable, using automatic calibration ####"
-                unset ENOUGH TIMING_O LOOP_O
-            fi
             $BB timeout -s KILL "$limit" /bin/sh "./$script"
         )
     elif [ -n "$BB" ]; then
