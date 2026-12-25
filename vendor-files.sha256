@@ -1,4 +1,4 @@
-604991e9c7ebda45e074f852dadebc7245e3b6728874122f5456be2043125e4b  vendor-sources.tar.xz
+fdc3a166171238b2ada3e4cfd9324c428ff9fc67a58a735400ebbca50ea51305  vendor-sources.tar.xz
 034ea2de9604eec0d03bea88aa4a995782f9e850ef108cfc1b3c9371912cc135  third_party/axfs-ng-vfs/Cargo.lock
 b59b54c0d7b9557f2d8c53e529c5482800b7d4bb86d32b4ba6b8b77e97f340c1  third_party/axfs-ng-vfs/Cargo.toml
 57879bed5f507a029155fa0b1b2928ef68ff35f046ecef8cb0b3d96b50225d7d  third_party/axfs-ng-vfs/Cargo.toml.orig
@@ -809,7 +809,7 @@ d26ef672075d1c73139a5c681645319f4486cb243b9f5a3411105b9cff6f03c2  vendor/axalloc
 c79472a3ef402b1d7fae27c96768e7ec69fa2406680e8e8645d478a8ac66f534  vendor/axalloc-0.3.0-preview.2/README.md
 6a58ee0c619981dce2ebebb380bf034ce310bec76767f40a80d9dcc48ee88c47  vendor/axalloc-0.3.0-preview.2/cargo-checksum.json
 4736343dc155ea593dbd4a2e8e42c962e319c9156af49c54b579d5421568a2d5  vendor/axalloc-0.3.0-preview.2/src/axvisor_impl.rs
-be8d184951479731757f031281c2705f0ab4e00f17f788b55f5bab9db095767b  vendor/axalloc-0.3.0-preview.2/src/default_impl.rs
+4be128a16158e04709d5f86855c5f595224b21230133461ebf1aeaa53ab2d96f  vendor/axalloc-0.3.0-preview.2/src/default_impl.rs
 d05ac1dd56ec65e8febf46c74ed95cfa81073f622b8951cf7fc39a20240410ac  vendor/axalloc-0.3.0-preview.2/src/lib.rs
 04f9a0fa085366dbe76aea4b70a49c5ef2a67d0b5b03ceba8714a80147484888  vendor/axalloc-0.3.0-preview.2/src/page.rs
 b74559e191fef6c6322814ab7127d256ebf4160a5a3c9aa45a3272b2785ddcb1  vendor/axalloc-0.3.0-preview.2/src/tracking.rs
