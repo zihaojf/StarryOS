@@ -245,10 +245,10 @@ impl LA64MetaData {
                 "csrrd {tmp}, 0x11",
                 "bne {tmp}, {key}, 5f",
                 "csrrd {tmp}, 0x12",
-                "andi {tmp}, {tmp}, 0x41", // Neither V nor G
+                "andi {tmp}, {tmp}, 0x40", // Non-global (valid user sibling may be dropped and refilled)
                 "bnez {tmp}, 5f",
                 "csrrd {tmp}, 0x13",
-                "andi {tmp}, {tmp}, 0x41",
+                "andi {tmp}, {tmp}, 0x40",
                 "bnez {tmp}, 5f",
                 // Keep the exact index, PS and VPPN from TLBRD. NE=1
                 // clears E on TLBWR outside a refill (LoongArch 4.2.4.3).
