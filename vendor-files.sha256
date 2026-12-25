@@ -1,4 +1,4 @@
-ea420431bacd3ed64908d2f4a3a7c676934a662a48cd573f7a97d71ca5db0bd0  vendor-sources.tar.xz
+0c10fbd0248899d5fb24aa7571fb2cc6c162122924a71ab5be2f5490afe4604d  vendor-sources.tar.xz
 034ea2de9604eec0d03bea88aa4a995782f9e850ef108cfc1b3c9371912cc135  third_party/axfs-ng-vfs/Cargo.lock
 b59b54c0d7b9557f2d8c53e529c5482800b7d4bb86d32b4ba6b8b77e97f340c1  third_party/axfs-ng-vfs/Cargo.toml
 57879bed5f507a029155fa0b1b2928ef68ff35f046ecef8cb0b3d96b50225d7d  third_party/axfs-ng-vfs/Cargo.toml.orig
@@ -881,21 +881,21 @@ c39ce5e7849233fc5dd306957eb648942877febb973b8df653e6064e6288ce4f  vendor/axcpu-0
 59fb1c371f81e3ac86ab56f44e59e759714a12b3a70831f25b164e3221ab87c9  vendor/axcpu-0.3.0-preview.8/src/loongarch64/init.rs
 2feaa7d1eeba5178583c84360e46eadbfb23b4fe6f367f7eacfa7483b64ba020  vendor/axcpu-0.3.0-preview.8/src/loongarch64/macros.rs
 d4942e00805245ca1ae23e7aa54aebc97414ed1cc8a0be80eefab8a61721fd48  vendor/axcpu-0.3.0-preview.8/src/loongarch64/mod.rs
-a37101a6dc934a3d43f6c2d783edff0ef8af550e205787c476a67ce0d7e80ba7  vendor/axcpu-0.3.0-preview.8/src/loongarch64/trap.S
+d4369a195f8aee3443bc407dcc8ca426d0cbdb8fad41ea05ab17c2fa765474f6  vendor/axcpu-0.3.0-preview.8/src/loongarch64/trap.S
 e9a35419d32171b67e6cf4be72e65889f5cc447a7f15e606fcdb7f2937390a20  vendor/axcpu-0.3.0-preview.8/src/loongarch64/trap.rs
 1ea2bd18e4088d052ed910d50b87972276ddba4bdbc7e6c1fdb6d6852d56260e  vendor/axcpu-0.3.0-preview.8/src/loongarch64/unaligned.S
 446df5cf664f70ef235260e945a2184fffb50c32282a2acf7c4ed50cdeacf03e  vendor/axcpu-0.3.0-preview.8/src/loongarch64/unaligned.rs
-91055e666ada6b06b9b22a9529efb608c1547c63cb0218d9d1be0cc7887d41fa  vendor/axcpu-0.3.0-preview.8/src/loongarch64/user_copy.S
+1d6768061661dc331ca91cdb0d455413a192c82eaac2dd56bc277a27e3cddaa8  vendor/axcpu-0.3.0-preview.8/src/loongarch64/user_copy.S
 e4d2b362eb761ecc8a6a1b0e9ac04820c4a8a8ded1fb7b76b493ce6dedd3384d  vendor/axcpu-0.3.0-preview.8/src/loongarch64/uspace.rs
 3a45595943009ed3c3631d4f51cdd5b1d223fa003cca0f328f111133acdba1b2  vendor/axcpu-0.3.0-preview.8/src/riscv/asm.rs
 6192ffbdd979ae64f0c199e7fc4abf06362778504f9eec48098ba6632af8144d  vendor/axcpu-0.3.0-preview.8/src/riscv/context.rs
 98c2da91fdeae428d6b2d645e9e0ba12a87ca8aeecd6175e045b7d785d8a9ea2  vendor/axcpu-0.3.0-preview.8/src/riscv/init.rs
 bcd591e5b7eebcca46436ae956c3de8b85f2e803d3471c02529c8ca40759285c  vendor/axcpu-0.3.0-preview.8/src/riscv/macros.rs
 766f1a8c5fb26656c54b47669d7b6c5aa6444924756aa9897455e82bd8ad1ba5  vendor/axcpu-0.3.0-preview.8/src/riscv/mod.rs
-b3b9f53dff84753f9c274c37ff539a5631f9560279e2093c4d0d4567cf4c7bc3  vendor/axcpu-0.3.0-preview.8/src/riscv/trap.S
+3116a3992776b70cafd7112dd2a5400cef89338d91f89d926e9bf6f9742aad9f  vendor/axcpu-0.3.0-preview.8/src/riscv/trap.S
 6d86e73911fe4dfc4985e08b6b6d4121e35d4c9e76580387c530b546a1992000  vendor/axcpu-0.3.0-preview.8/src/riscv/trap.rs
-d86962ea032cdf9de34b586b7255c3a399be669e9acdc41f7ff84b64bff02377  vendor/axcpu-0.3.0-preview.8/src/riscv/user_copy.S
-4cf42094974de6eebf803f459d023b0ea8b570424286ce54cbd074b0a1b92871  vendor/axcpu-0.3.0-preview.8/src/riscv/uspace.rs
+a9ef5501ea27c23f6362442e9c2f21e509cca49b6ff610ac8047ddc051f03cf5  vendor/axcpu-0.3.0-preview.8/src/riscv/user_copy.S
+d2c3821d5832ade6417d0babe3b396f0bcc625ca5732867f3efae8729a203fe3  vendor/axcpu-0.3.0-preview.8/src/riscv/uspace.rs
 8fe77a2622a89cca114b125265a3130bc6d629c5a7953969ab8910a8c4103cbd  vendor/axcpu-0.3.0-preview.8/src/trap.rs
 0ccf0f9e8b63774812ef578b87d9e588bd5408f2a75dee5a0afb08bea8156566  vendor/axcpu-0.3.0-preview.8/src/uspace_common.rs
 5452ec763349e4bf6be199ee61cd54ceda31a2499d84db5530b64ea7473d5728  vendor/axcpu-0.3.0-preview.8/src/x86_64/asm.rs
@@ -1071,7 +1071,7 @@ efba5c404205ae592189df3da694f8fd4d1078113ebee840965a044c7c6b8bbd  vendor/axfs-ng
 cac27e6b53c56ec8e6a67ae1887123fc16f19f3ee5ad6cefa2b2ef5739ef2b64  vendor/axfs-ng-0.3.0-preview.2/resources/make_fs.sh
 428b1c422ab6a2ff3db38087b25d7ab9a3a61dc7a815e80a1af16a8b96939508  vendor/axfs-ng-0.3.0-preview.2/src/bytes.rs
 2ac5f906633ce0897092934fda73dd7eb13ef7487c385820ef944c63841bb1e0  vendor/axfs-ng-0.3.0-preview.2/src/fs/ext4/block_cache.rs
-7eb16c3c552864eb3a2df5c1017bbb78eff96a535df7459e762b76d8c41b3ef4  vendor/axfs-ng-0.3.0-preview.2/src/fs/ext4/fs.rs
+f05d8992b5a64c8a0860353ab919f42b7219ad9c7d2ef8db35899035aae9fd8f  vendor/axfs-ng-0.3.0-preview.2/src/fs/ext4/fs.rs
 9c60a2c046f32d44f55bc6d767116d096fa4434e1816148ec4301f67cf75f988  vendor/axfs-ng-0.3.0-preview.2/src/fs/ext4/inode.rs
 3b3277244cb085b3f881a53b236cf4c6e06ae671b4401cd882b63c04d4068324  vendor/axfs-ng-0.3.0-preview.2/src/fs/ext4/mod.rs
 6a9b552a8021069f12a158e1f225ecda9297876e5ee822c856bd70094a4ac667  vendor/axfs-ng-0.3.0-preview.2/src/fs/ext4/util.rs
@@ -1084,7 +1084,7 @@ d779a5796ef5b0826ad2718ce71890f351aee3fd7c283beb1f5f4e264d0620af  vendor/axfs-ng
 fb07427d478eadfc54f1789fc634c2ad14cd410e5065b557ac7a71f7606cf203  vendor/axfs-ng-0.3.0-preview.2/src/fs/fat/util.rs
 8c4c3b665c855aded697ea40b92dfe85888244bec86319ed49198d772295f55e  vendor/axfs-ng-0.3.0-preview.2/src/fs/mod.rs
 31b5e2cea8496b7d1a9b3a925191f2aea3e906b5525f878d0ee6da16864504b4  vendor/axfs-ng-0.3.0-preview.2/src/highlevel/file.rs
-fe192a30541ac8a1e34caeb2507204708be1bf6a1f69d00df0019dd21c164654  vendor/axfs-ng-0.3.0-preview.2/src/highlevel/fs.rs
+43b967269a256677883269d7bf8bec19b1e6cf5466c03b85c0d78c7d8eba454b  vendor/axfs-ng-0.3.0-preview.2/src/highlevel/fs.rs
 a69f5a1272f52819ed68c0780ddd4f81b04491a884257153293c0d7abdbcd827  vendor/axfs-ng-0.3.0-preview.2/src/highlevel/mod.rs
 c4b0fc1f5554a082943867e673515a2995f5ca4cc20167fcc5e8074b90057d41  vendor/axfs-ng-0.3.0-preview.2/src/lib.rs
 034ea2de9604eec0d03bea88aa4a995782f9e850ef108cfc1b3c9371912cc135  vendor/axfs-ng-vfs-0.1.1/Cargo.lock
@@ -5666,7 +5666,7 @@ e5364e5528b4d5347245a9f548d84b5674799c162b7a5cba0a6a55d64fa4631f  vendor/lwext4_
 1f39bd99519aa8152e72794742ca31ec8ef2c1f83c99703dd671e34ac07bd73f  vendor/lwext4_rust-0.2.0/src/blockdev.rs
 fb4c5537ffc0592a9d6c81e39cb0827b80f8342ff222d877acdfda2ebf9bd37b  vendor/lwext4_rust-0.2.0/src/error.rs
 822bfcede1975b43c6b3dbe1165483db334ccf020cd192fe43d04682763f8569  vendor/lwext4_rust-0.2.0/src/fs.rs
-64e356468851e3a99bfc5952805b599951286e0008704b1c2d81c081bed6d145  vendor/lwext4_rust-0.2.0/src/fs/delayed.rs
+6c49e3065f4c66072d656abe9a7ed55eefbdcc394559767f6e4804f5673517bf  vendor/lwext4_rust-0.2.0/src/fs/delayed.rs
 c88f2b289f381b79a729fb2b325c33f161929ce4c47922131052578a6e14a2d4  vendor/lwext4_rust-0.2.0/src/inode/attr.rs
 9beeff3f0afdcebb27dd61ed13f008b9cc6a2620e39f521092dfa633bfcaf73c  vendor/lwext4_rust-0.2.0/src/inode/dir.rs
 2c8bc0b7987d75083820bb7689f1c7aa613f0c5c4ff0fb0c54a82f3f204af550  vendor/lwext4_rust-0.2.0/src/inode/file.rs
@@ -5787,7 +5787,7 @@ af1b102ecfbe3cbb55d67d2b3d1ffee8447090e60bece8b857e9aa1bfafac5e8  vendor/memory_
 f1bbbaf2d8069b94ce815f200419a9178f4b53389dc16459c869e286a024c095  vendor/memory_set-0.4.1/src/area.rs
 7db08ec52f5852416229a6d8db19a109f77066ca12f9bde2b8447e48e8bdc51c  vendor/memory_set-0.4.1/src/backend.rs
 c003d93480c951755c43b6bef3dff1c4b03d719334bc234248de70085b1ebffc  vendor/memory_set-0.4.1/src/lib.rs
-f0b38e9b36f842dc852986a2ee9df2881cb0beed6d3effb5d6a9779393367277  vendor/memory_set-0.4.1/src/set.rs
+dded19ca2a1a3aa053d0c020f886fc5990e739b9f73e9111cd6c427d0b720bb3  vendor/memory_set-0.4.1/src/set.rs
 98ccf09464b36f88006846757f9c838ac51f993feb089b55612ca4e8657633f3  vendor/memory_set-0.4.1/src/tests.rs
 55ebcf7ee0fd10987829a98fb9757cbc6f68c62198bc70122384bedc08de9915  vendor/minimal-lexical-0.2.1/CHANGELOG
 0bd67c62d204ec67cb29969aaf5aac337a77c84b318937bc2d9dc7e3fcbcdcaa  vendor/minimal-lexical-0.2.1/CODE_OF_CONDUCT.md
@@ -6145,7 +6145,7 @@ aaf496e79ed2cab08c1f4a5cc7af5cfa50ad669d523dd59a7236ee371457cecf  vendor/page_ta
 038f018315a5c7d467652132c85ffffa3c38c6d181ecec2203ad6218a0cf0616  vendor/page_table_multiarch-0.6.1/src/arch/riscv.rs
 52ddc026992ee0ec36a31740ae6a6c097ab9051a34f2b58fb8f01436174c423a  vendor/page_table_multiarch-0.6.1/src/arch/x86_64.rs
 7caac282dd6410a066109fd97c5928a24232e5f9dcfaf3498602cb3b2cba99d1  vendor/page_table_multiarch-0.6.1/src/bits32.rs
-9cf8b630583c8d954db144bcf774fe0f85bcd8e4deb89b1e603ee7279937fcfc  vendor/page_table_multiarch-0.6.1/src/bits64.rs
+3ec8d63842bf7d110336d6a9e7eb677dbfbfbb1534f9ad1ff364a55e6ede523b  vendor/page_table_multiarch-0.6.1/src/bits64.rs
 22efb33c040e51b884496d911742641eb8a81d0495d2cdb5077ebd7785616193  vendor/page_table_multiarch-0.6.1/src/lib.rs
 80b4915b2fe82f819ecc9aee6f77933422e1f051ac5183e4caf62523a247cf5d  vendor/page_table_multiarch-0.6.1/src/local_asid.rs
 73713f9ee29f516a1b823795d4814cddc9137c92aa900b7c3ae1ac5983707b0a  vendor/page_table_multiarch-0.6.1/tests/alloc_tests.rs
