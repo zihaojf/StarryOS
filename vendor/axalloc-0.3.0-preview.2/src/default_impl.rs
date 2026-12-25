@@ -25,7 +25,7 @@ static GLOBAL_ALLOCATOR: GlobalAllocator = GlobalAllocator::new();
 const PAGE_SIZE: usize = 0x1000;
 const MIN_HEAP_SIZE: usize = 0x8000; // 32 K
 #[cfg(not(feature = "level-1"))]
-const PAGE_CACHE_CAP: usize = 2048;
+const PAGE_CACHE_CAP: usize = 16384;
 // Absorb bursts of detached file pages before spilling into the general
 // stack. These frames remain available to other users and allocation retries.
 #[cfg(not(feature = "level-1"))]
