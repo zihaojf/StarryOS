@@ -52,6 +52,9 @@ struct FlatArena {
     gid: u32,
     block_size: u64,
     now: core::time::Duration,
+    uniform: bool,
+    uniform_sectors: u8,
+    uniform_dir_bytes: u8,
 }
 
 impl FlatArena {
@@ -70,6 +73,9 @@ impl FlatArena {
             gid: 0,
             block_size: 0,
             now: core::time::Duration::ZERO,
+            uniform: false,
+            uniform_sectors: 0,
+            uniform_dir_bytes: 0,
         })
     }
 
@@ -133,6 +139,9 @@ impl FlatArena {
                 self.files.clear();
                 self.cursor = 0;
             }
+            self.uniform = true;
+            self.uniform_sectors = file.sectors;
+            self.uniform_dir_bytes = file.dir_bytes;
             self.base = id;
             self.gid = gid;
             self.block_size = block_size;
@@ -153,6 +162,8 @@ impl FlatArena {
             }
             i = (i + 1) & FLAT_INDEX_MASK;
         }
+        self.uniform &= self.uniform_sectors == file.sectors
+            && self.uniform_dir_bytes == file.dir_bytes;
         self.files.push(file);
         unsafe { *self.index.get_unchecked_mut(i) = self.files.len() as u8 };
         self.live += 1;
@@ -1432,6 +1443,37 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         }
     }
 
+    /// Settle sequential slots cleared directly by the in-assembly `unlinkat`
+    /// fast path in `[arena.cursor .. new_cursor)`.
+    #[inline]
+    pub fn commit_flat_asm_seq(&mut self, new_cursor: usize) -> (usize, u64, u64) {
+        let Some(arena) = self.delayed.names.current.arena.as_deref_mut() else {
+            return (0, 0, 0);
+        };
+        let start = arena.cursor;
+        let end = new_cursor.min(arena.files.len());
+        if end <= start {
+            return (0, 0, 0);
+        }
+        if arena.uniform {
+            let n = (end - start) as u64;
+            arena.cursor = end;
+            return (
+                end - start,
+                n * u64::from(arena.uniform_sectors),
+                n * u64::from(arena.uniform_dir_bytes),
+            );
+        }
+        let mut sectors = 0u64;
+        let mut dir_bytes = 0u64;
+        for f in &arena.files[start..end] {
+            sectors += f.sectors as u64;
+            dir_bytes += f.dir_bytes as u64;
+        }
+        arena.cursor = end;
+        (end - start, sectors, dir_bytes)
+    }
+
     /// Pre-reserve a contiguous batch of `FlatArena` slots for in-assembly `openat`.
     /// Returns `(files_ptr, index_ptr, files_len, quota, next_id, excl_word, block_budget, block_size)`.
     /// When `buckets_len() == 1` with a short name, `excl_word` holds that name
@@ -1529,17 +1571,46 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         created: usize,
         dir_bytes: usize,
         sectors: usize,
+        uniform_sectors: isize,
     ) -> Option<(u32, u8, u64, u64, usize)> {
         if created == 0 {
             return None;
         }
+        let batch_uniform = if dir_bytes == created * 12 {
+            if sectors == 0 {
+                Some(0u8)
+            } else if uniform_sectors >= 0
+                && uniform_sectors <= u8::MAX as isize
+                && sectors == created * uniform_sectors as usize
+            {
+                Some(uniform_sectors as u8)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (id, word, size) = {
             let names = &mut self.delayed.names.current;
             let arena = names.arena.as_deref_mut()?;
+            let old_len = arena.files.len();
             debug_assert!(new_files_len <= arena.files.capacity());
-            debug_assert_eq!(new_files_len, arena.files.len() + created);
+            debug_assert_eq!(new_files_len, old_len + created);
             // SAFETY: assembly initialized every slot in `old_len..new_files_len`.
             unsafe { arena.files.set_len(new_files_len) };
+            match batch_uniform {
+                Some(s) if old_len == 0 => {
+                    arena.uniform = true;
+                    arena.uniform_sectors = s;
+                    arena.uniform_dir_bytes = 12;
+                }
+                Some(s) => {
+                    arena.uniform &= arena.uniform_sectors == s && arena.uniform_dir_bytes == 12;
+                }
+                None => {
+                    arena.uniform = false;
+                }
+            }
             arena.live += created;
             names.len += created;
             let last_idx = new_files_len - 1;
@@ -1964,6 +2035,14 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             delayed.reserved.sectors = delayed.reserved.sectors - u64::from(file.sectors) + new_sectors;
             file.sectors = new_sectors as u8;
             file.size = end as u32;
+            let (new_s, dir_b) = (file.sectors, file.dir_bytes);
+            if arena.files.len() == 1 {
+                arena.uniform = true;
+                arena.uniform_sectors = new_s;
+                arena.uniform_dir_bytes = dir_b;
+            } else if arena.uniform_sectors != new_s {
+                arena.uniform = false;
+            }
             arena.now = now;
             return true;
         }

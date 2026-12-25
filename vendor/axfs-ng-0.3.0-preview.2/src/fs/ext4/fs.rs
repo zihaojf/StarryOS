@@ -208,10 +208,10 @@ pub struct Ext4Filesystem {
     closed_mapping: Mutex<Option<(u32, Arc<crate::highlevel::ClosedMapping>)>>,
     closed_mapping_ino: AtomicU32,
     metadata_cache: Mutex<lru::LruCache<u32, Metadata>>,
-    // One inode known to be absent from the metadata LRU (zero means none).
+    // Up to 256 inodes known to be absent from the metadata LRU (zero means none).
     // Both publishers and invalidators hold inner. Cache readers can change
     // recency and overlay timestamps, but cannot add entries.
-    metadata_absent: AtomicU32,
+    metadata_absent: [AtomicU32; 256],
     // One index for active and retained files. Never take the page
     // lock or perform writeback while holding this spinlock.
     retained_files: Mutex<RetainedCache>,
@@ -441,7 +441,7 @@ impl Ext4Filesystem {
             closed_mapping: Mutex::new(None),
             closed_mapping_ino: AtomicU32::new(0),
             metadata_cache: Mutex::new(lru::LruCache::new(NonZeroUsize::new(256).unwrap())),
-            metadata_absent: AtomicU32::new(0),
+            metadata_absent: [const { AtomicU32::new(0) }; 256],
             retained_files: Mutex::new(RetainedCache::new(file_limit, page_limit)),
             retained_io: Default::default(),
             #[cfg(feature = "times")]
@@ -473,34 +473,53 @@ impl Ext4Filesystem {
 
     // The caller holds inner, so consecutive edits of the same directory
     // can reuse a previous eviction until the next metadata publication.
+    #[inline(always)]
+    fn is_metadata_absent(&self, ino: u32) -> bool {
+        ino != 0 && self.metadata_absent[(ino as usize) & 255].load(Ordering::Relaxed) == ino
+    }
+
+    #[inline(always)]
+    fn mark_metadata_absent(&self, ino: u32) {
+        if ino != 0 {
+            self.metadata_absent[(ino as usize) & 255].store(ino, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    fn clear_metadata_absent(&self, ino: u32) {
+        let slot = &self.metadata_absent[(ino as usize) & 255];
+        if slot.load(Ordering::Relaxed) == ino {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
     #[inline]
     pub(super) fn invalidate_metadata_inode(&self, ino: u32) {
-        if ino != 0 && self.metadata_absent.load(Ordering::Relaxed) == ino {
+        if self.is_metadata_absent(ino) {
             return;
         }
         self.metadata_cache.lock().pop(&ino);
-        self.metadata_absent.store(ino, Ordering::Relaxed);
+        self.mark_metadata_absent(ino);
     }
 
     pub(super) fn invalidate_metadata_pair(&self, a: u32, b: u32) {
         let mut cache = self.metadata_cache.lock();
         cache.pop(&a);
         cache.pop(&b);
-        self.metadata_absent.store(a, Ordering::Relaxed);
+        self.mark_metadata_absent(a);
+        self.mark_metadata_absent(b);
     }
 
     // All LRU insertions, including inode reuse, revoke a matching absence.
     fn publish_metadata(&self, cache: &mut lru::LruCache<u32, Metadata>, ino: u32, metadata: Metadata) {
-        if self.metadata_absent.load(Ordering::Relaxed) == ino {
-            self.metadata_absent.store(0, Ordering::Relaxed);
-        }
+        self.clear_metadata_absent(ino);
         cache.put(ino, metadata);
     }
 
     pub(super) fn replace_metadata_inodes(&self, invalidate: u32, ino: u32, metadata: Metadata) {
         let mut cache = self.metadata_cache.lock();
         cache.pop(&invalidate);
-        self.metadata_absent.store(invalidate, Ordering::Relaxed);
+        self.mark_metadata_absent(invalidate);
         self.publish_metadata(&mut cache, ino, metadata);
     }
 
@@ -616,7 +635,7 @@ impl Ext4Filesystem {
     ) -> bool {
         let Some(mut fs) = self.try_lock() else { return false };
         // Leave any required cache eviction to the ordinary growth path.
-        if self.metadata_absent.load(Ordering::Relaxed) != ino
+        if !self.is_metadata_absent(ino)
             || self.closed_mapping_ino.load(Ordering::Acquire) == ino
         {
             return false;
@@ -772,8 +791,7 @@ impl Ext4Filesystem {
         parent_ino: u32,
     ) -> Option<(usize, &mut LwExt4Filesystem)> {
         if self.inner.is_locked()
-            || parent_ino == 0
-            || self.metadata_absent.load(Ordering::Relaxed) != parent_ino
+            || !self.is_metadata_absent(parent_ino)
         {
             return None;
         }
@@ -798,8 +816,7 @@ impl Ext4Filesystem {
         key: axfs_ng_vfs::NameKey<'_>,
     ) -> Option<usize> {
         if self.inner.is_locked()
-            || parent_ino == 0
-            || self.metadata_absent.load(Ordering::Relaxed) != parent_ino
+            || !self.is_metadata_absent(parent_ino)
         {
             return None;
         }
@@ -825,8 +842,7 @@ impl Ext4Filesystem {
         generation: &'static core::sync::atomic::AtomicU64,
     ) -> Option<u32> {
         if self.inner.is_locked()
-            || parent_ino == 0
-            || self.metadata_absent.load(Ordering::Relaxed) != parent_ino
+            || !self.is_metadata_absent(parent_ino)
             || self.namespace_epoch(parent_ino).load(Ordering::Relaxed) != epoch
         {
             return None;
@@ -908,7 +924,7 @@ impl Ext4Filesystem {
         let fs = self.inner.try_lock()?;
         // Eviction could block or free a cache entry. Require a previous
         // eviction that is still valid under the same filesystem lock.
-        (parent != 0 && self.metadata_absent.load(Ordering::Relaxed) == parent)
+        self.is_metadata_absent(parent)
             .then_some(fs)
     }
 

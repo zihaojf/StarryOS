@@ -93,6 +93,7 @@ pub struct AddrSpace {
     last_group_fault: VirtAddr,
     next_file_fault: Option<VirtAddr>,
     file_window: usize,
+    fresh_anon: Option<VirtAddrRange>,
 }
 
 impl AddrSpace {
@@ -155,7 +156,27 @@ impl AddrSpace {
             last_group_fault: VirtAddr::from(0),
             next_file_fault: None,
             file_window: 4,
+            fresh_anon: None,
         })
+    }
+
+    #[inline(always)]
+    fn invalidate_fresh(&mut self, start: VirtAddr, end: VirtAddr) {
+        if let Some(fresh) = self.fresh_anon
+            && start < fresh.end
+            && end > fresh.start
+        {
+            self.fresh_anon = None;
+        }
+    }
+
+    #[inline(always)]
+    fn invalidate_fresh_addr(&mut self, vaddr: VirtAddr) {
+        if let Some(fresh) = self.fresh_anon
+            && fresh.contains(vaddr)
+        {
+            self.fresh_anon = None;
+        }
     }
 
     fn validate_region(&self, start: VirtAddr, size: usize) -> AxResult {
@@ -294,6 +315,7 @@ impl AddrSpace {
         let offset = start_vaddr.as_usize() as isize - start_paddr.as_usize() as isize;
         let area = MemoryArea::new(start_vaddr, size, flags, Backend::new_linear(offset));
         self.areas.map(area, &mut self.pt, false)?;
+        self.invalidate_fresh(start_vaddr, start_vaddr + size);
         Ok(())
     }
 
@@ -306,6 +328,11 @@ impl AddrSpace {
         backend: Backend,
     ) -> AxResult {
         self.validate_region(start, size)?;
+        let is_fresh_anon = !populate
+            && matches!(
+                &backend,
+                Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K
+            );
 
         let area = MemoryArea::new(start, size, flags, backend);
         self.areas.map(area, &mut self.pt, false)?;
@@ -313,7 +340,12 @@ impl AddrSpace {
             self.mmap_hint = start + size;
         }
         if populate {
+            self.invalidate_fresh(start, start + size);
             self.populate_area(start, size, flags)?;
+        } else if is_fresh_anon {
+            self.fresh_anon = Some(VirtAddrRange::from_start_size(start, size));
+        } else {
+            self.invalidate_fresh(start, start + size);
         }
         Ok(())
     }
@@ -466,8 +498,16 @@ impl AddrSpace {
             self.brk_prefetch_left = 0;
             return;
         }
-        if self.brk_prefetch_left == 0 { return; }
-        self.brk_prefetch_left -= 1;
+        // Baozi-style: for contiguous 1-page heap growth inside the same
+        // 32-page (128 KiB) group, keep prefaulting the new tail page directly
+        // without taking a re-arming page fault every 16 pages.
+        let same_group = size == PAGE_SIZE_4K && ((start.as_usize() >> 12) & 31 != 0);
+        if self.brk_prefetch_left == 0 && !same_group {
+            return;
+        }
+        if self.brk_prefetch_left > 0 {
+            self.brk_prefetch_left -= 1;
+        }
 
         // The extension has committed under this same address-space lock.
         // Only install an empty 4K slot in an existing leaf table. If the
@@ -533,6 +573,7 @@ impl AddrSpace {
     ) -> AxResult {
         self.validate_region(start, size)?;
         let end = start + size;
+        self.invalidate_fresh(start, end);
 
         let mut modify = self.pt.cursor();
         while let Some(area) = self.areas.find(start) {
@@ -592,6 +633,7 @@ impl AddrSpace {
     /// are pinned by SharedPages, so the hint cannot reclaim those frames.
     pub fn discard_pages(&mut self, start: VirtAddr, size: usize) -> AxResult {
         self.validate_region(start, size)?;
+        self.invalidate_fresh(start, start + size);
         // The same containment proof as prepare_edges: both boundaries
         // lie in a single base-page VMA too small to hold a complete THP.
         if size != 0 && let Some(area) = self.areas.find(start)
@@ -629,6 +671,7 @@ impl AddrSpace {
     /// aligned.
     pub fn unmap(&mut self, start: VirtAddr, size: usize) -> AxResult {
         self.validate_region(start, size)?;
+        self.invalidate_fresh(start, start + size);
 
         self.prepare_edges(start, size, None)?;
         self.areas.unmap(start, size, &mut self.pt)?;
@@ -709,6 +752,91 @@ impl AddrSpace {
         Some((paddr, (page_size as usize) - off))
     }
 
+    /// Visit contiguous present 4 KiB user-writable physical runs covering
+    /// `[start, start + len)` in a single leaf-table traversal.
+    pub fn visit_user_writable_4k_runs(
+        &mut self,
+        start: VirtAddr,
+        len: usize,
+        visit: impl FnMut(PhysAddr, usize) -> bool,
+    ) -> bool {
+        self.pt
+            .cursor()
+            .visit_user_writable_4k_runs(start, start + len, visit)
+    }
+
+    /// Write-protect a range of private anonymous 4 KiB COW pages and record
+    /// their exact raw PTE values and `'static` frame counter addresses.
+    pub fn arm_readonly_private_4k(
+        &mut self,
+        start: VirtAddr,
+        pages: usize,
+        out_raw: &mut [u64],
+        out_ctrs: &mut [usize],
+    ) -> bool {
+        if pages == 0 || pages > out_raw.len() || pages > out_ctrs.len() || !start.is_aligned_4k() {
+            return false;
+        }
+        let Some(area) = self.areas.find(start) else {
+            return false;
+        };
+        let end = start + pages * PAGE_SIZE_4K;
+        if end > area.end()
+            || !area.flags().contains(MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE)
+            || !matches!(area.backend(), Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K)
+        {
+            return false;
+        }
+        let _guard = kernel_guard::NoPreempt::new();
+        let mut pt = self.pt.cursor();
+        let count = pt.arm_exact_ro_4k(
+            start,
+            end,
+            &mut out_raw[..pages],
+            &mut out_ctrs[..pages],
+            backend::cow::is_private_frame,
+        );
+        if count != pages {
+            return false;
+        }
+        for slot in &mut out_ctrs[..pages] {
+            *slot = backend::cow::frame_counter_addr(PhysAddr::from(*slot));
+        }
+        true
+    }
+
+    /// Verify that `[start, start + expected_raw.len() * 4K)` still belongs to a
+    /// private anonymous 4 KiB writable COW VMA and every page matches its exact
+    /// armed raw PTE word and unshared `'static` frame counter.
+    pub fn verify_readonly_private_4k(
+        &mut self,
+        start: VirtAddr,
+        expected_raw: &[u64],
+        expected_ctrs: &[usize],
+    ) -> bool {
+        if expected_raw.is_empty()
+            || expected_raw.len() != expected_ctrs.len()
+            || !start.is_aligned_4k()
+        {
+            return false;
+        }
+        let Some(area) = self.areas.find(start) else {
+            return false;
+        };
+        if start + expected_raw.len() * PAGE_SIZE_4K > area.end()
+            || !area.flags().contains(MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE)
+            || !matches!(area.backend(), Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K)
+        {
+            return false;
+        }
+        self.pt
+            .cursor()
+            .matches_exact_raw_ro_4k(start, expected_raw, |idx| unsafe {
+                // SAFETY: `expected_ctrs[idx]` came from `arm_readonly_private_4k`.
+                backend::cow::is_private_counter_addr(expected_ctrs[idx])
+            })
+    }
+
     pub fn read(&self, start: VirtAddr, buf: &mut [u8]) -> AxResult {
         self.process_area_data(start, buf.len(), MappingFlags::READ, |src, offset, read_size| unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), buf.as_mut_ptr().add(offset), read_size);
@@ -733,6 +861,14 @@ impl AddrSpace {
     /// aligned.
     pub fn protect(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
         self.validate_region(start, size)?;
+        if size != 0
+            && self.fresh_anon.is_some_and(|r| r.start <= start && start + size <= r.end)
+        {
+            self.areas
+                .protect_meta_only(start, size, |old| (old != flags).then_some(flags))?;
+            return Ok(());
+        }
+        self.invalidate_fresh(start, start + size);
 
         self.prepare_edges(start, size, Some(flags))?;
         self.areas
@@ -783,6 +919,7 @@ impl AddrSpace {
         }
         self.next_file_fault = None;
         self.file_window = 4;
+        self.fresh_anon = None;
         self.mmap_hint = self.base();
         self.heap_writes = HeapWrites::default();
         #[cfg(target_arch = "riscv64")]
@@ -895,6 +1032,7 @@ impl AddrSpace {
         &mut self, vaddr: VirtAddr, access: PageFaultFlags,
         _irq: &kernel_guard::NoPreemptIrqSave,
     ) -> bool {
+        self.invalidate_fresh_addr(vaddr);
         let Some(area) = self.areas.find(vaddr) else { return false };
         let flags = area.flags();
         if !flags.contains(access) { return false; }
@@ -976,8 +1114,20 @@ impl AddrSpace {
             return true;
         }
         if flags.contains(MappingFlags::WRITE) || !cow.has_snapshots() { return false; }
-        let count = (area.end() - page) / PAGE_SIZE_4K;
-        cow.map_ro_file_followers::<true>(page, count, flags, &mut self.pt.cursor()) != 0
+        match cow.try_has_compact_ws() {
+            Some(true) => {
+                let ok = cow.map_ro_file_followers::<true>(page, 1, flags, &mut self.pt.cursor()) != 0;
+                if ok {
+                    cow.try_record_ws_ro(page);
+                }
+                ok
+            }
+            None => false,
+            Some(false) => {
+                let count = (area.end() - page) / PAGE_SIZE_4K;
+                cow.map_ro_file_followers::<true>(page, count, flags, &mut self.pt.cursor()) != 0
+            }
+        }
     }
 
     /// Handles a page fault at the given address.
@@ -990,6 +1140,7 @@ impl AddrSpace {
         if !self.va_range.contains(vaddr) {
             return false;
         }
+        self.invalidate_fresh_addr(vaddr);
         if let Some(area) = self.areas.find(vaddr) {
             let flags = area.flags();
             if flags.contains(access_flags) {
@@ -1113,7 +1264,9 @@ impl AddrSpace {
                 }
                 let page_size = area.backend().page_size();
                 if let Backend::Cow(cow) = area.backend()
-                    && !flags.contains(MappingFlags::WRITE) && cow.has_snapshots()
+                    && !flags.contains(MappingFlags::WRITE)
+                    && cow.has_snapshots()
+                    && !cow.has_compact_ws()
                 {
                     let page = vaddr.align_down_4k();
                     let count = (area.end() - page) / PAGE_SIZE_4K;
@@ -1125,7 +1278,10 @@ impl AddrSpace {
                 }
                 #[cfg(target_arch = "loongarch64")]
                 if let Backend::Cow(cow) = area.backend()
-                    && !flags.contains(MappingFlags::WRITE) && page_size == PageSize::Size4K {
+                    && !flags.contains(MappingFlags::WRITE)
+                    && !cow.has_compact_ws()
+                    && page_size == PageSize::Size4K
+                {
                     let base = VirtAddr::from(vaddr.as_usize() & !0x3fff);
                     if base >= area.start() && base + 16384 <= area.end()
                         && cow.prefault_elf_block(
@@ -1169,7 +1325,7 @@ impl AddrSpace {
                             };
                             self.next_file_fault = Some(first + extra * PAGE_SIZE_4K);
                         }
-                        Backend::Cow(cow) if !flags.contains(MappingFlags::WRITE) => {
+                        Backend::Cow(cow) if !flags.contains(MappingFlags::WRITE) && !cow.has_compact_ws() => {
                             let extra = if cow.has_snapshots() {
                                 // The faulting page was cold. The rest of the window
                                 // may still be present in the page cache.
@@ -1201,10 +1357,20 @@ impl AddrSpace {
                 }
                 return match populate_result {
                     Ok((n, callback)) => {
+                        let record_ws = if n > 0 {
+                            if let Backend::Cow(cow) = area.backend()
+                                && cow.has_working_set()
+                            {
+                                cow.record_ws_fault(vaddr, flags);
+                            }
+                            true
+                        } else {
+                            false
+                        };
                         if let Some(cb) = callback {
                             cb(self);
                         }
-                        if n == 0 {
+                        if !record_ws {
                             // LA can cache the invalid half of an adjacent TLB pair.
                             // A subsequent eager mapping (e.g. shared memory) needs
                             // no demand population. The invalid-entry trap already
@@ -1235,12 +1401,15 @@ impl AddrSpace {
     /// size, then iterates over all memory areas in the original address
     /// space to copy or share their mappings into the new one.
     pub fn try_clone(&mut self) -> AxResult<Arc<Mutex<Self>>> {
+        self.fresh_anon = None;
         let new_aspace = Arc::new(Mutex::new(Self::new_empty(self.base(), self.size())?));
         let new_aspace_clone = new_aspace.clone();
 
         let mut guard = new_aspace.lock();
 
         let mut self_modify = self.pt.cursor();
+        let aspace = guard.deref_mut();
+        let mut child_cursor = aspace.pt.cursor();
         for area in self.areas.iter() {
             if axtask::future::rt_timer_due() {
                 self_modify.flush();
@@ -1250,21 +1419,23 @@ impl AddrSpace {
                 area.va_range(),
                 area.flags(),
                 &mut self_modify,
-                &mut guard.pt.cursor(),
+                &mut child_cursor,
                 &new_aspace_clone,
             )?;
 
             let new_area = MemoryArea::new(area.start(), area.size(), area.flags(), new_backend);
-            let aspace = guard.deref_mut();
             if matches!(new_area.backend(), Backend::Cow(_)) {
                 // clone_map installed exactly the parent's resident pages.
                 // Replaying the file fault-around hook here could populate
                 // cold pages that the parent never touched.
                 aspace.areas.append_mapped(new_area)?;
             } else {
+                drop(child_cursor);
                 aspace.areas.map(new_area, &mut aspace.pt, false)?;
+                child_cursor = aspace.pt.cursor();
             }
         }
+        drop(child_cursor);
         drop(guard);
 
         Ok(new_aspace)

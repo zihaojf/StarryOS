@@ -329,15 +329,15 @@ impl<B: MappingBackend> MemorySet<B> {
         Ok(())
     }
 
-    fn protect_area_entry(
+    fn protect_area_entry<const TOUCH_PT: bool>(
         area_start: B::Addr,
         area: &mut MemoryArea<B>,
         start: B::Addr,
         end: B::Addr,
         size: usize,
         update_flags: &impl Fn(B::Flags) -> Option<B::Flags>,
-        page_table: &mut B::PageTable,
-        to_insert: &mut Vec<(B::Addr, MemoryArea<B>)>,
+        page_table: Option<&mut B::PageTable>,
+        on_insert: &mut impl FnMut(B::Addr, MemoryArea<B>),
     ) -> MappingResult {
         let area_end = area.end();
         if area_end <= start || area_start >= end {
@@ -349,7 +349,9 @@ impl<B: MappingBackend> MemorySet<B> {
         if area_start >= start && area_end <= end {
             // [   prot   ]
             //   [ area ]
-            area.protect_area(new_flags, page_table)?;
+            if TOUCH_PT {
+                area.protect_area(new_flags, page_table.unwrap())?;
+            }
             area.set_flags(new_flags);
         } else if area_start < start && area_end > end {
             //        [ prot ]
@@ -359,27 +361,104 @@ impl<B: MappingBackend> MemorySet<B> {
 
             let mut middle_part =
                 MemoryArea::new(start, size, area.flags(), area.backend().clone());
-            middle_part.protect_area(new_flags, page_table)?;
+            if TOUCH_PT {
+                middle_part.protect_area(new_flags, page_table.unwrap())?;
+            }
             middle_part.set_flags(new_flags);
 
-            to_insert.push((right_part.start(), right_part));
-            to_insert.push((middle_part.start(), middle_part));
+            on_insert(right_part.start(), right_part);
+            on_insert(middle_part.start(), middle_part);
         } else if area_end > end {
             // [    prot ]
             //   [  area | right ]
             let right_part = area.split(end).unwrap();
-            area.protect_area(new_flags, page_table)?;
+            if TOUCH_PT {
+                area.protect_area(new_flags, page_table.unwrap())?;
+            }
             area.set_flags(new_flags);
 
-            to_insert.push((right_part.start(), right_part));
+            on_insert(right_part.start(), right_part);
         } else {
             //        [ prot    ]
             // [ left |  area ]
             let mut right_part = area.split(start).unwrap();
-            right_part.protect_area(new_flags, page_table)?;
+            if TOUCH_PT {
+                right_part.protect_area(new_flags, page_table.unwrap())?;
+            }
             right_part.set_flags(new_flags);
 
-            to_insert.push((right_part.start(), right_part));
+            on_insert(right_part.start(), right_part);
+        }
+        Ok(())
+    }
+
+    fn protect_inner<const TOUCH_PT: bool>(
+        &mut self,
+        start: B::Addr,
+        size: usize,
+        update_flags: impl Fn(B::Flags) -> Option<B::Flags>,
+        mut page_table: Option<&mut B::PageTable>,
+    ) -> MappingResult {
+        self.last_find.set(None);
+        self.extend_hint.set(None);
+        let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
+        if size == 0 {
+            return Ok(());
+        }
+        // Single-VMA fast path: stack-allocate at most two split segments
+        // to avoid a heap Vec allocation on every mprotect split.
+        let mut first_ins: [Option<(B::Addr, MemoryArea<B>)>; 2] = [None, None];
+        let mut first_len = 0usize;
+        let mut covered = false;
+        if let Some((&area_start, area)) = self.areas.range_mut(..=start).next_back() {
+            if area.end() > start {
+                covered = area.end() >= end;
+                Self::protect_area_entry::<TOUCH_PT>(
+                    area_start,
+                    area,
+                    start,
+                    end,
+                    size,
+                    &update_flags,
+                    page_table.as_deref_mut(),
+                    &mut |k, v| {
+                        first_ins[first_len] = Some((k, v));
+                        first_len += 1;
+                    },
+                )?;
+            }
+        }
+        if covered {
+            for slot in &mut first_ins[..first_len] {
+                if let Some((k, v)) = slot.take() {
+                    self.areas.insert(k, v);
+                }
+            }
+            return Ok(());
+        }
+        let mut to_insert = Vec::new();
+        for slot in &mut first_ins[..first_len] {
+            if let Some(pair) = slot.take() {
+                to_insert.push(pair);
+            }
+        }
+        {
+            use core::ops::Bound::Excluded;
+            for (&area_start, area) in self.areas.range_mut((Excluded(start), Excluded(end))) {
+                Self::protect_area_entry::<TOUCH_PT>(
+                    area_start,
+                    area,
+                    start,
+                    end,
+                    size,
+                    &update_flags,
+                    page_table.as_deref_mut(),
+                    &mut |k, v| to_insert.push((k, v)),
+                )?;
+            }
+        }
+        if !to_insert.is_empty() {
+            self.areas.extend(to_insert);
         }
         Ok(())
     }
@@ -400,36 +479,17 @@ impl<B: MappingBackend> MemorySet<B> {
         update_flags: impl Fn(B::Flags) -> Option<B::Flags>,
         page_table: &mut B::PageTable,
     ) -> MappingResult {
-        self.last_find.set(None);
-        self.extend_hint.set(None);
-        let end = start.checked_add(size).ok_or(MappingError::InvalidParam)?;
-        if size == 0 {
-            return Ok(());
-        }
-        // Include an exact start in the predecessor lookup. A protection
-        // change contained in one VMA needs no second range search.
-        let mut to_insert = Vec::new();
-        let mut covered = false;
-        if let Some((&area_start, area)) = self.areas.range_mut(..=start).next_back() {
-            if area.end() > start {
-                covered = area.end() >= end;
-                Self::protect_area_entry(
-                    area_start, area, start, end, size, &update_flags, page_table, &mut to_insert,
-                )?;
-            }
-        }
-        if !covered {
-            use core::ops::Bound::Excluded;
-            for (&area_start, area) in self.areas.range_mut((Excluded(start), Excluded(end))) {
-                Self::protect_area_entry(
-                    area_start, area, start, end, size, &update_flags, page_table, &mut to_insert,
-                )?;
-            }
-        }
-        if !to_insert.is_empty() {
-            self.areas.extend(to_insert);
-        }
-        Ok(())
+        self.protect_inner::<true>(start, size, update_flags, Some(page_table))
+    }
+
+    /// Update VMA flags only, for ranges proven to contain no page-table entries.
+    pub fn protect_meta_only(
+        &mut self,
+        start: B::Addr,
+        size: usize,
+        update_flags: impl Fn(B::Flags) -> Option<B::Flags>,
+    ) -> MappingResult {
+        self.protect_inner::<false>(start, size, update_flags, None)
     }
 }
 

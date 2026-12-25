@@ -839,7 +839,7 @@ impl BurstZeroes {
         &mut self, start: usize, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
     ) -> Option<usize> {
         let mut scan = len;
-        if (PAGE_SIZE_4K..=16 * 1024).contains(&len) && len & 127 == 0 && start & 7 == 0 {
+        let checked = if (PAGE_SIZE_4K..=16 * 1024).contains(&len) && len & 127 == 0 && start & 7 == 0 {
             if self.start != start || self.len != len {
                 check_access(start, len).ok()?;
                 let curr = current();
@@ -852,15 +852,50 @@ impl BurstZeroes {
                 self.len = len;
             }
             scan = self.scan;
-        }
+            true
+        } else if self.start == start && self.len == len {
+            true
+        } else {
+            check_access(start, len).ok()?;
+            self.start = start;
+            self.len = len;
+            self.scan = len;
+            true
+        };
         if scan != 0 {
             // Writable pages, including the partial first page, are checked
             // every time. A failed load or nonzero byte retries normal write.
-            VmBytes::new(start as *const u8, scan).take_resident_zeroes(guard)?;
+            let mut buf = VmBytes::new(start as *const u8, scan);
+            if checked {
+                buf.scan_zeroes::<true, false>(16 * 1024)?;
+            } else {
+                buf.take_resident_zeroes(guard)?;
+            }
         }
         Some(len)
     }
+
+    #[inline(always)]
+    pub(crate) fn last_scan_len(&self) -> usize {
+        self.scan
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_asm_zero_scan() -> bool {
+        #[cfg(target_arch = "loongarch64")]
+        {
+            // Populated on the first `scan_zeroes` call; 2 means LASX is supported.
+            HAS_LASX_CACHE.load(core::sync::atomic::Ordering::Relaxed) == 2
+        }
+        #[cfg(not(target_arch = "loongarch64"))]
+        {
+            true
+        }
+    }
 }
+
+#[cfg(all(target_arch = "loongarch64", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+static HAS_LASX_CACHE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// A read-only buffer in the VM's memory.
 ///
@@ -877,7 +912,7 @@ impl VmBytes {
     /// Consume a complete zero-filled range, or leave the cursor untouched.
     /// The ordinary copy handles nonzero data, faults and partial writes.
     pub(crate) fn take_zeroes(&mut self, limit: usize) -> Option<usize> {
-        self.scan_zeroes::<false>(limit)
+        self.scan_zeroes::<false, true>(limit)
     }
 
     /// A miss leaves every byte for the normal path, including on a page
@@ -888,10 +923,10 @@ impl VmBytes {
     ) -> Option<usize> {
         let _ = guard;
         debug_assert!(!current().as_thread().is_accessing_user_memory());
-        self.scan_zeroes::<true>(16 * 1024)
+        self.scan_zeroes::<true, true>(16 * 1024)
     }
 
-    fn scan_zeroes<const RESIDENT: bool>(&mut self, limit: usize) -> Option<usize> {
+    fn scan_zeroes<const RESIDENT: bool, const CHECK_BOUNDS: bool>(&mut self, limit: usize) -> Option<usize> {
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         {
             let start = self.ptr.addr();
@@ -899,20 +934,28 @@ impl VmBytes {
             if len < 512 || len > limit || len & 63 != 0 || start & 7 != 0 {
                 return None;
             }
-            check_access(start, len).ok()?;
+            if CHECK_BOUNDS {
+                check_access(start, len).ok()?;
+            }
             #[cfg(target_arch = "loongarch64")]
             {
-                let mut has_lasx: usize;
-                unsafe {
-                    core::arch::asm!(
-                        "li.w {tmp}, 2",
-                        "cpucfg {tmp}, {tmp}",
-                        "andi {tmp}, {tmp}, 0x80",
-                        tmp = out(reg) has_lasx,
-                        options(nomem, nostack),
-                    );
+                use core::sync::atomic::Ordering;
+                let mut has_lasx = HAS_LASX_CACHE.load(Ordering::Relaxed);
+                if has_lasx == 0 {
+                    let v: usize;
+                    unsafe {
+                        core::arch::asm!(
+                            "li.w {tmp}, 2",
+                            "cpucfg {tmp}, {tmp}",
+                            "andi {tmp}, {tmp}, 0x80",
+                            tmp = out(reg) v,
+                            options(nomem, nostack),
+                        );
+                    }
+                    has_lasx = if v != 0 { 2 } else { 1 };
+                    HAS_LASX_CACHE.store(has_lasx, Ordering::Relaxed);
                 }
-                if has_lasx != 0 {
+                if has_lasx == 2 {
                     let _irq = kernel_guard::NoPreemptIrqSave::new();
                     // Only aligned vectors in the middle. The scalar edges
                     // together contain at most four words. Resolve any faults

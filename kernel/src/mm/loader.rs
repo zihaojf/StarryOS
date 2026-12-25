@@ -21,7 +21,10 @@ use uluru::LRUCache;
 
 use crate::{
     config::{USER_SPACE_BASE, USER_SPACE_SIZE},
-    mm::aspace::{AddrSpace, Backend, ElfEntryPage, ElfPages},
+    mm::aspace::{
+        AddrSpace, Backend, ELF_WS_RO_CAP, ELF_WS_RW_CAP, ElfEntryPage, ElfPages, ElfWsPage,
+        SharedElfWorkingSet, install_elf_ro_ws, install_elf_rw_page,
+    },
 };
 
 /// Creates a new empty user address space.
@@ -91,6 +94,27 @@ fn map_elf<'a>(
     let elf_parser = ELFParser::new(entry.borrow_elf(), base).map_err(|_| AxError::InvalidData)?;
     let cache = entry.borrow_cache();
 
+    let ws = entry.borrow_ws();
+    let (warm, ro_ws, rw_ws) = {
+        let mut guard = ws.lock();
+        let warm = guard.exec_count >= 1;
+        guard.exec_count = guard.exec_count.saturating_add(1);
+        let ro: SmallVec<[ElfWsPage; ELF_WS_RO_CAP]> = guard.ro_pages.iter().copied().collect();
+        let rw: SmallVec<[ElfWsPage; ELF_WS_RW_CAP]> = guard.rw_pages.iter().copied().collect();
+        (warm, ro, rw)
+    };
+
+    struct LoadSeg {
+        seg_start: usize,
+        page_start: usize,
+        page_end: usize,
+        file_offset: u64,
+        file_end: u64,
+        flags: MappingFlags,
+        ro_shared: bool,
+    }
+    let mut segs: SmallVec<[LoadSeg; 8]> = SmallVec::new();
+
     for ph in elf_parser
         .headers()
         .ph
@@ -110,6 +134,8 @@ fn map_elf<'a>(
         let seg_align_size =
             (ph.mem_size as usize + seg_pad + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
         let seg_start = VirtAddr::from_usize(vaddr);
+        let seg_flags = mapping_flags(ph.flags);
+        let ro_shared = !ph.flags.is_write() && seg_pad == 0;
 
         // Note that `offset` might not be aligned to 4K here, and it's
         // backend's responsibility to properly handle it.
@@ -119,8 +145,9 @@ fn map_elf<'a>(
             FileBackend::Cached(cache.clone()),
             ph.offset,
             Some(ph.offset + ph.file_size),
-        );
-        let backend = if !ph.flags.is_write() && seg_pad == 0 {
+        )
+        .with_elf_ws(ws.clone());
+        let backend = if ro_shared {
             backend.with_elf_pages(entry.borrow_pages().clone())
         } else {
             backend
@@ -128,16 +155,26 @@ fn map_elf<'a>(
         uspace.map(
             seg_start.align_down_4k(),
             seg_align_size,
-            mapping_flags(ph.flags),
+            seg_flags,
             false,
             backend,
         )?;
+        segs.push(LoadSeg {
+            seg_start: vaddr,
+            page_start: seg_start.align_down_4k().as_usize(),
+            page_end: seg_start.align_down_4k().as_usize() + seg_align_size,
+            file_offset: ph.offset,
+            file_end: ph.offset + ph.file_size,
+            flags: seg_flags,
+            ro_shared,
+        });
 
         let pc = elf_parser.entry();
-        if (!cfg!(target_arch = "loongarch64")
-            || !static_exec
-            || (pc & !0x3fff) < vaddr
-            || ((pc & !0x3fff) - vaddr).saturating_add(16384) > ph.file_size as usize)
+        if !warm
+            && (!cfg!(target_arch = "loongarch64")
+                || !static_exec
+                || (pc & !0x3fff) < vaddr
+                || ((pc & !0x3fff) - vaddr).saturating_add(16384) > ph.file_size as usize)
             && ph.flags.is_execute()
             && !ph.flags.is_write()
             && pc.checked_sub(vaddr).is_some_and(|off| (off as u64) < ph.file_size)
@@ -165,17 +202,73 @@ fn map_elf<'a>(
                 let file_offset = ph.offset + (start - vaddr) as u64;
                 let bytes = (ph.file_size - (start - vaddr) as u64).min((PAGE_SIZE_4K - pad) as u64);
                 // Do not fault in a cold page or expose bytes beyond a shortened file.
+                let mut installed = false;
                 cache.with_resident_snapshot(file_offset, bytes as usize, |id, data| {
-                    let _ = ElfEntryPage::install(
+                    installed = ElfEntryPage::install(
                         slot,
                         (id, file_offset),
                         data,
                         pad,
                         page,
-                        mapping_flags(ph.flags),
+                        seg_flags,
                         &mut uspace.page_table_mut().cursor(),
-                    );
+                    )
+                    .is_ok();
                 });
+                if installed {
+                    ws.lock().record_ro(page.as_usize());
+                }
+            }
+        }
+    }
+
+    if warm && (!ro_ws.is_empty() || !rw_ws.is_empty()) {
+        let mut pt = uspace.page_table_mut().cursor();
+        let pages = entry.borrow_pages();
+        let mut i = 0usize;
+        while i < ro_ws.len() {
+            let start = ro_ws[i].vaddr;
+            if let Some(seg) = segs
+                .iter()
+                .find(|s| s.ro_shared && start >= s.page_start && start < s.page_end)
+            {
+                let mut count = 1usize;
+                while i + count < ro_ws.len() {
+                    let next = ro_ws[i + count].vaddr;
+                    if next == start + count * PAGE_SIZE_4K && next < seg.page_end {
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let _ = install_elf_ro_ws(
+                    pages,
+                    cache,
+                    (seg.seg_start, seg.file_offset, seg.file_end),
+                    VirtAddr::from_usize(start),
+                    count,
+                    seg.flags,
+                    &mut pt,
+                );
+                i += count;
+            } else {
+                i += 1;
+            }
+        }
+        for p in &rw_ws {
+            if let Some(seg) = segs
+                .iter()
+                .find(|s| s.flags.contains(MappingFlags::WRITE) && p.vaddr >= s.page_start && p.vaddr < s.page_end)
+            {
+                let _ = install_elf_rw_page(
+                    cache,
+                    seg.seg_start,
+                    seg.file_offset,
+                    seg.file_end,
+                    VirtAddr::from_usize(p.vaddr),
+                    seg.flags,
+                    &mut pt,
+                );
             }
         }
     }
@@ -191,6 +284,7 @@ fn map_elf_error(err: &'static str) -> AxError {
 #[self_referencing]
 struct ElfCacheEntry {
     pages: ElfPages,
+    ws: SharedElfWorkingSet,
     entry_page: RefCell<[Option<ElfEntryPage>; 4]>,
     cache: CachedFile,
     data: Vec<u8>,
@@ -208,6 +302,7 @@ impl ElfCacheEntry {
         let read = cache.read_at(&mut data[..], 0)?;
         data.truncate(read);
         let mut entry = match ElfCacheEntry::try_new_or_recover::<AxError>(
+            Default::default(),
             Default::default(),
             RefCell::new(Default::default()),
             cache.clone(),

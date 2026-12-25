@@ -65,7 +65,7 @@ trap_vector_fast:
     bnez    t0, .Lfast_check_read
     LDR     t0, t1, 16
     LDR     t0, t0, 1
-    bne     a0, t0, .Lfast_check_file_burst
+    bne     a0, t0, .Lfast_check_create_write
     sltiu   t0, a2, 65
     beqz    t0, .Lfast_call
     beqz    a1, .Lfast_call
@@ -152,6 +152,8 @@ trap_vector_fast:
 
 .Lfast_check_unlink:
     // Ultra-fast in-assembly __NR_unlinkat (35) for active FlatArena burst.
+    // Sequential hits only clear slot.word and advance cursor; sectors/dir_bytes/
+    // removed/remaining are settled once on burst exit in commit_flat_asm_view.
     addi    t0, a7, -35
     bnez    t0, .Lfast_check_create
     LDR     t0, t1, 16
@@ -168,8 +170,6 @@ trap_vector_fast:
     bltu    t2, a1, .Lfast_call
     srli    t2, t2, 38
     bnez    t2, .Lfast_call
-    LDR     t2, t0, 15
-    beqz    t2, .Lfast_call
     STR     t3, sp, 28
     STR     t4, sp, 29
     STR     t5, sp, 30
@@ -177,84 +177,91 @@ trap_vector_fast:
     LDR     t3, t0, 13
     LDR     t4, t0, 14
     bgeu    t3, t4, .Lfast_unlink_bail
+    // Switch to kernel stack without touching sepc/sstatus until hit commit.
     csrrw   t2, sscratch, zero
     STR     t2, sp, 2
-    csrr    t2, sepc
-    STR     t2, sp, 32
-    csrr    t2, sstatus
-    STR     t2, sp, 33
     mv      t2, sp
     mv      sp, t1
-    // Loop over full prefix words: prefix_idx in [0..=5] (prefix_idx=5 requires shift==0).
+    // Unrolled full-prefix word comparison for prefix_idx in [0..=5].
+    // Hot order from probe: p3 (48%), p5 (34%), p4 (15%), p2 (3%), p1 (0%).
     LDR     t6, t0, 19
-    li      t1, 6
-    bgeu    t6, t1, .Lfast_unlink_fault
-    mv      t1, a1
-    addi    t3, t0, 22 * XLENB
-    beqz    t6, .Lfast_unl_last
-.Lfast_unl_loop:
-11: ld      t4, 0(t1)
-    ld      t5, 0(t3)
+    li      t1, 3
+    beq     t6, t1, .Lfast_unl_p3
+    li      t1, 5
+    beq     t6, t1, .Lfast_unl_p5
+    li      t1, 4
+    beq     t6, t1, .Lfast_unl_p4
+    li      t1, 2
+    beq     t6, t1, .Lfast_unl_p2
+    li      t1, 1
+    beq     t6, t1, .Lfast_unl_p1
+    bnez    t6, .Lfast_unlink_fault
+    li      t1, 0
+    j       .Lfast_unl_last
+.Lfast_unl_p5:
+115: ld     t4, 32(a1)
+    LDR     t5, t0, 26
     bne     t4, t5, .Lfast_unlink_fault
-    addi    t1, t1, 8
-    addi    t3, t3, 8
-    addi    t6, t6, -1
-    bnez    t6, .Lfast_unl_loop
+.Lfast_unl_p4:
+114: ld     t4, 24(a1)
+    LDR     t5, t0, 25
+    bne     t4, t5, .Lfast_unlink_fault
+.Lfast_unl_p3:
+113: ld     t4, 16(a1)
+    LDR     t5, t0, 24
+    bne     t4, t5, .Lfast_unlink_fault
+.Lfast_unl_p2:
+112: ld     t4, 8(a1)
+    LDR     t5, t0, 23
+    bne     t4, t5, .Lfast_unlink_fault
+.Lfast_unl_p1:
+111: ld     t4, 0(a1)
+    LDR     t5, t0, 22
+    bne     t4, t5, .Lfast_unlink_fault
+    slli    t1, t6, 3
 .Lfast_unl_last:
+    add     t1, a1, t1
 12: ld      t4, 0(t1)
     LDR     t6, t0, 20
     beqz    t6, .Lfast_unl_cmp
-    ld      t5, 0(t3)
-    LDR     t3, t0, 21
-    and     t3, t4, t3
-    bne     t3, t5, .Lfast_unlink_fault
-    // Check for NUL byte in t4 before loading next word.
-    li      t3, 0x0101010101010101
-    sub     t5, t4, t3
-    slli    t3, t3, 7
-    not     t4, t4
-    and     t5, t5, t4
-    not     t4, t4
-    and     t5, t5, t3
+    // Check partial prefix bytes in word t4 against words[prefix_idx].
+    addi    t5, t0, 22 * XLENB
+    add     t5, t5, t1
+    sub     t5, t5, a1
+    ld      t5, 0(t5)
+    LDR     t1, t0, 21
+    and     t1, t4, t1
+    bne     t1, t5, .Lfast_unlink_fault
     srl     t4, t4, t6
+    // If shift > 40 (48 or 56), load next word so t4 holds >= 3 leaf bytes.
+    sltiu   t5, t6, 41
     bnez    t5, .Lfast_unl_cmp
+    // Recompute t1 = a1 + (prefix_idx << 3) for the protected 8(t1) load.
+    LDR     t5, t0, 19
+    slli    t5, t5, 3
+    add     t1, a1, t5
 13: ld      t5, 8(t1)
     li      t1, 64
     sub     t1, t1, t6
     sll     t5, t5, t1
     or      t4, t4, t5
 .Lfast_unl_cmp:
-    beqz    t4, .Lfast_unlink_fault
-    LDR     t3, t0, 13
-    // slot_ptr = files_ptr + (cursor << 4)
-    LDR     t5, t0, 12
+    // t3 still holds cursor from header check; slot_ptr = files_ptr + (cursor << 4).
+    LDR     t1, t0, 12
     slli    t6, t3, 4
-    add     t5, t5, t6
-    ld      t6, 0(t5)
+    add     t1, t1, t6
+    ld      t6, 0(t1)
+    beqz    t6, .Lfast_unlink_fault
     bne     t6, t4, .Lfast_unl_norm
 .Lfast_unl_seq_hit:
-    // Sequential HIT! Clear slot.word, advance cursor, settle counters.
-    lbu     t4, 14(t5)
-    lbu     t6, 15(t5)
-    sd      zero, 0(t5)
+    // Sequential HIT: clear slot.word (keep sectors/dir_bytes for commit),
+    // advance cursor, return 0 directly without per-file accounting.
+    sd      zero, 0(t1)
     addi    t3, t3, 1
     STR     t3, t0, 13
-.Lfast_unl_acct:
-    LDR     t3, t0, 15
-    addi    t3, t3, -1
-    STR     t3, t0, 15
-    LDR     t3, t0, 16
-    addi    t3, t3, 1
-    STR     t3, t0, 16
-    LDR     t3, t0, 17
-    add     t3, t3, t4
-    STR     t3, t0, 17
-    LDR     t3, t0, 18
-    add     t3, t3, t6
-    STR     t3, t0, 18
     mv      sp, t2
     csrw    sscratch, sp
-    LDR     t0, sp, 32
+    csrr    t0, sepc
     addi    t0, t0, 4
     csrw    sepc, t0
     li      a0, 0
@@ -268,58 +275,22 @@ trap_vector_fast:
     LDR     sp, sp, 2
     sret
 .Lfast_unl_norm:
-    // Truncate leaf word at its first NUL byte (matching NameKey::probe_short)
-    // so trailing garbage after NUL in musl buffers still hits the slot.
-    li      t1, 0x0101010101010101
-    sub     t6, t4, t1
-    slli    t1, t1, 7
-    not     t4, t4
-    and     t6, t6, t4
-    not     t4, t4
-    and     t6, t6, t1
-    beqz    t6, .Lfast_unlink_fault
-    addi    t1, t6, -1
-    not     t6, t6
-    and     t1, t1, t6
-    and     t4, t4, t1
-    beqz    t4, .Lfast_unlink_fault
-    ld      t6, 0(t5)
-    beq     t6, t4, .Lfast_unl_seq_hit
-.Lfast_unl_hash:
-    // Out-of-order fallback: probe the compact 256B FlatArena index table.
-    LDR     t1, t0, 28
-    mul     t6, t4, t1
-    srli    t1, t6, 32
-    xor     t6, t6, t1
-    andi    t6, t6, 255
-    li      t3, 16
-.Lfast_unl_probe:
-    LDR     t1, t0, 27
-    add     t1, t1, t6
-    lbu     t5, 0(t1)
-    beqz    t5, .Lfast_unlink_fault
-    addi    t5, t5, -1
-    slli    t5, t5, 4
-    LDR     t1, t0, 12
-    add     t5, t1, t5
-    ld      t1, 0(t5)
-    beq     t1, t4, .Lfast_unl_hash_hit
-    addi    t6, t6, 1
-    andi    t6, t6, 255
-    addi    t3, t3, -1
-    bnez    t3, .Lfast_unl_probe
+    // Fast NUL-terminated match for 1-2 byte short names (ignores garbage after NUL).
+    // Safe because t6 != 0 and FlatArena short_word is zero-padded with no interior NULs.
+    srli    t5, t6, 8
+    beqz    t5, .Lfast_unl_norm1
+    srli    t5, t6, 16
+    bnez    t5, .Lfast_unlink_fault
+    slli    t5, t4, 40
+    srli    t5, t5, 40
+    beq     t6, t5, .Lfast_unl_seq_hit
     j       .Lfast_unlink_fault
-.Lfast_unl_hash_hit:
-    lbu     t4, 14(t5)
-    lbu     t6, 15(t5)
-    sd      zero, 0(t5)
-    j       .Lfast_unl_acct
+.Lfast_unl_norm1:
+    slli    t5, t4, 48
+    srli    t5, t5, 48
+    beq     t6, t5, .Lfast_unl_seq_hit
 .Lfast_unlink_fault:
     mv      sp, t2
-    LDR     t0, sp, 32
-    csrw    sepc, t0
-    LDR     t0, sp, 33
-    csrw    sstatus, t0
     LDR     t0, sp, 2
     csrw    sscratch, t0
 .Lfast_unlink_bail:
@@ -331,7 +302,11 @@ trap_vector_fast:
     j       .Lfast_call
 .pushsection __ex_table, "a"
 .balign 8
-.quad 11b, .Lfast_unlink_fault
+.quad 111b, .Lfast_unlink_fault
+.quad 112b, .Lfast_unlink_fault
+.quad 113b, .Lfast_unlink_fault
+.quad 114b, .Lfast_unlink_fault
+.quad 115b, .Lfast_unlink_fault
 .quad 12b, .Lfast_unlink_fault
 .quad 13b, .Lfast_unlink_fault
 .popsection
@@ -366,31 +341,52 @@ trap_vector_fast:
     STR     t6, sp, 31
     csrrw   t2, sscratch, zero
     STR     t2, sp, 2
-    csrr    t2, sepc
-    STR     t2, sp, 32
-    csrr    t2, sstatus
-    STR     t2, sp, 33
     mv      t2, sp
     mv      sp, t1
-    // Loop over full prefix words: prefix_idx in [0..=5] (5 requires shift==0).
+    // Unrolled full-prefix word comparison for prefix_idx in [0..=5] (5 requires shift==0).
     LDR     t6, t0, 23
-    li      t1, 6
-    bgeu    t6, t1, .Lfast_create_fault
-    mv      t1, a1
-    addi    t3, t0, 26 * XLENB
-    beqz    t6, .Lfast_crt_last
-.Lfast_crt_loop:
-18: ld      t4, 0(t1)
-    ld      t5, 0(t3)
+    li      t1, 4
+    beq     t6, t1, .Lfast_crt_p4
+    li      t1, 3
+    beq     t6, t1, .Lfast_crt_p3
+    li      t1, 5
+    beq     t6, t1, .Lfast_crt_p5
+    li      t1, 2
+    beq     t6, t1, .Lfast_crt_p2
+    li      t1, 1
+    beq     t6, t1, .Lfast_crt_p1
+    bnez    t6, .Lfast_create_fault
+    li      t1, 0
+    j       .Lfast_crt_last
+.Lfast_crt_p5:
+185: ld     t4, 32(a1)
+    LDR     t5, t0, 30
     bne     t4, t5, .Lfast_create_fault
-    addi    t1, t1, 8
-    addi    t3, t3, 8
-    addi    t6, t6, -1
-    bnez    t6, .Lfast_crt_loop
+.Lfast_crt_p4:
+184: ld     t4, 24(a1)
+    LDR     t5, t0, 29
+    bne     t4, t5, .Lfast_create_fault
+.Lfast_crt_p3:
+183: ld     t4, 16(a1)
+    LDR     t5, t0, 28
+    bne     t4, t5, .Lfast_create_fault
+.Lfast_crt_p2:
+182: ld     t4, 8(a1)
+    LDR     t5, t0, 27
+    bne     t4, t5, .Lfast_create_fault
+.Lfast_crt_p1:
+181: ld     t4, 0(a1)
+    LDR     t5, t0, 26
+    bne     t4, t5, .Lfast_create_fault
+    slli    t1, t6, 3
 .Lfast_crt_last:
+    add     t1, a1, t1
 19: ld      t4, 0(t1)
     LDR     t6, t0, 24
     beqz    t6, .Lfast_crt_leaf
+    addi    t3, t0, 26 * XLENB
+    add     t3, t3, t1
+    sub     t3, t3, a1
     ld      t5, 0(t3)
     LDR     t3, t0, 25
     and     t3, t4, t3
@@ -498,7 +494,7 @@ trap_vector_fast:
     STR     a0, t0, 3
     mv      sp, t2
     csrw    sscratch, sp
-    LDR     t0, sp, 32
+    csrr    t0, sepc
     addi    t0, t0, 4
     csrw    sepc, t0
     LDR     t0, sp, 5
@@ -512,10 +508,6 @@ trap_vector_fast:
     sret
 .Lfast_create_fault:
     mv      sp, t2
-    LDR     t0, sp, 32
-    csrw    sepc, t0
-    LDR     t0, sp, 33
-    csrw    sstatus, t0
     LDR     t0, sp, 2
     csrw    sscratch, t0
     LDR     t3, sp, 28
@@ -526,7 +518,11 @@ trap_vector_fast:
     j       .Lfast_call
 .pushsection __ex_table, "a"
 .balign 8
-.quad 18b, .Lfast_create_fault
+.quad 181b, .Lfast_create_fault
+.quad 182b, .Lfast_create_fault
+.quad 183b, .Lfast_create_fault
+.quad 184b, .Lfast_create_fault
+.quad 185b, .Lfast_create_fault
 .quad 19b, .Lfast_create_fault
 .quad 20b, .Lfast_create_fault
 .popsection
@@ -704,6 +700,158 @@ trap_vector_fast:
 .quad 9b, .Lfast_clk_fault
 .quad 10b, .Lfast_clk_fault
 .popsection
+
+.Lfast_check_create_write:
+    // Ultra-fast in-assembly __NR_write (64) for active FlatArena create burst.
+    // Verifies the exact cached zero-buffer range with __ex_table protection
+    // and writes directly into the uncommitted FlatFile slot (size == 0).
+    LDR     t0, t1, 16
+    LDR     t2, t0, 11
+    addi    t2, t2, 3
+    bnez    t2, .Lfast_check_file_burst
+    STR     t3, sp, 28
+    STR     t4, sp, 29
+    STR     t5, sp, 30
+    STR     t6, sp, 31
+    LDR     t2, t0, 17
+    beqz    t2, .Lfast_cw_bail
+    LDR     t2, t0, 3
+    addi    t2, t2, 1
+    beqz    t2, .Lfast_cw_bail
+    LDR     t2, t0, 19
+    bne     a0, t2, .Lfast_cw_bail
+    LDR     t2, t0, 36
+    beqz    t2, .Lfast_cw_bail
+    bne     a1, t2, .Lfast_cw_bail
+    LDR     t2, t0, 37
+    bne     a2, t2, .Lfast_cw_bail
+    LDR     t2, t0, 39
+    beqz    t2, .Lfast_cw_bail
+    // slot_ptr = files_ptr + ((files_len - 1) << 4)
+    LDR     t3, t0, 14
+    addi    t3, t3, -1
+    slli    t3, t3, 4
+    LDR     t4, t0, 12
+    add     t3, t3, t4
+    lwu     t4, 8(t3)
+    bnez    t4, .Lfast_cw_bail
+    lbu     t4, 14(t3)
+    bnez    t4, .Lfast_cw_bail
+    // Compute new_sectors and extra_blocks; verify budget before scanning.
+    LDR     t4, t0, 34
+    add     t5, a2, t4
+    not     t4, t4
+    and     t5, t5, t4
+    srli    t4, t5, 9
+    li      t5, 255
+    bgtu    t4, t5, .Lfast_cw_bail
+    srl     t6, t4, t2
+    LDR     t5, t0, 33
+    bgtu    t6, t5, .Lfast_cw_bail
+    // Check zero_scan_len (multiple of 128 bytes; 0 = proven RO zero frame).
+    LDR     t5, t0, 38
+    beqz    t5, .Lfast_cw_commit_noscan
+    csrrw   t2, sscratch, zero
+    STR     t2, sp, 2
+    mv      t2, sp
+    mv      sp, t1
+    mv      t1, a1
+    add     t4, a1, t5
+    li      t5, 0
+.Lfast_cw_loop:
+    .irp off, 0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120
+31\@: ld    t6, \off(t1)
+    or      t5, t5, t6
+    .pushsection __ex_table, "a"
+    .balign 8
+    .quad 31\@b, .Lfast_cw_fault
+    .popsection
+    .endr
+    bnez    t5, .Lfast_cw_fault
+    addi    t1, t1, 128
+    bne     t1, t4, .Lfast_cw_loop
+    // All zero! Restore trapframe sp and sscratch, then recompute sectors/blocks.
+    mv      sp, t2
+    csrw    sscratch, sp
+    LDR     t2, t0, 39
+    LDR     t4, t0, 34
+    add     t5, a2, t4
+    not     t4, t4
+    and     t5, t5, t4
+    srli    t4, t5, 9
+    srl     t6, t4, t2
+    sw      a2, 8(t3)
+    sb      t4, 14(t3)
+    LDR     t5, t0, 40
+    beq     t5, t4, 1f
+    bltz    t5, 2f
+    li      t5, -2
+    STR     t5, t0, 40
+    j       1f
+2:  addi    t5, t5, 1
+    bnez    t5, 1f
+    STR     t4, t0, 40
+1:  LDR     t5, t0, 32
+    add     t5, t5, t4
+    STR     t5, t0, 32
+    LDR     t5, t0, 33
+    sub     t5, t5, t6
+    STR     t5, t0, 33
+    mv      a0, a2
+    csrr    t0, sepc
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+    LDR     t6, sp, 31
+    LDR     sp, sp, 2
+    sret
+.Lfast_cw_commit_noscan:
+    sw      a2, 8(t3)
+    sb      t4, 14(t3)
+    LDR     t5, t0, 40
+    beq     t5, t4, 1f
+    bltz    t5, 2f
+    li      t5, -2
+    STR     t5, t0, 40
+    j       1f
+2:  addi    t5, t5, 1
+    bnez    t5, 1f
+    STR     t4, t0, 40
+1:  LDR     t5, t0, 32
+    add     t5, t5, t4
+    STR     t5, t0, 32
+    LDR     t5, t0, 33
+    sub     t5, t5, t6
+    STR     t5, t0, 33
+    mv      a0, a2
+    csrr    t0, sepc
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+    LDR     t6, sp, 31
+    csrrw   sp, sscratch, sp
+    sret
+.Lfast_cw_fault:
+    mv      sp, t2
+    LDR     t0, sp, 2
+    csrw    sscratch, t0
+.Lfast_cw_bail:
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+    LDR     t6, sp, 31
+    LDR     t1, sp, 0
+    j       .Lfast_call
 
 .Lfast_check_file_burst:
     // Ultra-fast in-assembly lseek(62)/read(63)/write(64)/pread64(67)/pwrite64(68)

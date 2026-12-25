@@ -115,6 +115,63 @@ impl SharedFsContext {
         Some(f(ResidentUnlink { parent: &parent, dir, inode }))
     }
 
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    /// Non-blocking cross-directory `recent` switch from the 64x8 `PrefixCache`,
+    /// immediately unlinking `leaf` in the switched directory without re-reading
+    /// the user pathname or re-checking the prefix.
+    ///
+    /// # Safety
+    /// Run only on UP with preemption and IRQs disabled. The loader must not
+    /// block, schedule, reenter the filesystem, or modify the directory.
+    #[inline]
+    pub unsafe fn try_switch_and_unlink(
+        &self,
+        mut load: impl FnMut(usize) -> Option<u64>,
+    ) -> Option<VfsResult<()>> {
+        let mut buf = [0u8; 64];
+        let mut len = None;
+        for i in 0..8 {
+            let word = load(i)?;
+            let bytes = word.to_le_bytes();
+            buf[i * 8..(i + 1) * 8].copy_from_slice(&bytes);
+            // Fast check for any zero byte in word before scanning.
+            let zeros = word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080;
+            if zeros != 0 {
+                len = Some(i * 8 + (zeros.trailing_zeros() as usize >> 3));
+                break;
+            }
+        }
+        let len = len?;
+        let bytes = &buf[..len];
+        let sep = bytes.iter().rposition(|&c| c == b'/')?;
+        if sep == 0 {
+            return None;
+        }
+        let prefix = &bytes[..sep];
+        let leaf = &bytes[sep + 1..];
+        if leaf.is_empty() || leaf == b"." || leaf == b".." {
+            return None;
+        }
+        let epoch = axfs_ng_vfs::path_epoch();
+        let (parent, old) = {
+            let mut published = self.published.try_lock()?;
+            let base = published.fs.prefix_base_bytes(prefix);
+            let found = published.fs.prefixes.try_lock()?.find_bytes(base, prefix, epoch)?;
+            if !found.ext4_fast || found.epoch != epoch {
+                return None;
+            }
+            let old = core::mem::replace(&mut published.recent, Some(found.clone()));
+            (found, old)
+        };
+        drop(old);
+        let dir = parent.dir.entry().as_dir().ok()?;
+        let inode = dir.downcast_ref::<crate::fs::ext4::Inode>()?;
+        let leaf_str = core::str::from_utf8(leaf).ok()?;
+        let key = axfs_ng_vfs::NameKey::new(leaf_str);
+        // SAFETY: caller retains UP exclusion through this single edit.
+        unsafe { dir.try_unlink_ephemeral_with(key, |k| inode.try_unlink_ephemeral_direct(k)) }
+    }
+
     /// # Safety
     /// Run only on UP with preemption and IRQs disabled. The loader must
     /// not block, schedule, reenter the filesystem or modify the directory.
@@ -429,6 +486,7 @@ impl UnlinkBurst<'_> {
             return None;
         }
         let (files_ptr, index_ptr, cursor, files_len) = self.fs.flat_asm_view()?;
+        let files_len = files_len.min(cursor.saturating_add(self.remaining));
         let w = &self.parent.words;
         Some(FlatUnlinkView {
             files_ptr,
@@ -451,11 +509,11 @@ impl UnlinkBurst<'_> {
     /// into this `UnlinkBurst`. Must be called at most once per snapshot.
     #[inline]
     pub fn commit_flat_asm_view(&mut self, view: &FlatUnlinkView) {
-        self.fs.set_flat_asm_cursor(view.cursor);
-        self.remaining = view.remaining;
-        self.flat_removed += view.removed;
-        self.removed_sectors += view.sectors as u64;
-        self.removed_dir_bytes += view.dir_bytes as u64;
+        let (seq_removed, seq_sectors, seq_dir_bytes) = self.fs.commit_flat_asm_seq(view.cursor);
+        self.remaining = self.remaining.saturating_sub(seq_removed);
+        self.flat_removed += seq_removed;
+        self.removed_sectors += seq_sectors;
+        self.removed_dir_bytes += seq_dir_bytes;
     }
 
     #[inline(always)]
@@ -574,11 +632,18 @@ pub struct FlatCreateView {
     pub prefix_mask: u64,
     pub words: [u64; 5],
     pub excl_word: u64,
-    // Rust-only fields (after slot 31, never read by trap.S):
+    // Rust-only fields (after slot 31):
     pub sectors: usize,
     pub block_budget: usize,
     pub block_mask: usize,
     pub sectors_per_block: usize,
+    // P16 fast create-write fields (slots 36..39, read by trap.S):
+    pub zero_buf_start: usize,
+    pub zero_buf_len: usize,
+    pub zero_scan_len: usize,
+    pub zero_sectors_shift: usize,
+    // B2 uniform-sectors tracker (slot 40): -1 unset, >=0 uniform, -2 mixed.
+    pub uniform_sectors: isize,
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -604,7 +669,31 @@ impl FlatCreateView {
         block_budget: 0,
         block_mask: 0,
         sectors_per_block: 0,
+        zero_buf_start: 0,
+        zero_buf_len: 0,
+        zero_scan_len: 0,
+        zero_sectors_shift: 0,
+        uniform_sectors: -1,
     };
+
+    /// Arm the in-assembly `__NR_write` fast path for repeated verified zero buffers.
+    #[inline(always)]
+    pub fn set_zero_fast_view(&mut self, start: usize, len: usize, scan_len: usize) {
+        if self.sectors_per_block.is_power_of_two()
+            && self.sectors_per_block >= 2
+            && start != 0
+            && (start & 7) == 0
+            && (len & 127) == 0
+            && (scan_len & 127) == 0
+            && scan_len <= len
+            && (512..=16 * 1024).contains(&len)
+        {
+            self.zero_buf_start = start;
+            self.zero_buf_len = len;
+            self.zero_scan_len = scan_len;
+            self.zero_sectors_shift = self.sectors_per_block.trailing_zeros() as usize;
+        }
+    }
 
     /// Append a zero-filled run directly to the most recently created uncommitted slot.
     ///
@@ -644,6 +733,50 @@ impl FlatCreateView {
         self.sectors += extra_sectors;
         self.block_budget -= extra_blocks;
         Some(len)
+    }
+
+    /// Pre-validated plan for appending zeroes to the most recently created uncommitted slot.
+    #[inline(always)]
+    pub unsafe fn prepare_last_zeroes(&self, len: usize) -> Option<(*mut u8, u32, u8, usize, usize)> {
+        if self.created == 0 || self.files_len == 0 || self.sectors_per_block == 0 {
+            return None;
+        }
+        // FlatFile layout: word@0 (u64), size@8 (u32), mode@12 (u16), sectors@14 (u8), dir_bytes@15 (u8).
+        let slot_ptr = unsafe { self.files_ptr.add((self.files_len - 1) * 16) };
+        let cur_size = unsafe { slot_ptr.add(8).cast::<u32>().read() } as usize;
+        if len > (16 * 1024usize).saturating_sub(cur_size) {
+            return None;
+        }
+        let end = cur_size + len;
+        let cur_sectors = unsafe { slot_ptr.add(14).read() } as usize;
+        let new_sectors = ((end + self.block_mask) & !self.block_mask) >> 9;
+        if new_sectors > u8::MAX as usize {
+            return None;
+        }
+        let extra_sectors = new_sectors.saturating_sub(cur_sectors);
+        let extra_blocks = if extra_sectors == 0 {
+            0
+        } else if self.sectors_per_block.is_power_of_two() {
+            extra_sectors >> self.sectors_per_block.trailing_zeros()
+        } else {
+            extra_sectors / self.sectors_per_block
+        };
+        if extra_blocks > self.block_budget {
+            return None;
+        }
+        Some((slot_ptr, end as u32, new_sectors as u8, extra_sectors, extra_blocks))
+    }
+
+    /// Commit a plan previously returned by `prepare_last_zeroes`.
+    #[inline(always)]
+    pub unsafe fn commit_last_zeroes(&mut self, plan: (*mut u8, u32, u8, usize, usize)) {
+        let (slot_ptr, end, new_sectors, extra_sectors, extra_blocks) = plan;
+        unsafe {
+            slot_ptr.add(8).cast::<u32>().write(end);
+            slot_ptr.add(14).write(new_sectors);
+        }
+        self.sectors += extra_sectors;
+        self.block_budget -= extra_blocks;
     }
 
     /// Check whether a zero-filled write of `len` bytes fits the most recently
@@ -715,6 +848,11 @@ impl CreateBurst<'_> {
             block_budget,
             block_mask: (block_size as usize) - 1,
             sectors_per_block: (block_size as usize) >> 9,
+            zero_buf_start: 0,
+            zero_buf_len: 0,
+            zero_scan_len: 0,
+            zero_sectors_shift: 0,
+            uniform_sectors: -1,
         })
     }
 
@@ -728,11 +866,13 @@ impl CreateBurst<'_> {
         let created = view.created;
         let dir_bytes = view.dir_bytes;
         let sectors = view.sectors;
+        let uniform_sectors = view.uniform_sectors;
         view.created = 0;
         view.dir_bytes = 0;
         view.sectors = 0;
+        view.uniform_sectors = -1;
         self.created += created;
-        self.fs.commit_flat_create(view.files_len, created, dir_bytes, sectors)
+        self.fs.commit_flat_create(view.files_len, created, dir_bytes, sectors, uniform_sectors)
     }
 
     #[inline(always)]
@@ -998,24 +1138,27 @@ impl Prefix {
     }
 }
 
-// SpinNoPreempt has no lock word on UP. Index by the variable tail of
-// the directory name, then validate the entire key (including cwd/root).
-// A collision can only evict a hint. Drop the old Arc outside the guard.
+// SpinNoPreempt has no lock word on UP. Use a 64-set x 8-way set-associative
+// cache with MRU promotion so sibling directories created before unlink do not
+// conflict-evict each other. Validate the entire key (including cwd/root/epoch)
+// and drop any evicted Arc outside the guard.
+const PREFIX_SETS: usize = 64;
+const PREFIX_WAYS: usize = 8;
+
 #[derive(Debug)]
 struct PrefixCache {
-    slots: [Option<Arc<Prefix>>; 64],
+    sets: [[Option<Arc<Prefix>>; PREFIX_WAYS]; PREFIX_SETS],
 }
 
 impl Default for PrefixCache {
     fn default() -> Self {
-        Self { slots: [const { None }; 64] }
+        Self { sets: [const { [const { None }; PREFIX_WAYS] }; PREFIX_SETS] }
     }
 }
 
 impl PrefixCache {
     #[inline]
-    fn index(path: &str) -> usize {
-        let bytes = path.as_bytes();
+    fn index_bytes(bytes: &[u8]) -> usize {
         let mut key = bytes.len() as u32;
         for &b in &bytes[bytes.len().saturating_sub(4)..] {
             key = key.rotate_left(8) ^ u32::from(b);
@@ -1023,9 +1166,48 @@ impl PrefixCache {
         (key.wrapping_mul(0x9e37_79b1) >> 26) as usize
     }
 
-    fn find(&self, base: &Location, path: &str, epoch: usize) -> Option<Arc<Prefix>> {
-        let entry = self.slots[Self::index(path)].as_ref()?;
-        entry.matches(base, path, epoch).then(|| entry.clone())
+    #[inline]
+    fn index(path: &str) -> usize {
+        Self::index_bytes(path.as_bytes())
+    }
+
+    fn find(&mut self, base: &Location, path: &str, epoch: usize) -> Option<Arc<Prefix>> {
+        self.find_bytes(base, path.as_bytes(), epoch)
+    }
+
+    #[inline]
+    fn find_bytes(&mut self, base: &Location, path: &[u8], epoch: usize) -> Option<Arc<Prefix>> {
+        let set = &mut self.sets[Self::index_bytes(path)];
+        for i in 0..PREFIX_WAYS {
+            let hit = set[i].as_ref().is_some_and(|e| {
+                e.epoch == epoch && e.base.ptr_eq(base) && e.same_bytes(path)
+            });
+            if hit {
+                if i != 0 {
+                    set[..=i].rotate_right(1);
+                }
+                return set[0].clone();
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, new: Arc<Prefix>) -> Option<Arc<Prefix>> {
+        let set = &mut self.sets[Self::index(&new.path)];
+        for i in 0..PREFIX_WAYS {
+            let same = set[i]
+                .as_ref()
+                .is_some_and(|e| e.matches(&new.base, &new.path, new.epoch));
+            if same {
+                let old = set[i].replace(new);
+                if i != 0 {
+                    set[..=i].rotate_right(1);
+                }
+                return old;
+            }
+        }
+        set.rotate_right(1);
+        set[0].replace(new)
     }
 }
 
@@ -1090,7 +1272,12 @@ impl FsContext {
 
     #[inline]
     fn prefix_base(&self, prefix: &str) -> &Location {
-        if prefix.starts_with('/') { &self.root_dir } else { &self.current_dir }
+        self.prefix_base_bytes(prefix.as_bytes())
+    }
+
+    #[inline]
+    fn prefix_base_bytes(&self, prefix: &[u8]) -> &Location {
+        if prefix.first() == Some(&b'/') { &self.root_dir } else { &self.current_dir }
     }
 
     /// Creation checks search access to every ancestor before using a hit.
@@ -1155,7 +1342,7 @@ impl FsContext {
         });
         let old = {
             let mut cache = self.prefixes.lock();
-            cache.slots[PrefixCache::index(prefix)].replace(new.clone())
+            cache.insert(new.clone())
         };
         drop(old);
         Some(new)

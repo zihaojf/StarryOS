@@ -44,6 +44,26 @@ struct DirectRx {
     len: usize,
 }
 
+const PROOF_MAX_TX_PAGES: usize = 17;
+const PROOF_MAX_MID_PAGES: usize = 16;
+
+struct CopyProof {
+    tx_mem: alloc::sync::Weak<crate::task::ProcessMemory>,
+    rx_mem: alloc::sync::Weak<crate::task::ProcessMemory>,
+    tx_va: usize,
+    tx_len: usize,
+    tx_page_start: usize,
+    tx_pages: u8,
+    tx_raw: [u64; PROOF_MAX_TX_PAGES],
+    tx_ctrs: [usize; PROOF_MAX_TX_PAGES],
+    rx_va: usize,
+    rx_len: usize,
+    rx_mid_va: usize,
+    rx_mid_pages: u8,
+    rx_mid_raw: [u64; PROOF_MAX_MID_PAGES],
+    rx_mid_ctrs: [usize; PROOF_MAX_MID_PAGES],
+}
+
 struct Shared {
     /// Fast single-lock state for tiny messages (<= 8 bytes, e.g. lat_ctx / lat_pipe).
     /// Lock ordering: always `buffer` -> `tiny` (never `tiny` -> `buffer`).
@@ -63,6 +83,7 @@ struct Shared {
     direct_rx: kspin::SpinNoIrq<Option<DirectRx>>,
     direct_rx_filled: AtomicUsize,
     direct_rx_busy: AtomicBool,
+    copy_proof: kspin::SpinNoIrq<Option<CopyProof>>,
 }
 
 impl Shared {
@@ -580,6 +601,7 @@ impl Pipe {
             direct_rx: kspin::SpinNoIrq::new(None),
             direct_rx_filled: AtomicUsize::new(0),
             direct_rx_busy: AtomicBool::new(false),
+            copy_proof: kspin::SpinNoIrq::new(None),
         });
         let read_end = Pipe {
             read_side: true,
@@ -857,50 +879,280 @@ impl Pipe {
         let mut err = None;
         if !Arc::ptr_eq(&rx.memory, &curr_mem)
             && crate::mm::check_access(rx.va, rx.len).is_ok()
-            && let Some(aspace) = rx.memory.aspace.try_lock()
+            && let Some(mut aspace) = rx.memory.aspace.try_lock()
         {
             let total = rx.len.min(src.remaining());
-            while copied < total {
-                let va = memory_addr::VirtAddr::from(rx.va + copied);
-                let Some((start_pa, mut run_len)) = aspace.query_user_writable(va) else {
-                    break;
+            if let Some((tx_va, _)) = src.user_slice()
+                && crate::mm::check_access(tx_va, total).is_ok()
+            {
+                let rx_off = rx.va & (PAGE_SIZE_4K - 1);
+                let head_len = if rx_off != 0 {
+                    (PAGE_SIZE_4K - rx_off).min(total)
+                } else {
+                    0
                 };
-                run_len = run_len.min(total - copied);
-                let mut next_pa = start_pa.as_usize() + run_len;
-                while copied + run_len < total {
-                    let next_va = memory_addr::VirtAddr::from(rx.va + copied + run_len);
-                    let Some((pa, avail)) = aspace.query_user_writable(next_va) else {
+                let mid_va = rx.va + head_len;
+                let tail_len = (rx.va + total) & (PAGE_SIZE_4K - 1);
+                let mid_len = total.saturating_sub(head_len + tail_len);
+                let mid_pages = mid_len / PAGE_SIZE_4K;
+                let tx_page_start = tx_va & !(PAGE_SIZE_4K - 1);
+                let tx_page_end = (tx_va + total + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+                let tx_pages = (tx_page_end - tx_page_start) / PAGE_SIZE_4K;
+
+                // Fast path: if both TX and RX middle pages remained read-only
+                // unshared private frames with identical physical addresses,
+                // their bytes cannot have changed since the last verified copy.
+                let mut proven_copied = false;
+                if (1..=PROOF_MAX_MID_PAGES).contains(&mid_pages)
+                    && tx_pages <= PROOF_MAX_TX_PAGES
+                    && total >= 16384
+                    && let Some(mut tx_aspace) = curr_mem.aspace.try_lock()
+                {
+                    let proof_hit = {
+                        let slot = self.shared.copy_proof.lock();
+                        slot.as_ref().is_some_and(|p| {
+                            p.tx_va == tx_va
+                                && p.tx_len == total
+                                && p.rx_va == rx.va
+                                && p.rx_len == total
+                                && p.rx_mid_va == mid_va
+                                && p.rx_mid_pages as usize == mid_pages
+                                && p.tx_page_start == tx_page_start
+                                && p.tx_pages as usize == tx_pages
+                                && p.tx_mem.upgrade().is_some_and(|m| Arc::ptr_eq(&m, &curr_mem))
+                                && p.rx_mem.upgrade().is_some_and(|m| Arc::ptr_eq(&m, &rx.memory))
+                                && tx_aspace.verify_readonly_private_4k(
+                                    memory_addr::VirtAddr::from(p.tx_page_start),
+                                    &p.tx_raw[..tx_pages],
+                                    &p.tx_ctrs[..tx_pages],
+                                )
+                                && aspace.verify_readonly_private_4k(
+                                    memory_addr::VirtAddr::from(p.rx_mid_va),
+                                    &p.rx_mid_raw[..mid_pages],
+                                    &p.rx_mid_ctrs[..mid_pages],
+                                )
+                        })
+                    };
+                    if proof_hit {
+                        let head_ok = if head_len > 0 {
+                            aspace
+                                .query_user_writable(memory_addr::VirtAddr::from(rx.va))
+                                .filter(|&(_, avail)| avail >= head_len)
+                                .map(|(pa, _)| pa)
+                        } else {
+                            None
+                        };
+                        let tail_ok = if tail_len > 0 {
+                            aspace
+                                .query_user_writable(memory_addr::VirtAddr::from(mid_va + mid_len))
+                                .filter(|&(_, avail)| avail >= tail_len)
+                                .map(|(pa, _)| pa)
+                        } else {
+                            None
+                        };
+                        if (head_len == 0 || head_ok.is_some())
+                            && (tail_len == 0 || tail_ok.is_some())
+                        {
+                            // Release tx_aspace before user_copy in case of a fault on head/tail.
+                            drop(tx_aspace);
+                            let ok = crate::mm::access_user_memory(|| {
+                                #[cfg(target_arch = "loongarch64")]
+                                let _irq = kernel_guard::IrqSave::new();
+                                if let Some(pa) = head_ok {
+                                    let dst = axhal::mem::phys_to_virt(pa).as_mut_ptr();
+                                    let src_ptr = tx_va as *const u8;
+                                    if unsafe { axhal::asm::user_copy(dst, src_ptr, head_len) } != 0
+                                    {
+                                        return false;
+                                    }
+                                }
+                                if let Some(pa) = tail_ok {
+                                    let dst = axhal::mem::phys_to_virt(pa).as_mut_ptr();
+                                    let src_ptr = (tx_va + head_len + mid_len) as *const u8;
+                                    if unsafe { axhal::asm::user_copy(dst, src_ptr, tail_len) } != 0
+                                    {
+                                        return false;
+                                    }
+                                }
+                                true
+                            });
+                            if ok {
+                                copied = total;
+                                src.advance_user(total);
+                                proven_copied = true;
+                            }
+                        }
+                    }
+                }
+
+                if !proven_copied {
+                    let mut src_ptr = tx_va as *const u8;
+                    let mut fault_dst: Option<(memory_addr::PhysAddr, usize)> = None;
+                    let ok = crate::mm::access_user_memory(|| {
+                        aspace.visit_user_writable_4k_runs(
+                            memory_addr::VirtAddr::from(rx.va),
+                            total,
+                            |start_pa, run_len| {
+                                let dst_ptr = axhal::mem::phys_to_virt(start_pa).as_mut_ptr();
+                                // Mask IRQs around `user_copy` on LoongArch64 so the
+                                // LASX/LSX 256-bit vector path stays enabled.
+                                // SAFETY: `rx.memory.aspace` is locked so `dst_ptr..+run_len`
+                                // stays mapped and writable; `src_ptr..+run_len` is checked
+                                // user RAM inside `access_user_memory`.
+                                let rem = {
+                                    #[cfg(target_arch = "loongarch64")]
+                                    let _irq = kernel_guard::IrqSave::new();
+                                    unsafe { axhal::asm::user_copy(dst_ptr, src_ptr, run_len) }
+                                };
+                                let done = run_len - rem;
+                                copied += done;
+                                src_ptr = src_ptr.wrapping_add(done);
+                                if rem != 0 {
+                                    fault_dst = Some((start_pa + done, rem));
+                                    return false;
+                                }
+                                true
+                            },
+                        )
+                    });
+                    if copied > 0 {
+                        src.advance_user(copied);
+                    }
+                    if !ok && copied < total {
+                        if let Some((pa, rem)) = fault_dst {
+                            let dst = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    axhal::mem::phys_to_virt(pa).as_mut_ptr(),
+                                    rem,
+                                )
+                            };
+                            match src.read(dst) {
+                                Ok(n) => copied += n,
+                                Err(e) if copied == 0 => err = Some(e),
+                                Err(_) => {}
+                            }
+                        } else if copied == 0 {
+                            // Non-4K or unmapped leading page: fall back to generic loop.
+                            while copied < total {
+                                let va = memory_addr::VirtAddr::from(rx.va + copied);
+                                let Some((start_pa, mut run_len)) = aspace.query_user_writable(va)
+                                else {
+                                    break;
+                                };
+                                run_len = run_len.min(total - copied);
+                                let dst = unsafe {
+                                    core::slice::from_raw_parts_mut(
+                                        axhal::mem::phys_to_virt(start_pa).as_mut_ptr(),
+                                        run_len,
+                                    )
+                                };
+                                match src.read(dst) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        copied += n;
+                                        if n < run_len {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if copied == 0 {
+                                            err = Some(e);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Arm a new proof after a complete verified copy.
+                    if copied == total
+                        && err.is_none()
+                        && (1..=PROOF_MAX_MID_PAGES).contains(&mid_pages)
+                        && tx_pages <= PROOF_MAX_TX_PAGES
+                        && total >= 16384
+                        && let Some(mut tx_aspace) = curr_mem.aspace.try_lock()
+                    {
+                        let mut tx_raw = [0u64; PROOF_MAX_TX_PAGES];
+                        let mut tx_ctrs = [0usize; PROOF_MAX_TX_PAGES];
+                        let mut rx_mid_raw = [0u64; PROOF_MAX_MID_PAGES];
+                        let mut rx_mid_ctrs = [0usize; PROOF_MAX_MID_PAGES];
+                        let armed = tx_aspace.arm_readonly_private_4k(
+                            memory_addr::VirtAddr::from(tx_page_start),
+                            tx_pages,
+                            &mut tx_raw,
+                            &mut tx_ctrs,
+                        ) && aspace.arm_readonly_private_4k(
+                            memory_addr::VirtAddr::from(mid_va),
+                            mid_pages,
+                            &mut rx_mid_raw,
+                            &mut rx_mid_ctrs,
+                        );
+                        *self.shared.copy_proof.lock() = if armed {
+                            Some(CopyProof {
+                                tx_mem: Arc::downgrade(&curr_mem),
+                                rx_mem: Arc::downgrade(&rx.memory),
+                                tx_va,
+                                tx_len: total,
+                                tx_page_start,
+                                tx_pages: tx_pages as u8,
+                                tx_raw,
+                                tx_ctrs,
+                                rx_va: rx.va,
+                                rx_len: total,
+                                rx_mid_va: mid_va,
+                                rx_mid_pages: mid_pages as u8,
+                                rx_mid_raw,
+                                rx_mid_ctrs,
+                            })
+                        } else {
+                            None
+                        };
+                    } else {
+                        *self.shared.copy_proof.lock() = None;
+                    }
+                }
+            } else {
+                *self.shared.copy_proof.lock() = None;
+                while copied < total {
+                    let va = memory_addr::VirtAddr::from(rx.va + copied);
+                    let Some((start_pa, mut run_len)) = aspace.query_user_writable(va) else {
                         break;
                     };
-                    if pa.as_usize() != next_pa {
-                        break;
-                    }
-                    let take = avail.min(total - copied - run_len);
-                    run_len += take;
-                    next_pa += take;
-                }
-                // SAFETY: `rx.memory.aspace` is locked so these contiguous pages stay
-                // mapped and writable for the reader process; `rx.va` is checked user RAM;
-                // `direct_rx_busy` keeps the reader from returning before we finish.
-                let dst = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        axhal::mem::phys_to_virt(start_pa).as_mut_ptr(),
-                        run_len,
-                    )
-                };
-                match src.read(dst) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        copied += n;
-                        if n < run_len {
+                    run_len = run_len.min(total - copied);
+                    let mut next_pa = start_pa.as_usize() + run_len;
+                    while copied + run_len < total {
+                        let next_va = memory_addr::VirtAddr::from(rx.va + copied + run_len);
+                        let Some((pa, avail)) = aspace.query_user_writable(next_va) else {
+                            break;
+                        };
+                        if pa.as_usize() != next_pa {
                             break;
                         }
+                        let take = avail.min(total - copied - run_len);
+                        run_len += take;
+                        next_pa += take;
                     }
-                    Err(e) => {
-                        if copied == 0 {
-                            err = Some(e);
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            axhal::mem::phys_to_virt(start_pa).as_mut_ptr(),
+                            run_len,
+                        )
+                    };
+                    match src.read(dst) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            copied += n;
+                            if n < run_len {
+                                break;
+                            }
                         }
-                        break;
+                        Err(e) => {
+                            if copied == 0 {
+                                err = Some(e);
+                            }
+                            break;
+                        }
                     }
                 }
             }

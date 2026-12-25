@@ -1107,6 +1107,209 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         }
     }
 
+    /// Visit contiguous present 4 KiB user-writable physical runs covering
+    /// `[start, end)` in a single leaf-table traversal. Returns `true` if the
+    /// entire range was visited, or `false` if it stopped early (unmapped,
+    /// non-4K, read-only, or caller returned `false`).
+    #[inline]
+    pub fn visit_user_writable_4k_runs(
+        &mut self,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
+        mut visit: impl FnMut(PhysAddr, usize) -> bool,
+    ) -> bool {
+        let mut addr = start.into();
+        let limit = end.into();
+        if addr >= limit {
+            return true;
+        }
+        let required = MappingFlags::USER | MappingFlags::WRITE;
+        let mut run_pa = 0usize;
+        let mut run_len = 0usize;
+        while addr < limit {
+            let page = addr & !(PAGE_SIZE_4K - 1);
+            let page_end = (limit + (PAGE_SIZE_4K - 1)) & !(PAGE_SIZE_4K - 1);
+            let Ok(Some((base, entries, PageSize::Size4K))) =
+                self.inner.next_leaf_mut(page, page_end)
+            else {
+                if run_len > 0 {
+                    let _ = visit(PhysAddr::from(run_pa), run_len);
+                }
+                return false;
+            };
+            if base != page {
+                if run_len > 0 {
+                    let _ = visit(PhysAddr::from(run_pa), run_len);
+                }
+                return false;
+            }
+            for entry in entries {
+                if addr >= limit {
+                    break;
+                }
+                if !entry.is_present() || !entry.flags().contains(required) {
+                    if run_len > 0 {
+                        let _ = visit(PhysAddr::from(run_pa), run_len);
+                    }
+                    return false;
+                }
+                let off = addr & (PAGE_SIZE_4K - 1);
+                let avail = (PAGE_SIZE_4K - off).min(limit - addr);
+                let pa = entry.paddr().as_usize() + off;
+                if run_len == 0 {
+                    run_pa = pa;
+                    run_len = avail;
+                } else if run_pa + run_len == pa {
+                    run_len += avail;
+                } else {
+                    if !visit(PhysAddr::from(run_pa), run_len) {
+                        return false;
+                    }
+                    run_pa = pa;
+                    run_len = avail;
+                }
+                addr += avail;
+            }
+        }
+        if run_len > 0 && !visit(PhysAddr::from(run_pa), run_len) {
+            return false;
+        }
+        true
+    }
+
+    /// Check that `[start, start + expected.len() * 4K)` is continuously mapped
+    /// with 4 KiB read-only user-readable entries matching `expected` physical
+    /// addresses and satisfying `check_pa`.
+    #[inline]
+    pub fn matches_exact_ro_4k(
+        &mut self,
+        start: M::VirtAddr,
+        expected: &[usize],
+        mut check_pa: impl FnMut(PhysAddr) -> bool,
+    ) -> bool {
+        if expected.is_empty() {
+            return true;
+        }
+        let mut addr = start.into();
+        if !PageSize::Size4K.is_aligned(addr) {
+            return false;
+        }
+        let limit = addr + expected.len() * PAGE_SIZE_4K;
+        let required = MappingFlags::USER | MappingFlags::READ;
+        let mut idx = 0usize;
+        while let Ok(Some((base, entries, PageSize::Size4K))) = self.inner.next_leaf_mut(addr, limit) {
+            if base != addr {
+                return false;
+            }
+            for entry in entries {
+                if idx >= expected.len() {
+                    return true;
+                }
+                if !entry.is_present() {
+                    return false;
+                }
+                let flags = entry.flags();
+                if !flags.contains(required) || flags.contains(MappingFlags::WRITE) {
+                    return false;
+                }
+                let pa = entry.paddr();
+                if pa.as_usize() != expected[idx] || !check_pa(pa) {
+                    return false;
+                }
+                idx += 1;
+                addr += PAGE_SIZE_4K;
+            }
+        }
+        idx == expected.len()
+    }
+
+    /// Write-protect `[start, end)` 4 KiB entries, recording both the new raw
+    /// 64-bit PTE value and physical address for each entry.
+    #[inline]
+    pub fn arm_exact_ro_4k(
+        &mut self,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
+        out_raw: &mut [u64],
+        out_pa: &mut [usize],
+        mut check_pa: impl FnMut(PhysAddr) -> bool,
+    ) -> usize {
+        if core::mem::size_of::<PTE>() != 8 {
+            return 0;
+        }
+        let mut addr = start.into();
+        let limit = end.into();
+        if !PageSize::Size4K.is_aligned(addr) || !PageSize::Size4K.is_aligned(limit) {
+            return 0;
+        }
+        let required = MappingFlags::USER | MappingFlags::READ;
+        let mut idx = 0usize;
+        while let Ok(Some((base, entries, PageSize::Size4K))) = self.inner.next_leaf_mut(addr, limit) {
+            if base != addr {
+                break;
+            }
+            for entry in entries {
+                if idx >= out_raw.len() || idx >= out_pa.len() || !entry.is_present() {
+                    return idx;
+                }
+                let old = entry.paddr();
+                let flags = entry.flags();
+                if !flags.contains(required) || !check_pa(old) {
+                    return idx;
+                }
+                if flags.contains(MappingFlags::WRITE) {
+                    entry.set_flags(flags - MappingFlags::WRITE, false);
+                    Self::queue_flush(&mut self.flusher, addr.into());
+                }
+                // SAFETY: `size_of::<PTE>() == 8` checked above.
+                let raw = unsafe { (entry as *const PTE).cast::<u64>().read() };
+                out_raw[idx] = raw;
+                out_pa[idx] = old.as_usize();
+                idx += 1;
+                addr += PAGE_SIZE_4K;
+            }
+        }
+        idx
+    }
+
+    /// Fast raw-PTE verification for `[start, start + expected_raw.len() * 4K)`.
+    /// Compares each 64-bit PTE word directly without decoding flags or paddr.
+    #[inline]
+    pub fn matches_exact_raw_ro_4k(
+        &mut self,
+        start: M::VirtAddr,
+        expected_raw: &[u64],
+        mut check_idx: impl FnMut(usize) -> bool,
+    ) -> bool {
+        if expected_raw.is_empty() || core::mem::size_of::<PTE>() != 8 {
+            return false;
+        }
+        let mut addr = start.into();
+        if !PageSize::Size4K.is_aligned(addr) {
+            return false;
+        }
+        let limit = addr + expected_raw.len() * PAGE_SIZE_4K;
+        let mut idx = 0usize;
+        while let Ok(Some((base, entries, PageSize::Size4K))) = self.inner.next_leaf_mut(addr, limit) {
+            if base != addr {
+                return false;
+            }
+            for entry in entries {
+                if idx >= expected_raw.len() {
+                    return true;
+                }
+                // SAFETY: `size_of::<PTE>() == 8` checked above.
+                let raw = unsafe { (entry as *const PTE).cast::<u64>().read() };
+                if raw != expected_raw[idx] || !check_idx(idx) {
+                    return false;
+                }
+                idx += 1;
+                addr += PAGE_SIZE_4K;
+            }
+        }
+        idx == expected_raw.len()
+    }
+
     /// Remaps the mapping starting at `vaddr`, updates both the physical
     /// address and flags.
     ///
@@ -1236,21 +1439,24 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         entries: &mut [PTE],
         on_unmap: &mut impl FnMut(PhysAddr),
     ) {
-        // Down-growing stacks often have a long untouched prefix.
-        // Test a cache line at a time, skipping only genuinely unused PTEs.
-        // Non-present entries carrying software state still need clearing.
-        let mut skip = 0usize;
-        if entries.first().is_some_and(|entry| entry.is_unused()) {
-            while let Some(group) = entries[skip..].first_chunk::<8>() {
-                if !group.iter().fold(true, |empty, entry| empty & entry.is_unused()) {
-                    break;
-                }
-                skip += group.len();
-            }
-        }
-        let base = base + skip * PAGE_SIZE_4K;
+        // Skip empty 8-PTE cache lines anywhere in the leaf table (stacks and
+        // sparse ELF data segments have large untouched holes).
         let mut need_push = !matches!(flusher, TlbFlusher::Full);
-        for (i, entry) in entries[skip..].iter_mut().enumerate() {
+        let mut i = 0usize;
+        let len = entries.len();
+        while i < len {
+            if entries[i].is_unused() {
+                if let Some(group) = entries[i..].first_chunk::<8>() {
+                    if group.iter().all(|e| e.is_unused()) {
+                        i += 8;
+                        continue;
+                    }
+                } else {
+                    i += 1;
+                    continue;
+                }
+            }
+            let entry = &mut entries[i];
             if entry.is_present() {
                 let frame = entry.paddr();
                 entry.clear();
@@ -1262,6 +1468,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             } else if !entry.is_unused() {
                 entry.clear();
             }
+            i += 1;
         }
     }
 

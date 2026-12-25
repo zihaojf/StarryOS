@@ -62,18 +62,56 @@ pub(in crate::mm::aspace) fn init_frame_counters() -> AxResult {
 }
 
 #[inline(always)]
-fn frame_counter(frame: PhysAddr) -> &'static AtomicU32 {
+fn primary_counter_bank() -> (usize, usize, *mut AtomicU32) {
+    (
+        PRIMARY_BASE.load(Ordering::Relaxed),
+        PRIMARY_LEN.load(Ordering::Relaxed),
+        PRIMARY_PTR.load(Ordering::Relaxed),
+    )
+}
+
+#[inline(always)]
+fn frame_counter_cached(
+    frame: PhysAddr,
+    base: usize,
+    len: usize,
+    ptr: *mut AtomicU32,
+) -> &'static AtomicU32 {
     let pfn = frame.as_usize() >> 12;
-    let idx = pfn.wrapping_sub(PRIMARY_BASE.load(Ordering::Relaxed));
-    if idx < PRIMARY_LEN.load(Ordering::Relaxed) {
-        // SAFETY: PRIMARY_PTR points into the leaked/static `FRAME_COUNTERS` Vec
-        // and idx < len.
-        return unsafe { &*PRIMARY_PTR.load(Ordering::Relaxed).add(idx) };
+    let idx = pfn.wrapping_sub(base);
+    if idx < len {
+        // SAFETY: `base`/`len`/`ptr` came from `primary_counter_bank()` pointing
+        // into the leaked/static `FRAME_COUNTERS` Vec and `idx < len`.
+        return unsafe { &*ptr.add(idx) };
     }
-    // LoongArch can have distinct low and high RAM banks with a large MMIO hole.
     FRAME_COUNTERS.get().unwrap().iter()
         .find_map(|bank| bank.counts.get(pfn.wrapping_sub(bank.first_pfn)))
         .expect("COW frame outside allocator RAM")
+}
+
+#[inline(always)]
+fn frame_counter(frame: PhysAddr) -> &'static AtomicU32 {
+    let (base, len, ptr) = primary_counter_bank();
+    frame_counter_cached(frame, base, len, ptr)
+}
+
+#[inline(always)]
+pub(in crate::mm::aspace) fn is_private_frame(frame: PhysAddr) -> bool {
+    frame_counter(frame).load(Ordering::Acquire) == 0
+}
+
+#[inline(always)]
+pub(in crate::mm::aspace) fn frame_counter_addr(frame: PhysAddr) -> usize {
+    frame_counter(frame) as *const AtomicU32 as usize
+}
+
+/// Check a `'static` counter address previously returned by `frame_counter_addr`.
+///
+/// # Safety
+/// `addr` must have been returned by `frame_counter_addr` during this boot.
+#[inline(always)]
+pub(in crate::mm::aspace) unsafe fn is_private_counter_addr(addr: usize) -> bool {
+    unsafe { &*(addr as *const AtomicU32) }.load(Ordering::Relaxed) == 0
 }
 
 #[inline(always)]
@@ -84,6 +122,11 @@ fn retain_counter_local(counter: &AtomicU32) -> AxResult {
         return Ok(());
     }
     Err(AxError::NoMemory)
+}
+
+#[inline(always)]
+fn release_last_owner_cached(frame: PhysAddr, base: usize, len: usize, ptr: *mut AtomicU32) -> bool {
+    release_counter_local(frame_counter_cached(frame, base, len, ptr))
 }
 
 #[inline(always)]
@@ -99,6 +142,21 @@ fn release_counter_local(counter: &AtomicU32) -> bool {
         return false;
     }
     true
+}
+
+#[inline(always)]
+fn retain_leaf_cached(
+    base: PhysAddr,
+    size: PageSize,
+    fc_base: usize,
+    fc_len: usize,
+    fc_ptr: *mut AtomicU32,
+) -> Result<(), PagingError> {
+    if size == PageSize::Size4K {
+        return retain_counter_local(frame_counter_cached(base, fc_base, fc_len, fc_ptr))
+            .map_err(|_| PagingError::NoMemory);
+    }
+    retain_leaf(base, size)
 }
 
 #[inline]
@@ -448,8 +506,305 @@ pub(crate) fn shared_ro_file_pages(inode: u64) -> ElfPages {
     pages
 }
 
+pub(crate) const ELF_WS_RO_CAP: usize = 64;
+pub(crate) const ELF_WS_RW_CAP: usize = 32;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ElfWsPage {
+    pub(crate) vaddr: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct ElfWorkingSet {
+    pub(crate) exec_count: u32,
+    pub(crate) ro_overflow: core::sync::atomic::AtomicBool,
+    pub(crate) rw_overflow: bool,
+    pub(crate) ro_pages: Vec<ElfWsPage>,
+    pub(crate) rw_pages: Vec<ElfWsPage>,
+}
+
+impl ElfWorkingSet {
+    pub(crate) fn record_ro(&mut self, vaddr: usize) {
+        if self.ro_overflow.load(Ordering::Relaxed) {
+            return;
+        }
+        let Err(idx) = self.ro_pages.binary_search_by_key(&vaddr, |p| p.vaddr) else {
+            return;
+        };
+        if self.ro_pages.len() >= ELF_WS_RO_CAP {
+            self.ro_overflow.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.ro_pages.insert(idx, ElfWsPage { vaddr });
+    }
+
+    pub(crate) fn record_rw(&mut self, vaddr: usize) {
+        if self.rw_overflow {
+            return;
+        }
+        if self.rw_pages.iter().any(|p| p.vaddr == vaddr) {
+            return;
+        }
+        if self.rw_pages.len() >= ELF_WS_RW_CAP {
+            self.rw_overflow = true;
+            return;
+        }
+        self.rw_pages.push(ElfWsPage { vaddr });
+    }
+}
+
+pub(crate) type SharedElfWorkingSet = Arc<Mutex<ElfWorkingSet>>;
+
+/// Batch-install a contiguous run of learned read-only ELF pages.
+/// Acquires the file cache lock once and the `ElfPages` snapshot lock once per run,
+/// preserving the global lock order (file cache before `ElfPages`).
+pub(crate) fn install_elf_ro_ws(
+    pages: &ElfPages,
+    cache: &axfs::CachedFile,
+    seg: (usize, u64, u64),
+    first: VirtAddr,
+    count: usize,
+    flags: MappingFlags,
+    pt: &mut PageTableCursor,
+) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let (seg_start, seg_file_offset, seg_file_end) = seg;
+    debug_assert!(!flags.contains(MappingFlags::WRITE));
+    let mut mapped_total = 0usize;
+    let mut cur = first;
+    let mut left = count;
+
+    // Handle a partial leading page (if segment start is not 4K-aligned).
+    if cur.as_usize() < seg_start {
+        if install_elf_ro_page(pages, cache, seg, cur, flags, pt) {
+            mapped_total += 1;
+        }
+        cur += PAGE_SIZE_4K;
+        left -= 1;
+        if left == 0 {
+            return mapped_total;
+        }
+    }
+
+    let file_start = seg_file_offset + cur.as_usize().saturating_sub(seg_start) as u64;
+    let avail_full = (seg_file_end.saturating_sub(file_start) / PAGE_SIZE_4K as u64) as usize;
+    let full_count = left.min(avail_full).min(ELF_WS_RO_CAP);
+
+    if full_count > 0 {
+        let mut frames = [PhysAddr::from(0); ELF_WS_RO_CAP];
+        let mut len = 0usize;
+        #[cfg(target_arch = "loongarch64")]
+        let mut run = super::FrameRun::default();
+        let mut snapshots = None;
+        cache.visit_resident_snapshots::<false>(file_start, full_count, |id, bytes| {
+            let index = len;
+            let offset = file_start + index as u64 * PAGE_SIZE_4K as u64;
+            if snapshots.is_none() {
+                snapshots = Some(pages.lock());
+            }
+            let guard = snapshots.as_mut().unwrap();
+            let result = {
+                #[cfg(target_arch = "loongarch64")]
+                {
+                    let _ = &mut run;
+                    acquire_elf_page(guard, cur + index * PAGE_SIZE_4K, offset, id, bytes)
+                }
+                #[cfg(not(target_arch = "loongarch64"))]
+                {
+                    let slot = guard.slot((offset as usize / PAGE_SIZE_4K) % ELF_PAGES_SLOTS);
+                    ElfEntryPage::acquire(slot, (id, offset), bytes, 0, || {
+                        alloc_frame(false, PageSize::Size4K)
+                    })
+                }
+            };
+            let Ok(frame) = result else { return false };
+            frames[len] = frame;
+            len += 1;
+            true
+        });
+        drop(snapshots);
+        let ready = len;
+        let mut mapped = 0usize;
+        while mapped < ready {
+            let mut iter = frames[mapped..ready].iter().copied();
+            match pt.map_4k_run(cur + mapped * PAGE_SIZE_4K, ready - mapped, flags, || iter.next()) {
+                Ok(n) if n > 0 => mapped += n,
+                _ => break,
+            }
+        }
+        for &frame in &frames[mapped..ready] {
+            release_frame(frame, PageSize::Size4K);
+        }
+        for _ in 0..mapped {
+            crate::profile::inc_pf_file();
+        }
+        mapped_total += mapped;
+        cur += full_count * PAGE_SIZE_4K;
+        left -= full_count;
+    }
+
+    // Handle any partial trailing page.
+    while left > 0 {
+        if install_elf_ro_page(pages, cache, seg, cur, flags, pt) {
+            mapped_total += 1;
+        }
+        cur += PAGE_SIZE_4K;
+        left -= 1;
+    }
+    mapped_total
+}
+
+/// Batch-install one learned read-only ELF page from the shared `ElfPages` snapshot cache.
+pub(crate) fn install_elf_ro_page(
+    pages: &ElfPages,
+    cache: &axfs::CachedFile,
+    seg: (usize, u64, u64),
+    vaddr: VirtAddr,
+    flags: MappingFlags,
+    pt: &mut PageTableCursor,
+) -> bool {
+    let (seg_start, seg_file_offset, seg_file_end) = seg;
+    debug_assert!(!flags.contains(MappingFlags::WRITE));
+    if pt.query(vaddr).is_ok() {
+        return false;
+    }
+    let page_start = vaddr.as_usize();
+    let pad = seg_start.saturating_sub(page_start);
+    if pad >= PAGE_SIZE_4K {
+        return false;
+    }
+    let file_start = seg_file_offset + page_start.saturating_sub(seg_start) as u64;
+    let max_read = seg_file_end
+        .saturating_sub(file_start)
+        .min((PAGE_SIZE_4K - pad) as u64) as usize;
+    if max_read == 0 {
+        return false;
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        if pad != 0 || max_read != PAGE_SIZE_4K {
+            let Ok(frame) = alloc_frame(true, PageSize::Size4K) else {
+                return false;
+            };
+            let mut copied = false;
+            cache.with_resident_snapshot(file_start, max_read, |_id, bytes| {
+                unsafe {
+                    copy_private_bytes(
+                        bytes.as_ptr(),
+                        phys_to_virt(frame).as_mut_ptr().add(pad),
+                        max_read,
+                    );
+                }
+                copied = true;
+            });
+            if !copied {
+                dealloc_frame(frame, PageSize::Size4K);
+                return false;
+            }
+            if pt.map(vaddr, frame, PageSize::Size4K, flags).is_err() {
+                dealloc_frame(frame, PageSize::Size4K);
+                return false;
+            }
+            crate::profile::inc_pf_file();
+            return true;
+        }
+        let mut frame = None;
+        cache.with_resident_snapshot(file_start, PAGE_SIZE_4K, |id, bytes| {
+            frame = Some(acquire_elf_page(&mut pages.lock(), vaddr, file_start, id, bytes));
+        });
+        if let Some(Ok(frame)) = frame {
+            if pt.map(vaddr, frame, PageSize::Size4K, flags).is_err() {
+                release_frame(frame, PageSize::Size4K);
+                return false;
+            }
+            crate::profile::inc_pf_file();
+            return true;
+        }
+        false
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        let mut mapped = false;
+        cache.with_resident_snapshot(file_start, max_read, |id, bytes| {
+            let mut guard = pages.lock();
+            let slot = guard.slot((file_start as usize / 4096) % ELF_PAGES_SLOTS);
+            mapped = ElfEntryPage::install(slot, (id, file_start), bytes, pad, vaddr, flags, pt).is_ok();
+        });
+        if mapped {
+            crate::profile::inc_pf_file();
+        }
+        mapped
+    }
+}
+
+/// Allocate and initialize one private writable ELF page in `pt`.
+/// Always reads current file contents (never caches modified writable bytes).
+pub(crate) fn install_elf_rw_page(
+    cache: &axfs::CachedFile,
+    seg_start: usize,
+    seg_file_offset: u64,
+    seg_file_end: u64,
+    vaddr: VirtAddr,
+    flags: MappingFlags,
+    pt: &mut PageTableCursor,
+) -> bool {
+    if pt.query(vaddr).is_ok() {
+        return false;
+    }
+    let page_start = vaddr.as_usize();
+    let pad = seg_start.saturating_sub(page_start);
+    if pad >= PAGE_SIZE_4K {
+        return false;
+    }
+    let file_start = seg_file_offset + page_start.saturating_sub(seg_start) as u64;
+    let max_read = seg_file_end
+        .saturating_sub(file_start)
+        .min((PAGE_SIZE_4K - pad) as u64) as usize;
+    let Ok(frame) = alloc_frame(max_read == 0, PageSize::Size4K) else {
+        return false;
+    };
+    if max_read > 0 {
+        let buf = unsafe {
+            slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr(), PAGE_SIZE_4K)
+        };
+        if pad > 0 {
+            buf[..pad].fill(0);
+        }
+        let mut copied = false;
+        cache.with_resident_snapshot(file_start, max_read, |_id, bytes| {
+            unsafe {
+                copy_private_bytes(bytes.as_ptr(), buf.as_mut_ptr().add(pad), max_read);
+            }
+            copied = true;
+        });
+        let read = if copied {
+            max_read
+        } else {
+            match cache.read_at(&mut buf[pad..pad + max_read], file_start) {
+                Ok(n) => n,
+                Err(_) => {
+                    dealloc_frame(frame, PageSize::Size4K);
+                    return false;
+                }
+            }
+        };
+        if pad + read < PAGE_SIZE_4K {
+            buf[pad + read..].fill(0);
+        }
+    }
+    if pt.map(vaddr, frame, PageSize::Size4K, flags).is_err() {
+        dealloc_frame(frame, PageSize::Size4K);
+        return false;
+    }
+    crate::profile::inc_pf_file();
+    true
+}
+
 struct CowFile {
     elf_pages: Option<ElfPages>,
+    elf_ws: Option<SharedElfWorkingSet>,
     file: FileBackend,
     file_start: u64,
     file_end: Option<u64>,
@@ -887,6 +1242,48 @@ impl CowBackend {
         self.file.as_ref().is_some_and(|f| f.elf_pages.is_some())
     }
 
+    pub(crate) fn has_working_set(&self) -> bool {
+        self.file.as_ref().is_some_and(|f| f.elf_ws.is_some())
+    }
+
+    pub(crate) fn has_compact_ws(&self) -> bool {
+        self.file.as_ref().is_some_and(|f| {
+            f.elf_ws.as_ref().is_some_and(|ws| {
+                !ws.lock().ro_overflow.load(Ordering::Relaxed)
+            })
+        })
+    }
+
+    /// Non-blocking check for IRQ-off page-fault fast path.
+    /// Returns `Some(true)` if compact WS active, `Some(false)` if no WS or overflowed,
+    /// `None` if contended (caller should fall back to normal fault handling).
+    pub(crate) fn try_has_compact_ws(&self) -> Option<bool> {
+        let Some(ws) = self.file.as_ref().and_then(|f| f.elf_ws.as_ref()) else {
+            return Some(false);
+        };
+        let guard = ws.try_lock()?;
+        Some(!guard.ro_overflow.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn try_record_ws_ro(&self, vaddr: VirtAddr) {
+        if let Some(ws) = self.file.as_ref().and_then(|f| f.elf_ws.as_ref())
+            && let Some(mut guard) = ws.try_lock()
+        {
+            guard.record_ro(vaddr.align_down_4k().as_usize());
+        }
+    }
+
+    pub(crate) fn record_ws_fault(&self, vaddr: VirtAddr, flags: MappingFlags) {
+        if let Some(ws) = self.file.as_ref().and_then(|f| f.elf_ws.as_ref()) {
+            let page = vaddr.align_down_4k().as_usize();
+            if flags.contains(MappingFlags::WRITE) {
+                ws.lock().record_rw(page);
+            } else {
+                ws.lock().record_ro(page);
+            }
+        }
+    }
+
     /// Use only pinned immutable snapshots and existing page tables on the
     /// interrupt-disabled path. Always stop at a hole or a different generation.
     pub(crate) fn map_ro_file_followers<const NOWAIT: bool>(
@@ -1150,6 +1547,7 @@ impl BackendOps for CowBackend {
         if flags.intersects(MappingFlags::READ | MappingFlags::EXECUTE)
             && !flags.contains(MappingFlags::WRITE)
             && self.file.as_ref().is_some_and(|file| file.elf_pages.is_some())
+            && !self.has_compact_ws()
         {
             // Include unaligned 16 KiB group edges, but never map a
             // partial ELF/file page, a hole or the next VMA.
@@ -1169,10 +1567,11 @@ impl BackendOps for CowBackend {
             // one inline buffer of allocator addresses, with no zero-filled
             // scratch arrays for sparse runs or fully shared fork mappings.
             let mut free = SmallVec::<[usize; 64]>::new();
+            let (fc_base, fc_len, fc_ptr) = primary_counter_bank();
             let result = if axtask::SINGLE_CPU {
                 let _guard = kernel_guard::NoPreempt::new();
                 pt.unmap_mixed_range(range.start, range.end, |frame| {
-                    if release_last_owner_local(frame) {
+                    if release_last_owner_cached(frame, fc_base, fc_len, fc_ptr) {
                         free.push(phys_to_virt(frame).as_usize());
                         if free.len() == 64 {
                             global_allocator().dealloc_pages_4k_batch(&free, UsageKind::VirtMem);
@@ -1311,12 +1710,15 @@ impl BackendOps for CowBackend {
         _new_aspace: &Arc<Mutex<AddrSpace>>,
     ) -> AxResult<Backend> {
         if self.size == PageSize::Size4K {
+            let (fc_base, fc_len, fc_ptr) = primary_counter_bank();
             let mut start = range.start;
             while start < range.end {
                 let end = super::super::edit_end(old_pt, start, range.end);
                 let res = if axtask::SINGLE_CPU {
                     let _guard = kernel_guard::NoPreempt::new();
-                    old_pt.share_cow_range(new_pt, start, end, flags, retain_leaf_local)
+                    old_pt.share_cow_range(new_pt, start, end, flags, |frame, size| {
+                        retain_leaf_cached(frame, size, fc_base, fc_len, fc_ptr)
+                    })
                 } else {
                     old_pt.share_cow_range(new_pt, start, end, flags, retain_leaf)
                 };
@@ -1366,6 +1768,7 @@ impl Backend {
                 file_start,
                 file_end,
                 elf_pages: None,
+                elf_ws: None,
             })),
         })
     }
@@ -1375,6 +1778,15 @@ impl Backend {
             && let Some(file) = cow.file.as_mut().and_then(Arc::get_mut)
         {
             file.elf_pages = Some(pages);
+        }
+        self
+    }
+
+    pub(crate) fn with_elf_ws(mut self, ws: SharedElfWorkingSet) -> Self {
+        if let Self::Cow(cow) = &mut self
+            && let Some(file) = cow.file.as_mut().and_then(Arc::get_mut)
+        {
+            file.elf_ws = Some(ws);
         }
         self
     }

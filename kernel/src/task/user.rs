@@ -642,11 +642,14 @@ unsafe extern "C" fn create_burst_dispatch(
         && ctx.access.contains(axfs::FileFlags::WRITE)
         && (512..=16 * 1024).contains(&a2)
         && !axtask::future::has_realtime_timer()
-        && unsafe { ctx.flat.can_write_last_zeroes(a2) }
-        && let Some(n) = (unsafe { ctx.zeroes.check(a1, a2, ctx.guard) })
-        && (unsafe { ctx.flat.try_write_last_zeroes(n) }).is_some()
+        && let Some(plan) = (unsafe { ctx.flat.prepare_last_zeroes(a2) })
+        && (unsafe { ctx.zeroes.check(a1, a2, ctx.guard) }).is_some()
     {
-        return axhal::uspace::FastSyscallRet { retval: n, handled: 1 };
+        unsafe { ctx.flat.commit_last_zeroes(plan) };
+        if crate::mm::BurstZeroes::can_asm_zero_scan() {
+            ctx.flat.set_zero_fast_view(a1, a2, ctx.zeroes.last_scan_len());
+        }
+        return axhal::uspace::FastSyscallRet { retval: a2, handled: 1 };
     }
     let active = unsafe { &mut *ctx.active };
     if ctx.burst_file_fd == usize::MAX - 2 && ctx.flat.created != 0 {
@@ -1055,70 +1058,100 @@ fn run_unlink_calls(
     guard: &NoPreemptIrqSave,
 ) -> Result<(), UserExit> {
     use syscalls::Sysno;
-    axfs::FS_CONTEXT.with_recent_unlink(|pin| loop {
-        if return_pending(curr, thr) || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
-            return Err(UserExit::Trap(ReturnReason::Syscall));
-        }
-        if uctx.arg0() as i32 != linux_raw_sys::general::AT_FDCWD || uctx.arg2() != 0 {
-            return Ok(());
-        }
-        let Some(load) = crate::mm::resident_path_reader(uctx.arg1(), guard) else {
-            return Ok(());
-        };
-        {
-            let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
-            // SAFETY: only unlinkat runs between probes, on UP under the
-            // same guard. Each user load is resident-only with a fixup.
-            let result = unsafe { pin.try_unlink(load) }.map(|r| r.map(|_| 0));
-            // A miss has made no edit. Let the normal dispatcher retry
-            // after dropping the pin and IRQ guard, without a second probe.
-            let Some(res) = result else { return Err(UserExit::Retry(accounting)) };
-            crate::profile::record_syscall_entry(true);
-            crate::syscall::set_result(uctx, res);
-        }
-        #[cfg(not(feature = "profile"))]
-        let reason = if let Some(mut burst) = unsafe { pin.try_begin_burst() } {
-            let flat_view = burst.flat_asm_view();
-            let (bfd, flat) = match flat_view {
-                Some(v) => (usize::MAX - 1, v),
-                None => (usize::MAX, axfs::FlatUnlinkView::EMPTY),
-            };
-            let mut burst_ctx = UnlinkBurstCtx {
-                fast_ppid: usize::MAX,
-                dev_null_fd: usize::MAX,
-                dev_zero_fd: usize::MAX,
-                burst_close_fd: usize::MAX,
-                sigaction_sig: 0,
-                sigaction_in: [0; 3],
-                sigaction_out: [0; 3],
-                burst_file_fd: bfd,
-                flat,
-                curr,
-                thr,
-                guard,
-                burst: &raw mut burst,
-            };
-            // SAFETY: the UP guard remains live. Commit any asm counters
-            // before `burst` drops immediately after `run_irq_off_fast`.
-            let r = unsafe { uctx.run_irq_off_fast(unlink_burst_dispatch, (&raw mut burst_ctx) as usize) };
-            if burst_ctx.burst_file_fd == usize::MAX - 1 {
-                burst.commit_flat_asm_view(&burst_ctx.flat);
+    enum Step {
+        Switched,
+        Done,
+        Exit(UserExit),
+    }
+    let mut skip_first_unlink = false;
+    loop {
+        let Some(step) = axfs::FS_CONTEXT.with_recent_unlink(|pin| {
+            let mut switched = skip_first_unlink;
+            skip_first_unlink = false;
+            loop {
+                if !switched {
+                    if return_pending(curr, thr) || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
+                        return Step::Exit(UserExit::Trap(ReturnReason::Syscall));
+                    }
+                    if uctx.arg0() as i32 != linux_raw_sys::general::AT_FDCWD || uctx.arg2() != 0 {
+                        return Step::Done;
+                    }
+                    let Some(mut load) = crate::mm::resident_path_reader(uctx.arg1(), guard) else {
+                        return Step::Done;
+                    };
+                    let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
+                    // SAFETY: only unlinkat runs between probes, on UP under the
+                    // same guard. Each user load is resident-only with a fixup.
+                    let result = unsafe { pin.try_unlink(&mut load) }.map(|r| r.map(|_| 0));
+                    let Some(res) = result else {
+                        if let Some(res) = unsafe { axfs::FS_CONTEXT.try_switch_and_unlink(load) } {
+                            crate::profile::record_syscall_entry(true);
+                            crate::syscall::set_result(uctx, res.map(|_| 0));
+                            return Step::Switched;
+                        }
+                        // A miss has made no edit. Let the normal dispatcher retry
+                        // after dropping the pin and IRQ guard, without a second probe.
+                        return Step::Exit(UserExit::Retry(accounting));
+                    };
+                    crate::profile::record_syscall_entry(true);
+                    crate::syscall::set_result(uctx, res);
+                }
+                switched = false;
+                #[cfg(not(feature = "profile"))]
+                let reason = if let Some(mut burst) = unsafe { pin.try_begin_burst() } {
+                    let flat_view = burst.flat_asm_view();
+                    let (bfd, flat) = match flat_view {
+                        Some(v) => (usize::MAX - 1, v),
+                        None => (usize::MAX, axfs::FlatUnlinkView::EMPTY),
+                    };
+                    let mut burst_ctx = UnlinkBurstCtx {
+                        fast_ppid: usize::MAX,
+                        dev_null_fd: usize::MAX,
+                        dev_zero_fd: usize::MAX,
+                        burst_close_fd: usize::MAX,
+                        sigaction_sig: 0,
+                        sigaction_in: [0; 3],
+                        sigaction_out: [0; 3],
+                        burst_file_fd: bfd,
+                        flat,
+                        curr,
+                        thr,
+                        guard,
+                        burst: &raw mut burst,
+                    };
+                    // SAFETY: the UP guard remains live. Commit any asm counters
+                    // before `burst` drops immediately after `run_irq_off_fast`.
+                    let r = unsafe { uctx.run_irq_off_fast(unlink_burst_dispatch, (&raw mut burst_ctx) as usize) };
+                    if burst_ctx.burst_file_fd == usize::MAX - 1 {
+                        burst.commit_flat_asm_view(&burst_ctx.flat);
+                    }
+                    r
+                } else {
+                    // SAFETY: the UP guard remains live. No lock crosses entry.
+                    unsafe { uctx.run_irq_off() }
+                };
+                #[cfg(feature = "profile")]
+                let reason = {
+                    let _prof = crate::profile::UserGuard::enter();
+                    // SAFETY: the UP guard remains live. No lock crosses entry.
+                    unsafe { uctx.run_irq_off() }
+                };
+                if !matches!(reason, ReturnReason::Syscall) || uctx.sysno() != Sysno::unlinkat as usize {
+                    return Step::Exit(UserExit::Trap(reason));
+                }
             }
-            r
-        } else {
-            // SAFETY: the UP guard remains live. No lock crosses entry.
-            unsafe { uctx.run_irq_off() }
+        }) else {
+            return Ok(());
         };
-        #[cfg(feature = "profile")]
-        let reason = {
-            let _prof = crate::profile::UserGuard::enter();
-            // SAFETY: the UP guard remains live. No lock crosses entry.
-            unsafe { uctx.run_irq_off() }
-        };
-        if !matches!(reason, ReturnReason::Syscall) || uctx.sysno() != Sysno::unlinkat as usize {
-            return Err(UserExit::Trap(reason));
+        match step {
+            Step::Switched => {
+                skip_first_unlink = true;
+                continue;
+            }
+            Step::Done => return Ok(()),
+            Step::Exit(e) => return Err(e),
         }
-    }).unwrap_or(Ok(()))
+    }
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
