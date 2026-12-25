@@ -121,7 +121,12 @@ user_copy:
      */
     /* a1 - start of src */
     andi    a3, a1, XLENB-1
-    bnez    a3, .Lshift_copy
+    beqz    a3, .Lword_copy
+    sub     t1, t0, a0
+    li      t2, 32*XLENB
+    bltu    t1, t2, .Lshift_copy
+    addi    t1, t0, -(32*XLENB)
+    j       .Lword_copy256
 
 .Lword_copy:
     /*

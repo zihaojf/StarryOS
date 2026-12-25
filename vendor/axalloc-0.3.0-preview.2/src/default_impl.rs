@@ -31,6 +31,8 @@ const PAGE_CACHE_CAP: usize = 2048;
 #[cfg(not(feature = "level-1"))]
 const FILE_PAGE_CACHE_CAP: usize = 4096;
 #[cfg(not(feature = "level-1"))]
+const ZERO_CACHE_CAP: usize = 65536;
+#[cfg(not(feature = "level-1"))]
 const PAGE_CACHE_REFILL: usize = 16;
 
 #[cfg(not(feature = "level-1"))]
@@ -44,7 +46,7 @@ struct PageCache4K {
     general: PageStack<PAGE_CACHE_CAP>,
     file: PageStack<FILE_PAGE_CACHE_CAP>,
     // Only the scrubber publishes here, after clearing the whole page.
-    zero: PageStack<128>,
+    zero: PageStack<ZERO_CACHE_CAP>,
 }
 
 #[cfg(not(feature = "level-1"))]
@@ -255,6 +257,7 @@ impl GlobalAllocator {
                 .unwrap();
 
             self.balloc.lock().init(heap_ptr, init_heap_size);
+            self.seed_zero_pages();
         }
         #[cfg(feature = "level-1")]
         {
@@ -598,6 +601,31 @@ impl GlobalAllocator {
         }
     }
 
+    /// Pre-clear a bounded share of free physical memory at boot so early
+    /// anonymous bursts and aligned 16 KiB groups avoid zeroing on demand.
+    #[cfg(not(feature = "level-1"))]
+    fn seed_zero_pages(&self) {
+        let mut palloc = self.palloc.lock();
+        let avail = palloc.available_pages();
+        let count = (avail / 4).min(ZERO_CACHE_CAP) & !3;
+        if count == 0 {
+            return;
+        }
+        let Ok(base) = palloc.alloc_pages(count, 4 * PAGE_SIZE) else {
+            return;
+        };
+        drop(palloc);
+        // SAFETY: freshly allocated, exclusively owned contiguous pages.
+        unsafe { core::ptr::write_bytes(base as *mut u8, 0, count * PAGE_SIZE) };
+        let mut cache = self.page_cache_4k.lock();
+        for i in 0..count {
+            let addr = base + i * PAGE_SIZE;
+            if !cache.zero.try_push(addr) {
+                self.palloc.lock().dealloc_pages(addr, 1);
+            }
+        }
+    }
+
     /// Convert up to eight cached frames per idle pass. Never scrub with
     /// interrupts disabled or publish a partially initialized user page.
     pub fn prezero_idle(&self) {
@@ -619,7 +647,7 @@ impl GlobalAllocator {
             let n = {
                 let mut cache = self.page_cache_4k.lock();
                 if low_only && cache.zero.len >= 4 { return; }
-                let n = batch.len().min(128 - cache.zero.len).min(cache.general.len);
+                let n = batch.len().min(ZERO_CACHE_CAP - cache.zero.len).min(cache.general.len);
                 for slot in &mut batch[..n] {
                     *slot = cache.general.pop().unwrap();
                 }

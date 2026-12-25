@@ -933,8 +933,10 @@ impl CowBackend {
                 #[cfg(target_arch = "loongarch64")]
                 {
                     let next = run.take(vaddr + (index - 1) * 4096, remaining);
-                    if let Some(frame) = next {
-                        unsafe { super::zero_page_4k(phys_to_virt(frame).as_mut_ptr()) };
+                    if let Some((frame, clean)) = next {
+                        if !clean {
+                            unsafe { super::zero_page_4k(phys_to_virt(frame).as_mut_ptr()) };
+                        }
                         return Some(frame);
                     }
                 }
@@ -1330,7 +1332,7 @@ impl CowBackend {
             let offset = start + index as u64 * 4096;
             let allocate = || {
                 #[cfg(target_arch = "loongarch64")]
-                if let Some(frame) = run.take(first + index * 4096, count - index) {
+                if let Some((frame, _)) = run.take(first + index * 4096, count - index) {
                     return Ok(frame);
                 }
                 alloc_frame(false, PageSize::Size4K)
@@ -1453,17 +1455,21 @@ impl CowBackend {
         let mut run = super::FrameRun::default();
         for (i, old) in old.into_iter().enumerate() {
             let va = base + i * 4096;
-            let Some(frame) = run.take(va, 4 - i) else { return false; };
+            let Some((frame, clean)) = run.take(va, 4 - i) else { return false; };
             let dst = phys_to_virt(frame).as_mut_ptr();
             let result = if let Some(pa) = old {
                 if ZERO_FRAME.get() == Some(&pa) {
-                    unsafe { super::zero_page_4k(dst) };
+                    if !clean {
+                        unsafe { super::zero_page_4k(dst) };
+                    }
                 } else {
                     unsafe { copy_private_bytes(phys_to_virt(pa).as_ptr(), dst, 4096) };
                 }
                 pt.remap(va, frame, flags).map(|_| ())
             } else {
-                unsafe { super::zero_page_4k(dst) };
+                if !clean {
+                    unsafe { super::zero_page_4k(dst) };
+                }
                 pt.map(va, frame, PageSize::Size4K, flags)
             };
             if result.is_err() {

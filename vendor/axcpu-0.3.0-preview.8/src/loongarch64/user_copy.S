@@ -300,6 +300,106 @@ __user_vec_begin:
 	csrwr	$t6, 0x2
 	b	.Laligned8
 	.popsection
+
+.Llasx_unaligned:
+	csrrd	$t6, 0x2
+	ori	$t7, $t6, 0x7
+	beq	$t6, $t7, 14f
+	csrwr	$t7, 0x2
+14:
+	addi.d	$sp, $sp, -128
+	xvst	$xr0, $sp, 0
+	xvst	$xr1, $sp, 32
+	xvst	$xr2, $sp, 64
+	xvst	$xr3, $sp, 96
+.Llasx_u_loop:
+.Llasx_u_ld0:
+	xvld	$xr0, $a1, 0
+.Llasx_u_ld1:
+	xvld	$xr1, $a1, 32
+.Llasx_u_ld2:
+	xvld	$xr2, $a1, 64
+.Llasx_u_ld3:
+	xvld	$xr3, $a1, 96
+.Llasx_u_st0:
+	xvst	$xr0, $a0, 0
+.Llasx_u_st1:
+	xvst	$xr1, $a0, 32
+.Llasx_u_st2:
+	xvst	$xr2, $a0, 64
+.Llasx_u_st3:
+	xvst	$xr3, $a0, 96
+.Llasx_u_ld4:
+	xvld	$xr0, $a1, 128
+.Llasx_u_ld5:
+	xvld	$xr1, $a1, 160
+.Llasx_u_ld6:
+	xvld	$xr2, $a1, 192
+.Llasx_u_ld7:
+	xvld	$xr3, $a1, 224
+.Llasx_u_st4:
+	xvst	$xr0, $a0, 128
+.Llasx_u_st5:
+	xvst	$xr1, $a0, 160
+.Llasx_u_st6:
+	xvst	$xr2, $a0, 192
+.Llasx_u_st7:
+	xvst	$xr3, $a0, 224
+	addi.d	$a0, $a0, 256
+	addi.d	$a1, $a1, 256
+	addi.d	$a2, $a2, -256
+	sltui	$t4, $a2, 256
+	beqz	$t4, .Llasx_u_loop
+	xvld	$xr0, $sp, 0
+	xvld	$xr1, $sp, 32
+	xvld	$xr2, $sp, 64
+	xvld	$xr3, $sp, 96
+	addi.d	$sp, $sp, 128
+	ori	$t7, $t6, 0x7
+	beq	$t6, $t7, 15f
+	csrwr	$t6, 0x2
+15:
+	beqz	$a2, 3f
+	b	.Lunaligned_small
+
+	_asm_extable .Llasx_u_ld0, .Llasx_u_fault_0
+	_asm_extable .Llasx_u_ld1, .Llasx_u_fault_0
+	_asm_extable .Llasx_u_ld2, .Llasx_u_fault_0
+	_asm_extable .Llasx_u_ld3, .Llasx_u_fault_0
+	_asm_extable .Llasx_u_st0, .Llasx_u_fault_0
+	_asm_extable .Llasx_u_st1, .Llasx_u_fault_32
+	_asm_extable .Llasx_u_st2, .Llasx_u_fault_64
+	_asm_extable .Llasx_u_st3, .Llasx_u_fault_96
+	_asm_extable .Llasx_u_ld4, .Llasx_u_fault_128
+	_asm_extable .Llasx_u_ld5, .Llasx_u_fault_128
+	_asm_extable .Llasx_u_ld6, .Llasx_u_fault_128
+	_asm_extable .Llasx_u_ld7, .Llasx_u_fault_128
+	_asm_extable .Llasx_u_st4, .Llasx_u_fault_128
+	_asm_extable .Llasx_u_st5, .Llasx_u_fault_160
+	_asm_extable .Llasx_u_st6, .Llasx_u_fault_192
+	_asm_extable .Llasx_u_st7, .Llasx_u_fault_224
+
+	.pushsection .text.unlikely,"ax"
+	.irp off,0,32,64,96,128,160,192,224
+.Llasx_u_fault_\off:
+	.if \off != 0
+	addi.d	$a0, $a0, \off
+	addi.d	$a1, $a1, \off
+	addi.d	$a2, $a2, -\off
+	.endif
+	b	.Llasx_u_fault_restore
+	.endr
+.Llasx_u_fault_restore:
+	xvld	$xr0, $sp, 0
+	xvld	$xr1, $sp, 32
+	xvld	$xr2, $sp, 64
+	xvld	$xr3, $sp, 96
+	addi.d	$sp, $sp, 128
+	ori	$t7, $t6, 0x7
+	beq	$t6, $t7, .Lunaligned_small
+	csrwr	$t6, 0x2
+	b	.Lunaligned_small
+	.popsection
 .global __user_vec_end
 __user_vec_end:
 .Laligned64:
@@ -353,6 +453,16 @@ __user_vec_end:
 	_asm_extable 2b, 3b
 
 .Lunaligned:
+	sltui	$t1, $a2, 256
+	bnez	$t1, .Lunaligned_small
+	csrrd	$t4, 0
+	andi	$t4, $t4, 4
+	bnez	$t4, .Lunaligned_small
+	li.w	$t4, 2
+	cpucfg	$t4, $t4
+	andi	$t5, $t4, 0x80
+	bnez	$t5, .Llasx_unaligned
+.Lunaligned_small:
     sltui $t1,$a2,9
     bnez $t1,.Ltiny_bytes
 	// Amortize the alignment prologue only on long copies.
