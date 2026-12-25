@@ -1312,13 +1312,68 @@ impl FsContext {
         &self, base: &Location, prefix: &str, epoch: usize,
         check: Option<&dyn Fn(&Location) -> bool>,
     ) -> Option<Arc<Prefix>> {
+        // Fast path: if parent prefix is already cached at the same path epoch,
+        // resolve only the final directory component instead of re-walking root.
+        let trimmed = prefix.strip_prefix('/').unwrap_or(prefix);
+        let parent_split = trimmed.rfind('/').map(|pos| {
+            let parent_len = prefix.len() - (trimmed.len() - pos);
+            (&prefix[..parent_len], &trimmed[pos + 1..])
+        });
+        if check.is_none()
+            && let Some((parent_prefix, leaf)) = parent_split
+            && !parent_prefix.is_empty()
+            && !leaf.is_empty()
+            && !matches!(leaf, "." | "..")
+            && let Some(parent) = self.prefixes.lock().find(base, parent_prefix, epoch)
+            && matches!(parent.dir.filesystem().name(), "ext4" | "tmpfs")
+        {
+            let dir = parent.dir.lookup_no_follow(leaf).ok()?;
+            if !dir.is_dir() || axfs_ng_vfs::path_epoch() != epoch {
+                return None;
+            }
+            let mut ancestors = Vec::with_capacity(parent.ancestors.len() + 1);
+            ancestors.extend(parent.ancestors.iter().cloned());
+            ancestors.push(parent.dir.clone());
+            let ext4_fast = !dir.may_be_mountpoint()
+                && !dir.is_root_of_mount()
+                && dir
+                    .entry()
+                    .as_dir()
+                    .ok()
+                    .and_then(|d| d.downcast_ref::<crate::fs::ext4::Inode>())
+                    .is_some();
+            let mut words = [0u64; 7];
+            if prefix.len() < 56 {
+                for (i, byte) in prefix.bytes().chain(core::iter::once(b'/')).enumerate() {
+                    words[i / 8] |= u64::from(byte) << ((i & 7) * 8);
+                }
+            }
+            let new = Arc::new(Prefix {
+                ancestors,
+                base: base.clone(),
+                path: prefix.into(),
+                epoch,
+                dir,
+                ext4_fast,
+                words,
+            });
+            let old = {
+                let mut cache = self.prefixes.lock();
+                cache.insert(new.clone())
+            };
+            drop(old);
+            return Some(new);
+        }
+
         let mut ancestors = Vec::new();
         let mut dir = base.clone();
-        for component in prefix.strip_prefix('/').unwrap_or(prefix).split('/') {
+        let mut last_dir: Option<Location> = None;
+        for component in trimmed.split('/') {
             if component.is_empty() || matches!(component, "." | "..")
                 || !matches!(dir.filesystem().name(), "ext4" | "tmpfs") { return None; }
             if check.is_some_and(|f| !f(&dir)) { return None; }
             ancestors.push(dir.clone());
+            last_dir = Some(dir.clone());
             dir = dir.lookup_no_follow(component).ok()?;
             if !dir.is_dir() { return None; }
         }
@@ -1337,14 +1392,41 @@ impl FsContext {
                 words[i / 8] |= u64::from(byte) << ((i & 7) * 8);
             }
         }
+        let parent_entry = if check.is_none()
+            && let Some((parent_prefix, _)) = parent_split
+            && !parent_prefix.is_empty()
+            && let Some(pdir) = last_dir
+            && ancestors.len() >= 2
+        {
+            let mut pwords = [0u64; 7];
+            if parent_prefix.len() < 56 {
+                for (i, byte) in parent_prefix.bytes().chain(core::iter::once(b'/')).enumerate() {
+                    pwords[i / 8] |= u64::from(byte) << ((i & 7) * 8);
+                }
+            }
+            Some(Arc::new(Prefix {
+                ancestors: ancestors[..ancestors.len() - 1].to_vec(),
+                base: base.clone(),
+                path: parent_prefix.into(),
+                epoch,
+                dir: pdir,
+                ext4_fast: false,
+                words: pwords,
+            }))
+        } else {
+            None
+        };
         let new = Arc::new(Prefix {
             ancestors, base: base.clone(), path: prefix.into(), epoch, dir, ext4_fast, words,
         });
-        let old = {
+        let (old1, old2) = {
             let mut cache = self.prefixes.lock();
-            cache.insert(new.clone())
+            let o1 = parent_entry.map(|p| cache.insert(p));
+            let o2 = cache.insert(new.clone());
+            (o1, o2)
         };
-        drop(old);
+        drop(old1);
+        drop(old2);
         Some(new)
     }
 
