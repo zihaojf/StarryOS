@@ -1,4 +1,4 @@
-fdc3a166171238b2ada3e4cfd9324c428ff9fc67a58a735400ebbca50ea51305  vendor-sources.tar.xz
+acf77ca43f71f171b00740340b7032104762e3cb3b9e648bc377f59030a49654  vendor-sources.tar.xz
 034ea2de9604eec0d03bea88aa4a995782f9e850ef108cfc1b3c9371912cc135  third_party/axfs-ng-vfs/Cargo.lock
 b59b54c0d7b9557f2d8c53e529c5482800b7d4bb86d32b4ba6b8b77e97f340c1  third_party/axfs-ng-vfs/Cargo.toml
 57879bed5f507a029155fa0b1b2928ef68ff35f046ecef8cb0b3d96b50225d7d  third_party/axfs-ng-vfs/Cargo.toml.orig
@@ -6140,7 +6140,7 @@ a026f98bb2f3916edb316cec6a7018cbbc011a4cb560b8b63eceb22e2afc1f2b  vendor/page_ta
 61ecf6e151f827c9931c4e46e714b40ba8a46a4ae193000a63a374eed239beb3  vendor/page_table_multiarch-0.6.1/cargo-checksum.json
 f1aee536ead8d3823a646b87fd751b91e5bd93dea120e30e68aa7ae9fd146ed9  vendor/page_table_multiarch-0.6.1/src/arch/aarch64.rs
 0cba3c276aeca43e2ba9af07b0fbf02f7e89c340236ebbfe76eb82a956b685a0  vendor/page_table_multiarch-0.6.1/src/arch/arm.rs
-aaf496e79ed2cab08c1f4a5cc7af5cfa50ad669d523dd59a7236ee371457cecf  vendor/page_table_multiarch-0.6.1/src/arch/loongarch64.rs
+ad779aa006201395408cfb53df469716207112021c60207effd0df43d51a7f4b  vendor/page_table_multiarch-0.6.1/src/arch/loongarch64.rs
 2f596f0c9a8ce40d1ffc1d21bf2caab1e3a1d0404c014f0ffd3d16affeabc96f  vendor/page_table_multiarch-0.6.1/src/arch/mod.rs
 038f018315a5c7d467652132c85ffffa3c38c6d181ecec2203ad6218a0cf0616  vendor/page_table_multiarch-0.6.1/src/arch/riscv.rs
 52ddc026992ee0ec36a31740ae6a6c097ab9051a34f2b58fb8f01436174c423a  vendor/page_table_multiarch-0.6.1/src/arch/x86_64.rs
