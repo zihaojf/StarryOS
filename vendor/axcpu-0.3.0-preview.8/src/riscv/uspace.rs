@@ -152,18 +152,37 @@ impl UserContext {
             let entered_lazy = {
                 let pending = super::context::pending_fp_restore();
                 if pending != 0 {
-                    return unsafe { self.run_irq_off() };
+                    // After execve, UserContext::new() sets FS=Initial; ensure a
+                    // subsequent FP trap clears registers instead of restoring
+                    // the pre-exec image.
+                    if self.sstatus.fs() == FS::Initial {
+                        super::context::set_pending_fp_clear();
+                    }
+                    self.sstatus.set_fs(FS::Off);
+                    true
+                } else {
+                    if self.sstatus.fs() == FS::Initial
+                        && super::context::live_fs(crate::asm::local_asids_enabled()) != FS::Initial
+                    {
+                        unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                        crate::FpState::clear();
+                        unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
+                    }
+                    false
                 }
-                if self.sstatus.fs() == FS::Initial
-                    && super::context::live_fs(crate::asm::local_asids_enabled()) != FS::Initial
-                {
-                    unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
-                    crate::FpState::clear();
-                    unsafe { riscv::register::sstatus::set_fs(FS::Initial) };
-                }
-                false
             };
             let raw = unsafe { enter_user_fast(self, handler, ctx) };
+            // Restore logical FS in TrapFrame while in kernel mode so
+            // signal frames never capture FS::Off.
+            #[cfg(feature = "fp-simd")]
+            if entered_lazy {
+                let pending = super::context::pending_fp_restore();
+                if pending == super::context::LAZY_FP_CLEAR_SENTINEL {
+                    self.sstatus.set_fs(FS::Initial);
+                } else if pending != 0 {
+                    self.sstatus.set_fs(FS::Clean);
+                }
+            }
             #[cfg(feature = "fp-simd")]
             if !entered_lazy {
                 super::context::note_user_fs(self.sstatus.fs());

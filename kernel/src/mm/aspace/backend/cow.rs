@@ -9,7 +9,7 @@ use axerrno::{AxError, AxResult};
 use axfs::FileBackend;
 use axhal::{
     mem::{phys_to_virt, virt_to_phys},
-    paging::{MappingFlags, PageSize, PageTableCursor, PagingError},
+    paging::{MappingFlags, PageSize, PageTable, PageTableCursor, PagingError},
 };
 use axsync::Mutex;
 use smallvec::SmallVec;
@@ -240,7 +240,7 @@ impl Drop for AnonBatch {
 // A permanent owner keeps the frame immutable even with a single mapped PTE.
 static ZERO_FRAME: Once<PhysAddr> = Once::new();
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", all(target_arch = "loongarch64", not(feature = "profile"))))]
 impl AddrSpace {
     /// Return the unchecked prefix before a suffix of immutable zero pages.
     /// The first page of a stack buffer often shares a writable call frame.
@@ -505,15 +505,16 @@ impl CowBackend {
         mapped
     }
 
-    /// One vacant slot, no speculative neighbours or batch storage.
+    /// The caller must have verified a writable anonymous 4K VMA under
+    /// the same address-space lock. No speculative neighbours or refill.
     #[inline(always)]
-    pub(crate) fn try_single_write(
-        &self, page: VirtAddr, flags: MappingFlags, pt: &mut PageTableCursor,
+    pub(in crate::mm::aspace) fn try_single_write(
+        page: VirtAddr, flags: MappingFlags, pt: &mut PageTable,
     ) -> bool {
-        debug_assert!(self.is_anonymous() && self.size == PageSize::Size4K);
+        debug_assert!(flags.contains(MappingFlags::WRITE));
         // Sparse reservations need one lookup, no speculative neighbours
         // and no batch scratch space. Never refill under IRQ exclusion.
-        pt.try_map_existing_4k(page, flags, || {
+        pt.try_insert_4k(page, flags, || {
             let allow_dirty = axtask::SINGLE_CPU && !axtask::future::has_realtime_timer();
             let (addr, clean) = global_allocator().try_take_anon_page(allow_dirty)?;
             let va = VirtAddr::from(addr);

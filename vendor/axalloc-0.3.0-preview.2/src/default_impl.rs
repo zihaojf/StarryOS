@@ -538,7 +538,8 @@ impl GlobalAllocator {
 
     /// Pull a batch for anonymous faults under one local guard. The first
     /// returned count is the number of frames, the second the zeroed prefix.
-    /// On a cold miss the regular bitmap refill supplies the first frame.
+    /// On a cold miss return the demand prefix directly. The surplus stays
+    /// on the ordinary reclaimable stack, uncharged and still dirty.
     pub fn take_anon_pages(&self, out: &mut [usize]) -> (usize, usize) {
         if out.is_empty() { return (0, 0); }
         #[cfg(not(feature = "level-1"))]
@@ -551,6 +552,31 @@ impl GlobalAllocator {
                 count += 1;
             }
             let clean = count;
+            if count == 0 && cache.general.len == 0 && cache.file.len == 0 {
+                // Match the bitmap's cached subtree searches. Segments need
+                // not be adjacent. Keep the cache -> bitmap lock order and
+                // bound the work under both locks. Never drain on a miss.
+                const RESERVE: usize = 16 * 1024 * 1024 / PAGE_SIZE;
+                const SEGMENT: usize = PAGE_CACHE_REFILL;
+                if let Some(mut alloc) = self.palloc.try_lock() {
+                    let stack = &mut cache.general;
+                    let segments = (alloc.available_pages().saturating_sub(RESERVE) / SEGMENT).min(4);
+                    for _ in 0..segments {
+                        let Ok(base) = alloc.alloc_pages(SEGMENT, SEGMENT * PAGE_SIZE) else { break };
+                        let n = (out.len() - count).min(SEGMENT);
+                        for (i, slot) in out[count..count + n].iter_mut().enumerate() {
+                            *slot = base + i * PAGE_SIZE;
+                        }
+                        count += n;
+                        // The stack started empty and holds at most four segments.
+                        let end = stack.len + SEGMENT - n;
+                        for (i, slot) in stack.pages[stack.len..end].iter_mut().enumerate() {
+                            *slot = base + (n + i) * PAGE_SIZE;
+                        }
+                        stack.len = end;
+                    }
+                }
+            }
             while count < out.len() {
                 let Some(addr) = cache.general.pop().or_else(|| cache.file.pop()) else { break };
                 out[count] = addr;

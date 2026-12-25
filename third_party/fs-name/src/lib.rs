@@ -49,6 +49,16 @@ impl<'a> NameKey<'a> {
         Some(Self { text, hash: hash_short(leaf), short: leaf, verified: true })
     }
 
+    /// Probe only. The result must match a complete, validated directory
+    /// spelling before use. In particular this must never construct a name.
+    #[inline(always)]
+    pub fn probe_short(word: u64) -> Option<(u64, u64)> {
+        let nul = word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080;
+        let leaf = word & (nul.wrapping_sub(1) & !nul);
+        if nul == 0 || leaf == 0 { return None; }
+        Some((leaf, hash_short(leaf)))
+    }
+
     /// Fast variant of `from_ascii_leaf` for unlink bursts that avoids
     /// materializing `&str` or writing to a stack buffer.
     #[inline(always)]
@@ -155,6 +165,19 @@ pub struct FileName {
 }
 
 impl FileName {
+    /// Nonzero only for exact, NUL-free ASCII components of 1..=7 bytes.
+    /// Check the stored length too, so an embedded NUL cannot alias a key.
+    #[inline]
+    pub fn short_index_word(&self) -> u64 {
+        if let Text::Short { len, word } = self.text {
+            let word = u64::from_le(word);
+            if NameKey::from_ascii_leaf_short(word) == Some((len, word, self.hash)) {
+                return word;
+            }
+        }
+        0
+    }
+
     #[inline(always)]
     pub const fn from_short(len: u8, word: u64, hash: u64) -> Self {
         Self { text: Text::Short { len, word: word.to_le() }, hash }

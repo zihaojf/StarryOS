@@ -46,10 +46,40 @@ static void inaccessible(const unsigned char *src)
     assert(lseek(fd, 0, SEEK_END) == 0 && !close(fd) && !unlink("d/x"));
 }
 
+// The same user pointer can name different bytes on consecutive writes.
+// The first mutation is already writable. The second breaks zero-page COW.
+static void repeated_source(void)
+{
+    unsigned char *src = mmap(NULL, SPAN, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(src != MAP_FAILED);
+    volatile unsigned char *v = src;
+    for (int i = 0; i < SPAN; i += PAGE) assert(v[i] == 0);
+    v[9] = 0;
+    _Alignas(8) char names[24][16];
+    for (int i = 0; i < 24; ++i)
+        snprintf(names[i], sizeof(names[i]), "d/z%02d", i);
+    for (int i = 0; i < 24; ++i) {
+        if (i == 5) v[9] = 0x59;
+        if (i == 6) v[9] = 0;
+        if (i == 17) v[SIZE - 1] = 0xab;
+        assert(!close(create(names[i], src)));
+    }
+    for (int i = 0; i < 24; ++i) {
+        expected[9] = i == 5 ? 0x59 : 0;
+        expected[SIZE - 1] = i >= 17 ? 0xab : 0;
+        check(open(names[i], O_RDONLY), 1);
+        assert(!unlink(names[i]));
+    }
+    memset(expected, 0, SIZE);
+    assert(!munmap(src, SPAN));
+}
+
 int main(void)
 {
     char dir[] = "/var/tmp/claims-XXXXXX";
     assert(mkdtemp(dir) && !chdir(dir) && !mkdir("d", 0700));
+    repeated_source();
     int anon = MAP_PRIVATE | MAP_ANONYMOUS;
     unsigned char *base = mmap(NULL, SPAN, PROT_READ, anon, -1, 0);
     assert(base != MAP_FAILED);

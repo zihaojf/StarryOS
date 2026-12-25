@@ -31,6 +31,16 @@ struct TableFrame {
     dirty: u32,
 }
 
+// Only valid across vacant-slot insertions. No data frame, mapping flags or
+// vacancy information survives a call. An ordinary cursor invalidates all
+// four entries before it can detach a table or renumber the ownership list.
+#[derive(Clone, Copy)]
+struct LeafHint {
+    region: usize,
+    frame: PhysAddr,
+    owner: usize,
+}
+
 // Each bit covers sixteen 64-bit PTEs. Cleared entries can leave bits set.
 // A range is always clipped to a single 512-entry table.
 #[inline]
@@ -50,6 +60,8 @@ pub struct PageTable64<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     // allocation. None selects the recursive walk for larger trees.
     owned_tables: Option<ArrayVec<TableFrame, 24>>,
     root_dirty: u32,
+    // One validity tag for the entire set keeps cursor invalidation cheap.
+    leaves: Option<[LeafHint; 4]>,
     // Up to 4 exact matches per address space (e.g. parallel TCP streams).
     // ArrayVec::new() leaves storage uninitialized, so try_new() only zeroes len.
     verified_next: u8,
@@ -72,6 +84,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             root_paddr,
             owned_tables: Some(ArrayVec::new()),
             root_dirty: 0,
+            leaves: None,
             verified_next: 0,
             verified: [
                 (0, ArrayVec::new()),
@@ -257,11 +270,72 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         )
     }
 
+    /// Fill a vacant base-page slot in a private, existing leaf. Inserting
+    /// into an unused slot cannot change any verified present mapping.
+    #[inline]
+    pub fn try_insert_4k(
+        &mut self,
+        va: M::VirtAddr,
+        flags: MappingFlags,
+        supply: impl FnOnce() -> Option<PhysAddr>,
+    ) -> bool {
+        let addr = va.into();
+        if !PageSize::Size4K.is_aligned(addr) { return false; }
+        if M::FLUSH_ON_MAP {
+            return self.cursor().try_map_existing_4k(va, flags, supply);
+        }
+        #[cfg(feature = "copy-from")]
+        if self.lent_subtrees.load(core::sync::atomic::Ordering::Acquire)
+            || self.borrowed_entries.get((addr >> (12 + 9 * (M::LEVELS - 1))) & (ENTRY_COUNT - 1))
+        {
+            return self.cursor().try_map_existing_4k(va, flags, supply);
+        }
+        let region = addr >> 21;
+        let slot = region & 3;
+        let hint = match &self.leaves {
+            Some(set) if set[slot].region == region => set[slot],
+            _ => {
+                let mut frame = self.root_paddr;
+                for level in (1..M::LEVELS).rev() {
+                    let index = (addr >> (12 + 9 * level)) & (ENTRY_COUNT - 1);
+                    let entry = &self.table_of(frame)[index];
+                    if entry.is_huge() || entry.paddr().as_usize() == 0 { return false; }
+                    frame = entry.paddr();
+                }
+                let owner = if let Some(tables) = &self.owned_tables {
+                    let Some(i) = tables.iter().rposition(|t| t.frame == frame) else {
+                        return false;
+                    };
+                    i
+                } else {
+                    // Recursive teardown never recycles partially dirty tables.
+                    0
+                };
+                let hint = LeafHint { region, frame, owner };
+                // Seed all slots with this hint on the first miss. Full
+                // region comparison keeps the other three slots cold.
+                self.leaves.get_or_insert_with(|| [hint; 4])[slot] = hint;
+                hint
+            }
+        };
+        let index = p1_index(addr);
+        let entry = &mut self.table_of_mut(hint.frame)[index];
+        if !entry.is_unused() { return false; }
+        if let Some(tables) = &mut self.owned_tables {
+            debug_assert_eq!(tables[hint.owner].frame, hint.frame);
+            tables[hint.owner].dirty |= 1 << (index / 16);
+        }
+        let Some(pa) = supply() else { return false };
+        *entry = PTE::new_page(pa.align_down(PageSize::Size4K), flags, false);
+        true
+    }
+
     /// Gets a cursor to modify the page table.
     ///
     /// The TLB will be flushed automatically when the cursor is dropped.
     #[inline(always)]
     pub fn cursor(&mut self) -> PageTable64Cursor<'_, M, PTE, H> {
+        self.leaves = None;
         // Every software modification to a private leaf goes through a
         // cursor. Invalidate even if a caller will touch an unrelated range.
         for (start, cached) in &mut self.verified {

@@ -819,6 +819,49 @@ unsafe impl VmIo for Vm {
     }
 }
 
+/// A single resident create burst may read the same user range many times.
+/// Only the suffix backed by the permanent read-only zero frame is reusable.
+#[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+#[derive(Default)]
+pub(crate) struct BurstZeroes {
+    start: usize,
+    len: usize,
+    scan: usize,
+}
+
+#[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+impl BurstZeroes {
+    /// # Safety
+    /// Keep this proof local to a single IRQ-off UP return loop. Discard it
+    /// before servicing a fault, changing any mapping or switching tasks.
+    #[inline]
+    pub(crate) unsafe fn check(
+        &mut self, start: usize, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
+    ) -> Option<usize> {
+        let mut scan = len;
+        if (PAGE_SIZE_4K..=16 * 1024).contains(&len) && len & 127 == 0 && start & 7 == 0 {
+            if self.start != start || self.len != len {
+                check_access(start, len).ok()?;
+                let curr = current();
+                let memory = curr.as_thread().proc_data.memory.read();
+                let space = memory.aspace.try_lock()?;
+                let prefix = space.zero_scan_prefix(start, len);
+                // Round into the proven suffix, within the original request.
+                self.scan = if prefix == 0 { 0 } else { prefix.max(512).next_multiple_of(128) };
+                self.start = start;
+                self.len = len;
+            }
+            scan = self.scan;
+        }
+        if scan != 0 {
+            // Writable pages, including the partial first page, are checked
+            // every time. A failed load or nonzero byte retries normal write.
+            VmBytes::new(start as *const u8, scan).take_resident_zeroes(guard)?;
+        }
+        Some(len)
+    }
+}
+
 /// A read-only buffer in the VM's memory.
 ///
 /// It implements the `axio::Read` trait, allowing it to be used with other I/O

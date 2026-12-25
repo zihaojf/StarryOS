@@ -603,12 +603,12 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
             uctx.arg2(),
             uctx.arg3(),
             uctx.arg4(),
-        ),
+        ).map(CloneOutcome::complete),
         Sysno::clone3 => sys_clone3(
             uctx,
             uctx.arg0() as _, // args_ptr
             uctx.arg1() as _, // args_size
-        ),
+        ).map(CloneOutcome::complete),
         #[cfg(target_arch = "x86_64")]
         Sysno::fork => sys_fork(uctx),
         Sysno::exit => sys_exit(uctx.arg0() as _),

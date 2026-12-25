@@ -367,7 +367,10 @@ pub struct UnlinkBurst<'a> {
     complete_at: &'a mut Option<usize>,
     fs: &'a mut crate::fs::ext4::LwExt4Filesystem,
     remaining: usize,
-    removed: usize,
+    pending_removed: usize,
+    flat_removed: usize,
+    removed_sectors: u64,
+    removed_dir_bytes: u64,
     prefix_idx: usize,
     prefix_shift: usize,
     prefix_mask: u64,
@@ -377,13 +380,90 @@ pub struct UnlinkBurst<'a> {
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FlatUnlinkView {
+    pub files_ptr: *mut u8,
+    pub cursor: usize,
+    pub files_len: usize,
+    pub remaining: usize,
+    pub removed: usize,
+    pub sectors: usize,
+    pub dir_bytes: usize,
+    pub prefix_idx: usize,
+    pub prefix_shift: usize,
+    pub prefix_mask: u64,
+    pub words: [u64; 5],
+    pub index_ptr: *const u8,
+    pub hash_mul: u64,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl FlatUnlinkView {
+    pub const EMPTY: Self = Self {
+        files_ptr: core::ptr::null_mut(),
+        cursor: 0,
+        files_len: 0,
+        remaining: 0,
+        removed: 0,
+        sectors: 0,
+        dir_bytes: 0,
+        prefix_idx: usize::MAX,
+        prefix_shift: 0,
+        prefix_mask: 0,
+        words: [0; 5],
+        index_ptr: core::ptr::null(),
+        hash_mul: 0x9e37_79b9_7f4a_7c15,
+    };
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 impl UnlinkBurst<'_> {
+    /// Snapshot the active `FlatArena` for direct in-assembly `unlinkat`.
+    #[inline]
+    pub fn flat_asm_view(&mut self) -> Option<FlatUnlinkView> {
+        if self.remaining == 0
+            || self.prefix_idx > 5
+            || (self.prefix_idx == 5 && self.prefix_shift != 0)
+        {
+            return None;
+        }
+        let (files_ptr, index_ptr, cursor, files_len) = self.fs.flat_asm_view()?;
+        let w = &self.parent.words;
+        Some(FlatUnlinkView {
+            files_ptr,
+            cursor,
+            files_len,
+            remaining: self.remaining,
+            removed: 0,
+            sectors: 0,
+            dir_bytes: 0,
+            prefix_idx: self.prefix_idx,
+            prefix_shift: self.prefix_shift,
+            prefix_mask: self.prefix_mask,
+            words: [w[0], w[1], w[2], w[3], w[4]],
+            index_ptr,
+            hash_mul: 0x9e37_79b9_7f4a_7c15,
+        })
+    }
+
+    /// Merge counters produced by the in-assembly `unlinkat` fast path back
+    /// into this `UnlinkBurst`. Must be called at most once per snapshot.
+    #[inline]
+    pub fn commit_flat_asm_view(&mut self, view: &FlatUnlinkView) {
+        self.fs.set_flat_asm_cursor(view.cursor);
+        self.remaining = view.remaining;
+        self.flat_removed += view.removed;
+        self.removed_sectors += view.sectors as u64;
+        self.removed_dir_bytes += view.dir_bytes as u64;
+    }
+
     #[inline(always)]
     pub unsafe fn try_unlink(&mut self, mut load: impl FnMut(usize) -> Option<u64>) -> Option<VfsResult<()>> {
         if self.remaining == 0 {
             return None;
         }
-        let (len, word, hash) = if self.prefix_idx <= 2 {
+        let raw = if self.prefix_idx <= 2 {
             const HIGH: u64 = 0x8080_8080_8080_8080;
             const ONES: u64 = 0x0101_0101_0101_0101;
             let mut w = match self.prefix_idx {
@@ -410,13 +490,33 @@ impl UnlinkBurst<'_> {
                     w |= load(self.prefix_idx + 1)? << (64 - self.prefix_shift);
                 }
             }
-            axfs_ng_vfs::NameKey::from_ascii_leaf_short(w)?
+            w
         } else {
-            self.parent.read_leaf_short(load)?
+            self.parent.read_leaf_word(load)?
         };
-        self.fs.try_retire_private_zero_short(len, word, hash)?;
+        if self.fs.try_retire_flat_burst_short(
+            raw,
+            &mut self.removed_sectors,
+            &mut self.removed_dir_bytes,
+            &mut self.flat_removed,
+        ) {
+            self.remaining -= 1;
+            return Some(Ok(()));
+        }
+        let (word, hash) = axfs_ng_vfs::NameKey::probe_short(raw)?;
+        if self.fs.try_retire_flat_hashed_short(
+            word,
+            hash,
+            &mut self.removed_sectors,
+            &mut self.removed_dir_bytes,
+            &mut self.flat_removed,
+        ) {
+            self.remaining -= 1;
+            return Some(Ok(()));
+        }
+        self.fs.try_retire_private_zero_short(word, hash)?;
         self.remaining -= 1;
-        self.removed += 1;
+        self.pending_removed += 1;
         Some(Ok(()))
     }
 }
@@ -425,13 +525,19 @@ impl UnlinkBurst<'_> {
 impl Drop for UnlinkBurst<'_> {
     #[inline]
     fn drop(&mut self) {
-        if self.removed != 0 {
-            self.fs.finish_unlink_burst(self.removed);
-            *self.backend_only -= self.removed;
+        let total = self.flat_removed + self.pending_removed;
+        if total != 0 {
+            self.fs.finish_unlink_burst(
+                self.pending_removed,
+                self.flat_removed,
+                self.removed_sectors,
+                self.removed_dir_bytes,
+            );
+            *self.backend_only -= total;
             if let Some(ep) = self.complete_at.as_mut() {
-                *ep = ep.wrapping_add(self.removed);
+                *ep = ep.wrapping_add(total);
             }
-            self.inode.advance_namespace_epoch(self.removed);
+            self.inode.advance_namespace_epoch(total);
         }
     }
 }
@@ -449,7 +555,186 @@ pub struct CreateBurst<'a> {
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FlatCreateView {
+    pub files_ptr: *mut u8,
+    pub index_ptr: *mut u8,
+    pub files_len: usize,
+    pub quota: usize,
+    pub next_id: usize,
+    pub created: usize,
+    pub dir_bytes: usize,
+    pub free_fd: usize,
+    pub expected_flags: usize,
+    pub umask: usize,
+    pub hash_mul: u64,
+    pub prefix_idx: usize,
+    pub prefix_shift: usize,
+    pub prefix_mask: u64,
+    pub words: [u64; 5],
+    pub excl_word: u64,
+    // Rust-only fields (after slot 31, never read by trap.S):
+    pub sectors: usize,
+    pub block_budget: usize,
+    pub block_mask: usize,
+    pub sectors_per_block: usize,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+impl FlatCreateView {
+    pub const EMPTY: Self = Self {
+        files_ptr: core::ptr::null_mut(),
+        index_ptr: core::ptr::null_mut(),
+        files_len: 0,
+        quota: 0,
+        next_id: 0,
+        created: 0,
+        dir_bytes: 0,
+        free_fd: usize::MAX,
+        expected_flags: 0,
+        umask: 0,
+        hash_mul: 0x9e37_79b9_7f4a_7c15,
+        prefix_idx: usize::MAX,
+        prefix_shift: 0,
+        prefix_mask: 0,
+        words: [0; 5],
+        excl_word: 0,
+        sectors: 0,
+        block_budget: 0,
+        block_mask: 0,
+        sectors_per_block: 0,
+    };
+
+    /// Append a zero-filled run directly to the most recently created uncommitted slot.
+    ///
+    /// # Safety
+    /// Must only be called while `self.created > 0`, `self.files_len > 0`, and
+    /// `CreateBurst` holds exclusive UP access to the backing `FlatArena`.
+    #[inline(always)]
+    pub unsafe fn try_write_last_zeroes(&mut self, len: usize) -> Option<usize> {
+        if self.created == 0 || self.files_len == 0 {
+            return None;
+        }
+        // FlatFile layout: word@0 (u64), size@8 (u32), mode@12 (u16), sectors@14 (u8), dir_bytes@15 (u8).
+        let slot_ptr = unsafe { self.files_ptr.add((self.files_len - 1) * 16) };
+        let cur_size = unsafe { slot_ptr.add(8).cast::<u32>().read() } as usize;
+        if len > (16 * 1024usize).saturating_sub(cur_size) {
+            return None;
+        }
+        let end = cur_size + len;
+        let cur_sectors = unsafe { slot_ptr.add(14).read() } as usize;
+        let new_sectors = ((end + self.block_mask) & !self.block_mask) >> 9;
+        if new_sectors > u8::MAX as usize {
+            return None;
+        }
+        let extra_sectors = new_sectors.saturating_sub(cur_sectors);
+        let extra_blocks = if extra_sectors == 0 {
+            0
+        } else {
+            extra_sectors / self.sectors_per_block
+        };
+        if extra_blocks > self.block_budget {
+            return None;
+        }
+        unsafe {
+            slot_ptr.add(8).cast::<u32>().write(end as u32);
+            slot_ptr.add(14).write(new_sectors as u8);
+        }
+        self.sectors += extra_sectors;
+        self.block_budget -= extra_blocks;
+        Some(len)
+    }
+
+    /// Check whether a zero-filled write of `len` bytes fits the most recently
+    /// created uncommitted slot without mutating it yet.
+    #[inline(always)]
+    pub unsafe fn can_write_last_zeroes(&self, len: usize) -> bool {
+        if self.created == 0 || self.files_len == 0 || self.sectors_per_block == 0 {
+            return false;
+        }
+        let slot_ptr = unsafe { self.files_ptr.add((self.files_len - 1) * 16) };
+        let cur_size = unsafe { slot_ptr.add(8).cast::<u32>().read() } as usize;
+        if len > (16 * 1024usize).saturating_sub(cur_size) {
+            return false;
+        }
+        let end = cur_size + len;
+        let cur_sectors = unsafe { slot_ptr.add(14).read() } as usize;
+        let new_sectors = ((end + self.block_mask) & !self.block_mask) >> 9;
+        if new_sectors > u8::MAX as usize {
+            return false;
+        }
+        let extra_sectors = new_sectors.saturating_sub(cur_sectors);
+        let extra_blocks = extra_sectors / self.sectors_per_block;
+        extra_blocks <= self.block_budget
+    }
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 impl CreateBurst<'_> {
+    /// Pre-reserve a contiguous `FlatArena` range for direct in-assembly `openat`.
+    #[inline]
+    pub fn flat_create_view(
+        &mut self,
+        gid: u32,
+        umask: u32,
+        free_fd: usize,
+        expected_flags: u32,
+    ) -> Option<FlatCreateView> {
+        let n = self.parent.path.len() + 1;
+        if n > 56 {
+            return None;
+        }
+        let prefix_idx = n / 8;
+        let prefix_shift = (n & 7) * 8;
+        if prefix_idx > 5 || (prefix_idx == 5 && prefix_shift != 0) {
+            return None;
+        }
+        let prefix_mask = if prefix_shift != 0 { (1u64 << prefix_shift) - 1 } else { 0 };
+        let (files_ptr, index_ptr, files_len, quota, next_id, excl_word, block_budget, block_size) =
+            self.fs.flat_create_view(self.parent_ino, gid, self.now)?;
+        let w = &self.parent.words;
+        Some(FlatCreateView {
+            files_ptr,
+            index_ptr,
+            files_len,
+            quota,
+            next_id: next_id as usize,
+            created: 0,
+            dir_bytes: 0,
+            free_fd,
+            expected_flags: expected_flags as usize,
+            umask: umask as usize,
+            hash_mul: 0x9e37_79b9_7f4a_7c15,
+            prefix_idx,
+            prefix_shift,
+            prefix_mask,
+            words: [w[0], w[1], w[2], w[3], w[4]],
+            excl_word,
+            sectors: 0,
+            block_budget,
+            block_mask: (block_size as usize) - 1,
+            sectors_per_block: (block_size as usize) >> 9,
+        })
+    }
+
+    /// Commit `FlatFile` slots created by assembly back into `CreateBurst`.
+    /// Returns metadata for the last created slot if `view.created > 0`.
+    #[inline]
+    pub fn commit_flat_create_view(&mut self, view: &mut FlatCreateView) -> Option<(u32, u8, u64, u64, usize)> {
+        if view.created == 0 {
+            return None;
+        }
+        let created = view.created;
+        let dir_bytes = view.dir_bytes;
+        let sectors = view.sectors;
+        view.created = 0;
+        view.dir_bytes = 0;
+        view.sectors = 0;
+        self.created += created;
+        self.fs.commit_flat_create(view.files_len, created, dir_bytes, sectors)
+    }
+
     #[inline(always)]
     pub unsafe fn try_stage(
         &mut self,
@@ -457,10 +742,10 @@ impl CreateBurst<'_> {
         mode: u32,
         gid: u32,
     ) -> Option<(u32, u8, u64, u64)> {
-        let (len, word, hash) = self.parent.read_leaf_short(load)?;
-        let id = self.fs.try_stage_burst_short(self.parent_ino, len, word, hash, mode, gid, self.now)?;
+        let raw = self.parent.read_leaf_word(load)?;
+        let created = self.fs.try_stage_burst_short(self.parent_ino, raw, mode, gid, self.now)?;
         self.created += 1;
-        Some((id, len, word, hash))
+        Some(created)
     }
 
     #[inline(always)]
@@ -548,7 +833,10 @@ impl ResidentUnlink<'_> {
             complete_at,
             fs,
             remaining,
-            removed: 0,
+            pending_removed: 0,
+            flat_removed: 0,
+            removed_sectors: 0,
+            removed_dir_bytes: 0,
             prefix_idx,
             prefix_shift,
             prefix_mask,
@@ -575,7 +863,7 @@ impl Prefix {
     /// Burst-mode variant of `read_leaf`: caller already verified `path_epoch`
     /// once on burst entry, and skips materializing `&str` or `[u8; 8]`.
     #[inline(always)]
-    fn read_leaf_short(&self, mut load: impl FnMut(usize) -> Option<u64>) -> Option<(u8, u64, u64)> {
+    fn read_leaf_word(&self, mut load: impl FnMut(usize) -> Option<u64>) -> Option<u64> {
         const HIGH: u64 = 0x8080_8080_8080_8080;
         const ONES: u64 = 0x0101_0101_0101_0101;
         let n = self.path.len() + 1;
@@ -608,7 +896,7 @@ impl Prefix {
                 word |= load(i + 1)? << (64 - shift);
             }
         }
-        axfs_ng_vfs::NameKey::from_ascii_leaf_short(word)
+        Some(word)
     }
 
     /// The prefix was resolved without symlinks. Compare every byte through

@@ -10,7 +10,33 @@
 #include <unistd.h>
 
 enum { P = 4096, H = 512 * P, RW = PROT_READ | PROT_WRITE };
+
+static void discard_stack_prefix(void)
+{
+    enum { PAGES = 111, DROP = 93 };
+    unsigned char *p = mmap(NULL, PAGES * P, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(p != MAP_FAILED);
+    assert(!mprotect(p + P, (PAGES - 1) * P, RW));
+    p[(PAGES - 1) * P] = 91;
+    // Empty prefix across a guard boundary, with live data above it.
+    assert(!madvise(p, DROP * P, MADV_DONTNEED));
+    assert(p[(PAGES - 1) * P] == 91);
+    // Resident data on both sides, including a now-inaccessible page.
+    assert(!mprotect(p, P, RW));
+    p[0] = 17;
+    p[(DROP - 1) * P] = 42;
+    assert(!mprotect(p, P, PROT_NONE));
+    assert(!madvise(p, DROP * P, MADV_DONTNEED));
+    assert(!mprotect(p, P, RW));
+    assert(!p[0] && !p[(DROP - 1) * P] && p[(PAGES - 1) * P] == 91);
+    // A missing page cannot be treated as an unpopulated reservation.
+    assert(!munmap(p + 3 * P, P));
+    assert(madvise(p, DROP * P, MADV_DONTNEED) == -1 && errno == ENOMEM);
+    assert(!munmap(p, PAGES * P));
+}
+
 int main(void) {
+    discard_stack_prefix();
     unsigned char *p = mmap(NULL, 2*H, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     unsigned char vec[3];
     assert(p != MAP_FAILED);

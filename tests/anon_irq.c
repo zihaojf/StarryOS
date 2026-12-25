@@ -26,8 +26,68 @@ static void heap(void)
     _exit(0);
 }
 
+// Scatter writes across more leaves than the inline ownership list holds.
+// Repeat the same 4K offsets in distinct leaves and cross dirty groups.
+static void sparse_reuse(void)
+{
+    enum { H = 512 * P, N = 36, SIZE = N * H + P };
+    unsigned char *p = mmap(NULL, SIZE, RW, PRIV, -1, 0);
+    assert(p != MAP_FAILED);
+    for (int i = 0; i < N; ++i) {
+        p[i * H + 33 * P] = i + 1;
+        p[i * H + 129 * P] = i + 2;
+    }
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        for (int i = N - 1; i >= 0; --i) {
+            unsigned char *q = p + i * H;
+            q[257 * P] = 0x57;
+            q[33 * P] = 0x33;
+            assert(q[129 * P] == i + 2);
+            assert(!madvise(q + 129 * P, P, MADV_DONTNEED));
+            q[129 * P + 1] = 0xaa;
+            assert(!q[129 * P] && q[33 * P] == 0x33 && q[257 * P] == 0x57);
+        }
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && !status);
+    for (int i = 0; i < N; ++i) {
+        unsigned char *q = p + i * H;
+        assert(q[33 * P] == i + 1 && q[129 * P] == i + 2 && !q[257 * P]);
+    }
+    assert(!munmap(p, SIZE));
+}
+
+// Exceed both free stacks, then recycle a mix of dirty and cold frames.
+// The first access after discard must be a store, not a zero-page read.
+static void refill(void)
+{
+    enum { PAGES = 16384, SIZE = PAGES * P };
+    unsigned char *p = mmap(NULL, SIZE + P, RW, PRIV, -1, 0);
+    assert(p != MAP_FAILED);
+    for (int i = 0; i < PAGES; ++i) {
+        unsigned char *q = p + ((i * 97) % PAGES) * P;
+        q[0] = 0x73;
+        q[P / 2] = 0x45;
+        q[P - 1] = 0xf1;
+    }
+    assert(!madvise(p, SIZE, MADV_DONTNEED));
+    for (int i = 0; i < PAGES; ++i) {
+        unsigned char *q = p + i * P;
+        q[1] = 1 + i % 251;
+        assert(!q[0] && !q[P / 2] && !q[P - 1]);
+    }
+    for (int i = 0; i < PAGES; ++i)
+        assert(p[i * P + 1] == 1 + i % 251);
+    assert(!munmap(p, SIZE + P));
+}
+
 int main(void)
 {
+    sparse_reuse();
+    refill();
     int status;
     pid_t pid = fork();
     assert(pid >= 0);

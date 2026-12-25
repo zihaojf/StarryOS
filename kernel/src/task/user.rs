@@ -554,6 +554,7 @@ struct UnlinkBurstCtx<'a> {
     sigaction_in: [u64; 3],
     sigaction_out: [u64; 3],
     burst_file_fd: usize,
+    flat: axfs::FlatUnlinkView,
     curr: &'a axtask::CurrentTask,
     thr: &'a super::Thread,
     guard: &'a NoPreemptIrqSave,
@@ -566,13 +567,17 @@ unsafe extern "C" fn unlink_burst_dispatch(
 ) -> axhal::uspace::FastSyscallRet {
     use syscalls::Sysno;
     let miss = axhal::uspace::FastSyscallRet { retval: 0, handled: 0 };
+    let ctx = unsafe { &mut *(ctx_ptr as *mut UnlinkBurstCtx<'_>) };
+    if ctx.burst_file_fd == usize::MAX - 1 {
+        unsafe { (*ctx.burst).commit_flat_asm_view(&ctx.flat) };
+        ctx.burst_file_fd = usize::MAX;
+    }
     if nr != Sysno::unlinkat as usize
         || a0 as i32 != linux_raw_sys::general::AT_FDCWD
         || a2 != 0
     {
         return miss;
     }
-    let ctx = unsafe { &*(ctx_ptr as *const UnlinkBurstCtx<'_>) };
     let Some(load) = crate::mm::resident_path_reader(a1, ctx.guard) else {
         return miss;
     };
@@ -605,14 +610,18 @@ struct CreateBurstCtx<'a> {
     sigaction_in: [u64; 3],
     sigaction_out: [u64; 3],
     burst_file_fd: usize,
+    flat: axfs::FlatCreateView,
     curr: &'a axtask::CurrentTask,
     thr: &'a super::Thread,
     guard: &'a NoPreemptIrqSave,
     burst: *mut axfs::CreateBurst<'a>,
     active: *mut Option<BurstOpen>,
+    zeroes: crate::mm::BurstZeroes,
     free_fd: usize,
     gid: u32,
     umask: u32,
+    access: axfs::FileFlags,
+    cloexec: bool,
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
@@ -623,7 +632,40 @@ unsafe extern "C" fn create_burst_dispatch(
     use syscalls::Sysno;
     let miss = axhal::uspace::FastSyscallRet { retval: 0, handled: 0 };
     let ctx = unsafe { &mut *(ctx_ptr as *mut CreateBurstCtx<'_>) };
+    // Fast path: write zeroes directly into the uncommitted FlatArena slot
+    // without committing, rebuilding BurstOpen, or looking up by inode id.
+    if nr == Sysno::write as usize
+        && ctx.burst_file_fd == usize::MAX - 2
+        && ctx.flat.created != 0
+        && ctx.burst_close_fd != usize::MAX
+        && a0 == ctx.free_fd
+        && ctx.access.contains(axfs::FileFlags::WRITE)
+        && (512..=16 * 1024).contains(&a2)
+        && !axtask::future::has_realtime_timer()
+        && unsafe { ctx.flat.can_write_last_zeroes(a2) }
+        && let Some(n) = (unsafe { ctx.zeroes.check(a1, a2, ctx.guard) })
+        && (unsafe { ctx.flat.try_write_last_zeroes(n) }).is_some()
+    {
+        return axhal::uspace::FastSyscallRet { retval: n, handled: 1 };
+    }
     let active = unsafe { &mut *ctx.active };
+    if ctx.burst_file_fd == usize::MAX - 2 && ctx.flat.created != 0 {
+        let last = unsafe { (*ctx.burst).commit_flat_create_view(&mut ctx.flat) };
+        if ctx.burst_close_fd != usize::MAX
+            && let Some((id, len, word, hash, offset)) = last
+        {
+            *active = Some(BurstOpen {
+                fd: ctx.free_fd,
+                id,
+                len,
+                word,
+                hash,
+                flags: ctx.access,
+                offset,
+                cloexec: ctx.cloexec,
+            });
+        }
+    }
     if ctx.burst_close_fd == usize::MAX {
         *active = None;
     }
@@ -638,6 +680,9 @@ unsafe extern "C" fn create_burst_dispatch(
         return miss;
     }
     if nr == Sysno::openat as usize {
+        if ctx.burst_file_fd == usize::MAX - 2 {
+            ctx.burst_file_fd = usize::MAX;
+        }
         let flags = a2 as u32;
         if active.is_some()
             || a0 as i32 != AT_FDCWD
@@ -680,7 +725,9 @@ unsafe extern "C" fn create_burst_dispatch(
         {
             return miss;
         }
-        let Some(n) = crate::mm::VmBytes::new(a1 as *const u8, a2).take_resident_zeroes(ctx.guard)
+        // SAFETY: a fault (including a write to a COW zero page), IRQ or
+        // unrelated syscall ends this UP burst before it can change a PTE.
+        let Some(n) = (unsafe { ctx.zeroes.check(a1, a2, ctx.guard) })
         else {
             return miss;
         };
@@ -726,6 +773,7 @@ fn run_create_calls(
         let mode = (uctx.arg3() as u32 & !umask) & 0o7777;
         let (id, len, word, hash) = unsafe { burst.try_stage(load, mode, gid)? };
         crate::syscall::set_result(uctx, Ok(free_fd as isize));
+        let cloexec = flags & O_CLOEXEC != 0;
         let mut active = Some(BurstOpen {
             fd: free_fd,
             id,
@@ -734,8 +782,12 @@ fn run_create_calls(
             hash,
             flags: access,
             offset: 0,
-            cloexec: flags & O_CLOEXEC != 0,
+            cloexec,
         });
+        let (bfd, flat) = match burst.flat_create_view(gid, umask, free_fd, flags) {
+            Some(v) => (usize::MAX - 2, v),
+            None => (usize::MAX, axfs::FlatCreateView::EMPTY),
+        };
         let mut burst_ctx = CreateBurstCtx {
             fast_ppid: usize::MAX,
             dev_null_fd: usize::MAX,
@@ -744,20 +796,41 @@ fn run_create_calls(
             sigaction_sig: 0,
             sigaction_in: [0; 3],
             sigaction_out: [0; 3],
-            burst_file_fd: usize::MAX,
+            burst_file_fd: bfd,
+            flat,
             curr,
             thr,
             guard,
             burst: &raw mut burst,
             active: &raw mut active,
+            zeroes: crate::mm::BurstZeroes::default(),
             free_fd,
             gid,
             umask,
+            access,
+            cloexec,
         };
         // SAFETY: UP guard remains live; `active` is materialized before `burst` drops.
         let reason = unsafe {
             uctx.run_irq_off_fast(create_burst_dispatch, (&raw mut burst_ctx) as usize)
         };
+        if burst_ctx.burst_file_fd == usize::MAX - 2 && burst_ctx.flat.created != 0 {
+            let last = burst.commit_flat_create_view(&mut burst_ctx.flat);
+            if burst_ctx.burst_close_fd != usize::MAX
+                && let Some((id, len, word, hash, offset)) = last
+            {
+                active = Some(BurstOpen {
+                    fd: free_fd,
+                    id,
+                    len,
+                    word,
+                    hash,
+                    flags: access,
+                    offset,
+                    cloexec,
+                });
+            }
+        }
         if burst_ctx.burst_close_fd == usize::MAX {
             active = None;
         }
@@ -1005,7 +1078,12 @@ fn run_unlink_calls(
         }
         #[cfg(not(feature = "profile"))]
         let reason = if let Some(mut burst) = unsafe { pin.try_begin_burst() } {
-            let burst_ctx = UnlinkBurstCtx {
+            let flat_view = burst.flat_asm_view();
+            let (bfd, flat) = match flat_view {
+                Some(v) => (usize::MAX - 1, v),
+                None => (usize::MAX, axfs::FlatUnlinkView::EMPTY),
+            };
+            let mut burst_ctx = UnlinkBurstCtx {
                 fast_ppid: usize::MAX,
                 dev_null_fd: usize::MAX,
                 dev_zero_fd: usize::MAX,
@@ -1013,15 +1091,20 @@ fn run_unlink_calls(
                 sigaction_sig: 0,
                 sigaction_in: [0; 3],
                 sigaction_out: [0; 3],
-                burst_file_fd: usize::MAX,
+                burst_file_fd: bfd,
+                flat,
                 curr,
                 thr,
                 guard,
                 burst: &raw mut burst,
             };
-            // SAFETY: the UP guard remains live. `burst` commits on drop
-            // immediately after `run_irq_off_fast` returns.
-            unsafe { uctx.run_irq_off_fast(unlink_burst_dispatch, (&raw const burst_ctx) as usize) }
+            // SAFETY: the UP guard remains live. Commit any asm counters
+            // before `burst` drops immediately after `run_irq_off_fast`.
+            let r = unsafe { uctx.run_irq_off_fast(unlink_burst_dispatch, (&raw mut burst_ctx) as usize) };
+            if burst_ctx.burst_file_fd == usize::MAX - 1 {
+                burst.commit_flat_asm_view(&burst_ctx.flat);
+            }
+            r
         } else {
             // SAFETY: the UP guard remains live. No lock crosses entry.
             unsafe { uctx.run_irq_off() }
@@ -1435,14 +1518,21 @@ fn run_user(
                 drop(irq.take());
                 axtask::future::poll_rt_preempt();
                 crate::profile::record_syscall_entry(true);
+                let mut give_turn = false;
                 let res = if nr == Sysno::exit as usize {
                     crate::syscall::sys_exit(uctx.arg0() as _)
-                } else if nr == Sysno::clone as usize {
-                    crate::syscall::sys_clone(
-                        uctx, uctx.arg0() as _, uctx.arg1(), uctx.arg2(), uctx.arg3(), uctx.arg4(),
-                    )
                 } else {
-                    crate::syscall::sys_clone3(uctx, uctx.arg0() as _, uctx.arg1() as _)
+                    let child = if nr == Sysno::clone as usize {
+                        crate::syscall::sys_clone(
+                            uctx, uctx.arg0() as _, uctx.arg1(), uctx.arg2(), uctx.arg3(), uctx.arg4(),
+                        )
+                    } else {
+                        crate::syscall::sys_clone3(uctx, uctx.arg0() as _, uctx.arg1() as _)
+                    };
+                    child.map(|outcome| {
+                        give_turn = outcome.give_turn;
+                        outcome.tid
+                    })
                 };
                 crate::syscall::set_result(uctx, res);
                 #[cfg(feature = "profile")]
@@ -1455,6 +1545,23 @@ fn run_user(
                     || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
                 {
                     return UserExit::Pending;
+                }
+                if give_turn {
+                    // A creator may still own a userspace lock needed by
+                    // exiting workers. Let it run until the very next trap,
+                    // without entering a multi-syscall fast loop.
+                    let reason = {
+                        #[cfg(feature = "profile")]
+                        let _user_prof = crate::profile::UserGuard::enter();
+                        // SAFETY: IRQs are guarded above. User interrupts
+                        // still return normally through the outer handler.
+                        unsafe { uctx.run_irq_off() }
+                    };
+                    if matches!(reason, ReturnReason::Syscall) {
+                        drop(irq.take());
+                        axtask::yield_now();
+                    }
+                    return UserExit::Trap(reason);
                 }
                 continue;
             }

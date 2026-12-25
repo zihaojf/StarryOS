@@ -118,7 +118,10 @@ exception_entry_fast:
 .Lfast_check_close:
     // Ultra-fast in-assembly __NR_close (57) for active CreateBurst fd.
     addi.d  $t0, $a7, -57
-    bnez    $t0, .Lfast_check_sigaction
+    // All remaining in-vector handlers above close go to sigaction.
+    // Check __NR_unlinkat (35) for active FlatArena unlink burst.
+    blt     $zero, $t0, .Lfast_check_sigaction
+    blt     $t0, $zero, .Lfast_check_unlink
     LDD     $t0, $t1, 14
     LDD     $t2, $t0, 3
     bne     $a0, $t2, .Lfast_call
@@ -133,6 +136,383 @@ exception_entry_fast:
     LDD     $t2, $sp, 14
     csrwr   $sp, KSAVE_KSP
     ertn
+
+.Lfast_check_unlink:
+    // Ultra-fast in-assembly __NR_unlinkat (35) for active FlatArena burst.
+    addi.d  $t0, $a7, -35
+    bnez    $t0, .Lfast_check_create
+    LDD     $t0, $t1, 14
+    LDD     $t2, $t0, 11
+    addi.d  $t2, $t2, 2
+    bnez    $t2, .Lfast_call
+    addi.w  $t2, $a0, 100
+    bnez    $t2, .Lfast_call
+    bnez    $a2, .Lfast_call
+    beqz    $a1, .Lfast_call
+    andi    $t2, $a1, 7
+    bnez    $t2, .Lfast_call
+    addi.d  $t2, $a1, 48
+    bltu    $t2, $a1, .Lfast_call
+    srli.d  $t2, $t2, 38
+    bnez    $t2, .Lfast_call
+    LDD     $t2, $t0, 15
+    beqz    $t2, .Lfast_call
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    STD     $t6, $sp, 18
+    LDD     $t3, $t0, 13
+    LDD     $t4, $t0, 14
+    bgeu    $t3, $t4, .Lfast_unlink_bail
+    csrrd   $t2, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $t2, $sp, 3
+    csrrd   $t2, LA_CSR_PRMD
+    STD     $t2, $sp, 32
+    csrrd   $t2, LA_CSR_ERA
+    STD     $t2, $sp, 33
+    move    $t2, $sp
+    move    $sp, $t1
+    LDD     $t6, $t0, 19
+    addi.d  $t1, $zero, 6
+    bgeu    $t6, $t1, .Lfast_unlink_fault
+    move    $t1, $a1
+    addi.d  $t3, $t0, 22 * 8
+    beqz    $t6, .Lfast_unl_last
+.Lfast_unl_loop:
+11: ld.d    $t4, $t1, 0
+    ld.d    $t5, $t3, 0
+    bne     $t4, $t5, .Lfast_unlink_fault
+    addi.d  $t1, $t1, 8
+    addi.d  $t3, $t3, 8
+    addi.d  $t6, $t6, -1
+    bnez    $t6, .Lfast_unl_loop
+.Lfast_unl_last:
+12: ld.d    $t4, $t1, 0
+    LDD     $t6, $t0, 20
+    beqz    $t6, .Lfast_unl_cmp
+    ld.d    $t5, $t3, 0
+    LDD     $t3, $t0, 21
+    and     $t3, $t4, $t3
+    bne     $t3, $t5, .Lfast_unlink_fault
+    lu12i.w $t3, 0x01010
+    ori     $t3, $t3, 0x101
+    bstrins.d $t3, $t3, 63, 32
+    sub.d   $t5, $t4, $t3
+    slli.d  $t3, $t3, 7
+    nor     $t4, $t4, $zero
+    and     $t5, $t5, $t4
+    nor     $t4, $t4, $zero
+    and     $t5, $t5, $t3
+    srl.d   $t4, $t4, $t6
+    bnez    $t5, .Lfast_unl_cmp
+13: ld.d    $t5, $t1, 8
+    addi.d  $t1, $zero, 64
+    sub.d   $t1, $t1, $t6
+    sll.d   $t5, $t5, $t1
+    or      $t4, $t4, $t5
+.Lfast_unl_cmp:
+    beqz    $t4, .Lfast_unlink_fault
+    LDD     $t3, $t0, 13
+    LDD     $t5, $t0, 12
+    slli.d  $t6, $t3, 4
+    add.d   $t5, $t5, $t6
+    ld.d    $t6, $t5, 0
+    bne     $t6, $t4, .Lfast_unl_norm
+.Lfast_unl_seq_hit:
+    ld.bu   $t4, $t5, 14
+    ld.bu   $t6, $t5, 15
+    st.d    $zero, $t5, 0
+    addi.d  $t3, $t3, 1
+    STD     $t3, $t0, 13
+.Lfast_unl_acct:
+    LDD     $t3, $t0, 15
+    addi.d  $t3, $t3, -1
+    STD     $t3, $t0, 15
+    LDD     $t3, $t0, 16
+    addi.d  $t3, $t3, 1
+    STD     $t3, $t0, 16
+    LDD     $t3, $t0, 17
+    add.d   $t3, $t3, $t4
+    STD     $t3, $t0, 17
+    LDD     $t3, $t0, 18
+    add.d   $t3, $t3, $t6
+    STD     $t3, $t0, 18
+    move    $sp, $t2
+    move    $t0, $sp
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t0, $sp, 33
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    move    $a0, $zero
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    LDD     $t6, $sp, 18
+    LDD     $sp, $sp, 3
+    ertn
+.Lfast_unl_norm:
+    // Truncate leaf word at its first NUL byte (matching NameKey::probe_short)
+    // so trailing garbage after NUL in musl buffers still hits the slot.
+    lu12i.w $t1, 0x01010
+    ori     $t1, $t1, 0x101
+    bstrins.d $t1, $t1, 63, 32
+    sub.d   $t6, $t4, $t1
+    slli.d  $t1, $t1, 7
+    nor     $t4, $t4, $zero
+    and     $t6, $t6, $t4
+    nor     $t4, $t4, $zero
+    and     $t6, $t6, $t1
+    beqz    $t6, .Lfast_unlink_fault
+    addi.d  $t1, $t6, -1
+    nor     $t6, $t6, $zero
+    and     $t1, $t1, $t6
+    and     $t4, $t4, $t1
+    beqz    $t4, .Lfast_unlink_fault
+    ld.d    $t6, $t5, 0
+    beq     $t6, $t4, .Lfast_unl_seq_hit
+.Lfast_unl_hash:
+    // Out-of-order fallback: probe the compact 256B FlatArena index table.
+    LDD     $t1, $t0, 28
+    mul.d   $t6, $t4, $t1
+    srli.d  $t1, $t6, 32
+    xor     $t6, $t6, $t1
+    andi    $t6, $t6, 255
+    addi.d  $t3, $zero, 16
+.Lfast_unl_probe:
+    LDD     $t1, $t0, 27
+    add.d   $t1, $t1, $t6
+    ld.bu   $t5, $t1, 0
+    beqz    $t5, .Lfast_unlink_fault
+    addi.d  $t5, $t5, -1
+    slli.d  $t5, $t5, 4
+    LDD     $t1, $t0, 12
+    add.d   $t5, $t1, $t5
+    ld.d    $t1, $t5, 0
+    beq     $t1, $t4, .Lfast_unl_hash_hit
+    addi.d  $t6, $t6, 1
+    andi    $t6, $t6, 255
+    addi.d  $t3, $t3, -1
+    bnez    $t3, .Lfast_unl_probe
+    b       .Lfast_unlink_fault
+.Lfast_unl_hash_hit:
+    ld.bu   $t4, $t5, 14
+    ld.bu   $t6, $t5, 15
+    st.d    $zero, $t5, 0
+    b       .Lfast_unl_acct
+.Lfast_unlink_fault:
+    move    $sp, $t2
+    LDD     $t0, $sp, 32
+    csrwr   $t0, LA_CSR_PRMD
+    LDD     $t0, $sp, 33
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 3
+    csrwr   $t0, KSAVE_KSP
+.Lfast_unlink_bail:
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    LDD     $t6, $sp, 18
+    LDD     $t1, $sp, 0
+    b       .Lfast_call
+.pushsection __ex_table, "a"
+.balign 8
+.quad 11b, .Lfast_unlink_fault
+.quad 12b, .Lfast_unlink_fault
+.quad 13b, .Lfast_unlink_fault
+.popsection
+
+.Lfast_check_create:
+    // Ultra-fast in-assembly __NR_openat (56) for active FlatArena create burst.
+    addi.d  $t0, $a7, -56
+    bnez    $t0, .Lfast_call
+    LDD     $t0, $t1, 14
+    LDD     $t2, $t0, 11
+    addi.d  $t2, $t2, 3
+    bnez    $t2, .Lfast_call
+    LDD     $t2, $t0, 3
+    addi.d  $t2, $t2, 1
+    bnez    $t2, .Lfast_call
+    addi.w  $t2, $a0, 100
+    bnez    $t2, .Lfast_call
+    LDD     $t2, $t0, 20
+    bne     $a2, $t2, .Lfast_call
+    beqz    $a1, .Lfast_call
+    andi    $t2, $a1, 7
+    bnez    $t2, .Lfast_call
+    addi.d  $t2, $a1, 48
+    bltu    $t2, $a1, .Lfast_call
+    srli.d  $t2, $t2, 38
+    bnez    $t2, .Lfast_call
+    LDD     $t2, $t0, 15
+    beqz    $t2, .Lfast_call
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    STD     $t6, $sp, 18
+    csrrd   $t2, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $t2, $sp, 3
+    csrrd   $t2, LA_CSR_PRMD
+    STD     $t2, $sp, 32
+    csrrd   $t2, LA_CSR_ERA
+    STD     $t2, $sp, 33
+    move    $t2, $sp
+    move    $sp, $t1
+    LDD     $t6, $t0, 23
+    addi.d  $t1, $zero, 6
+    bgeu    $t6, $t1, .Lfast_create_fault
+    move    $t1, $a1
+    addi.d  $t3, $t0, 26 * 8
+    beqz    $t6, .Lfast_crt_last
+.Lfast_crt_loop:
+18: ld.d    $t4, $t1, 0
+    ld.d    $t5, $t3, 0
+    bne     $t4, $t5, .Lfast_create_fault
+    addi.d  $t1, $t1, 8
+    addi.d  $t3, $t3, 8
+    addi.d  $t6, $t6, -1
+    bnez    $t6, .Lfast_crt_loop
+.Lfast_crt_last:
+19: ld.d    $t4, $t1, 0
+    LDD     $t6, $t0, 24
+    beqz    $t6, .Lfast_crt_leaf
+    ld.d    $t5, $t3, 0
+    LDD     $t3, $t0, 25
+    and     $t3, $t4, $t3
+    bne     $t3, $t5, .Lfast_create_fault
+    lu12i.w $t3, 0x01010
+    ori     $t3, $t3, 0x101
+    bstrins.d $t3, $t3, 63, 32
+    sub.d   $t5, $t4, $t3
+    slli.d  $t3, $t3, 7
+    nor     $t4, $t4, $zero
+    and     $t5, $t5, $t4
+    nor     $t4, $t4, $zero
+    and     $t5, $t5, $t3
+    srl.d   $t4, $t4, $t6
+    bnez    $t5, .Lfast_crt_leaf
+20: ld.d    $t5, $t1, 8
+    addi.d  $t1, $zero, 64
+    sub.d   $t1, $t1, $t6
+    sll.d   $t5, $t5, $t1
+    or      $t4, $t4, $t5
+.Lfast_crt_leaf:
+    andi    $t3, $t4, 0xff
+    beqz    $t3, .Lfast_create_fault
+    sltui   $t1, $t3, 128
+    beqz    $t1, .Lfast_create_fault
+    addi.d  $t1, $t3, -47
+    beqz    $t1, .Lfast_create_fault
+    addi.d  $t1, $t3, -46
+    beqz    $t1, .Lfast_create_fault
+    bstrpick.d $t6, $t4, 15, 8
+    beqz    $t6, .Lfast_crt_len1
+    sltui   $t1, $t6, 128
+    beqz    $t1, .Lfast_create_fault
+    addi.d  $t1, $t6, -47
+    beqz    $t1, .Lfast_create_fault
+    bstrpick.d $t1, $t4, 23, 16
+    bnez    $t1, .Lfast_create_fault
+    bstrpick.d $t4, $t4, 15, 0
+    b       .Lfast_crt_hash
+.Lfast_crt_len1:
+    move    $t4, $t3
+.Lfast_crt_hash:
+    LDD     $t1, $t0, 31
+    beq     $t4, $t1, .Lfast_create_fault
+    LDD     $t1, $t0, 22
+    mul.d   $t6, $t4, $t1
+    srli.d  $t1, $t6, 32
+    xor     $t6, $t6, $t1
+    andi    $t6, $t6, 255
+    addi.d  $t3, $zero, 8
+.Lfast_crt_probe:
+    LDD     $t1, $t0, 13
+    add.d   $t1, $t1, $t6
+    ld.bu   $t5, $t1, 0
+    beqz    $t5, .Lfast_crt_insert
+    addi.d  $t5, $t5, -1
+    slli.d  $t5, $t5, 4
+    LDD     $t1, $t0, 12
+    add.d   $t5, $t1, $t5
+    ld.d    $t5, $t5, 0
+    beq     $t5, $t4, .Lfast_create_fault
+    addi.d  $t6, $t6, 1
+    andi    $t6, $t6, 255
+    addi.d  $t3, $t3, -1
+    bnez    $t3, .Lfast_crt_probe
+    b       .Lfast_create_fault
+.Lfast_crt_insert:
+    LDD     $t5, $t0, 14
+    addi.d  $t3, $t5, 1
+    st.b    $t3, $t1, 0
+    STD     $t3, $t0, 14
+    LDD     $t1, $t0, 12
+    slli.d  $t6, $t5, 4
+    add.d   $t1, $t1, $t6
+    st.d    $t4, $t1, 0
+    st.w    $zero, $t1, 8
+    LDD     $t3, $t0, 21
+    nor     $t3, $t3, $zero
+    and     $t3, $a3, $t3
+    bstrpick.d $t3, $t3, 11, 0
+    st.h    $t3, $t1, 12
+    st.b    $zero, $t1, 14
+    addi.d  $t3, $zero, 12
+    st.b    $t3, $t1, 15
+    LDD     $t3, $t0, 15
+    addi.d  $t3, $t3, -1
+    STD     $t3, $t0, 15
+    LDD     $t3, $t0, 16
+    addi.d  $t3, $t3, 1
+    STD     $t3, $t0, 16
+    LDD     $t3, $t0, 17
+    addi.d  $t3, $t3, 1
+    STD     $t3, $t0, 17
+    LDD     $t3, $t0, 18
+    addi.d  $t3, $t3, 12
+    STD     $t3, $t0, 18
+    LDD     $a0, $t0, 19
+    STD     $a0, $t0, 3
+    move    $sp, $t2
+    move    $t0, $sp
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t0, $sp, 33
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    LDD     $t6, $sp, 18
+    LDD     $sp, $sp, 3
+    ertn
+.Lfast_create_fault:
+    move    $sp, $t2
+    LDD     $t0, $sp, 32
+    csrwr   $t0, LA_CSR_PRMD
+    LDD     $t0, $sp, 33
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 3
+    csrwr   $t0, KSAVE_KSP
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    LDD     $t6, $sp, 18
+    LDD     $t1, $sp, 0
+    b       .Lfast_call
+.pushsection __ex_table, "a"
+.balign 8
+.quad 18b, .Lfast_create_fault
+.quad 19b, .Lfast_create_fault
+.quad 20b, .Lfast_create_fault
+.popsection
 
 .Lfast_check_sigaction:
     // Ultra-fast in-assembly __NR_rt_sigaction (134) for unchanged signal action.

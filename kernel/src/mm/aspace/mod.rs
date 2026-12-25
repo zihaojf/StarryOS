@@ -231,7 +231,7 @@ impl AddrSpace {
             return None;
         }
         let area = self.areas.find(start)?;
-        if size > area.end() - start || area.size() >= PageSize::Size2M as usize {
+        if area.size() >= PageSize::Size2M as usize {
             return None;
         }
         let Backend::Cow(cow) = area.backend() else { return None };
@@ -239,6 +239,22 @@ impl AddrSpace {
             return None;
         }
         let end = start + size;
+        if end > area.end() {
+            // A reused stack may discard an untouched prefix spanning a
+            // guard and a writable mapping. Prove both VMAs cover the range
+            // before skipping the ordinary walker (holes must fail with ENOMEM).
+            let next = self.areas.find(area.end())?;
+            if next.start() != area.end() || end > next.end()
+                || next.size() >= PageSize::Size2M as usize
+                || !matches!(next.backend(), Backend::Cow(c)
+                    if c.is_anonymous() && c.page_size() == PageSize::Size4K)
+            {
+                return None;
+            }
+            // Never edit across a protection boundary here. A single
+            // occupied slot, even a PROT_NONE one, requires normal discard.
+            return self.pt.next_occupied_run(start, end).is_none().then_some(Ok(()));
+        }
         // The caller keeps the address space locked across both walks.
         // This includes non-present PTEs that may carry software state.
         let Some((first, _)) = self.pt.next_occupied_run(start, end) else {
@@ -456,9 +472,7 @@ impl AddrSpace {
         // The extension has committed under this same address-space lock.
         // Only install an empty 4K slot in an existing leaf table. If the
         // table or spare frame is missing, normal demand paging takes over.
-        let Some(area) = self.areas.find(page) else { return };
-        let Backend::Cow(cow) = area.backend() else { return };
-        if cow.try_single_write(page, flags, &mut self.pt.cursor()) {
+        if backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt) {
             crate::profile::inc_pf_anon();
             self.last_anon_fault = page;
             self.anon_fault_streak = 0;
@@ -487,17 +501,13 @@ impl AddrSpace {
                 && flags.contains(MappingFlags::WRITE)
             {
                 let mut mask = self.heap_writes.extend(start.as_usize(), size);
-                if mask != 0 && !axtask::future::has_realtime_timer()
-                    && let Some(area) = self.areas.find(start)
-                    && let Backend::Cow(cow) = area.backend()
-                {
+                if mask != 0 && !axtask::future::has_realtime_timer() {
                     // Each probe checks the existing leaf for vacancy and
                     // only consumes an already detached frame. Limit the
                     // entire window to 16 speculative pages, then retrain.
-                    let mut pt = self.pt.cursor();
                     while mask != 0 {
                         let page = start + mask.trailing_zeros() as usize * PAGE_SIZE_4K;
-                        if !cow.try_single_write(page, flags, &mut pt) {
+                        if !backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt) {
                             break;
                         }
                         crate::profile::inc_pf_anon();
@@ -942,7 +952,7 @@ impl AddrSpace {
                 } else { limit }
             } else { limit };
             let n = if limit == 1 && write {
-                usize::from(cow.try_single_write(page, flags, &mut self.pt.cursor()))
+                usize::from(backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt))
             } else {
                 cow.try_anon_irq_off(page, limit.min(16), flags, access, &mut self.pt.cursor())
             };

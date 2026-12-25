@@ -5,6 +5,172 @@ use super::*;
 
 const FIRST: u32 = 1 << 31;
 
+// Independent compact run of short-named, unallocated, private zero files.
+// Owned behind a Box on DirectoryNames so swapping directories stays cheap.
+// Entries do NOT occupy PendingNodes primary slots, eliminating the 8192 cap.
+const FLAT_CAP: usize = 128;
+const FLAT_INDEX_CAP: usize = 256;
+const FLAT_INDEX_MASK: usize = FLAT_INDEX_CAP - 1;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct FlatFile {
+    word: u64,
+    size: u32,
+    mode: u16,
+    sectors: u8,
+    dir_bytes: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<FlatFile>() == 16);
+
+impl FlatFile {
+    #[inline]
+    fn name_len(&self) -> usize {
+        // SAFETY: only `from_ascii_leaf_short` creates a live slot. The
+        // stored integer uses little-endian memory order, including NUL.
+        let bytes = unsafe { &*core::ptr::from_ref(&self.word).cast::<[u8; 8]>() };
+        bytes.iter().position(|&b| b == 0).unwrap_or(8)
+    }
+
+    #[inline]
+    fn name(&self) -> &str {
+        let bytes = unsafe { &*core::ptr::from_ref(&self.word).cast::<[u8; 8]>() };
+        let len = self.name_len();
+        unsafe { core::str::from_utf8_unchecked(&bytes[..len]) }
+    }
+}
+
+struct FlatArena {
+    files: Vec<FlatFile>,
+    // One-based slot numbers. A cleared `word` is a tombstone so probes
+    // never move entries or alter creation order.
+    index: Vec<u8>,
+    cursor: usize,
+    live: usize,
+    base: u32,
+    gid: u32,
+    block_size: u64,
+    now: core::time::Duration,
+}
+
+impl FlatArena {
+    fn try_new() -> Option<Self> {
+        let mut files = Vec::new();
+        let mut index = Vec::new();
+        files.try_reserve_exact(FLAT_CAP).ok()?;
+        index.try_reserve_exact(FLAT_INDEX_CAP).ok()?;
+        index.resize(FLAT_INDEX_CAP, 0);
+        Some(Self {
+            files,
+            index,
+            cursor: 0,
+            live: 0,
+            base: 0,
+            gid: 0,
+            block_size: 0,
+            now: core::time::Duration::ZERO,
+        })
+    }
+
+    #[inline(always)]
+    fn find_short(&self, word: u64, hash: u64) -> Option<usize> {
+        if self.live == 0 || word == 0 {
+            return None;
+        }
+        let mut i = hash as usize & FLAT_INDEX_MASK;
+        loop {
+            let slot = unsafe { *self.index.get_unchecked(i) }.checked_sub(1)? as usize;
+            let file = unsafe { self.files.get_unchecked(slot) };
+            if file.word == word {
+                return Some(slot);
+            }
+            i = (i + 1) & FLAT_INDEX_MASK;
+        }
+    }
+
+    #[inline]
+    fn find(&self, key: NameKey<'_>) -> Option<usize> {
+        if self.live == 0 {
+            return None;
+        }
+        let mut i = key.hash() as usize & FLAT_INDEX_MASK;
+        loop {
+            let slot = self.index[i].checked_sub(1)? as usize;
+            let file = &self.files[slot];
+            if file.word != 0 && file.name() == key.text() {
+                return Some(slot);
+            }
+            i = (i + 1) & FLAT_INDEX_MASK;
+        }
+    }
+
+    #[inline]
+    fn find_id(&self, id: u32) -> Option<usize> {
+        if self.live == 0 {
+            return None;
+        }
+        let off = id.checked_sub(self.base)? as usize;
+        if off >= self.files.len() || self.files[off].word == 0 {
+            return None;
+        }
+        Some(off)
+    }
+
+    #[inline(always)]
+    fn append(
+        &mut self,
+        id: u32,
+        file: FlatFile,
+        hash: u64,
+        gid: u32,
+        block_size: u64,
+        now: core::time::Duration,
+    ) -> bool {
+        if self.live == 0 {
+            if !self.files.is_empty() {
+                self.index.fill(0);
+                self.files.clear();
+                self.cursor = 0;
+            }
+            self.base = id;
+            self.gid = gid;
+            self.block_size = block_size;
+            self.now = now;
+        } else if self.files.len() == FLAT_CAP
+            || self.base + self.files.len() as u32 != id
+            || self.gid != gid
+            || self.block_size != block_size
+            || self.now != now
+        {
+            return false;
+        }
+        let mut i = hash as usize & FLAT_INDEX_MASK;
+        while unsafe { *self.index.get_unchecked(i) } != 0 {
+            let slot = unsafe { *self.index.get_unchecked(i) } as usize - 1;
+            if unsafe { self.files.get_unchecked(slot) }.word == file.word {
+                return false;
+            }
+            i = (i + 1) & FLAT_INDEX_MASK;
+        }
+        self.files.push(file);
+        unsafe { *self.index.get_unchecked_mut(i) = self.files.len() as u8 };
+        self.live += 1;
+        true
+    }
+
+    #[inline]
+    fn oldest(&self) -> Option<u32> {
+        if self.live == 0 {
+            return None;
+        }
+        self.files[self.cursor..]
+            .iter()
+            .position(|f| f.word != 0)
+            .map(|i| self.base + (i + self.cursor) as u32)
+    }
+}
+
 // A published cookie may outlive many reuses of the same slab position.
 // Only a full virtual inode id match permits access through this slot.
 struct NamedInode {
@@ -28,12 +194,19 @@ struct DirectoryNames {
     len: usize,
     used: usize,
     buckets: Vec<Bucket>,
+    // Optional parallel index. Zero means no short spelling, including
+    // empty and deleted slots. Keep Bucket's layout and ownership intact.
+    short: Vec<u64>,
+    // Optional boxed arena of short-named, unallocated, private zero files.
+    // Stored behind a Box so `Names::select` only swaps an 8-byte pointer.
+    // `len` counts both `buckets` entries and `arena.live` entries.
+    arena: Option<Box<FlatArena>>,
 }
 
 impl Drop for DirectoryNames {
     fn drop(&mut self) {
-        if self.len == 0 {
-            // SAFETY: when `len == 0`, every bucket is `Empty` or `Deleted`,
+        if self.buckets_len() == 0 {
+            // SAFETY: when `buckets_len() == 0`, every bucket is `Empty` or `Deleted`,
             // neither of which holds a `NamedInode` or requires drop glue.
             unsafe {
                 self.buckets.set_len(0);
@@ -44,7 +217,23 @@ impl Drop for DirectoryNames {
 
 impl DirectoryNames {
     fn new(parent: u32) -> Self {
-        Self { parent, len: 0, used: 0, buckets: Vec::new() }
+        Self { parent, len: 0, used: 0, buckets: Vec::new(), short: Vec::new(), arena: None }
+    }
+
+    #[inline(always)]
+    fn arena_live(&self) -> usize {
+        self.arena.as_deref().map_or(0, |a| a.live)
+    }
+
+    #[inline(always)]
+    fn buckets_len(&self) -> usize {
+        self.len - self.arena_live()
+    }
+
+    fn prepare_arena(&mut self) {
+        if self.arena.is_none() && let Some(arena) = FlatArena::try_new() {
+            self.arena = Some(Box::new(arena));
+        }
     }
 
     fn hash(&self) -> u64 {
@@ -57,24 +246,24 @@ impl DirectoryNames {
     }
 
     #[inline(always)]
-    fn find_short(&self, len: u8, word: u64, hash: u64) -> Option<(usize, &NamedInode)> {
-        let cap = self.buckets.len();
-        debug_assert!(cap.is_power_of_two());
-        let mask = cap - 1;
+    fn find_short(&self, word: u64, hash: u64) -> Option<(usize, &NamedInode)> {
+        let mask = self.short.len().checked_sub(1)?;
         let mut i = hash as usize & mask;
         loop {
-            // SAFETY: `cap` is a non-zero power of two and `i <= mask < cap`.
-            match unsafe { self.buckets.get_unchecked(i) } {
-                Bucket::Live(e) if e.name.matches_short(len, word, hash) => return Some((i, e)),
-                Bucket::Empty => return None,
-                _ => i = (i + 1) & mask,
+            let key = self.short[i];
+            if key == word {
+                let Bucket::Live(e) = &self.buckets[i] else { return None };
+                debug_assert_eq!(key, e.name.short_index_word());
+                return Some((i, e));
             }
+            if key == 0 && matches!(self.buckets[i], Bucket::Empty) { return None; }
+            i = (i + 1) & mask;
         }
     }
 
     #[inline(always)]
     fn find(&self, key: NameKey<'_>) -> Option<(usize, &NamedInode)> {
-        if self.len == 0 { return None; }
+        if self.buckets_len() == 0 { return None; }
         let cap = self.buckets.len();
         debug_assert!(cap.is_power_of_two());
         let mask = cap - 1;
@@ -110,16 +299,24 @@ impl DirectoryNames {
         let mut buckets = Vec::new();
         buckets.try_reserve_exact(capacity).map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
         buckets.resize_with(capacity, || Bucket::Empty);
+        let mut short = Vec::new();
+        if short.try_reserve_exact(capacity).is_ok() {
+            short.resize(capacity, 0);
+        }
         let mask = capacity - 1;
-        for old in self.buckets.drain(..) {
+        for (index, old) in self.buckets.drain(..).enumerate() {
             let Bucket::Live(e) = old else { continue };
             let mut i = e.name.hash() as usize & mask;
             while !matches!(buckets[i], Bucket::Empty) {
                 i = (i + 1) & mask;
             }
+            if !short.is_empty() {
+                short[i] = self.short.get(index).copied().unwrap_or_else(|| e.name.short_index_word());
+            }
             buckets[i] = Bucket::Live(e);
         }
         self.buckets = buckets;
+        self.short = short;
         self.used = self.len;
         Ok(())
     }
@@ -129,7 +326,7 @@ impl DirectoryNames {
     #[inline(always)]
     fn resident_vacancy_short(&self, len: u8, word: u64, hash: u64) -> Option<usize> {
         let cap = self.buckets.len();
-        if self.len >= cap / 2 { return None; }
+        if self.buckets_len() >= cap / 2 { return None; }
         debug_assert!(cap.is_power_of_two());
         let mask = cap - 1;
         let mut first = None;
@@ -150,7 +347,7 @@ impl DirectoryNames {
     #[inline(always)]
     fn resident_vacancy(&self, key: NameKey<'_>) -> Option<usize> {
         let cap = self.buckets.len();
-        if self.len >= cap / 2 { return None; }
+        if self.buckets_len() >= cap / 2 { return None; }
         debug_assert!(cap.is_power_of_two());
         let mask = cap - 1;
         let mut first = None;
@@ -188,7 +385,7 @@ impl DirectoryNames {
             }
             // Check duplicates before using a deleted slot. A failed disk
             // lookup must not change either counter or consume the slot.
-            if self.len == cap / 2 {
+            if self.buckets_len() == cap / 2 {
                 self.resize(cap * 2)?;
             } else if let Some(hole) = first {
                 return Ok(hole);
@@ -202,6 +399,7 @@ impl DirectoryNames {
 
     #[inline(always)]
     fn erase_short_no_shrink(&mut self, index: usize) {
+        self.short[index] = 0;
         let cap = self.buckets.len();
         self.len -= 1;
         // SAFETY: `cap` is a non-zero power of two and `index < cap`.
@@ -220,13 +418,14 @@ impl DirectoryNames {
     #[inline(always)]
     fn maybe_shrink(&mut self) {
         let cap = self.buckets.len();
-        if cap > 16384 && self.len <= cap / 8 {
+        if cap > 16384 && self.buckets_len() <= cap / 8 {
             let _ = self.resize(cap / 4);
         }
     }
 
     #[inline(always)]
     fn erase(&mut self, index: usize, warm: bool) {
+        if let Some(key) = self.short.get_mut(index) { *key = 0; }
         let cap = self.buckets.len();
         self.len -= 1;
         // The last bucket of a chain can immediately terminate probes.
@@ -300,8 +499,8 @@ impl Names {
                 self.others.try_reserve(1, DirectoryNames::hash)
                     .map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
                 let mut prev = mem::replace(&mut self.current, DirectoryNames::new(parent));
-                if prev.buckets.len() > 32 && prev.len <= prev.buckets.len() / 8 {
-                    let _ = prev.resize((prev.len * 2).next_power_of_two().max(4));
+                if prev.buckets.len() > 32 && prev.buckets_len() <= prev.buckets.len() / 8 {
+                    let _ = prev.resize((prev.buckets_len() * 2).next_power_of_two().max(4));
                 }
                 self.others.insert_unique(prev.hash(), prev, DirectoryNames::hash);
             }
@@ -312,6 +511,7 @@ impl Names {
                 self.current.parent = parent;
             }
         }
+        self.current.prepare_arena();
         Ok(&mut self.current)
     }
 
@@ -588,6 +788,10 @@ impl<P> PendingNodes<P> {
     #[inline(never)]
     fn reserve_overflow(&mut self, id: u32) -> Slot {
         if self.spare.is_none() {
+            let primary_blocks = (self.mask as usize + 1) / SLOTS;
+            while self.blocks.len() < primary_blocks {
+                self.add_block();
+            }
             let first = self.blocks.len() * SLOTS;
             self.add_block();
             for i in (first..first + SLOTS).rev() {
@@ -611,10 +815,11 @@ impl<P> PendingNodes<P> {
     #[inline(always)]
     fn reserve(&mut self, id: u32) -> (Slot, &mut Option<Pending<P>>) {
         let mut slot = Slot(id & self.mask);
-        // Ids start at FIRST and increase by exactly one. A collision
-        // therefore implies the entire primary prefix has been allocated.
+        // FlatArena ids do not occupy primary blocks, so advance up to `slot`.
         if slot.0 as usize / SLOTS >= self.blocks.len() {
-            self.add_block();
+            while slot.0 as usize / SLOTS >= self.blocks.len() {
+                self.add_block();
+            }
         } else if self.cell(slot).is_some() {
             slot = self.reserve_overflow(id);
         }
@@ -690,6 +895,7 @@ pub(super) struct Delayed<P> {
     pub(super) bytes: usize,
     reserved: Reservations,
     pub(super) unallocated: u32,
+    flat_total: usize,
 }
 
 impl<P: StagedPages> Delayed<P> {
@@ -701,12 +907,139 @@ impl<P: StagedPages> Delayed<P> {
             nodes: PendingNodes::new(file_limit), names: Names::new(),
             disk: InoMap::new(), visible: InoMap::new(),
             bytes: 0, reserved: Reservations::default(), unallocated: 0,
+            flat_total: 0,
         }
+    }
+
+    #[inline(always)]
+    fn total_len(&self) -> usize {
+        self.nodes.len + self.flat_total
     }
 
     pub(super) fn oldest(&self) -> Option<u32> {
         self.nodes.oldest(true).or_else(|| self.nodes.oldest(false))
             .map(|slot| self.nodes.at(slot).attr.ino)
+            .or_else(|| {
+                if self.flat_total == 0 {
+                    return None;
+                }
+                self.names.current.arena.as_deref().and_then(|a| a.oldest())
+                    .or_else(|| self.names.others.iter().find_map(|d| d.arena.as_deref().and_then(|a| a.oldest())))
+            })
+    }
+
+    /// Promote a single `FlatFile` in `names.current.arena` into a normal `Pending`
+    /// record and `buckets` entry. Does NOT double-charge `reserved` or `unallocated`.
+    fn promote_flat_in_dir(
+        nodes: &mut PendingNodes<P>,
+        flat_total: &mut usize,
+        dir: &mut DirectoryNames,
+        slot: usize,
+    ) -> Ext4Result<u32> {
+        let arena = dir.arena.as_deref_mut().expect("missing arena");
+        let file = arena.files[slot];
+        let id = arena.base + slot as u32;
+        let gid = arena.gid;
+        let block_size = arena.block_size;
+        let now = arena.now;
+        let name_len = file.name_len();
+        let name_str = file.name();
+        let key = NameKey::new(name_str);
+        let hash = key.hash();
+        let fname = FileName::from_short(name_len as u8, file.word, hash);
+        let index = dir.vacant(key)?;
+        // Reserve Pending slot after bucket space is confirmed.
+        let (position, cell) = nodes.reserve(id);
+        let attr = FileAttr {
+            ino: id,
+            nlink: 1,
+            mode: 0o100000 | u32::from(file.mode & 0o7777),
+            node_type: InodeType::RegularFile,
+            uid: 0,
+            gid,
+            size: u64::from(file.size),
+            blocks: u64::from(file.sectors),
+            block_size,
+            atime: now,
+            mtime: now,
+            ctime: now,
+            ..Default::default()
+        };
+        *cell = Some(Pending {
+            parent: dir.parent,
+            name_hash: hash,
+            dirent_len: u16::from(file.dir_bytes),
+            attr,
+            pins: InodePins::default(),
+            data: Payload::Zero(file.size as usize),
+            allocated: false,
+        });
+        nodes.append(position, false);
+        if let Some(short) = dir.short.get_mut(index) {
+            *short = file.word;
+        }
+        if matches!(dir.buckets[index], Bucket::Empty) {
+            dir.used += 1;
+        }
+        dir.buckets[index] = Bucket::Live(NamedInode {
+            id,
+            slot: position,
+            name: fname,
+        });
+        // `dir.len` already counted this file while it lived in `arena`.
+        let arena = dir.arena.as_deref_mut().unwrap();
+        arena.files[slot].word = 0;
+        arena.live -= 1;
+        *flat_total -= 1;
+        Ok(id)
+    }
+
+    fn promote_flat_in_current(&mut self, id: u32) -> bool {
+        if self.flat_total == 0 {
+            return false;
+        }
+        let Some(slot) = self.names.current.arena.as_deref().and_then(|a| a.find_id(id)) else {
+            return false;
+        };
+        Self::promote_flat_in_dir(&mut self.nodes, &mut self.flat_total, &mut self.names.current, slot).is_ok()
+    }
+
+    fn promote_flat_id(&mut self, id: u32) -> bool {
+        if self.flat_total == 0 {
+            return false;
+        }
+        if self.promote_flat_in_current(id) {
+            return true;
+        }
+        for dir in self.names.others.iter_mut() {
+            if let Some(slot) = dir.arena.as_deref().and_then(|a| a.find_id(id)) {
+                return Self::promote_flat_in_dir(&mut self.nodes, &mut self.flat_total, dir, slot).is_ok();
+            }
+        }
+        false
+    }
+
+    fn promote_all_flat(&mut self) -> Ext4Result<()> {
+        if self.flat_total == 0 {
+            return Ok(());
+        }
+        let promote_dir = |nodes: &mut PendingNodes<P>, flat_total: &mut usize, dir: &mut DirectoryNames| -> Ext4Result<()> {
+            while let Some(arena) = dir.arena.as_deref() {
+                if arena.live == 0 {
+                    break;
+                }
+                let Some(slot) = arena.files.iter().position(|f| f.word != 0) else {
+                    break;
+                };
+                Self::promote_flat_in_dir(nodes, flat_total, dir, slot)?;
+            }
+            Ok(())
+        };
+        promote_dir(&mut self.nodes, &mut self.flat_total, &mut self.names.current)?;
+        for dir in self.names.others.iter_mut() {
+            promote_dir(&mut self.nodes, &mut self.flat_total, dir)?;
+        }
+        Ok(())
     }
 
     pub(super) fn touch(&mut self, id: u32) {
@@ -752,6 +1085,46 @@ impl<P: StagedPages> Delayed<P> {
     ) -> Option<StagedUnlink<T>> {
         let warm = parent == self.names.current.parent;
         let dir = self.names.get_mut(parent)?;
+        if let Some(arena) = dir.arena.as_deref_mut()
+            && let Some(slot) = arena.find(key)
+        {
+            // A FlatFile has no open fd, no creator ticket, no writeback pin,
+            // is unallocated, and stores pure zero data. Retire directly without
+            // ever promoting it to Pending or touching buckets.
+            let file = arena.files[slot];
+            let id = arena.base + slot as u32;
+            let last = dir.len == 1;
+            let mut dummy_attr = FileAttr {
+                ino: id,
+                size: u64::from(file.size),
+                blocks: u64::from(file.sectors),
+                ..Default::default()
+            };
+            let mut dummy = Pending {
+                parent,
+                name_hash: key.hash(),
+                dirent_len: u16::from(file.dir_bytes),
+                pins: InodePins::default(),
+                attr: mem::take(&mut dummy_attr),
+                data: Payload::Zero(file.size as usize),
+                allocated: false,
+            };
+            let result = extract(&mut dummy, last);
+            self.reserved.sectors -= u64::from(file.sectors);
+            self.reserved.dir_bytes -= u64::from(file.dir_bytes);
+            arena.files[slot].word = 0;
+            arena.live -= 1;
+            if slot == arena.cursor {
+                arena.cursor += 1;
+            }
+            dir.len -= 1;
+            self.flat_total -= 1;
+            self.unallocated -= 1;
+            if dir.len == 0 && !warm {
+                self.names.remove_empty(parent);
+            }
+            return Some(StagedUnlink::Removed(result));
+        }
         let (index, entry) = dir.find(key)?;
         let (id, slot) = (entry.id, entry.slot);
         let pos = slot.0 as usize;
@@ -825,7 +1198,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     #[inline]
     pub(super) fn low_space(&self, needed: u64) -> bool {
         let delayed = &self.delayed;
-        let parents = (delayed.names.others.len() + 1).min(delayed.nodes.len);
+        let parents = (delayed.names.others.len() + 1).min(delayed.total_len());
         self.free_blocks() < needed + parents as u64 + self.blocks_for(2 * delayed.reserved.dir_bytes)
     }
 
@@ -849,6 +1222,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if end <= old || end > self.delayed.byte_limit as u64 {
             return false;
         }
+        if self.delayed.flat_total > 0 && self.delayed.nodes.get(id).is_none() {
+            self.delayed.promote_flat_id(id);
+        }
         let Some(p) = self.delayed.nodes.get_mut(id) else {
             return self.extend_pending(self.disk_ino(id), Some(old), end, fill);
         };
@@ -871,6 +1247,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         {
             return false;
         }
+        if self.delayed.flat_total > 0 && self.delayed.nodes.get(id).is_none() {
+            self.delayed.promote_flat_id(id);
+        }
         let Some(p) = self.delayed.nodes.get_mut(id) else {
             return self.extend_pending(self.disk_ino(id), Some(old), end, fill);
         };
@@ -887,6 +1266,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     pub(super) fn resize_staged(
         &mut self, id: u32, len: u64, grow_only: bool,
     ) -> Ext4Result<Option<u64>> {
+        if self.delayed.flat_total > 0 && self.delayed.nodes.position(id).is_none() {
+            self.delayed.promote_flat_id(id);
+        }
         let Some(slot) = self.delayed.nodes.position(id) else { return Ok(None) };
         let old = self.delayed.nodes.at(slot).attr.size;
         if len == old || (len < old && grow_only) {
@@ -923,9 +1305,14 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     }
 
     pub fn pending_key(&self, parent: u32, key: NameKey<'_>) -> Option<u32> {
-        let (_, name) = self.delayed.names.get(parent)?.find(key)?;
-        let p = self.delayed.nodes.record(name.slot)?;
-        (p.attr.ino == name.id).then_some(name.id)
+        let dir = self.delayed.names.get(parent)?;
+        if let Some((_, name)) = dir.find(key) {
+            let p = self.delayed.nodes.record(name.slot)?;
+            return (p.attr.ino == name.id).then_some(name.id);
+        }
+        let arena = dir.arena.as_deref()?;
+        let slot = arena.find(key)?;
+        Some(arena.base + slot as u32)
     }
 
     /// Ultra-fast short-name retirement for pinned unlink bursts.
@@ -936,26 +1323,249 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         dir.parent == parent && dir.len > 1
     }
 
-    /// Commit deferred counts and optional table shrink at the end of an `UnlinkBurst`.
+    /// Zero-hash sequential cursor fast-path for `FlatArena` burst unlink.
+    /// Accumulates reservation releases in caller registers until burst exit.
+    #[inline(always)]
+    pub fn try_retire_flat_burst_short(
+        &mut self,
+        raw: u64,
+        acc_sectors: &mut u64,
+        acc_dir_bytes: &mut u64,
+        acc_removed: &mut usize,
+    ) -> bool {
+        let Some(arena) = self.delayed.names.current.arena.as_deref_mut() else {
+            return false;
+        };
+        let cursor = arena.cursor;
+        if cursor >= arena.files.len() {
+            return false;
+        }
+        // SAFETY: `cursor < arena.files.len()` checked above.
+        let file = unsafe { arena.files.get_unchecked_mut(cursor) };
+        if file.word == raw && raw != 0 {
+            *acc_sectors += u64::from(file.sectors);
+            *acc_dir_bytes += u64::from(file.dir_bytes);
+            *acc_removed += 1;
+            file.word = 0;
+            arena.cursor = cursor + 1;
+            return true;
+        }
+        false
+    }
+
+    /// Out-of-order compact-index fast-path for `FlatArena` burst unlink.
+    #[inline(always)]
+    pub fn try_retire_flat_hashed_short(
+        &mut self,
+        word: u64,
+        hash: u64,
+        acc_sectors: &mut u64,
+        acc_dir_bytes: &mut u64,
+        acc_removed: &mut usize,
+    ) -> bool {
+        let Some(arena) = self.delayed.names.current.arena.as_deref_mut() else {
+            return false;
+        };
+        let Some(slot) = arena.find_short(word, hash) else {
+            return false;
+        };
+        // SAFETY: `slot < arena.files.len()` guaranteed by `find_short`.
+        let file = unsafe { arena.files.get_unchecked_mut(slot) };
+        *acc_sectors += u64::from(file.sectors);
+        *acc_dir_bytes += u64::from(file.dir_bytes);
+        *acc_removed += 1;
+        file.word = 0;
+        if slot == arena.cursor {
+            arena.cursor += 1;
+        }
+        true
+    }
+
+    /// Commit deferred counts, reservations, and optional table shrink at the end of an `UnlinkBurst`.
     #[inline]
-    pub fn finish_unlink_burst(&mut self, removed: usize) {
-        if removed != 0 {
-            self.delayed.nodes.len -= removed;
-            self.delayed.unallocated -= removed as u32;
+    pub fn finish_unlink_burst(
+        &mut self,
+        pending_removed: usize,
+        flat_removed: usize,
+        sectors: u64,
+        dir_bytes: u64,
+    ) {
+        if flat_removed != 0 {
+            self.delayed.reserved.sectors -= sectors;
+            self.delayed.reserved.dir_bytes -= dir_bytes;
+            self.delayed.flat_total -= flat_removed;
+            self.delayed.unallocated -= flat_removed as u32;
+            let dir = &mut self.delayed.names.current;
+            dir.len -= flat_removed;
+            if let Some(arena) = dir.arena.as_deref_mut() {
+                arena.live -= flat_removed;
+            }
+        }
+        if pending_removed != 0 {
+            self.delayed.nodes.len -= pending_removed;
+            self.delayed.unallocated -= pending_removed as u32;
             self.delayed.names.current.maybe_shrink();
         }
+    }
+
+    /// Expose the raw `FlatFile` array, compact 256B `index` table, cursor,
+    /// and length for in-assembly `unlinkat` bursts while `UnlinkBurst` holds `&mut self`.
+    #[inline]
+    pub fn flat_asm_view(&mut self) -> Option<(*mut u8, *const u8, usize, usize)> {
+        let arena = self.delayed.names.current.arena.as_deref_mut()?;
+        if arena.live == 0 || arena.cursor >= arena.files.len() || arena.index.len() != FLAT_INDEX_CAP {
+            return None;
+        }
+        Some((
+            arena.files.as_mut_ptr().cast::<u8>(),
+            arena.index.as_ptr(),
+            arena.cursor,
+            arena.files.len(),
+        ))
+    }
+
+    /// Write back the cursor advanced by the in-assembly `unlinkat` fast path.
+    #[inline]
+    pub fn set_flat_asm_cursor(&mut self, cursor: usize) {
+        if let Some(arena) = self.delayed.names.current.arena.as_deref_mut() {
+            arena.cursor = cursor;
+        }
+    }
+
+    /// Pre-reserve a contiguous batch of `FlatArena` slots for in-assembly `openat`.
+    /// Returns `(files_ptr, index_ptr, files_len, quota, next_id, excl_word, block_budget, block_size)`.
+    /// When `buckets_len() == 1` with a short name, `excl_word` holds that name
+    /// so assembly rejects duplicates without probing `buckets`.
+    #[inline]
+    pub fn flat_create_view(
+        &mut self,
+        parent: u32,
+        gid: u32,
+        now: core::time::Duration,
+    ) -> Option<(*mut u8, *mut u8, usize, usize, u32, u64, usize, u64)> {
+        if self.inner.read_only
+            || u32::from_le(self.inner.sb.inodes_count) >= FIRST
+            || self.delayed.next == FIRST - 1
+            || self.delayed.disk.len() >= self.delayed.file_limit
+            || self.delayed.unallocated >= u32::from_le(self.inner.sb.free_inodes_count)
+            || self.delayed.total_len() >= self.delayed.file_limit
+        {
+            return None;
+        }
+        let total = self.delayed.total_len();
+        let parents = (self.delayed.names.others.len() + 1).min(total) as u64;
+        let dir_blocks = self.blocks_for(2 * self.delayed.reserved.dir_bytes);
+        let free = self.free_blocks();
+        let overhead = parents + dir_blocks + 8;
+        if free < overhead {
+            return None;
+        }
+        let block_budget = (free - overhead) as usize;
+        let block_size = get_block_size(&self.inner.sb) as u64;
+        let next_id = FIRST + self.delayed.next;
+        let rem_inodes = (u32::from_le(self.inner.sb.free_inodes_count) - self.delayed.unallocated) as usize;
+        let rem_files = self.delayed.file_limit - total;
+        let rem_next = ((FIRST - 1) - self.delayed.next) as usize;
+        let names = &mut self.delayed.names.current;
+        if names.parent != parent {
+            return None;
+        }
+        let blen = names.buckets_len();
+        let excl_word = if blen == 0 {
+            0
+        } else if blen == 1 {
+            // Find the single live short name in `names.short`.
+            let w = names.short.iter().copied().find(|&k| k != 0)?;
+            w
+        } else {
+            return None;
+        };
+        let arena = names.arena.as_deref_mut()?;
+        if arena.index.len() != FLAT_INDEX_CAP {
+            return None;
+        }
+        if arena.live == 0 {
+            if !arena.files.is_empty() {
+                arena.index.fill(0);
+                arena.files.clear();
+                arena.cursor = 0;
+            }
+            arena.base = next_id;
+            arena.gid = gid;
+            arena.block_size = block_size;
+            arena.now = now;
+        } else if arena.files.len() >= FLAT_CAP
+            || arena.base + arena.files.len() as u32 != next_id
+            || arena.gid != gid
+            || arena.block_size != block_size
+            || arena.now != now
+        {
+            return None;
+        }
+        let rem_slots = FLAT_CAP - arena.files.len();
+        let quota = rem_slots.min(rem_inodes).min(rem_files).min(rem_next);
+        if quota == 0 {
+            return None;
+        }
+        Some((
+            arena.files.as_mut_ptr().cast::<u8>(),
+            arena.index.as_mut_ptr(),
+            arena.files.len(),
+            quota,
+            next_id,
+            excl_word,
+            block_budget,
+            block_size,
+        ))
+    }
+
+    /// Commit `FlatFile` slots appended directly by the in-assembly `openat` fast path
+    /// (and optionally updated in place by `write` before commit).
+    /// Returns metadata for the last created slot `(id, len, word, hash, size)` if `created > 0`.
+    #[inline]
+    pub fn commit_flat_create(
+        &mut self,
+        new_files_len: usize,
+        created: usize,
+        dir_bytes: usize,
+        sectors: usize,
+    ) -> Option<(u32, u8, u64, u64, usize)> {
+        if created == 0 {
+            return None;
+        }
+        let (id, word, size) = {
+            let names = &mut self.delayed.names.current;
+            let arena = names.arena.as_deref_mut()?;
+            debug_assert!(new_files_len <= arena.files.capacity());
+            debug_assert_eq!(new_files_len, arena.files.len() + created);
+            // SAFETY: assembly initialized every slot in `old_len..new_files_len`.
+            unsafe { arena.files.set_len(new_files_len) };
+            arena.live += created;
+            names.len += created;
+            let last_idx = new_files_len - 1;
+            let f = arena.files[last_idx];
+            (arena.base + last_idx as u32, f.word, f.size as usize)
+        };
+        self.delayed.next += created as u32;
+        self.delayed.unallocated += created as u32;
+        self.delayed.flat_total += created;
+        self.delayed.reserved.dir_bytes += dir_bytes as u64;
+        self.delayed.reserved.sectors += sectors as u64;
+        let (len, leaf, hash) = NameKey::from_ascii_leaf_short(word)?;
+        Some((id, len, leaf, hash, size))
     }
 
     /// Leaf-function burst unlink: caller already verified `dir.parent == parent`
     /// once on burst entry and calls `finish_unlink_burst(removed)` on drop.
     #[inline(always)]
     pub fn try_retire_private_zero_short(
-        &mut self, len: u8, word: u64, hash: u64,
+        &mut self, word: u64, hash: u64,
     ) -> Option<()> {
         let d = &mut self.delayed;
         let dir = &mut d.names.current;
         if dir.len <= 1 { return None; }
-        let (index, entry) = dir.find_short(len, word, hash)?;
+        if word == 0 { return None; }
+        let (index, entry) = dir.find_short(word, hash)?;
         let (id, slot) = (entry.id, entry.slot);
         if slot.0 > d.nodes.mask { return None; }
         // SAFETY: `slot.0 <= mask` and every live entry in `dir` belongs to an
@@ -991,6 +1601,23 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let d = &mut self.delayed;
         let dir = &mut d.names.current;
         if dir.parent != parent || dir.len <= 1 { return None; }
+        if let Some(arena) = dir.arena.as_deref_mut()
+            && let Some(slot) = arena.find(key)
+        {
+            // Direct retire from FlatArena — never promotes to Pending.
+            let file = arena.files[slot];
+            d.reserved.sectors -= u64::from(file.sectors);
+            d.reserved.dir_bytes -= u64::from(file.dir_bytes);
+            arena.files[slot].word = 0;
+            arena.live -= 1;
+            if slot == arena.cursor {
+                arena.cursor += 1;
+            }
+            dir.len -= 1;
+            d.flat_total -= 1;
+            d.unallocated -= 1;
+            return Some(());
+        }
         let (index, entry) = dir.find(key)?;
         let (id, slot) = (entry.id, entry.slot);
         // A cookie can outlive its inode or refer to trimmed overflow storage.
@@ -1069,13 +1696,39 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     /// or removed. Writeback between two getdents calls cannot skip it.
     pub fn has_cookie(&self, parent: u32, id: u32, name: &str) -> bool {
         let Some(dir) = self.delayed.names.get(parent) else { return false };
-        dir.find(NameKey::new(name)).is_some_and(|(_, e)| e.id == id)
+        let key = NameKey::new(name);
+        if dir.find(key).is_some_and(|(_, e)| e.id == id) {
+            return true;
+        }
+        dir.arena.as_deref().and_then(|a| a.find(key)).is_some_and(|slot| {
+            dir.arena.as_deref().unwrap().base + slot as u32 == id
+        })
     }
 
     pub(super) fn forget_cookie(&mut self, parent: u32, id: u32, key: NameKey<'_>) {
         let names = &mut self.delayed.names;
         let warm = parent == names.current.parent;
         let Some(dir) = names.get_mut(parent) else { return };
+        if let Some(arena) = dir.arena.as_deref_mut()
+            && let Some(slot) = arena.find(key)
+            && arena.base + slot as u32 == id
+        {
+            let file = arena.files[slot];
+            self.delayed.reserved.sectors -= u64::from(file.sectors);
+            self.delayed.reserved.dir_bytes -= u64::from(file.dir_bytes);
+            arena.files[slot].word = 0;
+            arena.live -= 1;
+            if slot == arena.cursor {
+                arena.cursor += 1;
+            }
+            dir.len -= 1;
+            self.delayed.flat_total -= 1;
+            self.delayed.unallocated -= 1;
+            if dir.len == 0 {
+                names.remove_empty(parent);
+            }
+            return;
+        }
         if let Some((index, e)) = dir.find(key)
             && e.id == id
         {
@@ -1094,6 +1747,18 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             if e.id > after {
                 entries.try_reserve(1).map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
                 entries.push((e.id, e.name.as_str()));
+            }
+        }
+        if let Some(arena) = dir.arena.as_deref() {
+            for (slot, file) in arena.files.iter().enumerate() {
+                if file.word == 0 {
+                    continue;
+                }
+                let id = arena.base + slot as u32;
+                if id > after {
+                    entries.try_reserve(1).map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
+                    entries.push((id, file.name()));
+                }
             }
         }
         entries.sort_unstable_by_key(|&(id, _)| id);
@@ -1151,40 +1816,64 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         H::now().unwrap_or_default()
     }
 
-    /// Burst-mode create for short (`<= 8` byte) ASCII names in an already-verified
+    /// Burst-mode create for a NUL-terminated ASCII component in an already-verified
     /// resident directory. Leaves `pins.creator = None` until materialized on exit.
     #[inline(always)]
     pub fn try_stage_burst_short(
         &mut self,
         parent: u32,
-        len: u8,
-        word: u64,
-        hash: u64,
+        raw: u64,
         mode: u32,
         gid: u32,
         now: core::time::Duration,
-    ) -> Option<u32> {
+    ) -> Option<(u32, u8, u64, u64)> {
+        // Validate once, then publish exactly the same spelling to both indexes.
+        let (len, word, hash) = NameKey::from_ascii_leaf_short(raw)?;
         if self.inner.read_only
-            || len == 0
             || u32::from_le(self.inner.sb.inodes_count) >= FIRST
             || self.delayed.next == FIRST - 1
             || self.low_space(4)
             || self.delayed.disk.len() >= self.delayed.file_limit
             || self.delayed.unallocated >= u32::from_le(self.inner.sb.free_inodes_count)
+            || self.delayed.total_len() >= self.delayed.file_limit
         {
             return None;
+        }
+        let block_size = get_block_size(&self.inner.sb) as u64;
+        let dirent_len = (8 + len as u16).next_multiple_of(4);
+        let names = &mut self.delayed.names.current;
+        if names.parent != parent {
+            return None;
+        }
+        let no_bucket_conflict = names.buckets_len() == 0
+            || names.resident_vacancy_short(len, word, hash).is_some();
+        if no_bucket_conflict && let Some(arena) = names.arena.as_deref_mut() {
+            let id = FIRST + self.delayed.next;
+            let file = FlatFile {
+                word,
+                size: 0,
+                mode: (mode & 0o7777) as u16,
+                sectors: 0,
+                dir_bytes: dirent_len as u8,
+            };
+            if arena.append(id, file, hash, gid, block_size, now) {
+                self.delayed.next += 1;
+                self.delayed.unallocated += 1;
+                self.delayed.flat_total += 1;
+                self.delayed.reserved.dir_bytes += u64::from(dirent_len);
+                names.len += 1;
+                return Some((id, len, word, hash));
+            }
         }
         let nodes = &self.delayed.nodes;
         let resident_slot = ((FIRST + self.delayed.next) & nodes.mask) as usize;
-        if nodes.len >= self.delayed.file_limit
-            || !nodes.blocks.get(resident_slot / SLOTS)
-                .and_then(|b| b.records.get(resident_slot % SLOTS))
-                .is_some_and(Option::is_none)
+        if !nodes.blocks.get(resident_slot / SLOTS)
+            .and_then(|b| b.records.get(resident_slot % SLOTS))
+            .is_some_and(Option::is_none)
         {
             return None;
         }
-        let names = &mut self.delayed.names.current;
-        if names.parent != parent {
+        if names.arena.as_deref().and_then(|a| a.find_short(word, hash)).is_some() {
             return None;
         }
         let index = names.resident_vacancy_short(len, word, hash)?;
@@ -1197,7 +1886,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             node_type: InodeType::RegularFile,
             uid: 0,
             gid,
-            block_size: get_block_size(&self.inner.sb) as _,
+            block_size,
             atime: now,
             mtime: now,
             ctime: now,
@@ -1205,7 +1894,6 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         };
         let position = Slot(resident_slot as u32);
         self.delayed.nodes.len += 1;
-        let dirent_len = (8 + len as u16).next_multiple_of(4);
         self.delayed.reserved.dir_bytes += u64::from(dirent_len);
         // SAFETY: `resident_slot` was verified in-bounds and `None` above.
         unsafe {
@@ -1226,6 +1914,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
                 }),
             );
             let bucket = names.buckets.get_unchecked_mut(index);
+            if let Some(key) = names.short.get_mut(index) {
+                *key = word;
+            }
             if matches!(bucket, Bucket::Empty) {
                 names.used += 1;
             }
@@ -1241,7 +1932,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         names.len += 1;
         self.delayed.unallocated += 1;
         self.delayed.nodes.append(position, false);
-        Some(id)
+        Some((id, len, word, hash))
     }
 
     /// Burst-mode zero-fill append for the currently open burst file.
@@ -1258,6 +1949,24 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             return false;
         }
         let delayed = &mut self.delayed;
+        if let Some(arena) = delayed.names.current.arena.as_deref_mut()
+            && let Some(slot) = arena.find_id(id)
+        {
+            let file = &mut arena.files[slot];
+            if file.size != offset as u32 || end > u32::MAX as usize {
+                return false;
+            }
+            let mask = arena.block_size - 1;
+            let new_sectors = ((end as u64 + mask) & !mask) >> 9;
+            if new_sectors > u8::MAX as u64 {
+                return false;
+            }
+            delayed.reserved.sectors = delayed.reserved.sectors - u64::from(file.sectors) + new_sectors;
+            file.sectors = new_sectors as u8;
+            file.size = end as u32;
+            arena.now = now;
+            return true;
+        }
         let Some(slot) = delayed.nodes.position(id) else { return false };
         let p = delayed.nodes.at_mut(slot);
         if p.allocated || p.pins.file.is_some() || p.attr.size != offset as u64 {
@@ -1281,6 +1990,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         id: u32,
         generation: &'static core::sync::atomic::AtomicU64,
     ) {
+        if self.delayed.flat_total > 0 && self.delayed.nodes.position(id).is_none() {
+            self.delayed.promote_flat_in_current(id);
+        }
         if let Some(slot) = self.delayed.nodes.position(id) {
             let ticket = generation.load(core::sync::atomic::Ordering::Relaxed);
             self.delayed.nodes.at_mut(slot).pins.creator = Some((generation, ticket));
@@ -1330,7 +2042,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             }
             n
         } else {
-            if self.delayed.nodes.len >= self.delayed.file_limit
+            if self.delayed.total_len() >= self.delayed.file_limit
                 && let Some(id) = self.delayed.oldest() {
                 self.materialize_for(id, MaterializeReason::FileLimit)?;
             }
@@ -1346,10 +2058,14 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let (names, index) = if RESIDENT {
             let names = &mut self.delayed.names.current;
             if names.parent != parent { return Ok(None); }
+            if names.arena.as_deref().and_then(|a| a.find(key)).is_some() { return Ok(None); }
             let Some(index) = names.resident_vacancy(key) else { return Ok(None) };
             (names, index)
         } else {
             let names = self.delayed.names.for_create(parent)?;
+            if names.arena.as_deref().and_then(|a| a.find(key)).is_some() {
+                return Err((EEXIST as i32).into());
+            }
             let index = names.vacant(key)?;
             (names, index)
         };
@@ -1437,6 +2153,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         }
         // SAFETY: vacant()/resident_vacancy() return an in-bounds Empty or Deleted bucket.
         let bucket = unsafe { names.buckets.get_unchecked_mut(index) };
+        if let Some(key) = names.short.get_mut(index) {
+            *key = name.short_index_word();
+        }
         if matches!(bucket, Bucket::Empty) {
             names.used += 1;
         }
@@ -1464,6 +2183,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
 
     /// Borrow authoritative metadata until the inode is published to disk.
     pub fn staged_attr(&mut self, ino: u32) -> Option<&FileAttr> {
+        if self.delayed.flat_total > 0 && self.delayed.nodes.get(ino).is_none() {
+            self.delayed.promote_flat_id(ino);
+        }
         self.delayed.touch(ino);
         self.delayed.nodes.get(ino).map(|p| &p.attr)
     }
@@ -1473,12 +2195,16 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     }
 
     pub(super) fn materialize_for(&mut self, id: u32, reason: MaterializeReason) -> Ext4Result<()> {
+        if self.delayed.flat_total > 0 && self.delayed.nodes.get(id).is_none() {
+            self.delayed.promote_flat_id(id);
+        }
         self.publish(id, reason, &mut None)
     }
 
     // Keep the last parent pinned only for a lock-scoped drain. In particular,
     // drop it before flushing the device so its metadata joins the same flush.
     pub(super) fn drain_delayed(&mut self) -> Ext4Result<()> {
+        self.delayed.promote_all_flat()?;
         let mut parent = None;
         while let Some(id) = self.delayed.oldest() {
             self.publish(id, MaterializeReason::Other, &mut parent)?;
@@ -1774,6 +2500,9 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     }
 
     pub(super) fn stage_write(&mut self, id: u32, buf: &[u8], offset: u64) -> Ext4Result<bool> {
+        if self.delayed.flat_total > 0 && self.delayed.nodes.get(id).is_none() {
+            self.delayed.promote_flat_id(id);
+        }
         self.delayed.touch(id);
         let Some(p) = self.delayed.nodes.get(id) else {
             return Ok(false);

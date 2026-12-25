@@ -83,6 +83,23 @@ bitflags! {
     }
 }
 
+/// Keep a voluntary scheduling decision local to this syscall. No pending
+/// state can survive a signal, an exec or reuse of the creator's task.
+pub struct CloneOutcome {
+    pub(crate) tid: isize,
+    pub(crate) give_turn: bool,
+}
+
+impl CloneOutcome {
+    // The generic dispatcher does not control the next user entry.
+    pub(crate) fn complete(self) -> isize {
+        if self.give_turn {
+            axtask::yield_now();
+        }
+        self.tid
+    }
+}
+
 /// Unified arguments for clone/clone3/fork/vfork.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CloneArgs {
@@ -134,7 +151,7 @@ impl CloneArgs {
         Ok(())
     }
 
-    pub fn do_clone(self, uctx: &UserContext) -> AxResult<isize> {
+    pub fn do_clone(self, uctx: &UserContext) -> AxResult<CloneOutcome> {
         self.validate()?;
 
         let Self {
@@ -298,18 +315,16 @@ impl CloneArgs {
         });
 
         // Publish first, then sleep with no task, address-space or fd locks.
-        if let Some(done) = vfork {
+        let give_turn = if let Some(done) = vfork {
             done.wait();
-        } else if axtask::SINGLE_CPU && flags.contains(CloneFlags::THREAD)
-            && workers.is_multiple_of(32) && workers != 0
-            && curr.sched_policy() == axtask::SCHED_OTHER
-        {
-            // Give ready workers a turn at each full pool's worth of live
-            // threads. This limits stack churn during rapid fan-out on UP
-            // without making each isolated clone yield to its child.
-            axtask::yield_now();
-        }
-        Ok(tid as _)
+            false
+        } else {
+            // One turn per pool's worth of live workers during UP fan-out.
+            axtask::SINGLE_CPU && flags.contains(CloneFlags::THREAD)
+                && workers.is_multiple_of(32) && workers != 0
+                && curr.sched_policy() == axtask::SCHED_OTHER
+        };
+        Ok(CloneOutcome { tid: tid as _, give_turn })
     }
 }
 
@@ -321,7 +336,7 @@ pub fn sys_clone(
     #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))] child_tid: usize,
     tls: usize,
     #[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64")))] child_tid: usize,
-) -> AxResult<isize> {
+) -> AxResult<CloneOutcome> {
     const FLAG_MASK: u32 = 0xff;
     let clone_flags = CloneFlags::from_bits_truncate((flags & !FLAG_MASK) as u64);
     let exit_signal = (flags & FLAG_MASK) as u64;
@@ -350,5 +365,5 @@ pub fn sys_clone(
 
 #[cfg(target_arch = "x86_64")]
 pub fn sys_fork(uctx: &UserContext) -> AxResult<isize> {
-    sys_clone(uctx, SIGCHLD, 0, 0, 0, 0)
+    sys_clone(uctx, SIGCHLD, 0, 0, 0, 0).map(CloneOutcome::complete)
 }
