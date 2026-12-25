@@ -376,3 +376,290 @@ user_copy:
     addi a0, a0, \word*XLENB
     j .Lerr_copy_user
     .endr
+
+// Fast frameless kernel memcpy(dst=a0, src=a1, n=a2) -> orig_dst=a0.
+.section .text.memcpy, "ax", @progbits
+.p2align 3
+.global memcpy
+.type memcpy, @function
+memcpy:
+    mv      t0, a0
+    beqz    a2, .Lkmc_ret
+    or      t1, a0, a1
+    andi    t1, t1, 7
+    bnez    t1, .Lkmc_unaligned
+    sltiu   t1, a2, 64
+    bnez    t1, .Lkmc_a8_check
+.Lkmc_a64:
+    ld      t1, 0(a1)
+    ld      t2, 8(a1)
+    ld      t3, 16(a1)
+    ld      t4, 24(a1)
+    sd      t1, 0(a0)
+    sd      t2, 8(a0)
+    sd      t3, 16(a0)
+    sd      t4, 24(a0)
+    ld      t1, 32(a1)
+    ld      t2, 40(a1)
+    ld      t3, 48(a1)
+    ld      t4, 56(a1)
+    sd      t1, 32(a0)
+    sd      t2, 40(a0)
+    sd      t3, 48(a0)
+    sd      t4, 56(a0)
+    addi    a0, a0, 64
+    addi    a1, a1, 64
+    addi    a2, a2, -64
+    sltiu   t1, a2, 64
+    beqz    t1, .Lkmc_a64
+    beqz    a2, .Lkmc_ret
+.Lkmc_a8_check:
+    sltiu   t1, a2, 8
+    bnez    t1, .Lkmc_tail
+.Lkmc_a8:
+    ld      t1, 0(a1)
+    sd      t1, 0(a0)
+    addi    a0, a0, 8
+    addi    a1, a1, 8
+    addi    a2, a2, -8
+    sltiu   t1, a2, 8
+    beqz    t1, .Lkmc_a8
+    beqz    a2, .Lkmc_ret
+.Lkmc_tail:
+    andi    t1, a2, 4
+    beqz    t1, .Lkmc_t2
+    lw      t2, 0(a1)
+    sw      t2, 0(a0)
+    addi    a0, a0, 4
+    addi    a1, a1, 4
+.Lkmc_t2:
+    andi    t1, a2, 2
+    beqz    t1, .Lkmc_t1
+    lh      t2, 0(a1)
+    sh      t2, 0(a0)
+    addi    a0, a0, 2
+    addi    a1, a1, 2
+.Lkmc_t1:
+    andi    t1, a2, 1
+    beqz    t1, .Lkmc_ret
+    lb      t2, 0(a1)
+    sb      t2, 0(a0)
+.Lkmc_ret:
+    mv      a0, t0
+    ret
+.Lkmc_unaligned:
+    // Fast path for short unaligned copies (< 16 bytes).
+    sltiu   t1, a2, 16
+    bnez    t1, .Lkmc_u_short
+    // Align dst (a0) to 8 bytes.
+    neg     t1, a0
+    andi    t1, t1, 7
+    beqz    t1, .Lkmc_dst_aligned
+    add     t3, a0, t1
+    sub     a2, a2, t1
+.Lkmc_peel:
+    lbu     t2, 0(a1)
+    sb      t2, 0(a0)
+    addi    a0, a0, 1
+    addi    a1, a1, 1
+    bltu    a0, t3, .Lkmc_peel
+.Lkmc_dst_aligned:
+    // If src (a1) is now also 8-byte aligned, reuse .Lkmc_a64!
+    andi    t1, a1, 7
+    beqz    t1, .Lkmc_a64_check
+    // Different alignment: shift-copy 8 bytes at a time (strict-alignment safe).
+    slli    t3, t1, 3          // t3 = src_off * 8
+    li      t4, 64
+    sub     t4, t4, t3         // t4 = 64 - src_off * 8
+    andi    a3, a1, -8         // a3 = aligned src ptr
+    ld      t5, 0(a3)          // t5 = first aligned src word
+    addi    a3, a3, 8
+    andi    a4, a2, -8         // a4 = bytes to copy as whole words
+    add     a4, a0, a4         // a4 = aligned dst end
+    andi    a2, a2, 7          // a2 = tail bytes (0..7)
+    add     a1, a1, zero
+.Lkmc_shift_loop:
+    srl     t6, t5, t3
+    ld      t5, 0(a3)
+    addi    a3, a3, 8
+    sll     a5, t5, t4
+    or      t6, t6, a5
+    sd      t6, 0(a0)
+    addi    a0, a0, 8
+    addi    a1, a1, 8
+    bltu    a0, a4, .Lkmc_shift_loop
+    beqz    a2, .Lkmc_ret
+    j       .Lkmc_u_short
+.Lkmc_a64_check:
+    sltiu   t1, a2, 64
+    bnez    t1, .Lkmc_a8_check
+    j       .Lkmc_a64
+.Lkmc_u_short:
+    add     t3, a0, a2
+.Lkmc_u_loop:
+    lbu     t1, 0(a1)
+    sb      t1, 0(a0)
+    addi    a0, a0, 1
+    addi    a1, a1, 1
+    bltu    a0, t3, .Lkmc_u_loop
+    mv      a0, t0
+    ret
+.size memcpy, .-memcpy
+
+// Fast frameless memcmp(s1=a0, s2=a1, n=a2) -> i32.
+.section .text.memcmp, "ax", @progbits
+.p2align 3
+.global memcmp
+.type memcmp, @function
+memcmp:
+    beqz    a2, .Lkmcmp_eq
+    or      t0, a0, a1
+    andi    t0, t0, 7
+    bnez    t0, .Lkmcmp_byte
+    sltiu   t0, a2, 8
+    bnez    t0, .Lkmcmp_byte
+.Lkmcmp_w8:
+    ld      t0, 0(a0)
+    ld      t1, 0(a1)
+    bne     t0, t1, .Lkmcmp_byte
+    addi    a0, a0, 8
+    addi    a1, a1, 8
+    addi    a2, a2, -8
+    sltiu   t0, a2, 8
+    beqz    t0, .Lkmcmp_w8
+    beqz    a2, .Lkmcmp_eq
+.Lkmcmp_byte:
+    lbu     t0, 0(a0)
+    lbu     t1, 0(a1)
+    bne     t0, t1, .Lkmcmp_diff
+    addi    a0, a0, 1
+    addi    a1, a1, 1
+    addi    a2, a2, -1
+    bnez    a2, .Lkmcmp_byte
+.Lkmcmp_eq:
+    li      a0, 0
+    ret
+.Lkmcmp_diff:
+    sub     a0, t0, t1
+    ret
+.size memcmp, .-memcmp
+
+// Fast frameless memmove(dst=a0, src=a1, n=a2) -> orig_dst=a0.
+.section .text.memmove, "ax", @progbits
+.p2align 3
+.global memmove
+.type memmove, @function
+memmove:
+    sub     t0, a0, a1
+    bgeu    t0, a2, memcpy
+    mv      t0, a0
+    add     a0, a0, a2
+    add     a1, a1, a2
+    or      t1, a0, a1
+    andi    t1, t1, 7
+    bnez    t1, .Lkmm_b_byte
+    sltiu   t1, a2, 8
+    bnez    t1, .Lkmm_b_byte
+.Lkmm_b_w8:
+    ld      t1, -8(a1)
+    sd      t1, -8(a0)
+    addi    a0, a0, -8
+    addi    a1, a1, -8
+    addi    a2, a2, -8
+    sltiu   t1, a2, 8
+    beqz    t1, .Lkmm_b_w8
+    beqz    a2, .Lkmm_ret
+.Lkmm_b_byte:
+    lbu     t1, -1(a1)
+    sb      t1, -1(a0)
+    addi    a0, a0, -1
+    addi    a1, a1, -1
+    addi    a2, a2, -1
+    bnez    a2, .Lkmm_b_byte
+.Lkmm_ret:
+    mv      a0, t0
+    ret
+.size memmove, .-memmove
+
+// Fast frameless memset(dst=a0, val=a1, n=a2) -> orig_dst=a0.
+.section .text.memset, "ax", @progbits
+.p2align 3
+.global memset
+.type memset, @function
+memset:
+    mv      t0, a0
+    beqz    a2, .Lkms_ret
+    andi    t2, a1, 0xff
+    sltiu   t1, a2, 8
+    bnez    t1, .Lkms_byte
+    // Broadcast byte into 64-bit word.
+    slli    t1, t2, 8
+    or      t2, t2, t1
+    slli    t1, t2, 16
+    or      t2, t2, t1
+    slli    t1, t2, 32
+    or      t2, t2, t1
+    // Align dst to 8 bytes.
+    andi    t1, a0, 7
+    beqz    t1, .Lkms_aligned
+    li      t3, 8
+    sub     t1, t3, t1
+    sub     a2, a2, t1
+.Lkms_peel:
+    sb      t2, 0(a0)
+    addi    a0, a0, 1
+    addi    t1, t1, -1
+    bnez    t1, .Lkms_peel
+.Lkms_aligned:
+    sltiu   t1, a2, 64
+    bnez    t1, .Lkms_a8_check
+.Lkms_a64:
+    sd      t2, 0(a0)
+    sd      t2, 8(a0)
+    sd      t2, 16(a0)
+    sd      t2, 24(a0)
+    sd      t2, 32(a0)
+    sd      t2, 40(a0)
+    sd      t2, 48(a0)
+    sd      t2, 56(a0)
+    addi    a0, a0, 64
+    addi    a2, a2, -64
+    sltiu   t1, a2, 64
+    beqz    t1, .Lkms_a64
+    beqz    a2, .Lkms_ret
+.Lkms_a8_check:
+    sltiu   t1, a2, 8
+    bnez    t1, .Lkms_tail
+.Lkms_a8:
+    sd      t2, 0(a0)
+    addi    a0, a0, 8
+    addi    a2, a2, -8
+    sltiu   t1, a2, 8
+    beqz    t1, .Lkms_a8
+    beqz    a2, .Lkms_ret
+.Lkms_tail:
+    andi    t1, a2, 4
+    beqz    t1, .Lkms_t2
+    sw      t2, 0(a0)
+    addi    a0, a0, 4
+.Lkms_t2:
+    andi    t1, a2, 2
+    beqz    t1, .Lkms_t1
+    sh      t2, 0(a0)
+    addi    a0, a0, 2
+.Lkms_t1:
+    andi    t1, a2, 1
+    beqz    t1, .Lkms_ret
+    sb      t2, 0(a0)
+.Lkms_ret:
+    mv      a0, t0
+    ret
+.Lkms_byte:
+    add     t3, a0, a2
+.Lkms_b_loop:
+    sb      t2, 0(a0)
+    addi    a0, a0, 1
+    bltu    a0, t3, .Lkms_b_loop
+    mv      a0, t0
+    ret
+.size memset, .-memset

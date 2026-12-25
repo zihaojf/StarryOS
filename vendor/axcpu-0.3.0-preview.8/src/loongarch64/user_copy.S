@@ -474,3 +474,343 @@ __user_vec_end:
     _asm_extable .Ltiny_ld\n, .Ltiny_fault\n
     _asm_extable .Ltiny_st\n, .Ltiny_fault\n
     .endr
+
+// Fast kernel memcpy(dst=$a0, src=$a1, n=$a2) -> orig_dst=$a0.
+// Uses unaligned hardware ld.d/st.d for <128B and IRQ-guarded LASX 128B/iter for >=128B.
+.section .text.memcpy, "ax", @progbits
+.p2align 4
+.global memcpy
+.type memcpy, @function
+memcpy:
+    move    $t0, $a0
+    beqz    $a2, .Lkmc_ret
+    sltui   $t1, $a2, 16
+    bnez    $t1, .Lkmc_small
+    sltui   $t1, $a2, 128
+    bnez    $t1, .Lkmc_med
+
+    // len >= 128: check LASX (CPUCFG 2 bit 7).
+    li.w    $t4, 2
+    cpucfg  $t4, $t4
+    andi    $t5, $t4, 0x80
+    beqz    $t5, .Lkmc_scalar64
+
+    // Disable CRMD.IE (bit 2) around $xr0-$xr3 use since IRQ handlers do not save vector regs.
+    csrrd   $t8, 0
+    andi    $t8, $t8, 4
+    li.w    $t7, 4
+    csrxchg $zero, $t7, 0
+    csrrd   $t6, 0x2
+    ori     $t7, $t6, 0x7
+    beq     $t6, $t7, 1f
+    csrwr   $t7, 0x2
+1:
+    addi.d  $sp, $sp, -128
+    xvst    $xr0, $sp, 0
+    xvst    $xr1, $sp, 32
+    xvst    $xr2, $sp, 64
+    xvst    $xr3, $sp, 96
+.Lkmc_lasx128:
+    xvld    $xr0, $a1, 0
+    xvld    $xr1, $a1, 32
+    xvld    $xr2, $a1, 64
+    xvld    $xr3, $a1, 96
+    xvst    $xr0, $a0, 0
+    xvst    $xr1, $a0, 32
+    xvst    $xr2, $a0, 64
+    xvst    $xr3, $a0, 96
+    addi.d  $a0, $a0, 128
+    addi.d  $a1, $a1, 128
+    addi.d  $a2, $a2, -128
+    sltui   $t4, $a2, 128
+    beqz    $t4, .Lkmc_lasx128
+
+    // Copy remaining 32B chunks with LASX.
+    sltui   $t4, $a2, 32
+    bnez    $t4, .Lkmc_lasx_done
+.Lkmc_lasx32:
+    xvld    $xr0, $a1, 0
+    xvst    $xr0, $a0, 0
+    addi.d  $a0, $a0, 32
+    addi.d  $a1, $a1, 32
+    addi.d  $a2, $a2, -32
+    sltui   $t4, $a2, 32
+    beqz    $t4, .Lkmc_lasx32
+.Lkmc_lasx_done:
+    xvld    $xr0, $sp, 0
+    xvld    $xr1, $sp, 32
+    xvld    $xr2, $sp, 64
+    xvld    $xr3, $sp, 96
+    addi.d  $sp, $sp, 128
+    ori     $t7, $t6, 0x7
+    beq     $t6, $t7, 2f
+    csrwr   $t6, 0x2
+2:
+    beqz    $t8, 3f
+    li.w    $t7, 4
+    csrxchg $t7, $t7, 0
+3:
+    beqz    $a2, .Lkmc_ret
+    sltui   $t1, $a2, 16
+    bnez    $t1, .Lkmc_small
+    b       .Lkmc_med
+
+.Lkmc_scalar64:
+    sltui   $t1, $a2, 64
+    bnez    $t1, .Lkmc_med
+.Lkmc_sc64_loop:
+    ld.d    $t1, $a1, 0
+    ld.d    $t2, $a1, 8
+    ld.d    $t3, $a1, 16
+    ld.d    $t4, $a1, 24
+    st.d    $t1, $a0, 0
+    st.d    $t2, $a0, 8
+    st.d    $t3, $a0, 16
+    st.d    $t4, $a0, 24
+    ld.d    $t1, $a1, 32
+    ld.d    $t2, $a1, 40
+    ld.d    $t3, $a1, 48
+    ld.d    $t4, $a1, 56
+    st.d    $t1, $a0, 32
+    st.d    $t2, $a0, 40
+    st.d    $t3, $a0, 48
+    st.d    $t4, $a0, 56
+    addi.d  $a0, $a0, 64
+    addi.d  $a1, $a1, 64
+    addi.d  $a2, $a2, -64
+    sltui   $t1, $a2, 64
+    beqz    $t1, .Lkmc_sc64_loop
+    beqz    $a2, .Lkmc_ret
+    sltui   $t1, $a2, 16
+    bnez    $t1, .Lkmc_small
+
+.Lkmc_med:
+    // 16 <= len < 128: unaligned 16B steps + overlapping tail.
+    ld.d    $t1, $a1, 0
+    ld.d    $t2, $a1, 8
+    st.d    $t1, $a0, 0
+    st.d    $t2, $a0, 8
+    addi.d  $a0, $a0, 16
+    addi.d  $a1, $a1, 16
+    addi.d  $a2, $a2, -16
+    sltui   $t1, $a2, 16
+    beqz    $t1, .Lkmc_med
+    beqz    $a2, .Lkmc_ret
+
+.Lkmc_small:
+    // 1 <= len < 16
+    andi    $t1, $a2, 8
+    beqz    $t1, .Lkmc_s4
+    ld.d    $t2, $a1, 0
+    st.d    $t2, $a0, 0
+    addi.d  $a0, $a0, 8
+    addi.d  $a1, $a1, 8
+.Lkmc_s4:
+    andi    $t1, $a2, 4
+    beqz    $t1, .Lkmc_s2
+    ld.w    $t2, $a1, 0
+    st.w    $t2, $a0, 0
+    addi.d  $a0, $a0, 4
+    addi.d  $a1, $a1, 4
+.Lkmc_s2:
+    andi    $t1, $a2, 2
+    beqz    $t1, .Lkmc_s1
+    ld.h    $t2, $a1, 0
+    st.h    $t2, $a0, 0
+    addi.d  $a0, $a0, 2
+    addi.d  $a1, $a1, 2
+.Lkmc_s1:
+    andi    $t1, $a2, 1
+    beqz    $t1, .Lkmc_ret
+    ld.b    $t2, $a1, 0
+    st.b    $t2, $a0, 0
+.Lkmc_ret:
+    move    $a0, $t0
+    jr      $ra
+.size memcpy, .-memcpy
+
+// Fast frameless memcmp(s1=$a0, s2=$a1, n=$a2) -> i32.
+.section .text.memcmp, "ax", @progbits
+.p2align 4
+.global memcmp
+.type memcmp, @function
+memcmp:
+    beqz    $a2, .Lkmcmp_eq
+    sltui   $t0, $a2, 8
+    bnez    $t0, .Lkmcmp_byte
+.Lkmcmp_w8:
+    ld.d    $t0, $a0, 0
+    ld.d    $t1, $a1, 0
+    bne     $t0, $t1, .Lkmcmp_byte
+    addi.d  $a0, $a0, 8
+    addi.d  $a1, $a1, 8
+    addi.d  $a2, $a2, -8
+    sltui   $t0, $a2, 8
+    beqz    $t0, .Lkmcmp_w8
+    beqz    $a2, .Lkmcmp_eq
+.Lkmcmp_byte:
+    ld.bu   $t0, $a0, 0
+    ld.bu   $t1, $a1, 0
+    bne     $t0, $t1, .Lkmcmp_diff
+    addi.d  $a0, $a0, 1
+    addi.d  $a1, $a1, 1
+    addi.d  $a2, $a2, -1
+    bnez    $a2, .Lkmcmp_byte
+.Lkmcmp_eq:
+    move    $a0, $zero
+    jr      $ra
+.Lkmcmp_diff:
+    sub.d   $a0, $t0, $t1
+    jr      $ra
+.size memcmp, .-memcmp
+
+// Fast frameless memmove(dst=$a0, src=$a1, n=$a2) -> orig_dst=$a0.
+.section .text.memmove, "ax", @progbits
+.p2align 4
+.global memmove
+.type memmove, @function
+memmove:
+    sub.d   $t0, $a0, $a1
+    bgeu    $t0, $a2, memcpy
+    move    $t0, $a0
+    add.d   $a0, $a0, $a2
+    add.d   $a1, $a1, $a2
+    sltui   $t1, $a2, 8
+    bnez    $t1, .Lkmm_b_byte
+.Lkmm_b_w8:
+    ld.d    $t1, $a1, -8
+    st.d    $t1, $a0, -8
+    addi.d  $a0, $a0, -8
+    addi.d  $a1, $a1, -8
+    addi.d  $a2, $a2, -8
+    sltui   $t1, $a2, 8
+    beqz    $t1, .Lkmm_b_w8
+    beqz    $a2, .Lkmm_ret
+.Lkmm_b_byte:
+    ld.bu   $t1, $a1, -1
+    st.b    $t1, $a0, -1
+    addi.d  $a0, $a0, -1
+    addi.d  $a1, $a1, -1
+    addi.d  $a2, $a2, -1
+    bnez    $a2, .Lkmm_b_byte
+.Lkmm_ret:
+    move    $a0, $t0
+    jr      $ra
+.size memmove, .-memmove
+
+// Fast frameless memset(dst=$a0, val=$a1, n=$a2) -> orig_dst=$a0.
+.section .text.memset, "ax", @progbits
+.p2align 4
+.global memset
+.type memset, @function
+memset:
+    move    $t0, $a0
+    beqz    $a2, .Lkms_ret
+    bstrpick.d $t2, $a1, 7, 0
+    slli.d  $t1, $t2, 8
+    or      $t2, $t2, $t1
+    slli.d  $t1, $t2, 16
+    or      $t2, $t2, $t1
+    bstrins.d $t2, $t2, 63, 32
+    sltui   $t1, $a2, 16
+    bnez    $t1, .Lkms_small
+    sltui   $t1, $a2, 128
+    bnez    $t1, .Lkms_med
+
+    li.w    $t4, 2
+    cpucfg  $t4, $t4
+    andi    $t5, $t4, 0x80
+    beqz    $t5, .Lkms_sc64
+
+    csrrd   $t8, 0
+    andi    $t8, $t8, 4
+    li.w    $t7, 4
+    csrxchg $zero, $t7, 0
+    csrrd   $t6, 0x2
+    ori     $t7, $t6, 0x7
+    beq     $t6, $t7, 1f
+    csrwr   $t7, 0x2
+1:
+    addi.d  $sp, $sp, -32
+    xvst    $xr0, $sp, 0
+    xvreplgr2vr.d $xr0, $t2
+.Lkms_lasx128:
+    xvst    $xr0, $a0, 0
+    xvst    $xr0, $a0, 32
+    xvst    $xr0, $a0, 64
+    xvst    $xr0, $a0, 96
+    addi.d  $a0, $a0, 128
+    addi.d  $a2, $a2, -128
+    sltui   $t4, $a2, 128
+    beqz    $t4, .Lkms_lasx128
+    sltui   $t4, $a2, 32
+    bnez    $t4, .Lkms_lasx_done
+.Lkms_lasx32:
+    xvst    $xr0, $a0, 0
+    addi.d  $a0, $a0, 32
+    addi.d  $a2, $a2, -32
+    sltui   $t4, $a2, 32
+    beqz    $t4, .Lkms_lasx32
+.Lkms_lasx_done:
+    xvld    $xr0, $sp, 0
+    addi.d  $sp, $sp, 32
+    ori     $t7, $t6, 0x7
+    beq     $t6, $t7, 2f
+    csrwr   $t6, 0x2
+2:
+    beqz    $t8, 3f
+    li.w    $t7, 4
+    csrxchg $t7, $t7, 0
+3:
+    beqz    $a2, .Lkms_ret
+    sltui   $t1, $a2, 16
+    bnez    $t1, .Lkms_small
+    b       .Lkms_med
+
+.Lkms_sc64:
+    st.d    $t2, $a0, 0
+    st.d    $t2, $a0, 8
+    st.d    $t2, $a0, 16
+    st.d    $t2, $a0, 24
+    st.d    $t2, $a0, 32
+    st.d    $t2, $a0, 40
+    st.d    $t2, $a0, 48
+    st.d    $t2, $a0, 56
+    addi.d  $a0, $a0, 64
+    addi.d  $a2, $a2, -64
+    sltui   $t1, $a2, 64
+    beqz    $t1, .Lkms_sc64
+    beqz    $a2, .Lkms_ret
+    sltui   $t1, $a2, 16
+    bnez    $t1, .Lkms_small
+.Lkms_med:
+    st.d    $t2, $a0, 0
+    st.d    $t2, $a0, 8
+    addi.d  $a0, $a0, 16
+    addi.d  $a2, $a2, -16
+    sltui   $t1, $a2, 16
+    beqz    $t1, .Lkms_med
+    beqz    $a2, .Lkms_ret
+.Lkms_small:
+    andi    $t1, $a2, 8
+    beqz    $t1, .Lkms_s4
+    st.d    $t2, $a0, 0
+    addi.d  $a0, $a0, 8
+.Lkms_s4:
+    andi    $t1, $a2, 4
+    beqz    $t1, .Lkms_s2
+    st.w    $t2, $a0, 0
+    addi.d  $a0, $a0, 4
+.Lkms_s2:
+    andi    $t1, $a2, 2
+    beqz    $t1, .Lkms_s1
+    st.h    $t2, $a0, 0
+    addi.d  $a0, $a0, 2
+.Lkms_s1:
+    andi    $t1, $a2, 1
+    beqz    $t1, .Lkms_ret
+    st.b    $t2, $a0, 0
+.Lkms_ret:
+    move    $a0, $t0
+    jr      $ra
+.size memset, .-memset
