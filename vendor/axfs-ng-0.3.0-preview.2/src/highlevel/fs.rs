@@ -450,7 +450,7 @@ pub struct FlatUnlinkView {
     pub prefix_idx: usize,
     pub prefix_shift: usize,
     pub prefix_mask: u64,
-    pub words: [u64; 5],
+    pub words: [u64; 6],
     pub index_ptr: *const u8,
     pub hash_mul: u64,
 }
@@ -468,7 +468,7 @@ impl FlatUnlinkView {
         prefix_idx: usize::MAX,
         prefix_shift: 0,
         prefix_mask: 0,
-        words: [0; 5],
+        words: [0; 6],
         index_ptr: core::ptr::null(),
         hash_mul: 0x9e37_79b9_7f4a_7c15,
     };
@@ -480,8 +480,8 @@ impl UnlinkBurst<'_> {
     #[inline]
     pub fn flat_asm_view(&mut self) -> Option<FlatUnlinkView> {
         if self.remaining == 0
-            || self.prefix_idx > 5
-            || (self.prefix_idx == 5 && self.prefix_shift != 0)
+            || self.prefix_idx > 6
+            || (self.prefix_idx == 6 && self.prefix_shift != 0)
         {
             return None;
         }
@@ -499,7 +499,7 @@ impl UnlinkBurst<'_> {
             prefix_idx: self.prefix_idx,
             prefix_shift: self.prefix_shift,
             prefix_mask: self.prefix_mask,
-            words: [w[0], w[1], w[2], w[3], w[4]],
+            words: [w[0], w[1], w[2], w[3], w[4], w[5]],
             index_ptr,
             hash_mul: 0x9e37_79b9_7f4a_7c15,
         })
@@ -630,19 +630,19 @@ pub struct FlatCreateView {
     pub prefix_idx: usize,
     pub prefix_shift: usize,
     pub prefix_mask: u64,
-    pub words: [u64; 5],
+    pub words: [u64; 6],
     pub excl_word: u64,
-    // Rust-only fields (after slot 31):
+    // Rust-only fields (after slot 32):
     pub sectors: usize,
     pub block_budget: usize,
     pub block_mask: usize,
     pub sectors_per_block: usize,
-    // P16 fast create-write fields (slots 36..39, read by trap.S):
+    // P16 fast create-write fields (slots 37..40, read by trap.S):
     pub zero_buf_start: usize,
     pub zero_buf_len: usize,
     pub zero_scan_len: usize,
     pub zero_sectors_shift: usize,
-    // B2 uniform-sectors tracker (slot 40): -1 unset, >=0 uniform, -2 mixed.
+    // B2 uniform-sectors tracker (slot 41): -1 unset, >=0 uniform, -2 mixed.
     pub uniform_sectors: isize,
 }
 
@@ -663,7 +663,7 @@ impl FlatCreateView {
         prefix_idx: usize::MAX,
         prefix_shift: 0,
         prefix_mask: 0,
-        words: [0; 5],
+        words: [0; 6],
         excl_word: 0,
         sectors: 0,
         block_budget: 0,
@@ -820,7 +820,7 @@ impl CreateBurst<'_> {
         }
         let prefix_idx = n / 8;
         let prefix_shift = (n & 7) * 8;
-        if prefix_idx > 5 || (prefix_idx == 5 && prefix_shift != 0) {
+        if prefix_idx > 6 || (prefix_idx == 6 && prefix_shift != 0) {
             return None;
         }
         let prefix_mask = if prefix_shift != 0 { (1u64 << prefix_shift) - 1 } else { 0 };
@@ -842,7 +842,7 @@ impl CreateBurst<'_> {
             prefix_idx,
             prefix_shift,
             prefix_mask,
-            words: [w[0], w[1], w[2], w[3], w[4]],
+            words: [w[0], w[1], w[2], w[3], w[4], w[5]],
             excl_word,
             sectors: 0,
             block_budget,

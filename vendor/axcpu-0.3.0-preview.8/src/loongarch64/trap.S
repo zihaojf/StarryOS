@@ -153,7 +153,7 @@ exception_entry_fast:
     beqz    $a1, .Lfast_call
     andi    $t2, $a1, 7
     bnez    $t2, .Lfast_call
-    addi.d  $t2, $a1, 48
+    addi.d  $t2, $a1, 56
     bltu    $t2, $a1, .Lfast_call
     srli.d  $t2, $t2, 38
     bnez    $t2, .Lfast_call
@@ -170,8 +170,8 @@ exception_entry_fast:
     STD     $t2, $sp, 3
     move    $t2, $sp
     move    $sp, $t1
-    // Unrolled full-prefix word comparison for prefix_idx in [0..=5].
-    // Hot order from probe: p3 (48%), p5 (34%), p4 (15%), p2 (3%), p1 (0%).
+    // Unrolled full-prefix word comparison for prefix_idx in [0..=6] (6 requires shift==0).
+    // Hot order from probe: p3 (48%), p5 (34%), p4 (15%), p2 (3%), p6 (PID overflow), p1 (0%).
     LDD     $t6, $t0, 19
     addi.d  $t1, $zero, 3
     beq     $t6, $t1, .Lfast_unl_p3
@@ -181,11 +181,17 @@ exception_entry_fast:
     beq     $t6, $t1, .Lfast_unl_p4
     addi.d  $t1, $zero, 2
     beq     $t6, $t1, .Lfast_unl_p2
+    addi.d  $t1, $zero, 6
+    beq     $t6, $t1, .Lfast_unl_p6
     addi.d  $t1, $zero, 1
     beq     $t6, $t1, .Lfast_unl_p1
     bnez    $t6, .Lfast_unlink_fault
     move    $t1, $zero
     b       .Lfast_unl_last
+.Lfast_unl_p6:
+116: ld.d   $t4, $a1, 40
+    LDD     $t5, $t0, 27
+    bne     $t4, $t5, .Lfast_unlink_fault
 .Lfast_unl_p5:
 115: ld.d   $t4, $a1, 32
     LDD     $t5, $t0, 26
@@ -288,6 +294,7 @@ exception_entry_fast:
 .quad 113b, .Lfast_unlink_fault
 .quad 114b, .Lfast_unlink_fault
 .quad 115b, .Lfast_unlink_fault
+.quad 116b, .Lfast_unlink_fault
 .quad 12b, .Lfast_unlink_fault
 .quad 13b, .Lfast_unlink_fault
 .popsection
@@ -310,7 +317,7 @@ exception_entry_fast:
     beqz    $a1, .Lfast_call
     andi    $t2, $a1, 7
     bnez    $t2, .Lfast_call
-    addi.d  $t2, $a1, 48
+    addi.d  $t2, $a1, 56
     bltu    $t2, $a1, .Lfast_call
     srli.d  $t2, $t2, 38
     bnez    $t2, .Lfast_call
@@ -325,7 +332,7 @@ exception_entry_fast:
     STD     $t2, $sp, 3
     move    $t2, $sp
     move    $sp, $t1
-    // Unrolled full-prefix word comparison for prefix_idx in [0..=5] (5 requires shift==0).
+    // Unrolled full-prefix word comparison for prefix_idx in [0..=6] (6 requires shift==0).
     LDD     $t6, $t0, 23
     addi.d  $t1, $zero, 4
     beq     $t6, $t1, .Lfast_crt_p4
@@ -335,11 +342,17 @@ exception_entry_fast:
     beq     $t6, $t1, .Lfast_crt_p5
     addi.d  $t1, $zero, 2
     beq     $t6, $t1, .Lfast_crt_p2
+    addi.d  $t1, $zero, 6
+    beq     $t6, $t1, .Lfast_crt_p6
     addi.d  $t1, $zero, 1
     beq     $t6, $t1, .Lfast_crt_p1
     bnez    $t6, .Lfast_create_fault
     move    $t1, $zero
     b       .Lfast_crt_last
+.Lfast_crt_p6:
+186: ld.d   $t4, $a1, 40
+    LDD     $t5, $t0, 31
+    bne     $t4, $t5, .Lfast_create_fault
 .Lfast_crt_p5:
 185: ld.d   $t4, $a1, 32
     LDD     $t5, $t0, 30
@@ -411,7 +424,7 @@ exception_entry_fast:
 .Lfast_crt_len1:
     move    $t4, $t3
 .Lfast_crt_hash:
-    LDD     $t1, $t0, 31
+    LDD     $t1, $t0, 32
     beq     $t4, $t1, .Lfast_create_fault
     LDD     $t1, $t0, 22
     mul.d   $t6, $t4, $t1
@@ -499,6 +512,7 @@ exception_entry_fast:
 .quad 183b, .Lfast_create_fault
 .quad 184b, .Lfast_create_fault
 .quad 185b, .Lfast_create_fault
+.quad 186b, .Lfast_create_fault
 .quad 19b, .Lfast_create_fault
 .quad 20b, .Lfast_create_fault
 .popsection
@@ -697,12 +711,12 @@ exception_entry_fast:
     beqz    $t2, .Lfast_cw_bail
     LDD     $t2, $t0, 19
     bne     $a0, $t2, .Lfast_cw_bail
-    LDD     $t2, $t0, 36
+    LDD     $t2, $t0, 37
     beqz    $t2, .Lfast_cw_bail
     bne     $a1, $t2, .Lfast_cw_bail
-    LDD     $t2, $t0, 37
+    LDD     $t2, $t0, 38
     bne     $a2, $t2, .Lfast_cw_bail
-    LDD     $t2, $t0, 39
+    LDD     $t2, $t0, 40
     beqz    $t2, .Lfast_cw_bail
     // slot_ptr = files_ptr + ((files_len - 1) << 4)
     LDD     $t3, $t0, 14
@@ -715,7 +729,7 @@ exception_entry_fast:
     ld.bu   $t4, $t3, 14
     bnez    $t4, .Lfast_cw_bail
     // Compute new_sectors and extra_blocks; verify budget before scanning.
-    LDD     $t4, $t0, 34
+    LDD     $t4, $t0, 35
     add.d   $t5, $a2, $t4
     nor     $t4, $t4, $zero
     and     $t5, $t5, $t4
@@ -723,10 +737,10 @@ exception_entry_fast:
     addi.d  $t5, $zero, 255
     bltu    $t5, $t4, .Lfast_cw_bail
     srl.d   $t6, $t4, $t2
-    LDD     $t5, $t0, 33
+    LDD     $t5, $t0, 34
     bltu    $t5, $t6, .Lfast_cw_bail
     // Check zero_scan_len (multiple of 128 bytes; 0 = proven RO zero frame).
-    LDD     $t5, $t0, 38
+    LDD     $t5, $t0, 39
     beqz    $t5, .Lfast_cw_commit_noscan
     csrrd   $t2, KSAVE_KSP
     csrwr   $r0, KSAVE_KSP
@@ -779,8 +793,8 @@ exception_entry_fast:
     move    $sp, $t2
     move    $t1, $sp
     csrwr   $t1, KSAVE_KSP
-    LDD     $t2, $t0, 39
-    LDD     $t4, $t0, 34
+    LDD     $t2, $t0, 40
+    LDD     $t4, $t0, 35
     add.d   $t5, $a2, $t4
     nor     $t4, $t4, $zero
     and     $t5, $t5, $t4
@@ -788,21 +802,21 @@ exception_entry_fast:
     srl.d   $t6, $t4, $t2
     st.w    $a2, $t3, 8
     st.b    $t4, $t3, 14
-    LDD     $t5, $t0, 40
+    LDD     $t5, $t0, 41
     beq     $t5, $t4, 1f
     bltz    $t5, 2f
     addi.d  $t5, $zero, -2
-    STD     $t5, $t0, 40
+    STD     $t5, $t0, 41
     b       1f
 2:  addi.d  $t5, $t5, 1
     bnez    $t5, 1f
-    STD     $t4, $t0, 40
-1:  LDD     $t5, $t0, 32
+    STD     $t4, $t0, 41
+1:  LDD     $t5, $t0, 33
     add.d   $t5, $t5, $t4
-    STD     $t5, $t0, 32
-    LDD     $t5, $t0, 33
-    sub.d   $t5, $t5, $t6
     STD     $t5, $t0, 33
+    LDD     $t5, $t0, 34
+    sub.d   $t5, $t5, $t6
+    STD     $t5, $t0, 34
     move    $a0, $a2
     csrrd   $t0, LA_CSR_ERA
     addi.d  $t0, $t0, 4
@@ -819,19 +833,19 @@ exception_entry_fast:
 .Lfast_cw_commit_noscan:
     st.w    $a2, $t3, 8
     st.b    $t4, $t3, 14
-    LDD     $t5, $t0, 40
+    LDD     $t5, $t0, 41
     beq     $t5, $t4, 1f
     bltz    $t5, 2f
     addi.d  $t5, $zero, -2
-    STD     $t5, $t0, 40
+    STD     $t5, $t0, 41
     b       1f
 2:  addi.d  $t5, $t5, 1
     bnez    $t5, 1f
-    STD     $t4, $t0, 40
-1:  LDD     $t5, $t0, 32
+    STD     $t4, $t0, 41
+1:  LDD     $t5, $t0, 33
     add.d   $t5, $t5, $t4
-    STD     $t5, $t0, 32
-    LDD     $t5, $t0, 33
+    STD     $t5, $t0, 33
+    LDD     $t5, $t0, 34
     sub.d   $t5, $t5, $t6
     STD     $t5, $t0, 33
     move    $a0, $a2

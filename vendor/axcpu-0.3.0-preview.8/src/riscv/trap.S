@@ -166,7 +166,7 @@ trap_vector_fast:
     beqz    a1, .Lfast_call
     andi    t2, a1, 7
     bnez    t2, .Lfast_call
-    addi    t2, a1, 48
+    addi    t2, a1, 56
     bltu    t2, a1, .Lfast_call
     srli    t2, t2, 38
     bnez    t2, .Lfast_call
@@ -182,8 +182,8 @@ trap_vector_fast:
     STR     t2, sp, 2
     mv      t2, sp
     mv      sp, t1
-    // Unrolled full-prefix word comparison for prefix_idx in [0..=5].
-    // Hot order from probe: p3 (48%), p5 (34%), p4 (15%), p2 (3%), p1 (0%).
+    // Unrolled full-prefix word comparison for prefix_idx in [0..=6] (6 requires shift==0).
+    // Hot order from probe: p3 (48%), p5 (34%), p4 (15%), p2 (3%), p6 (PID overflow), p1 (0%).
     LDR     t6, t0, 19
     li      t1, 3
     beq     t6, t1, .Lfast_unl_p3
@@ -193,11 +193,17 @@ trap_vector_fast:
     beq     t6, t1, .Lfast_unl_p4
     li      t1, 2
     beq     t6, t1, .Lfast_unl_p2
+    li      t1, 6
+    beq     t6, t1, .Lfast_unl_p6
     li      t1, 1
     beq     t6, t1, .Lfast_unl_p1
     bnez    t6, .Lfast_unlink_fault
     li      t1, 0
     j       .Lfast_unl_last
+.Lfast_unl_p6:
+116: ld     t4, 40(a1)
+    LDR     t5, t0, 27
+    bne     t4, t5, .Lfast_unlink_fault
 .Lfast_unl_p5:
 115: ld     t4, 32(a1)
     LDR     t5, t0, 26
@@ -307,6 +313,7 @@ trap_vector_fast:
 .quad 113b, .Lfast_unlink_fault
 .quad 114b, .Lfast_unlink_fault
 .quad 115b, .Lfast_unlink_fault
+.quad 116b, .Lfast_unlink_fault
 .quad 12b, .Lfast_unlink_fault
 .quad 13b, .Lfast_unlink_fault
 .popsection
@@ -329,7 +336,7 @@ trap_vector_fast:
     beqz    a1, .Lfast_call
     andi    t2, a1, 7
     bnez    t2, .Lfast_call
-    addi    t2, a1, 48
+    addi    t2, a1, 56
     bltu    t2, a1, .Lfast_call
     srli    t2, t2, 38
     bnez    t2, .Lfast_call
@@ -343,7 +350,7 @@ trap_vector_fast:
     STR     t2, sp, 2
     mv      t2, sp
     mv      sp, t1
-    // Unrolled full-prefix word comparison for prefix_idx in [0..=5] (5 requires shift==0).
+    // Unrolled full-prefix word comparison for prefix_idx in [0..=6] (6 requires shift==0).
     LDR     t6, t0, 23
     li      t1, 4
     beq     t6, t1, .Lfast_crt_p4
@@ -353,11 +360,17 @@ trap_vector_fast:
     beq     t6, t1, .Lfast_crt_p5
     li      t1, 2
     beq     t6, t1, .Lfast_crt_p2
+    li      t1, 6
+    beq     t6, t1, .Lfast_crt_p6
     li      t1, 1
     beq     t6, t1, .Lfast_crt_p1
     bnez    t6, .Lfast_create_fault
     li      t1, 0
     j       .Lfast_crt_last
+.Lfast_crt_p6:
+186: ld     t4, 40(a1)
+    LDR     t5, t0, 31
+    bne     t4, t5, .Lfast_create_fault
 .Lfast_crt_p5:
 185: ld     t4, 32(a1)
     LDR     t5, t0, 30
@@ -432,7 +445,7 @@ trap_vector_fast:
     mv      t4, t3
 .Lfast_crt_hash:
     // Reject if the single existing bucket entry matches this short name.
-    LDR     t1, t0, 31
+    LDR     t1, t0, 32
     beq     t4, t1, .Lfast_create_fault
     // Probe compact 256B index table (max 8 probes).
     LDR     t1, t0, 22
@@ -523,6 +536,7 @@ trap_vector_fast:
 .quad 183b, .Lfast_create_fault
 .quad 184b, .Lfast_create_fault
 .quad 185b, .Lfast_create_fault
+.quad 186b, .Lfast_create_fault
 .quad 19b, .Lfast_create_fault
 .quad 20b, .Lfast_create_fault
 .popsection
@@ -720,12 +734,12 @@ trap_vector_fast:
     beqz    t2, .Lfast_cw_bail
     LDR     t2, t0, 19
     bne     a0, t2, .Lfast_cw_bail
-    LDR     t2, t0, 36
+    LDR     t2, t0, 37
     beqz    t2, .Lfast_cw_bail
     bne     a1, t2, .Lfast_cw_bail
-    LDR     t2, t0, 37
+    LDR     t2, t0, 38
     bne     a2, t2, .Lfast_cw_bail
-    LDR     t2, t0, 39
+    LDR     t2, t0, 40
     beqz    t2, .Lfast_cw_bail
     // slot_ptr = files_ptr + ((files_len - 1) << 4)
     LDR     t3, t0, 14
@@ -738,7 +752,7 @@ trap_vector_fast:
     lbu     t4, 14(t3)
     bnez    t4, .Lfast_cw_bail
     // Compute new_sectors and extra_blocks; verify budget before scanning.
-    LDR     t4, t0, 34
+    LDR     t4, t0, 35
     add     t5, a2, t4
     not     t4, t4
     and     t5, t5, t4
@@ -746,10 +760,10 @@ trap_vector_fast:
     li      t5, 255
     bgtu    t4, t5, .Lfast_cw_bail
     srl     t6, t4, t2
-    LDR     t5, t0, 33
+    LDR     t5, t0, 34
     bgtu    t6, t5, .Lfast_cw_bail
     // Check zero_scan_len (multiple of 128 bytes; 0 = proven RO zero frame).
-    LDR     t5, t0, 38
+    LDR     t5, t0, 39
     beqz    t5, .Lfast_cw_commit_noscan
     csrrw   t2, sscratch, zero
     STR     t2, sp, 2
@@ -773,8 +787,8 @@ trap_vector_fast:
     // All zero! Restore trapframe sp and sscratch, then recompute sectors/blocks.
     mv      sp, t2
     csrw    sscratch, sp
-    LDR     t2, t0, 39
-    LDR     t4, t0, 34
+    LDR     t2, t0, 40
+    LDR     t4, t0, 35
     add     t5, a2, t4
     not     t4, t4
     and     t5, t5, t4
@@ -782,21 +796,21 @@ trap_vector_fast:
     srl     t6, t4, t2
     sw      a2, 8(t3)
     sb      t4, 14(t3)
-    LDR     t5, t0, 40
+    LDR     t5, t0, 41
     beq     t5, t4, 1f
     bltz    t5, 2f
     li      t5, -2
-    STR     t5, t0, 40
+    STR     t5, t0, 41
     j       1f
 2:  addi    t5, t5, 1
     bnez    t5, 1f
-    STR     t4, t0, 40
-1:  LDR     t5, t0, 32
+    STR     t4, t0, 41
+1:  LDR     t5, t0, 33
     add     t5, t5, t4
-    STR     t5, t0, 32
-    LDR     t5, t0, 33
-    sub     t5, t5, t6
     STR     t5, t0, 33
+    LDR     t5, t0, 34
+    sub     t5, t5, t6
+    STR     t5, t0, 34
     mv      a0, a2
     csrr    t0, sepc
     addi    t0, t0, 4
@@ -813,21 +827,21 @@ trap_vector_fast:
 .Lfast_cw_commit_noscan:
     sw      a2, 8(t3)
     sb      t4, 14(t3)
-    LDR     t5, t0, 40
+    LDR     t5, t0, 41
     beq     t5, t4, 1f
     bltz    t5, 2f
     li      t5, -2
-    STR     t5, t0, 40
+    STR     t5, t0, 41
     j       1f
 2:  addi    t5, t5, 1
     bnez    t5, 1f
-    STR     t4, t0, 40
-1:  LDR     t5, t0, 32
+    STR     t4, t0, 41
+1:  LDR     t5, t0, 33
     add     t5, t5, t4
-    STR     t5, t0, 32
-    LDR     t5, t0, 33
-    sub     t5, t5, t6
     STR     t5, t0, 33
+    LDR     t5, t0, 34
+    sub     t5, t5, t6
+    STR     t5, t0, 34
     mv      a0, a2
     csrr    t0, sepc
     addi    t0, t0, 4
