@@ -443,9 +443,12 @@ pub struct FlatUnlinkView {
     pub files_ptr: *mut u8,
     pub cursor: usize,
     pub files_len: usize,
-    pub remaining: usize,
-    pub removed: usize,
-    pub sectors: usize,
+    /// Byte offset `prefix_idx * 8` into user path.
+    pub tail_off: usize,
+    /// Expected masked partial prefix word at `words[prefix_idx]` (0 when `prefix_shift == 0`).
+    pub tail_word: u64,
+    /// `64 - prefix_shift` when `prefix_shift > 40` (cross-word tail load needed), else `0`.
+    pub rshift: usize,
     pub dir_bytes: usize,
     pub prefix_idx: usize,
     pub prefix_shift: usize,
@@ -461,9 +464,9 @@ impl FlatUnlinkView {
         files_ptr: core::ptr::null_mut(),
         cursor: 0,
         files_len: 0,
-        remaining: 0,
-        removed: 0,
-        sectors: 0,
+        tail_off: 0,
+        tail_word: 0,
+        rshift: 0,
         dir_bytes: 0,
         prefix_idx: usize::MAX,
         prefix_shift: 0,
@@ -488,13 +491,16 @@ impl UnlinkBurst<'_> {
         let (files_ptr, index_ptr, cursor, files_len) = self.fs.flat_asm_view()?;
         let files_len = files_len.min(cursor.saturating_add(self.remaining));
         let w = &self.parent.words;
+        let tail_off = self.prefix_idx * 8;
+        let tail_word = if self.prefix_shift != 0 { w[self.prefix_idx] } else { 0 };
+        let rshift = if self.prefix_shift > 40 { 64 - self.prefix_shift } else { 0 };
         Some(FlatUnlinkView {
             files_ptr,
             cursor,
             files_len,
-            remaining: self.remaining,
-            removed: 0,
-            sectors: 0,
+            tail_off,
+            tail_word,
+            rshift,
             dir_bytes: 0,
             prefix_idx: self.prefix_idx,
             prefix_shift: self.prefix_shift,

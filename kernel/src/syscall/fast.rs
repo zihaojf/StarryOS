@@ -299,6 +299,37 @@ pub(crate) fn cached_file_burst_io(
             write_resident_words(dst, a, guard) && write_resident_top_level(second as _, b, guard)
         });
     }
+    if nr == Sysno::writev as usize {
+        use crate::mm::read_resident_words;
+        use memory_addr::PAGE_SIZE_4K;
+        let count = uctx.arg2();
+        if !(1..=2).contains(&count) { return None; }
+        let addr = uctx.arg1();
+        let mut raw = [0usize; 4];
+        let size = count * 2 * core::mem::size_of::<usize>();
+        let ok = if count == 2 {
+            read_resident_words(addr as _, bytemuck::bytes_of_mut(&mut raw), guard)
+        } else {
+            read_resident_words(addr as _, bytemuck::cast_slice_mut(&mut raw[..2]), guard)
+        };
+        if !ok { return None; }
+        let [first, n, second, m] = raw;
+        if (n != 0 && (overlaps(addr, size, first, n) || first.checked_add(n).is_none()))
+            || (m != 0 && (overlaps(addr, size, second, m) || second.checked_add(m).is_none()))
+        {
+            return None;
+        }
+        let (base, len) = if n == 0 && m > 0 {
+            (second, m)
+        } else if m == 0 && n > 0 {
+            (first, n)
+        } else {
+            return None;
+        };
+        if len > PAGE_SIZE_4K { return None; }
+        let user = crate::mm::ResidentBuffer::new(base as *mut u8, len, guard)?;
+        return burst.try_write(len, None, |dst| user.load(dst));
+    }
     let buf = uctx.arg1() as *mut u8;
     let len = uctx.arg2();
     let user = crate::mm::ResidentBuffer::new(buf, len, guard)?;
@@ -327,6 +358,186 @@ pub(crate) fn pin_socket(
         })
     }??;
     file.downcast_arc().ok()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShortRecvReq {
+    pub(crate) fd: i32,
+    pub(crate) buf: *mut u8,
+    pub(crate) len: usize,
+    pub(crate) addr: usize,
+    pub(crate) addrlen: usize,
+    pub(crate) flags: axnet::RecvFlags,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ShortIoResult {
+    Done(isize),
+    Park,
+    Yield,
+    Miss,
+}
+
+/// Fast nonblocking short-message socket I/O for `ShortSocketSession`.
+/// Never clones `Arc<Socket>`. Writes `out_req` only on `Park` or `Yield`.
+#[inline]
+pub(crate) fn short_socket_io(
+    sock: &crate::file::Socket,
+    uctx: &UserContext,
+    guard: &NoPreemptIrqSave,
+    out_req: &mut core::mem::MaybeUninit<ShortRecvReq>,
+) -> ShortIoResult {
+    use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use linux_raw_sys::net::{AF_INET, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC};
+
+    let socket = &sock.0;
+    let nr = uctx.sysno();
+    let ptr = uctx.arg1() as *mut u8;
+    let len = uctx.arg2();
+    let Some(user) = crate::mm::ResidentBuffer::bounded(ptr, len, guard) else {
+        return ShortIoResult::Miss;
+    };
+    let addressed = nr == Sysno::sendto as usize || nr == Sysno::recvfrom as usize;
+    let flags = if addressed { uctx.arg3() as u32 } else { 0 };
+    let addr = if addressed { uctx.arg4() } else { 0 };
+    let nonblock = flags & MSG_DONTWAIT != 0;
+    if nr == Sysno::sendto as usize || nr == Sysno::write as usize {
+        if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
+            return ShortIoResult::Miss;
+        }
+        let dest = if addr != 0 && uctx.arg5() != 0 {
+            let mut raw = [0; 16];
+            if uctx.arg5() != raw.len()
+                || !crate::mm::read_resident_words(addr as _, &mut raw, guard)
+                || u16::from_ne_bytes([raw[0], raw[1]]) as u32 != AF_INET
+            {
+                return ShortIoResult::Miss;
+            }
+            Some(SocketAddrV4::new(
+                Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]),
+                u16::from_be_bytes([raw[2], raw[3]]),
+            ))
+        } else {
+            None
+        };
+        let Some(res) = socket.try_send_loopback(len, dest, nonblock, |dst| user.load(dst)) else {
+            return ShortIoResult::Miss;
+        };
+        return ShortIoResult::Done(match res {
+            Ok(n) => n as isize,
+            Err(e) => -axerrno::LinuxError::from(e).code() as isize,
+        });
+    }
+    if flags & !(MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) != 0 {
+        return ShortIoResult::Miss;
+    }
+    let mut opts = axnet::RecvFlags::empty();
+    opts.set(axnet::RecvFlags::PEEK, flags & MSG_PEEK != 0);
+    opts.set(axnet::RecvFlags::TRUNCATE, flags & MSG_TRUNC != 0);
+    opts.set(axnet::RecvFlags::DONTWAIT, nonblock);
+    let addrlen = uctx.arg5();
+    if addr != 0 {
+        let mut cap = [0; 4];
+        if !crate::mm::read_resident_top_level(addrlen as _, &mut cap, guard)
+            || u32::from_ne_bytes(cap) < 16
+            || overlaps(addrlen, 4, addr, 16)
+            || overlaps(addrlen, 4, ptr as usize, len)
+            || overlaps(addr, 16, ptr as usize, len)
+        {
+            return ShortIoResult::Miss;
+        }
+    }
+    let copy = |data: &[u8], peer: SocketAddr| {
+        let SocketAddr::V4(peer) = peer else { return false };
+        if !data.is_empty() && !user.store(data) {
+            return false;
+        }
+        if addr == 0 {
+            return true;
+        }
+        let mut raw = [0; 16];
+        raw[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+        raw[2..4].copy_from_slice(&peer.port().to_be_bytes());
+        raw[4..8].copy_from_slice(&peer.ip().octets());
+        crate::mm::write_resident_words(addr as _, &raw, guard)
+            && crate::mm::write_resident_top_level(addrlen as _, &16u32.to_ne_bytes(), guard)
+    };
+    // SAFETY: Caller moves the pinned socket into PendingRead on Park under
+    // the UP IRQ-off guard, and never installs a second registration.
+    let Some(read) = (unsafe { socket.try_recv_or_reserve_loopback(len, opts, true, copy) }) else {
+        return ShortIoResult::Miss;
+    };
+    match read {
+        axnet::LoopbackRead::Done(res) => ShortIoResult::Done(match res {
+            Ok(n) => n as isize,
+            Err(e) => -axerrno::LinuxError::from(e).code() as isize,
+        }),
+        axnet::LoopbackRead::Park => {
+            out_req.write(ShortRecvReq {
+                fd: uctx.arg0() as i32,
+                buf: ptr,
+                len,
+                addr,
+                addrlen,
+                flags: opts,
+            });
+            ShortIoResult::Park
+        }
+        axnet::LoopbackRead::Retry => {
+            out_req.write(ShortRecvReq {
+                fd: uctx.arg0() as i32,
+                buf: ptr,
+                len,
+                addr,
+                addrlen,
+                flags: opts,
+            });
+            ShortIoResult::Yield
+        }
+    }
+}
+
+/// Complete a previously validated short-message receive after Park or Yield.
+/// Always revalidates user buffer residency and `addrlen` without re-decoding
+/// syscall arguments or repeating overlap checks.
+#[inline]
+pub(crate) fn complete_short_recv(
+    sock: &crate::file::Socket,
+    req: &ShortRecvReq,
+    guard: &NoPreemptIrqSave,
+) -> Option<usize> {
+    use core::net::SocketAddr;
+    use linux_raw_sys::net::AF_INET;
+
+    let user = crate::mm::ResidentBuffer::bounded(req.buf, req.len, guard)?;
+    if req.addr != 0 {
+        let mut cap = [0; 4];
+        if !crate::mm::read_resident_top_level(req.addrlen as _, &mut cap, guard)
+            || u32::from_ne_bytes(cap) < 16
+        {
+            return None;
+        }
+    }
+    let copy = |data: &[u8], peer: SocketAddr| {
+        let SocketAddr::V4(peer) = peer else { return false };
+        if !data.is_empty() && !user.store(data) {
+            return false;
+        }
+        if req.addr == 0 {
+            return true;
+        }
+        let mut raw = [0; 16];
+        raw[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+        raw[2..4].copy_from_slice(&peer.port().to_be_bytes());
+        raw[4..8].copy_from_slice(&peer.ip().octets());
+        crate::mm::write_resident_words(req.addr as _, &raw, guard)
+            && crate::mm::write_resident_top_level(req.addrlen as _, &16u32.to_ne_bytes(), guard)
+    };
+    // SAFETY: may_park is false; never installs a waiter.
+    match unsafe { sock.0.try_recv_or_reserve_loopback(req.len, req.flags, false, copy) }? {
+        axnet::LoopbackRead::Done(Ok(n)) => Some(n),
+        _ => None,
+    }
 }
 
 pub(crate) fn socket_io(
@@ -799,11 +1010,54 @@ fn resident_vector_io(uctx: &UserContext, guard: &NoPreemptIrqSave) -> Option<is
     Some(read as isize)
 }
 
+/// Per-task cache of resolved `pselect6` socket entries, keyed by `FileTable`
+/// pointer, `generation`, and requested `(r_bits, w_bits)`. Only dereferenced
+/// under `SINGLE_CPU && !irqs_enabled()` while the table generation matches.
+#[derive(Clone, Copy)]
+pub(crate) struct SelectCache {
+    table_ptr: usize,
+    generation: u64,
+    r_bits: u64,
+    w_bits: u64,
+    fixed: u64,
+    count: u8,
+    entries: [(u8, *const crate::file::Socket); 16],
+}
+
+impl SelectCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            table_ptr: 0,
+            generation: 0,
+            r_bits: 0,
+            w_bits: 0,
+            fixed: 0,
+            count: 0,
+            entries: [(0, core::ptr::null()); 16],
+        }
+    }
+}
+
+/// Fast `pselect6` using the caller's per-task `SelectCache` to skip repeated
+/// `fd_set` bit scanning and `downcast_ref::<Socket>()` while still probing
+/// live readiness via `try_select`.
+#[inline]
+pub(crate) fn try_pselect6_cached_irq_off(
+    uctx: &UserContext,
+    guard: &NoPreemptIrqSave,
+    cache: &mut SelectCache,
+) -> Option<axerrno::AxResult<isize>> {
+    try_pselect6_inner(uctx, guard, Some(cache))
+}
+
 // Simultaneous read/write sets fitting one native word. Probe under
 // one table borrow, without cloning files or invoking device callbacks.
 #[inline(never)]
 fn select_words(
-    uctx: &UserContext, guard: &NoPreemptIrqSave, zero_timeout: bool,
+    uctx: &UserContext,
+    guard: &NoPreemptIrqSave,
+    zero_timeout: bool,
+    cache: Option<&mut SelectCache>,
 ) -> Option<axerrno::AxResult<isize>> {
     use crate::mm::{read_resident_words, write_resident_words};
     let (rd, wr) = (uctx.arg1(), uctx.arg2());
@@ -814,21 +1068,51 @@ fn select_words(
     };
     let (r, w) = (load(rd)?, load(wr)?);
     let mask = u64::MAX >> (64 - uctx.arg0());
+    let req_r = r & mask;
+    let req_w = w & mask;
     // SAFETY: interrupts and preemption are disabled on the single CPU.
     // No reference escapes. Socket probes only try locks, never wait.
     let (read, write, ready) = unsafe {
         crate::file::with_local_files(|table| {
+            let tptr = table as *const _ as usize;
+            let tgen = table.generation();
+            if let Some(c) = cache.as_ref()
+                && c.count != 0
+                && c.table_ptr == tptr
+                && c.generation == tgen
+                && c.r_bits == req_r
+                && c.w_bits == req_w
+            {
+                let mut read = req_r & c.fixed;
+                let mut write = req_w & c.fixed;
+                let mut ready = if (read | write) == 0 {
+                    0
+                } else {
+                    (read.count_ones() + write.count_ones()) as isize
+                };
+                for &(fd, sock_ptr) in &c.entries[..c.count as usize] {
+                    let bit = 1u64 << fd;
+                    let socket = &*sock_ptr;
+                    let (a, b) = socket.0.try_select(req_r & bit != 0, req_w & bit != 0)?;
+                    ready += a as isize + b as isize;
+                    if a { read |= bit; }
+                    if b { write |= bit; }
+                }
+                return Some((read, write, ready));
+            }
             let fixed = u64::from_ne_bytes(table.always_ready().as_bytes()[..8].try_into().unwrap());
-            let mut read = r & mask & fixed;
-            let mut write = w & mask & fixed;
+            let mut read = req_r & fixed;
+            let mut write = req_w & fixed;
             // Dynamic bits are disjoint from the fixed sets and from one
             // another. Count both readiness directions as we probe them,
             // avoiding two software popcounts on socket-only fd sets.
             let mut ready = if (read | write) == 0 { 0 } else {
                 (read.count_ones() + write.count_ones()) as isize
             };
-            let mut bits = (r | w) & mask & !fixed;
+            let mut bits = (req_r | req_w) & !fixed;
             let mut budget = 16;
+            let mut entries = [(0u8, core::ptr::null::<crate::file::Socket>()); 16];
+            let mut n = 0usize;
             while bits != 0 {
                 if budget == 0 { return None; }
                 budget -= 1;
@@ -837,10 +1121,21 @@ fn select_words(
                 bits &= bits - 1;
                 let DescriptorFile::Other(file) = &table.get(i)?.inner else { return None };
                 let socket = file.downcast_ref::<crate::file::Socket>()?;
-                let (a, b) = socket.0.try_select(r & bit != 0, w & bit != 0)?;
+                entries[n] = (i as u8, socket as *const crate::file::Socket);
+                n += 1;
+                let (a, b) = socket.0.try_select(req_r & bit != 0, req_w & bit != 0)?;
                 ready += a as isize + b as isize;
                 if a { read |= bit; }
                 if b { write |= bit; }
+            }
+            if let Some(c) = cache && n != 0 {
+                c.table_ptr = tptr;
+                c.generation = tgen;
+                c.r_bits = req_r;
+                c.w_bits = req_w;
+                c.fixed = fixed;
+                c.count = n as u8;
+                c.entries[..n].copy_from_slice(&entries[..n]);
             }
             Some((read, write, ready))
         })
@@ -865,6 +1160,14 @@ fn select_words(
 fn try_pselect6_irq_off(
     uctx: &UserContext,
     guard: &NoPreemptIrqSave,
+) -> Option<axerrno::AxResult<isize>> {
+    try_pselect6_inner(uctx, guard, None)
+}
+
+fn try_pselect6_inner(
+    uctx: &UserContext,
+    guard: &NoPreemptIrqSave,
+    cache: Option<&mut SelectCache>,
 ) -> Option<axerrno::AxResult<isize>> {
     let nfds = uctx.arg0();
     if !(1..=128).contains(&nfds) || uctx.arg3() != 0 {
@@ -901,7 +1204,7 @@ fn try_pselect6_irq_off(
             return None;
         }
     }
-    if ptr == 0 { return select_words(uctx, guard, zero_timeout); }
+    if ptr == 0 { return select_words(uctx, guard, zero_timeout, cache); }
     let is_read = uctx.arg1() != 0;
     let mut set = [0u8; 16];
     if !crate::mm::read_resident_words(ptr as _, &mut set[..bytes], guard) {
@@ -915,6 +1218,28 @@ fn try_pselect6_irq_off(
     // and probe sockets with try-locks.
     let ready = unsafe {
         crate::file::with_local_files(|table| {
+            let tptr = table as *const _ as usize;
+            let tgen = table.generation();
+            let req_r = if is_read { bits as u64 } else { 0 };
+            let req_w = if !is_read { bits as u64 } else { 0 };
+            if nfds <= 64
+                && let Some(c) = cache.as_ref()
+                && c.count != 0
+                && c.table_ptr == tptr
+                && c.generation == tgen
+                && c.r_bits == req_r
+                && c.w_bits == req_w
+            {
+                let mut ready = (bits as u64) & c.fixed;
+                for &(fd, sock_ptr) in &c.entries[..c.count as usize] {
+                    let socket = &*sock_ptr;
+                    let (a, b) = socket.0.try_select(is_read, !is_read)?;
+                    if (is_read && a) || (!is_read && b) {
+                        ready |= 1u64 << fd;
+                    }
+                }
+                return Some(ready as u128);
+            }
             let fixed = u128::from_ne_bytes(table.always_ready().as_bytes()[..16].try_into().unwrap());
             let mut ready = bits & fixed;
             let dyn_bits = bits & !fixed;
@@ -922,6 +1247,8 @@ fn try_pselect6_irq_off(
                 if nfds > 64 { return None; }
                 let mut rem = dyn_bits as u64;
                 let mut budget = 16;
+                let mut entries = [(0u8, core::ptr::null::<crate::file::Socket>()); 16];
+                let mut n = 0usize;
                 while rem != 0 {
                     if budget == 0 { return None; }
                     budget -= 1;
@@ -930,10 +1257,21 @@ fn try_pselect6_irq_off(
                     rem &= rem - 1;
                     let DescriptorFile::Other(file) = &table.get(i)?.inner else { return None };
                     let socket = file.downcast_ref::<crate::file::Socket>()?;
+                    entries[n] = (i as u8, socket as *const crate::file::Socket);
+                    n += 1;
                     let (a, b) = socket.0.try_select(is_read, !is_read)?;
                     if (is_read && a) || (!is_read && b) {
                         ready |= bit as u128;
                     }
+                }
+                if let Some(c) = cache && n != 0 {
+                    c.table_ptr = tptr;
+                    c.generation = tgen;
+                    c.r_bits = req_r;
+                    c.w_bits = req_w;
+                    c.fixed = fixed as u64;
+                    c.count = n as u8;
+                    c.entries[..n].copy_from_slice(&entries[..n]);
                 }
             }
             Some(ready)

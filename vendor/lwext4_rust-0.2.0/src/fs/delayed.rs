@@ -1273,6 +1273,69 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         true
     }
 
+    /// Check whether a staged inode can extend from `old` up to `window_end`
+    /// without mutating its size or reservation. Caller must hold UP IRQ-off
+    /// exclusion between this check and `commit_staged_window`.
+    #[inline]
+    pub fn can_grow_staged(&mut self, id: u32, old: u64, window_end: u64) -> bool {
+        if window_end <= old || window_end > self.delayed.byte_limit as u64 {
+            return false;
+        }
+        if self.delayed.flat_total > 0 && self.delayed.nodes.get(id).is_none() {
+            self.delayed.promote_flat_id(id);
+        }
+        if let Some(p) = self.delayed.nodes.get(id) {
+            return !p.allocated
+                && p.attr.size == old
+                && p.data.len() as u64 <= old
+                && self.check_growth(old, window_end).is_ok();
+        }
+        let ino = self.disk_ino(id);
+        let Some(slot) = self.pending_slot(ino) else {
+            return false;
+        };
+        let cur = self.pending[slot].as_ref().unwrap().len;
+        if cur != old || window_end > 512 * 4096 {
+            return false;
+        }
+        let needed = self.blocks_for(window_end) - self.blocks_for(old);
+        !self.low_space(needed + 64)
+    }
+
+    /// Commit the actual written prefix `[old, end]` of a pre-checked EOF window.
+    #[inline]
+    pub fn commit_staged_window(&mut self, id: u32, old: u64, end: u64) -> bool {
+        if end <= old || end > self.delayed.byte_limit as u64 {
+            return false;
+        }
+        if self.delayed.nodes.get(id).is_some() {
+            if self.check_growth(old, end).is_err() {
+                return false;
+            }
+            let p = self.delayed.nodes.get_mut(id).unwrap();
+            if p.allocated || p.attr.size != old || p.data.len() as u64 > old {
+                return false;
+            }
+            self.delayed.reserved.resize(&mut p.attr, end);
+            return true;
+        }
+        let ino = self.disk_ino(id);
+        let Some(slot) = self.pending_slot(ino) else {
+            return false;
+        };
+        let cur = self.pending[slot].as_ref().unwrap().len;
+        if cur != old || end > 512 * 4096 {
+            return false;
+        }
+        let needed = self.blocks_for(end) - self.blocks_for(old);
+        if self.low_space(needed + 64) {
+            return false;
+        }
+        self.pending[slot].as_mut().unwrap().len = end;
+        self.reserved += needed;
+        true
+    }
+
     // Return the old size so ensure_len only invalidates caches on growth.
     pub(super) fn resize_staged(
         &mut self, id: u32, len: u64, grow_only: bool,

@@ -85,7 +85,7 @@ impl PageSuffix {
     fn snapshot(&self, va: usize, tail: &[u8]) -> Option<crate::local_tcp::CowFrames> {
         let whole = self.len / 4096;
         let (stage, p2v) = crate::local_tcp::staged_tx_fns()?;
-        let mut dst = crate::local_tcp::CowFrames(Vec::with_capacity(whole + 1));
+        let mut dst = crate::local_tcp::CowFrames::new(Vec::with_capacity(whole + 1));
         if stage(va, self.len, &mut dst.0) != self.len
             || dst.0.len() != whole + 1
             || dst.0[..whole] != self.frames.0[..whole]
@@ -147,7 +147,7 @@ fn stage_suffix(
         return Some((head, Arc::clone(last)));
     }
     let (stage, p2v) = crate::local_tcp::staged_tx_fns()?;
-    let mut frames = crate::local_tcp::CowFrames(Vec::with_capacity(tail.div_ceil(4096)));
+    let mut frames = crate::local_tcp::CowFrames::new(Vec::with_capacity(tail.div_ceil(4096)));
     if stage(start, tail, &mut frames.0) != tail {
         // Drop any partially pinned prefix and leave the cursor untouched.
         return None;

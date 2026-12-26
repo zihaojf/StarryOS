@@ -99,6 +99,157 @@ __ax_file_blocks:
     li      t2, 1
     ret
 
+// Private trap.S ABI for P8 write-time exact 1 KiB 32B-periodic proof.
+// Inputs: t4 = kernel dst (8B aligned), a1 = user src (8B aligned),
+//         t2 = *mut WriteProofTracker, t3 = file offset (multiple of 1024),
+//         a2 = 1024.
+// Clobbers: t2-t5. Preserves t0, t1, a0-a7, s0-s4.
+// Returns t2 = 0 on success, t2 = 1 on fault.
+.balign 4
+.global __ax_file_blocks_chk
+.hidden __ax_file_blocks_chk
+__ax_file_blocks_chk:
+    addi    sp, sp, -48
+    sd      s0, 0(sp)
+    sd      s1, 8(sp)
+    sd      s2, 16(sp)
+    sd      s3, 24(sp)
+    sd      s4, 32(sp)
+    sd      t2, 40(sp)
+
+    ld      t5, 48(t2)              // active: 0=init, 1=matching
+    bnez    t5, .Lfbc_check_active
+
+    // active == 0: capture head + 32B period from words 0..4, verify 5..127
+.Lfbc_i0: ld s4, 0(a1)
+.Lfbc_s0: sd s4, 0(t4)
+.Lfbc_i1: ld s0, 8(a1)
+.Lfbc_s1: sd s0, 8(t4)
+.Lfbc_i2: ld s1, 16(a1)
+.Lfbc_s2: sd s1, 16(t4)
+.Lfbc_i3: ld s2, 24(a1)
+.Lfbc_s3: sd s2, 24(t4)
+.Lfbc_i4: ld s3, 32(a1)
+.Lfbc_s4: sd s3, 32(t4)
+    _asm_extable .Lfbc_i0, .Lfbc_fault
+    _asm_extable .Lfbc_s0, .Lfbc_fault
+    _asm_extable .Lfbc_i1, .Lfbc_fault
+    _asm_extable .Lfbc_s1, .Lfbc_fault
+    _asm_extable .Lfbc_i2, .Lfbc_fault
+    _asm_extable .Lfbc_s2, .Lfbc_fault
+    _asm_extable .Lfbc_i3, .Lfbc_fault
+    _asm_extable .Lfbc_s3, .Lfbc_fault
+    _asm_extable .Lfbc_i4, .Lfbc_fault
+    _asm_extable .Lfbc_s4, .Lfbc_fault
+
+    .set .Lfbc_off, 40
+    .set .Lfbc_idx, 0
+    .rept 123
+80: ld      t5, .Lfbc_off(a1)
+81: sd      t5, .Lfbc_off(t4)
+    _asm_extable 80b, .Lfbc_fault
+    _asm_extable 81b, .Lfbc_fault
+    .if .Lfbc_idx == 0
+    bne     t5, s0, .Lfbc_mismatch
+    .elseif .Lfbc_idx == 1
+    bne     t5, s1, .Lfbc_mismatch
+    .elseif .Lfbc_idx == 2
+    bne     t5, s2, .Lfbc_mismatch
+    .else
+    bne     t5, s3, .Lfbc_mismatch
+    .endif
+    .set .Lfbc_off, .Lfbc_off + 8
+    .set .Lfbc_idx, (.Lfbc_idx + 1) & 3
+    .endr
+
+    // First block matched its own 32B period! Record tracker.
+    ld      t2, 40(sp)
+    sd      s4, 0(t2)               // head
+    sd      s0, 8(t2)               // period[0]
+    sd      s1, 16(t2)              // period[1]
+    sd      s2, 24(t2)              // period[2]
+    sd      s3, 32(t2)              // period[3]
+    addi    t5, t3, 1024
+    sd      t5, 40(t2)              // valid_end
+    li      t5, 1
+    sd      t5, 48(t2)              // active = 1
+    sd      t3, 56(t2)              // start_off = t3
+    j       .Lfbc_ok
+
+.Lfbc_check_active:
+    ld      t5, 40(t2)              // valid_end
+    bne     t3, t5, .Lfbc_mismatch
+
+    ld      s4, 0(t2)               // head
+    ld      s0, 8(t2)               // period[0]
+    ld      s1, 16(t2)              // period[1]
+    ld      s2, 24(t2)              // period[2]
+    ld      s3, 32(t2)              // period[3]
+
+90: ld      t5, 0(a1)
+91: sd      t5, 0(t4)
+    _asm_extable 90b, .Lfbc_fault
+    _asm_extable 91b, .Lfbc_fault
+    bne     t5, s4, .Lfbc_mismatch
+
+    .set .Lfbc_off, 8
+    .set .Lfbc_idx, 0
+    .rept 127
+92: ld      t5, .Lfbc_off(a1)
+93: sd      t5, .Lfbc_off(t4)
+    _asm_extable 92b, .Lfbc_fault
+    _asm_extable 93b, .Lfbc_fault
+    .if .Lfbc_idx == 0
+    bne     t5, s0, .Lfbc_mismatch
+    .elseif .Lfbc_idx == 1
+    bne     t5, s1, .Lfbc_mismatch
+    .elseif .Lfbc_idx == 2
+    bne     t5, s2, .Lfbc_mismatch
+    .else
+    bne     t5, s3, .Lfbc_mismatch
+    .endif
+    .set .Lfbc_off, .Lfbc_off + 8
+    .set .Lfbc_idx, (.Lfbc_idx + 1) & 3
+    .endr
+
+    ld      t2, 40(sp)
+    addi    t5, t3, 1024
+    sd      t5, 40(t2)              // valid_end += 1024
+
+.Lfbc_ok:
+    ld      s0, 0(sp)
+    ld      s1, 8(sp)
+    ld      s2, 16(sp)
+    ld      s3, 24(sp)
+    ld      s4, 32(sp)
+    addi    sp, sp, 48
+    li      t2, 0
+    ret
+
+.Lfbc_mismatch:
+    ld      t2, 40(sp)
+    li      t5, 2
+    sd      t5, 48(t2)              // active = 2 (poisoned)
+    ld      s0, 0(sp)
+    ld      s1, 8(sp)
+    ld      s2, 16(sp)
+    ld      s3, 24(sp)
+    ld      s4, 32(sp)
+    addi    sp, sp, 48
+    mv      t5, a1
+    li      t2, 1
+    j       .Lfb_kib_loop
+
+.Lfbc_fault:
+    ld      s0, 0(sp)
+    ld      s1, 8(sp)
+    ld      s2, 16(sp)
+    ld      s3, 24(sp)
+    ld      s4, 32(sp)
+    addi    sp, sp, 48
+    li      t2, 1
+    ret
+
 .global user_copy
 user_copy:
     /*

@@ -1058,6 +1058,17 @@ impl ResidentFrames<'_> {
     }
 }
 
+/// Exact content proof for consecutive 1 KiB blocks whose body repeats with
+/// a 32-byte (4-word) period after a fixed header word. Built strictly during
+/// write copies by comparing every 64-bit word in registers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RepeatContentProof {
+    pub(crate) valid_start: u64,
+    pub(crate) valid_end: u64,
+    pub(crate) head: u64,
+    pub(crate) period: [u64; 4],
+}
+
 /// Flat direct-indexed page map for the first 2 MiB (`pn < 512`) with a
 /// `BTreeMap` overflow for larger offsets. Eliminates hashing and LRU list
 /// splicing on the hot 1 KiB–4 KiB read/write path.
@@ -1067,6 +1078,7 @@ pub(crate) struct PageMap {
     count: usize,
     cap: Option<usize>,
     evict_cursor: usize,
+    repeat_proof: Option<RepeatContentProof>,
 }
 
 impl PageMap {
@@ -1077,6 +1089,7 @@ impl PageMap {
             count: 0,
             cap: Some(cap),
             evict_cursor: 0,
+            repeat_proof: None,
         }
     }
 
@@ -1087,6 +1100,7 @@ impl PageMap {
             count: 0,
             cap: None,
             evict_cursor: 0,
+            repeat_proof: None,
         }
     }
 
@@ -1245,6 +1259,7 @@ impl PageMap {
         }
         self.count = 0;
         self.evict_cursor = 0;
+        self.repeat_proof = None;
     }
 
     fn clear(&mut self) {
@@ -1252,6 +1267,7 @@ impl PageMap {
         self.overflow.clear();
         self.count = 0;
         self.evict_cursor = 0;
+        self.repeat_proof = None;
     }
 }
 
@@ -2391,6 +2407,7 @@ impl CachedFile {
                 }
                 Ok(n)
             };
+            cache.repeat_proof = None;
             // A resident page needs neither the backing length nor another
             // page-map probe. In particular this is the common sub-page write.
             let n = if let Some(page) = cache.get_mut(pn) {
@@ -2543,6 +2560,7 @@ impl CachedFile {
         }
         if self.in_memory { self.materialize_memory(); }
         let mut guard = self.shared.page_cache.lock();
+        guard.repeat_proof = None;
         let (old_len, _) = self.ensure_lengths(file)?;
         file.set_len(len)?;
         self.shared.cached_len.store(len, Ordering::Release);
@@ -3389,6 +3407,7 @@ impl ResidentFile<'_> {
             let page = pages.get_mut(pn)?;
             if !fill(&mut page.data()[start..start + len]) { return None; }
             page.dirty = true;
+            pages.repeat_proof = None;
         }
         if let Some(mut pos) = position { *pos = end; }
         #[cfg(feature = "times")]
@@ -3421,6 +3440,11 @@ impl ResidentFile<'_> {
             pages,
             cached_len,
             dirty_access: 0,
+            eof_pages: [0; 16],
+            eof_base_pn: 0,
+            eof_count: 0,
+            eof_has_tail: false,
+            eof_denied: false,
         })
     }
 }
@@ -3434,6 +3458,11 @@ pub struct ResidentFileBurst<'a> {
     pages: axsync::MutexGuard<'a, PageMap>,
     cached_len: u64,
     dirty_access: u8,
+    eof_pages: [usize; 16],
+    eof_base_pn: usize,
+    eof_count: u8,
+    eof_has_tail: bool,
+    eof_denied: bool,
 }
 
 #[cfg(feature = "ext4")]
@@ -3606,6 +3635,7 @@ impl ResidentFileBurst<'_> {
                 return None;
             }
             page.dirty = true;
+            self.pages.repeat_proof = None;
         }
         if let Some(p) = self.pos.as_mut()
             && at.is_none()
@@ -3632,9 +3662,9 @@ impl ResidentFileBurst<'_> {
         };
         let n = self.pages.direct.len().min(out_pages.len())
             .min((self.cached_len / PAGE_SIZE as u64) as usize);
-        for (dst, slot) in out_pages[..n].iter_mut().zip(self.pages.direct[..n].iter_mut()) {
-            dst.write(match slot.as_mut() {
-                Some(page) => page.data().as_mut_ptr() as usize,
+        for (dst, slot) in out_pages[..n].iter_mut().zip(self.pages.direct[..n].iter()) {
+            dst.write(match slot.as_ref() {
+                Some(page) => page.bytes().as_ptr() as usize,
                 None => 0,
             });
         }
@@ -3657,8 +3687,8 @@ impl ResidentFileBurst<'_> {
             .min((self.cached_len / PAGE_SIZE as u64) as usize);
         if n > old_pages_len {
             for i in old_pages_len..n {
-                out_pages[i].write(match self.pages.direct[i].as_mut() {
-                    Some(page) => page.data().as_mut_ptr() as usize,
+                out_pages[i].write(match self.pages.direct[i].as_ref() {
+                    Some(page) => page.bytes().as_ptr() as usize,
                     None => 0,
                 });
             }
@@ -3666,15 +3696,208 @@ impl ResidentFileBurst<'_> {
         (self.cached_len, n)
     }
 
+    #[inline(always)]
+    pub fn current_pos(&self) -> Option<u64> {
+        self.pos.as_deref().copied()
+    }
+
+    #[inline(always)]
+    pub fn repeat_proof_range(&self) -> Option<(u64, u64)> {
+        self.pages
+            .repeat_proof
+            .map(|p| (p.valid_start, p.valid_end.min(self.cached_len)))
+            .filter(|(s, e)| s < e)
+    }
+
+    #[inline(always)]
+    pub fn record_repeat_proof(&mut self, valid_start: u64, valid_end: u64, head: u64, period: [u64; 4]) {
+        if let Some(prev) = self.pages.repeat_proof
+            && prev.valid_end == valid_start
+            && prev.head == head
+            && prev.period == period
+        {
+            self.pages.repeat_proof = Some(RepeatContentProof {
+                valid_start: prev.valid_start,
+                valid_end,
+                head,
+                period,
+            });
+        } else {
+            self.pages.repeat_proof = Some(RepeatContentProof {
+                valid_start,
+                valid_end,
+                head,
+                period,
+            });
+        }
+    }
+
+    #[inline(always)]
+    pub fn invalidate_repeat_proof(&mut self) {
+        self.pages.repeat_proof = None;
+    }
+
+    #[inline(always)]
+    pub fn cached_len(&self) -> u64 {
+        self.cached_len
+    }
+
+    #[inline(always)]
+    pub fn has_eof_window(&self) -> bool {
+        self.eof_count != 0 || self.eof_has_tail
+    }
+
+    /// Pre-allocate up to 16 private zeroed pages and check staged ext4 quota
+    /// so consecutive `write()` EOF appends stay in assembly. Uncommitted tail
+    /// pages are never exposed in `pages.direct` or `cached_len`.
+    #[inline]
+    pub fn arm_eof_window(
+        &mut self, out_pages: &mut [core::mem::MaybeUninit<usize>; 256], pages_len: usize,
+    ) -> usize {
+        debug_assert!(self.eof_count == 0 && !self.eof_has_tail);
+        if self.eof_denied
+            || !self.file.flags.contains(FileFlags::WRITE)
+            || self.file.flags.contains(FileFlags::APPEND)
+            || self.cached_len == 0
+            || self.cached_len == LEN_UNKNOWN
+            || self.cached_len < self.cache.shared.on_disk_len.load(Ordering::Acquire)
+        {
+            return pages_len;
+        }
+        let Some(inode) = self.cache.staged.as_deref() else {
+            self.eof_denied = true;
+            return pages_len;
+        };
+        let old = self.cached_len;
+        let tail_off = old as usize & (PAGE_SIZE - 1);
+        let tail_pn = (old / PAGE_SIZE as u64) as usize;
+        let dir_len = self.pages.direct.len();
+        let has_tail = if tail_off != 0 {
+            if tail_pn != pages_len || dir_len != tail_pn + 1 || tail_pn >= out_pages.len() {
+                return pages_len;
+            }
+            let Some(page) = self.pages.direct[tail_pn].as_mut() else {
+                return pages_len;
+            };
+            out_pages[tail_pn].write(page.data().as_mut_ptr() as usize);
+            true
+        } else {
+            if tail_pn != pages_len || dir_len != tail_pn {
+                return pages_len;
+            }
+            false
+        };
+        let first_new_pn = dir_len;
+        let spare_direct = self.pages.direct.capacity().saturating_sub(dir_len);
+        let room_left = match self.pages.cap {
+            Some(cap) => cap.saturating_sub(self.pages.count),
+            None => 16,
+        };
+        let max_new = 16
+            .min(out_pages.len().saturating_sub(first_new_pn))
+            .min(DIRECT_PAGES.saturating_sub(first_new_pn))
+            .min(spare_direct)
+            .min(room_left);
+        if max_new > 0 {
+            let window_end = (first_new_pn + max_new) as u64 * PAGE_SIZE as u64;
+            if inode.can_grow_staged(old, window_end) {
+                let mut got = 0usize;
+                for i in 0..max_new {
+                    let Some(addr) = global_allocator().try_take_file_page() else {
+                        break;
+                    };
+                    self.eof_pages[i] = addr;
+                    out_pages[first_new_pn + i].write(addr);
+                    got += 1;
+                }
+                self.eof_base_pn = first_new_pn;
+                self.eof_count = got as u8;
+                self.eof_has_tail = has_tail;
+                return first_new_pn + got;
+            }
+        }
+        if has_tail {
+            let tail_end = (tail_pn + 1) as u64 * PAGE_SIZE as u64;
+            if inode.can_grow_staged(old, tail_end) {
+                self.eof_base_pn = first_new_pn;
+                self.eof_has_tail = true;
+                return first_new_pn;
+            }
+        }
+        self.eof_denied = true;
+        pages_len
+    }
+
+    /// Commit the written prefix `[cached_len, new_eof]` of the EOF window and
+    /// return all unused reserved frames to the allocator.
+    #[inline]
+    pub fn commit_eof_window(&mut self, new_eof: u64) {
+        if self.eof_count == 0 && !self.eof_has_tail {
+            return;
+        }
+        let count = self.eof_count as usize;
+        let has_tail = self.eof_has_tail;
+        let base_pn = self.eof_base_pn;
+        self.eof_count = 0;
+        self.eof_has_tail = false;
+
+        if new_eof > self.cached_len {
+            let committed = self
+                .cache
+                .staged
+                .as_deref()
+                .is_some_and(|inode| inode.commit_staged_window(self.cached_len, new_eof));
+            if committed {
+                if has_tail && let Some(page) = self.pages.direct.get_mut(base_pn - 1).and_then(|s| s.as_mut()) {
+                    page.dirty = true;
+                }
+                let end_pages = (new_eof as usize).div_ceil(PAGE_SIZE);
+                let used = end_pages.saturating_sub(base_pn).min(count);
+                for i in 0..used {
+                    let addr = self.eof_pages[i];
+                    self.eof_pages[i] = 0;
+                    // SAFETY: addr was acquired from try_take_file_page and is zero-initialized.
+                    let page = unsafe { PageCache::from_raw(addr, true) };
+                    self.pages.direct.push(Some(page));
+                    self.pages.count += 1;
+                }
+                #[cfg(feature = "profile")]
+                for _ in 0..used {
+                    crate::profile::inc_page_cache_miss();
+                }
+                self.cached_len = new_eof;
+                self.cache.shared.cached_len.store(new_eof, Ordering::Release);
+                self.dirty_access |= 3;
+            }
+        }
+        for i in 0..count {
+            let addr = self.eof_pages[i];
+            if addr != 0 {
+                self.eof_pages[i] = 0;
+                // SAFETY: uncommitted frame from try_take_file_page; dropping returns it cleanly.
+                let _ = unsafe { PageCache::from_raw(addr, false) };
+            }
+        }
+    }
+
+    /// Sync dirty flags and commit any staged EOF writes before leaving the burst.
+    #[inline]
+    pub fn finish_asm_eof(&mut self, new_eof: u64, flags: u64, pages_len: usize) {
+        self.commit_eof_window(new_eof);
+        self.finish_asm_dirty(flags, pages_len);
+    }
+
     /// Sync dirty flags recorded by in-assembly file I/O before dropping the burst.
     #[inline]
     pub fn finish_asm_dirty(&mut self, flags: u64, pages_len: usize) {
         if flags & 0x200 != 0 {
             self.dirty_access |= 3;
+            self.pages.repeat_proof = None;
             let n = pages_len.min(self.pages.direct.len());
             for slot in &mut self.pages.direct[..n] {
                 if let Some(page) = slot.as_mut() {
                     page.dirty = true;
+                    page.snapshot_id = None;
                 }
             }
         } else if flags & 0x100 != 0 {
@@ -3687,6 +3910,14 @@ impl ResidentFileBurst<'_> {
 impl Drop for ResidentFileBurst<'_> {
     #[inline]
     fn drop(&mut self) {
+        let count = self.eof_count as usize;
+        for i in 0..count {
+            let addr = self.eof_pages[i];
+            if addr != 0 {
+                self.eof_pages[i] = 0;
+                let _ = unsafe { PageCache::from_raw(addr, false) };
+            }
+        }
         #[cfg(feature = "times")]
         if self.dirty_access != 0 {
             self.file.mark_access(self.dirty_access);
@@ -3729,9 +3960,18 @@ impl File {
         // reference through the copy and dirty-bit update, then publish
         // the shared cursor only for non-positioned I/O.
         if first_pn == last_pn {
+            if write {
+                guard.repeat_proof = None;
+            }
             let page = guard.get_mut(first_pn)?;
+            let slice = if write {
+                page.data()
+            } else {
+                // SAFETY: caller's `copy` only reads when `write == false`.
+                unsafe { core::slice::from_raw_parts_mut(page.addr.as_mut_ptr(), PAGE_SIZE) }
+            };
             let start = offset as usize & (PAGE_SIZE - 1);
-            if !copy(0, &mut page.data()[start..start + count]) {
+            if !copy(0, &mut slice[start..start + count]) {
                 return None;
             }
             if write {

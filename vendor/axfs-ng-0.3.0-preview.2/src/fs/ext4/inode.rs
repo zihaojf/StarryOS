@@ -128,6 +128,18 @@ impl Inode {
             && self.fs.try_fill_staged::<NEW_PAGE>(self.ino, old, end, fill)
     }
 
+    #[inline(always)]
+    pub(crate) fn can_grow_staged(&self, old: u64, window_end: u64) -> bool {
+        !self.initially_empty.load(Ordering::Acquire)
+            && self.fs.can_grow_staged(self.ino, old, window_end)
+    }
+
+    #[inline(always)]
+    pub(crate) fn commit_staged_window(&self, old: u64, end: u64) -> bool {
+        !self.initially_empty.load(Ordering::Acquire)
+            && self.fs.commit_staged_window(self.ino, old, end)
+    }
+
     pub(crate) fn write_ephemeral(
         &self, id: u32, offset: usize, data: crate::highlevel::InitialData,
     ) -> Result<(), crate::highlevel::InitialData> {

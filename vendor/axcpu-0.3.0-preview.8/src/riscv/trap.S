@@ -389,23 +389,22 @@ trap_vector_fast:
     STR     t2, sp, 2
     mv      t2, sp
     mv      sp, t1
-    // Unrolled full-prefix word comparison for prefix_idx in [0..=6] (6 requires shift==0).
+    // Unrolled full-prefix word comparison for tail_off in [0,8,16,24,32,40,48] (48 requires shift==0).
     // Hot order from probe: p3 (48%), p5 (34%), p4 (15%), p2 (3%), p6 (PID overflow), p1 (0%).
-    LDR     t6, t0, 19
-    li      t1, 3
+    LDR     t6, t0, 15
+    li      t1, 24
     beq     t6, t1, .Lfast_unl_p3
-    li      t1, 5
+    li      t1, 40
     beq     t6, t1, .Lfast_unl_p5
-    li      t1, 4
+    li      t1, 32
     beq     t6, t1, .Lfast_unl_p4
-    li      t1, 2
+    li      t1, 16
     beq     t6, t1, .Lfast_unl_p2
-    li      t1, 6
+    li      t1, 48
     beq     t6, t1, .Lfast_unl_p6
-    li      t1, 1
+    li      t1, 8
     beq     t6, t1, .Lfast_unl_p1
     bnez    t6, .Lfast_unlink_fault
-    li      t1, 0
     j       .Lfast_unl_last
 .Lfast_unl_p6:
 116: ld     t4, 40(a1)
@@ -431,32 +430,24 @@ trap_vector_fast:
 111: ld     t4, 0(a1)
     LDR     t5, t0, 22
     bne     t4, t5, .Lfast_unlink_fault
-    slli    t1, t6, 3
 .Lfast_unl_last:
-    add     t1, a1, t1
+    add     t1, a1, t6
 12: ld      t4, 0(t1)
     LDR     t6, t0, 20
     beqz    t6, .Lfast_unl_cmp
-    // Check partial prefix bytes in word t4 against words[prefix_idx].
-    addi    t5, t0, 22 * XLENB
-    add     t5, t5, t1
-    sub     t5, t5, a1
-    ld      t5, 0(t5)
-    LDR     t1, t0, 21
-    and     t1, t4, t1
-    bne     t1, t5, .Lfast_unlink_fault
+    // Check partial prefix bytes in word t4 against precomputed tail_word (slot 16).
+    // Keep t1 = a1 + tail_off intact for optional cross-word load 8(t1).
+    LDR     t5, t0, 21
+    and     t5, t4, t5
+    LDR     t6, t0, 16
+    bne     t5, t6, .Lfast_unlink_fault
+    LDR     t6, t0, 20
     srl     t4, t4, t6
-    // If shift > 40 (48 or 56), load next word so t4 holds >= 3 leaf bytes.
-    sltiu   t5, t6, 41
-    bnez    t5, .Lfast_unl_cmp
-    // Recompute t1 = a1 + (prefix_idx << 3) for the protected 8(t1) load.
-    LDR     t5, t0, 19
-    slli    t5, t5, 3
-    add     t1, a1, t5
+    // Precomputed rshift = (shift > 40) ? (64 - shift) : 0 (slot 17).
+    LDR     t6, t0, 17
+    beqz    t6, .Lfast_unl_cmp
 13: ld      t5, 8(t1)
-    li      t1, 64
-    sub     t1, t1, t6
-    sll     t5, t5, t1
+    sll     t5, t5, t6
     or      t4, t4, t5
 .Lfast_unl_cmp:
     // t3 still holds cursor from header check; slot_ptr = files_ptr + (cursor << 4).
@@ -1281,12 +1272,58 @@ trap_vector_fast:
 .Lfast_file_use_a3:
     mv      t3, a3
 .Lfast_file_chk_off:
+    // P8 read-skip: if read(63)/pread64(67) matches armed RO user page and
+    // proven repeated 1 KiB block range, advance pos and return len directly.
+    li      t2, 63
+    beq     a7, t2, .Lfast_rd_skip_chk
+    li      t2, 67
+    bne     a7, t2, .Lfast_file_no_rd_skip
+.Lfast_rd_skip_chk:
+    LDR     t2, t0, 18
+    beqz    t2, .Lfast_rd_skip_try_arm
+    bne     a1, t2, .Lfast_file_no_rd_skip
+    LDR     t2, t0, 19
+    bne     a2, t2, .Lfast_file_no_rd_skip
+    andi    t2, t3, 1023
+    bnez    t2, .Lfast_file_no_rd_skip
+    LDR     t2, t0, 21
+    bltu    t3, t2, .Lfast_file_no_rd_skip
+    add     t4, t3, a2
+    LDR     t5, t0, 20
+    bltu    t5, t4, .Lfast_file_no_rd_skip
+    mv      t2, sp
+    li      t1, 0
+    j       .Lfast_file_commit
+.Lfast_rd_skip_try_arm:
+    LDR     t5, t0, 20
+    beqz    t5, .Lfast_file_no_rd_skip
+    li      t2, 1024
+    bne     a2, t2, .Lfast_file_no_rd_skip
+    andi    t2, t3, 1023
+    bnez    t2, .Lfast_file_no_rd_skip
+    LDR     t2, t0, 21
+    bltu    t3, t2, .Lfast_file_no_rd_skip
+    add     t4, t3, a2
+    bltu    t5, t4, .Lfast_file_no_rd_skip
+    j       .Lfast_blocks_fault_tf
+.Lfast_file_no_rd_skip:
     // Index bound includes EOF: only whole, initialized page slots
     // are published under the cache lock. Check the offset within the
     // chosen page before using its pointer. Holes and tails use Rust.
     srli    t4, t3, 12
     LDR     t5, t0, 15
+    bltu    t4, t5, .Lfast_file_page_ok
+    // Private EOF write window: strictly contiguous `write(64)` or `pwrite64(68)` at local EOF.
+    li      t2, 64
+    beq     a7, t2, .Lfast_file_eof_ok
+    li      t2, 68
+    bne     a7, t2, .Lfast_blocks_fault_tf
+.Lfast_file_eof_ok:
+    LDR     t2, t0, 13
+    bne     t3, t2, .Lfast_blocks_fault_tf
+    LDR     t5, t0, 17
     bgeu    t4, t5, .Lfast_blocks_fault_tf
+.Lfast_file_page_ok:
     slli    t3, t3, 52
     srli    t3, t3, 52
     add     t2, t3, a2
@@ -1303,6 +1340,29 @@ trap_vector_fast:
     or      t2, t4, a1
     andi    t2, t2, 7
     bnez    t2, .Lfast_file_generic
+    li      t2, 64
+    bne     a7, t2, .Lfast_call_blocks
+    li      t2, 1024
+    bne     a2, t2, .Lfast_call_blocks
+    LDR     t2, t0, 22
+    beqz    t2, .Lfast_call_blocks
+    LDR     t5, t2, 6
+    li      t3, 2
+    bgeu    t5, t3, .Lfast_call_blocks
+    LDR     t3, t0, 12
+    ld      t3, 0(t3)
+    andi    t5, t3, 1023
+    bnez    t5, .Lfast_call_blocks
+    srli    t5, t3, 12
+    LDR     t2, t0, 15
+    bgeu    t5, t2, .Lfast_call_blocks
+    LDR     t2, t0, 22
+    mv      sp, t1
+    call    __ax_file_blocks_chk
+    bnez    t2, .Lfast_blocks_fault
+    LDR     t2, sp, 17
+    j       .Lfast_file_commit
+.Lfast_call_blocks:
     mv      sp, t1
     call    __ax_file_blocks
     bnez    t2, .Lfast_blocks_fault
@@ -1340,16 +1400,30 @@ trap_vector_fast:
     li      t1, 0
 .Lfast_file_commit:
     addi    t3, a7, -67
-    bgez    t3, .Lfast_file_mark_dirty
+    bgez    t3, .Lfast_file_pwrite_eof
     LDR     t3, t0, 12
     ld      t4, 0(t3)
     add     t4, t4, a2
     sd      t4, 0(t3)
+    li      t3, 64
+    bne     a7, t3, .Lfast_file_mark_dirty
+    LDR     t5, t0, 13
+    bgeu    t5, t4, .Lfast_file_mark_dirty
+    STR     t4, t0, 13
+    j       .Lfast_file_mark_dirty
+.Lfast_file_pwrite_eof:
+    li      t3, 68
+    bne     a7, t3, .Lfast_file_mark_dirty
+    add     t4, a3, a2
+    LDR     t5, t0, 13
+    bgeu    t5, t4, .Lfast_file_mark_dirty
+    STR     t4, t0, 13
 .Lfast_file_mark_dirty:
     LDR     t3, t0, 16
     andi    t4, a7, 1
     bnez    t4, .Lfast_file_dirty_rd
     ori     t3, t3, 0x300
+    STR     zero, t0, 18
     j       .Lfast_file_store_dirty
 .Lfast_file_dirty_rd:
     ori     t3, t3, 0x100

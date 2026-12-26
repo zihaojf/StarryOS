@@ -138,9 +138,15 @@ pub struct FileTable {
     cloexec_count: usize,
     occupied: FdBits,
     always_ready: FdBits,
+    generation: u64,
 }
 
 impl FileTable {
+    #[inline(always)]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     #[inline(always)]
     pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
         self.slots.get(fd)?.as_ref()
@@ -166,6 +172,7 @@ impl FileTable {
     /// The last reference to this table has been detached. Large tables
     /// may release many pipes and sockets, each with its own wait queues.
     pub(crate) fn close_on_exit(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         for file in self.slots.drain(..).flatten() {
             drop(file);
             axtask::future::poll_rt_preempt();
@@ -265,6 +272,7 @@ impl FileTable {
         self.occupied.set(fd, true);
         self.slots[fd] = Some(file);
         self.next_fd = fd + 1;
+        self.generation = self.generation.wrapping_add(1);
         Some(fd)
     }
 
@@ -320,6 +328,7 @@ impl FileTable {
         }
         self.always_ready.set(fd, ready);
         self.occupied.set(fd, true);
+        self.generation = self.generation.wrapping_add(1);
         if start == self.next_fd {
             self.next_fd = fd + 1;
         }
@@ -334,6 +343,7 @@ impl FileTable {
         self.next_fd = self.next_fd.min(fd);
         self.occupied.set(fd, false);
         self.always_ready.set(fd, false);
+        self.generation = self.generation.wrapping_add(1);
         // Keep small holes addressable for the next allocation. A sparse
         // high fd must still shrink the table before a fork clones it.
         if fd >= 16 && fd + 1 == self.slots.len() {

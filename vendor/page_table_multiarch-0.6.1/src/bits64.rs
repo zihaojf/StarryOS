@@ -69,6 +69,7 @@ pub struct PageTable64<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     // translations takes one store, independent of the number of streams.
     verified_len: u8,
     verified_next: u8,
+    verified_epoch: u64,
     verified: [(usize, ArrayVec<usize, 33>); VERIFIED_RUNS],
     #[cfg(feature = "copy-from")]
     borrowed_entries: bitmaps::Bitmap<ENTRY_COUNT>,
@@ -91,6 +92,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             leaves: None,
             verified_len: 0,
             verified_next: 0,
+            verified_epoch: 1,
             verified: core::array::from_fn(|_| (0, ArrayVec::new())),
             #[cfg(feature = "copy-from")]
             borrowed_entries: bitmaps::Bitmap::new(),
@@ -119,6 +121,26 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         }
         let off = size.align_offset(vaddr.into());
         Ok((entry.paddr().add(off), entry.flags(), size))
+    }
+
+    /// Monotonic epoch incremented whenever any software PTE edit cursor is created.
+    #[inline(always)]
+    pub fn verified_epoch(&self) -> u64 {
+        self.verified_epoch
+    }
+
+    /// True if `[start, start + len * 4K)` resides in a single private leaf table.
+    #[inline]
+    pub fn is_private_leaf_4k(&self, start: M::VirtAddr, len: usize) -> bool {
+        let addr = start.into();
+        let mut private = len != 0 && len <= 33 && len <= ENTRY_COUNT - p1_index(addr);
+        #[cfg(feature = "copy-from")]
+        {
+            let root_index = (addr >> (12 + 9 * (M::LEVELS - 1))) & (ENTRY_COUNT - 1);
+            private &= !self.borrowed_entries.get(root_index)
+                && !self.lent_subtrees.load(core::sync::atomic::Ordering::Acquire);
+        }
+        private
     }
 
     /// Check current user-readable, non-writable 4 KiB mappings against
@@ -401,6 +423,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         // Every software modification to a private leaf goes through a
         // cursor. Invalidate even if a caller will touch an unrelated range.
         self.verified_len = 0;
+        self.verified_epoch = self.verified_epoch.wrapping_add(1);
         PageTable64Cursor::new(self)
     }
 }

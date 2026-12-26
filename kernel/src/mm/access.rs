@@ -1406,6 +1406,20 @@ impl IoBufMut for VmBytesMut {
     }
 }
 
+/// Fast ID-keyed variant of `matches_staged` for immutable `CowFrames`.
+pub fn matches_staged_id(batch_id: u64, va: usize, frames: &[usize], rx: bool) -> bool {
+    if !axtask::SINGLE_CPU || !(3..=33).contains(&frames.len())
+        || !va.is_multiple_of(PAGE_SIZE_4K) || axtask::future::has_realtime_timer()
+        || check_access(va, frames.len() * PAGE_SIZE_4K).is_err()
+    {
+        return false;
+    }
+    let curr = current();
+    let mem = curr.as_thread().proc_data.memory();
+    let Some(mut space) = mem.aspace.try_lock() else { return false };
+    space.matches_staged_id(batch_id, VirtAddr::from(va), frames, rx)
+}
+
 /// Confirm that a whole user buffer aliases the immutable queued pages.
 /// Called with the stream lock held, so never block on the address space.
 pub fn matches_staged(va: usize, frames: &[usize], rx: bool) -> bool {

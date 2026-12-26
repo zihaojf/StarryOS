@@ -308,6 +308,9 @@ pub struct AddrSpace {
     fresh_anon: Option<VirtAddrRange>,
     /// Number of anonymous 4K VMAs with a folded PROT_NONE guard prefix.
     guard_vma_count: usize,
+    /// Direct-mapped cache mapping immutable `CowFrames` batch IDs to validated
+    /// runs within the current `pt.verified_epoch()`.
+    staged_id_cache: [(usize, u64, usize, bool, u64); 16],
 }
 
 impl AddrSpace {
@@ -373,6 +376,7 @@ impl AddrSpace {
             file_window: 4,
             fresh_anon: None,
             guard_vma_count: 0,
+            staged_id_cache: [(0, 0, 0, false, 0); 16],
         })
     }
 
@@ -1024,6 +1028,31 @@ impl AddrSpace {
             }
             _ => {}
         }
+    }
+
+    /// Fast ID-keyed check against immutable `CowFrames` batches. A hit skips
+    /// both `areas.find()` and the 32-frame linear comparison while remaining
+    /// invalidated whenever `pt.verified_epoch()` advances on any cursor edit.
+    pub(super) fn matches_staged_id(
+        &mut self, batch_id: u64, start: VirtAddr, frames: &[usize], rx: bool,
+    ) -> bool {
+        let addr = start.as_usize();
+        let count = frames.len();
+        let epoch = self.pt.verified_epoch();
+        let idx = ((addr >> 12) ^ (batch_id as usize) ^ (rx as usize)) & 15;
+        if batch_id != 0 {
+            let (va, id, n, r, ep) = self.staged_id_cache[idx];
+            if ep == epoch && id == batch_id && va == addr && n == count && r == rx {
+                return true;
+            }
+        }
+        if !self.matches_staged(start, frames, rx) {
+            return false;
+        }
+        if batch_id != 0 && self.pt.is_private_leaf_4k(start, count) {
+            self.staged_id_cache[idx] = (addr, batch_id, count, rx, epoch);
+        }
+        true
     }
 
     /// A queued batch is only a hint. Always check the current VMA and

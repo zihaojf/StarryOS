@@ -1,9 +1,9 @@
 mod fast;
 pub(crate) use fast::{
-    FastCall, cached_file_burst_io, cached_file_io, direct_mem_burst_io, direct_mem_burst_io_args,
-    direct_mem_file_io,
-    pin_socket, socket_io,
-    try_clock_gettime_irq_off, try_complete_irq_off, try_irq_off, try_socket_nonblock_irq_off,
+    FastCall, SelectCache, ShortIoResult, ShortRecvReq, cached_file_burst_io, cached_file_io,
+    complete_short_recv, direct_mem_burst_io, direct_mem_burst_io_args, direct_mem_file_io,
+    pin_socket, short_socket_io, socket_io, try_clock_gettime_irq_off, try_complete_irq_off,
+    try_irq_off, try_pselect6_cached_irq_off, try_socket_nonblock_irq_off,
 };
 mod fs;
 mod io_mpx;
@@ -30,6 +30,8 @@ use crate::task::AsThread;
 pub(crate) enum ReadEndpoint {
     Pipe(alloc::sync::Arc<crate::file::Pipe>),
     Socket(alloc::sync::Arc<crate::file::Socket>),
+    /// Boxed so `ReadEndpoint` stays 16 bytes (zero cost on Pipe park/wake).
+    SocketReq(alloc::boxed::Box<(alloc::sync::Arc<crate::file::Socket>, ShortRecvReq)>),
 }
 
 /// The trap frame already owns the read arguments. It cannot be modified
@@ -43,6 +45,57 @@ impl PendingRead {
     #[inline]
     pub(crate) fn new(endpoint: ReadEndpoint, accounting: crate::profile::SyscallGuard) -> Self {
         Self { endpoint, _accounting: accounting }
+    }
+
+    #[inline]
+    pub(crate) fn new_socket(
+        socket: alloc::sync::Arc<crate::file::Socket>,
+        req: ShortRecvReq,
+        accounting: crate::profile::SyscallGuard,
+    ) -> Self {
+        Self {
+            endpoint: ReadEndpoint::SocketReq(alloc::boxed::Box::new((socket, req))),
+            _accounting: accounting,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_pipe(&self) -> bool {
+        matches!(self.endpoint, ReadEndpoint::Pipe(_))
+    }
+
+    /// Complete a short-message UDP yield without dropping the session's pin.
+    /// Returns `true` if completed on the IRQ-off fast path and `socket` may be
+    /// reused by the caller's session loop.
+    #[inline]
+    pub(crate) fn finish_short_yield(
+        socket: &alloc::sync::Arc<crate::file::Socket>,
+        req: &ShortRecvReq,
+        uctx: &mut UserContext,
+        irq: &mut Option<kernel_guard::NoPreemptIrqSave>,
+    ) -> bool {
+        if let Some(guard) = irq.as_ref()
+            && alloc::sync::Arc::strong_count(socket) > 1
+            && !axtask::current().user_return_pending()
+            && let Some(n) = fast::complete_short_recv(socket, req, guard)
+        {
+            uctx.set_retval(n);
+            return true;
+        }
+        drop(irq.take());
+        let buf = uctx.arg1() as *mut u8;
+        let len = uctx.arg2();
+        let from = uctx.sysno() == Sysno::recvfrom as usize;
+        let result = net::recv_impl(
+            socket,
+            crate::mm::VmBytesMut::new(buf, len),
+            if from { uctx.arg3() as _ } else { 0 },
+            crate::mm::UserPtr::from(if from { uctx.arg4() } else { 0 }),
+            crate::mm::UserPtr::from(if from { uctx.arg5() } else { 0 }),
+            None,
+        );
+        set_result(uctx, result);
+        false
     }
 
     // A wildcard UDP socket is never registered with a local-only
@@ -91,19 +144,14 @@ impl PendingRead {
     }
 
     #[inline]
-    pub(crate) fn complete(
+    pub(crate) fn complete_pipe(
         self, thread: &crate::task::Thread, uctx: &mut UserContext,
         irq: &mut Option<kernel_guard::NoPreemptIrqSave>,
     ) {
         let buf = uctx.arg1() as *mut u8;
         let len = uctx.arg2();
-        let endpoint = match self.endpoint {
-            ReadEndpoint::Pipe(pipe) => pipe,
-            ReadEndpoint::Socket(socket) => {
-                socket.0.finish_loopback_read();
-                Self::finish_socket(socket, uctx, irq);
-                return;
-            }
+        let ReadEndpoint::Pipe(endpoint) = self.endpoint else {
+            return;
         };
         // A close by another thread can leave this pin as the final
         // reference. Release it with IRQs restored in that case.
@@ -127,6 +175,38 @@ impl PendingRead {
         drop(irq.take());
         let result = endpoint.complete_short_read(thread, buf, len);
         finish_io(uctx, Sysno::read, result.map(|n| n as isize));
+    }
+
+    #[inline(never)]
+    pub(crate) fn complete(
+        self, thread: &crate::task::Thread, uctx: &mut UserContext,
+        irq: &mut Option<kernel_guard::NoPreemptIrqSave>,
+    ) -> Option<(alloc::sync::Arc<crate::file::Socket>, i32)> {
+        match self.endpoint {
+            ReadEndpoint::Pipe(_) => {
+                self.complete_pipe(thread, uctx, irq);
+                None
+            }
+            ReadEndpoint::Socket(socket) => {
+                socket.0.finish_loopback_read();
+                Self::finish_socket(socket, uctx, irq);
+                None
+            }
+            ReadEndpoint::SocketReq(boxed) => {
+                let (socket, req) = *boxed;
+                socket.0.finish_loopback_read();
+                if let Some(guard) = irq.as_ref()
+                    && alloc::sync::Arc::strong_count(&socket) > 1
+                    && !axtask::current().user_return_pending()
+                    && let Some(n) = fast::complete_short_recv(&socket, &req, guard)
+                {
+                    uctx.set_retval(n);
+                    return Some((socket, req.fd));
+                }
+                Self::finish_socket(socket, uctx, irq);
+                None
+            }
+        }
     }
 }
 

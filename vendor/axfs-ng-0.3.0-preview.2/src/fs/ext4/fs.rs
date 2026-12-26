@@ -647,6 +647,28 @@ impl Ext4Filesystem {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn can_grow_staged(&self, ino: u32, old: u64, window_end: u64) -> bool {
+        let Some(mut fs) = self.try_lock() else { return false };
+        if !self.is_metadata_absent(ino)
+            || self.closed_mapping_ino.load(Ordering::Acquire) == ino
+        {
+            return false;
+        }
+        fs.can_grow_staged(ino, old, window_end)
+    }
+
+    #[inline(always)]
+    pub(super) fn commit_staged_window(&self, ino: u32, old: u64, end: u64) -> bool {
+        let Some(mut fs) = self.try_lock() else { return false };
+        if !self.is_metadata_absent(ino)
+            || self.closed_mapping_ino.load(Ordering::Acquire) == ino
+        {
+            return false;
+        }
+        fs.commit_staged_window(ino, old, end)
+    }
+
     pub(crate) fn ensure_len_raw(&self, ino: u32, end: u64) -> VfsResult<()> {
         let mut fs = self.lock();
         fs.ensure_len(ino, end, || {

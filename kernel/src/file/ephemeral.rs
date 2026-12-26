@@ -246,6 +246,22 @@ impl Ephemeral {
         self.promote(&mut SLOTS[self.0].state.lock())
     }
 
+    /// Return a cloned `Arc<File>` if this slot is already promoted (`Ready`),
+    /// singly owned, and unlocked. Never promotes or blocks.
+    #[inline]
+    pub(crate) fn try_ready_file_irq_off(&self) -> Option<Arc<File>> {
+        debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+        let slot = &SLOTS[self.0];
+        if slot.refs.load(Ordering::Relaxed) != 1 || slot.state.is_locked() {
+            return None;
+        }
+        // SAFETY: UP with IRQs disabled, singly owned slot, and state is unlocked.
+        match unsafe { &*slot.state.data_ptr() } {
+            Some(State::Ready(file)) => Some(file.clone()),
+            _ => None,
+        }
+    }
+
     /// Complete a bounded write without promoting the slot or sleeping.
     /// Only resident user accesses with exception fixups are allowed here.
     #[inline]

@@ -185,19 +185,25 @@ fn run_user_task(uctx: &mut UserContext, set_child_tid: usize) {
 
     #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
     let mut fast_trap = false;
+    #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+    let mut select_cache: Option<alloc::boxed::Box<crate::syscall::SelectCache>> = None;
 
-    axtask::run_user_loop(|completed| {
+    axtask::run_user_loop(|completed: Option<(PendingRead, _)>| {
         let curr = axtask::current();
         let thr = curr.as_thread();
         let mut irq = None;
         if let Some((read, saved)) = completed {
             irq = saved;
-            PendingRead::complete(read, thr, uctx, &mut irq);
-            finish_turn(&curr, thr, uctx, &mut irq);
+            if read.is_pipe() {
+                read.complete_pipe(thr, uctx, &mut irq);
+                finish_turn(&curr, thr, uctx, &mut irq);
+            } else if let Some(wait) = complete_socket_wait(&curr, thr, uctx, read, &mut irq) {
+                return Some(wait);
+            }
         }
         while !thr.pending_exit() {
             #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
-            let exit = run_user(&curr, thr, uctx, &mut irq, &mut fast_trap);
+            let exit = run_user(&curr, thr, uctx, &mut irq, &mut fast_trap, &mut select_cache);
             #[cfg(not(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile"))))]
             let exit = run_user(&curr, thr, uctx, &mut irq);
             let (reason, measured, probed) = match exit {
@@ -306,6 +312,79 @@ fn run_user_task(uctx: &mut UserContext, set_child_tid: usize) {
         }
         None
     });
+}
+
+#[inline(never)]
+fn complete_socket_wait(
+    curr: &axtask::CurrentTask,
+    thr: &super::Thread,
+    uctx: &mut UserContext,
+    read: PendingRead,
+    irq: &mut Option<NoPreemptIrqSave>,
+) -> Option<axtask::UserWait<PendingRead>> {
+    let resumed = PendingRead::complete(read, thr, uctx, irq);
+    #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+    if let Some((pin, fd)) = resumed {
+        if irq.is_some() && !return_pending(curr, thr) && is_file_table_private(thr) {
+            match run_short_socket_session(curr, thr, uctx, irq, pin, fd, true) {
+                Ok(()) => {
+                    let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
+                    drop(irq.take());
+                    axtask::future::poll_rt_preempt();
+                    if let Some(wait) = handle_syscall(uctx, accounting) {
+                        return Some(wait);
+                    }
+                    return_to_user(curr, thr, uctx);
+                }
+                Err(UserExit::Park(next)) => {
+                    return Some(axtask::UserWait::new_irq_off(next, irq.take().unwrap()));
+                }
+                Err(UserExit::YieldSocket(socket, accounting)) => {
+                    PendingRead::yield_socket(socket, accounting, uctx, irq);
+                }
+                Err(UserExit::Pending) => {
+                    drop(irq.take());
+                    return_to_user(curr, thr, uctx);
+                }
+                Err(UserExit::Trap(reason)) => {
+                    if thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
+                        set_timer_state(curr, thr, TimerState::Kernel);
+                    }
+                    drop(irq.take());
+                    if matches!(reason, ReturnReason::Syscall) {
+                        let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
+                        axtask::future::poll_rt_preempt();
+                        if let Some(wait) = handle_syscall(uctx, accounting) {
+                            return Some(wait);
+                        }
+                    } else if !matches!(reason, ReturnReason::Interrupt) {
+                        handle_user_exception(thr, uctx, reason);
+                    }
+                    return_to_user(curr, thr, uctx);
+                }
+                Err(UserExit::Fault(reason, _accounting)) => {
+                    set_timer_state(curr, thr, TimerState::Kernel);
+                    drop(irq.take());
+                    handle_user_exception(thr, uctx, reason);
+                    return_to_user(curr, thr, uctx);
+                }
+                Err(UserExit::Retry(accounting) | UserExit::SocketMiss(accounting)) => {
+                    drop(irq.take());
+                    axtask::future::poll_rt_preempt();
+                    if let Some(wait) = handle_syscall(uctx, accounting) {
+                        return Some(wait);
+                    }
+                    return_to_user(curr, thr, uctx);
+                }
+            }
+            return None;
+        }
+        drop(pin);
+    }
+    #[cfg(not(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile"))))]
+    let _ = (curr, resumed);
+    finish_turn(curr, thr, uctx, irq);
+    None
 }
 
 #[inline(always)]
@@ -526,16 +605,29 @@ struct SocketBurstCtx<'a> {
     fd: i32,
     // Rust-only tail, outside the assembler's fixed prefix. A reservation
     // is consumed on the very next return, while the UP guard is held.
-    deferred: core::cell::Cell<Option<FastCall>>,
+    deferred: core::cell::Cell<crate::syscall::ShortIoResult>,
+    deferred_req: core::mem::MaybeUninit<crate::syscall::ShortRecvReq>,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline(always)]
+fn is_file_table_private(thr: &super::Thread) -> bool {
+    debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
+    if thr.file_table.writer_count() != 0 {
+        return false;
+    }
+    // SAFETY: UP with IRQs disabled and no active writer on the outer lock.
+    Arc::strong_count(unsafe { &*thr.file_table.as_mut_ptr() }) == 1
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
 unsafe extern "C" fn socket_burst_dispatch(
     a0: usize, _a1: usize, a2: usize, _a3: usize, _a4: usize, _a5: usize, nr: usize, ctx_ptr: usize,
 ) -> axhal::uspace::FastSyscallRet {
+    use crate::syscall::ShortIoResult;
     use syscalls::Sysno;
     let miss = axhal::uspace::FastSyscallRet { retval: 0, handled: 0 };
-    let ctx = unsafe { &*(ctx_ptr as *const SocketBurstCtx<'_>) };
+    let ctx = unsafe { &mut *(ctx_ptr as *mut SocketBurstCtx<'_>) };
     if ctx.burst_flags & (4 | 8) != 0
         || return_pending(ctx.curr, ctx.thr)
         || ctx.thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
@@ -549,135 +641,196 @@ unsafe extern "C" fn socket_burst_dispatch(
         return miss;
     }
     let uctx = unsafe { &*ctx.uctx };
-    match crate::syscall::socket_io(ctx.pin, uctx, ctx.guard, true) {
-        Some(FastCall::Done(res)) => fast_result(res),
-        Some(action @ (FastCall::Wait(_) | FastCall::YieldSocket(_))) => {
-            // The unhandled return goes straight to run_socket_calls on
-            // both arches. No user return or second queue probe in between.
-            ctx.deferred.set(Some(action));
+    match crate::syscall::short_socket_io(ctx.pin, uctx, ctx.guard, &mut ctx.deferred_req) {
+        ShortIoResult::Done(val) => axhal::uspace::FastSyscallRet { retval: val as usize, handled: 1 },
+        res @ (ShortIoResult::Park | ShortIoResult::Yield) => {
+            ctx.deferred.set(res);
             miss
         }
-        _ => miss,
+        ShortIoResult::Miss => miss,
     }
 }
 
-/// Keep one socket pin across consecutive trap returns on a single CPU.
-/// No table borrow, user buffer or queue lock crosses a return. The first
-/// interrupt, possible reschedule, other fd or unrelated syscall ends the
-/// burst before close, dup or another task can change the descriptor.
+/// Keep one socket pin across consecutive trap returns on a single CPU,
+/// including across both TCP ShortReader parks and UDP wildcard yields.
+/// No table borrow, user buffer or queue lock crosses a return or yield.
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[inline(never)]
 fn run_socket_calls(
     curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
-    guard: &NoPreemptIrqSave,
+    irq: &mut Option<NoPreemptIrqSave>,
 ) -> Result<(), UserExit> {
-    use syscalls::Sysno;
     let fd = uctx.arg0() as i32;
     // Charge every transition even inside a burst. A timer may raise a
     // signal on either edge. Only return to userspace with no pending work.
     set_timer_state(curr, thr, TimerState::Kernel);
-    let Some(pin) = crate::syscall::pin_socket(uctx, guard) else {
+    let Some(pin) = crate::syscall::pin_socket(uctx, irq.as_ref().unwrap()) else {
         return Err(UserExit::SocketMiss(crate::profile::SyscallGuard::enter(uctx.sysno())));
     };
+    run_short_socket_session(curr, thr, uctx, irq, pin, fd, false)
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline(never)]
+fn run_short_socket_session(
+    curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
+    irq: &mut Option<NoPreemptIrqSave>, pin: Arc<crate::file::Socket>, fd: i32,
+    mut skip_first: bool,
+) -> Result<(), UserExit> {
+    use crate::syscall::ShortIoResult;
+    use syscalls::Sysno;
     loop {
-        {
+        if !skip_first {
+            let guard = irq.as_ref().unwrap();
             let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
             if return_pending(curr, thr) {
                 return Err(UserExit::SocketMiss(accounting));
             }
-            let Some(action) = crate::syscall::socket_io(&pin, uctx, guard, true) else {
-                return Err(UserExit::SocketMiss(accounting));
-            };
-            crate::profile::record_syscall_entry(true);
-            match action {
-                FastCall::Wait(endpoint) => {
-                    return Err(UserExit::Park(PendingRead::new(endpoint, accounting)));
+            let mut req_slot = core::mem::MaybeUninit::uninit();
+            match crate::syscall::short_socket_io(&pin, uctx, guard, &mut req_slot) {
+                ShortIoResult::Done(val) => {
+                    crate::profile::record_syscall_entry(true);
+                    uctx.set_retval(val as usize);
                 }
-                FastCall::YieldSocket(socket) => {
-                    return Err(UserExit::YieldSocket(socket, accounting));
+                ShortIoResult::Park => {
+                    crate::profile::record_syscall_entry(true);
+                    let req = unsafe { req_slot.assume_init() };
+                    return Err(UserExit::Park(PendingRead::new_socket(pin, req, accounting)));
                 }
-                FastCall::Done(res) => crate::syscall::set_result(uctx, res),
-                FastCall::DeliverSignal(res) => {
-                    crate::syscall::set_result(uctx, res);
-                    return Err(UserExit::Pending);
+                ShortIoResult::Yield => {
+                    crate::profile::record_syscall_entry(true);
+                    let req = unsafe { req_slot.assume_init() };
+                    drop(irq.take());
+                    axtask::yield_now();
+                    *irq = Some(NoPreemptIrqSave::new());
+                    if !PendingRead::finish_short_yield(&pin, &req, uctx, irq)
+                        || return_pending(curr, thr)
+                        || !is_file_table_private(thr)
+                    {
+                        return Err(UserExit::Pending);
+                    }
+                    if thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
+                        set_timer_state(curr, thr, TimerState::User);
+                        if return_pending(curr, thr) {
+                            set_timer_state(curr, thr, TimerState::Kernel);
+                            return Err(UserExit::Pending);
+                        }
+                    }
+                    skip_first = true;
+                    continue;
+                }
+                ShortIoResult::Miss => {
+                    return Err(UserExit::SocketMiss(accounting));
                 }
             }
+            if curr.user_return_pending() { return Err(UserExit::Pending); }
+            set_timer_state(curr, thr, TimerState::User);
+            if return_pending(curr, thr) {
+                set_timer_state(curr, thr, TimerState::Kernel);
+                return Err(UserExit::Pending);
+            }
         }
-        if curr.user_return_pending() { return Err(UserExit::Pending); }
-        set_timer_state(curr, thr, TimerState::User);
-        if return_pending(curr, thr) {
-            set_timer_state(curr, thr, TimerState::Kernel);
-            return Err(UserExit::Pending);
-        }
+        skip_first = false;
+        let guard = irq.as_ref().unwrap();
         #[cfg(not(feature = "profile"))]
         let reason = if !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
-            let tx_burst = if uctx.sysno() == Sysno::sendto as usize && uctx.arg2() >= 512 {
-                pin.0.try_begin_tx_burst()
-            } else {
-                None
+            let (r, deferred, req) = {
+                let (bfd, ring_ptr, ring_room, bflags, tx_burst, rx_burst) = if uctx.arg2() >= 512 {
+                    let tx = if uctx.sysno() == Sysno::sendto as usize {
+                        pin.0.try_begin_tx_burst()
+                    } else {
+                        None
+                    };
+                    let rx = if uctx.sysno() == Sysno::recvfrom as usize && uctx.arg4() == 0 {
+                        pin.0.try_begin_rx_burst()
+                    } else {
+                        None
+                    };
+                    if let Some(t) = &tx {
+                        let (p, r) = t.buf_and_room();
+                        (fd as usize, p, r, 4u64, tx, rx)
+                    } else if let Some(rx_b) = &rx {
+                        let (p, r) = rx_b.data();
+                        (fd as usize, p.cast_mut(), r, 8u64, tx, rx)
+                    } else {
+                        (usize::MAX, core::ptr::null_mut(), 0, 0u64, tx, rx)
+                    }
+                } else {
+                    (usize::MAX, core::ptr::null_mut(), 0, 0u64, None, None)
+                };
+                let mut burst_ctx = SocketBurstCtx {
+                    fast_ppid: usize::MAX,
+                    dev_null_fd: usize::MAX,
+                    dev_zero_fd: usize::MAX,
+                    burst_close_fd: usize::MAX,
+                    sigaction_sig: 0,
+                    sigaction_in: [0; 3],
+                    sigaction_out: [0; 3],
+                    burst_file_fd: bfd,
+                    ring_ptr,
+                    ring_room,
+                    _pad14_15: [0; 2],
+                    burst_flags: bflags,
+                    curr,
+                    thr,
+                    guard,
+                    uctx: uctx as *mut UserContext,
+                    pin: &pin,
+                    fd,
+                    deferred: core::cell::Cell::new(ShortIoResult::Miss),
+                    deferred_req: core::mem::MaybeUninit::uninit(),
+                };
+                // SAFETY: the UP guard still excludes kernel preemption.
+                let r = unsafe { uctx.run_irq_off_fast(socket_burst_dispatch, (&raw mut burst_ctx) as usize) };
+                if let Some(b) = tx_burst {
+                    b.commit(ring_room - burst_ctx.ring_room);
+                }
+                if let Some(b) = rx_burst {
+                    b.commit(ring_room - burst_ctx.ring_room);
+                }
+                let deferred = burst_ctx.deferred.get();
+                let req = if matches!(deferred, ShortIoResult::Park | ShortIoResult::Yield) {
+                    Some(unsafe { burst_ctx.deferred_req.assume_init() })
+                } else {
+                    None
+                };
+                (r, deferred, req)
             };
-            let rx_burst = if uctx.sysno() == Sysno::recvfrom as usize
-                && uctx.arg2() >= 512 && uctx.arg4() == 0
-            {
-                pin.0.try_begin_rx_burst()
-            } else {
-                None
-            };
-            // Prefix words 12..13 hold the pointer and remaining span.
-            // Only the assembly commit block reduces the span. Derive total
-            // progress once when the reservation ends, including on faults.
-            // The RX pointer is read-only. Both trap vectors check direction
-            // before dereferencing it, and fall back before crossing a wrap.
-            let (bfd, ring_ptr, ring_room, bflags) = if let Some(tx) = &tx_burst {
-                let (p, r) = tx.buf_and_room();
-                (fd as usize, p, r, 4u64)
-            } else if let Some(rx) = &rx_burst {
-                let (p, r) = rx.data();
-                (fd as usize, p.cast_mut(), r, 8u64)
-            } else {
-                (usize::MAX, core::ptr::null_mut(), 0, 0u64)
-            };
-            let mut burst_ctx = SocketBurstCtx {
-                fast_ppid: usize::MAX,
-                dev_null_fd: usize::MAX,
-                dev_zero_fd: usize::MAX,
-                burst_close_fd: usize::MAX,
-                sigaction_sig: 0,
-                sigaction_in: [0; 3],
-                sigaction_out: [0; 3],
-                burst_file_fd: bfd,
-                ring_ptr,
-                ring_room,
-                _pad14_15: [0; 2],
-                burst_flags: bflags,
-                curr,
-                thr,
-                guard,
-                uctx: uctx as *mut UserContext,
-                pin: &pin,
-                fd,
-                deferred: core::cell::Cell::new(None),
-            };
-            // SAFETY: the UP guard still excludes kernel preemption.
-            let r = unsafe { uctx.run_irq_off_fast(socket_burst_dispatch, (&raw mut burst_ctx) as usize) };
-            if let Some(b) = tx_burst {
-                b.commit(ring_room - burst_ctx.ring_room);
+            match deferred {
+                ShortIoResult::Park => {
+                    debug_assert!(matches!(r, ReturnReason::Syscall));
+                    set_timer_state(curr, thr, TimerState::Kernel);
+                    let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
+                    crate::profile::record_syscall_entry(true);
+                    return Err(UserExit::Park(PendingRead::new_socket(pin, req.unwrap(), accounting)));
+                }
+                ShortIoResult::Yield => {
+                    debug_assert!(matches!(r, ReturnReason::Syscall));
+                    set_timer_state(curr, thr, TimerState::Kernel);
+                    let _accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
+                    crate::profile::record_syscall_entry(true);
+                    let req = req.unwrap();
+                    drop(irq.take());
+                    axtask::yield_now();
+                    *irq = Some(NoPreemptIrqSave::new());
+                    if !PendingRead::finish_short_yield(&pin, &req, uctx, irq)
+                        || return_pending(curr, thr)
+                        || !is_file_table_private(thr)
+                    {
+                        return Err(UserExit::Pending);
+                    }
+                    if thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
+                        set_timer_state(curr, thr, TimerState::User);
+                        if return_pending(curr, thr) {
+                            set_timer_state(curr, thr, TimerState::Kernel);
+                            return Err(UserExit::Pending);
+                        }
+                    }
+                    skip_first = true;
+                    continue;
+                }
+                _ => r,
             }
-            if let Some(b) = rx_burst {
-                b.commit(ring_room - burst_ctx.ring_room);
-            }
-            if let Some(action) = burst_ctx.deferred.take() {
-                debug_assert!(matches!(r, ReturnReason::Syscall));
-                set_timer_state(curr, thr, TimerState::Kernel);
-                let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
-                crate::profile::record_syscall_entry(true);
-                return Err(match action {
-                    FastCall::Wait(endpoint) => UserExit::Park(PendingRead::new(endpoint, accounting)),
-                    FastCall::YieldSocket(socket) => UserExit::YieldSocket(socket, accounting),
-                    _ => unreachable!(),
-                });
-            }
-            r
         } else {
             unsafe { uctx.run_irq_off() }
         };
@@ -1047,6 +1200,7 @@ struct FastSyscallCtx<'a> {
     fstat_extended: bool,
     fstat_len: usize,
     fstat_bytes: core::mem::MaybeUninit<[u8; core::mem::size_of::<linux_raw_sys::general::statx>()]>,
+    select_cache: *mut crate::syscall::SelectCache,
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
@@ -1062,8 +1216,12 @@ unsafe extern "C" fn fast_syscall_dispatch(
         return miss;
     }
     if nr == Sysno::pselect6 as usize {
+        if ctx.select_cache.is_null() {
+            return miss;
+        }
         let uctx = unsafe { &mut *ctx.uctx };
-        if let Some(res) = crate::syscall::try_complete_irq_off(uctx, ctx.thr, ctx.guard) {
+        let cache = unsafe { &mut *ctx.select_cache };
+        if let Some(res) = crate::syscall::try_pselect6_cached_irq_off(uctx, ctx.guard, cache) {
             return fast_result(res);
         }
         return miss;
@@ -1319,6 +1477,58 @@ fn run_unlink_calls(
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
 #[repr(C)]
+struct WriteProofTracker {
+    head: u64,
+    period: [u64; 4],
+    valid_end: u64,
+    active: u64,
+    start_off: u64,
+}
+
+#[cfg(all(target_arch = "riscv64", not(feature = "profile")))]
+fn try_arm_read_skip(
+    thr: &super::Thread,
+    burst: &axfs::ResidentFileBurst<'_>,
+    nr: usize,
+    va: usize,
+    len: usize,
+    off: u64,
+) -> (usize, usize, u64, u64) {
+    use syscalls::Sysno;
+    if (nr != Sysno::read as usize && nr != Sysno::pread64 as usize)
+        || len != 1024
+        || (off & 1023) != 0
+        || (va & 4095) + len > 4096
+        || va == 0
+        || (va >> 38) != 0
+    {
+        return (0, 0, 0, 0);
+    }
+    let Some((valid_start, valid_end)) = burst.repeat_proof_range() else {
+        return (0, 0, 0, 0);
+    };
+    if off < valid_start || off.saturating_add(1024) > valid_end {
+        return (0, 0, 0, 0);
+    }
+    let page_va = memory_addr::VirtAddr::from(va & !4095);
+    let mut raw_pte = [0u64; 1];
+    let mut ctr = [0usize; 1];
+    let armed = {
+        let memory = thr.proc_data.memory.read();
+        let Some(mut space) = memory.aspace.try_lock() else {
+            return (0, 0, 0, 0);
+        };
+        space.arm_readonly_private_4k(page_va, 1, &mut raw_pte, &mut ctr)
+    };
+    if armed {
+        (va, len, valid_start, valid_end)
+    } else {
+        (0, 0, 0, 0)
+    }
+}
+
+#[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+#[repr(C)]
 struct FileBurstCtx<'a> {
     fast_ppid: usize,
     dev_null_fd: usize,
@@ -1333,6 +1543,12 @@ struct FileBurstCtx<'a> {
     burst_pages_ptr: *mut core::mem::MaybeUninit<usize>,
     burst_pages_len: usize,
     burst_file_flags: u64,
+    burst_eof_cap: usize,
+    burst_rd_skip_va: usize,
+    burst_rd_skip_len: usize,
+    burst_rd_skip_end: u64,
+    burst_rd_skip_start: u64,
+    burst_wr_proof_ptr: *mut WriteProofTracker,
     curr: &'a axtask::CurrentTask,
     thr: &'a super::Thread,
     guard: &'a NoPreemptIrqSave,
@@ -1353,11 +1569,23 @@ unsafe extern "C" fn file_burst_dispatch(
     {
         return miss;
     }
-    if a0 as i32 == ctx.fd && (is_file_op(nr) || nr == Sysno::readv as usize) {
+    if a0 as i32 == ctx.fd
+        && (is_file_op(nr) || nr == Sysno::readv as usize || nr == Sysno::writev as usize)
+    {
         let uctx = unsafe { &*ctx.uctx };
         let burst = unsafe { &mut *ctx.burst };
+        if burst.has_eof_window() {
+            burst.commit_eof_window(ctx.burst_file_len);
+            ctx.burst_eof_cap = ctx.burst_pages_len;
+        }
         if let Some(n) = crate::syscall::cached_file_burst_io(burst, uctx, ctx.guard) {
-            if nr == Sysno::write as usize || nr == Sysno::pwrite64 as usize {
+            if nr == Sysno::write as usize
+                || nr == Sysno::pwrite64 as usize
+                || nr == Sysno::writev as usize
+            {
+                ctx.burst_rd_skip_va = 0;
+                ctx.burst_rd_skip_len = 0;
+                ctx.burst_rd_skip_end = 0;
                 // SAFETY: run_file_calls owns all 256 slots until the burst
                 // returns. The assembly caller reads only the published prefix.
                 let pages = unsafe {
@@ -1366,6 +1594,27 @@ unsafe extern "C" fn file_burst_dispatch(
                 let (new_len, new_n) = burst.asm_refresh_tail(pages, ctx.burst_pages_len);
                 ctx.burst_file_len = new_len;
                 ctx.burst_pages_len = new_n;
+                ctx.burst_eof_cap = if nr == Sysno::write as usize || nr == Sysno::pwrite64 as usize {
+                    burst.arm_eof_window(pages, new_n)
+                } else {
+                    new_n
+                };
+            } else {
+                #[cfg(target_arch = "riscv64")]
+                if ctx.burst_rd_skip_va == 0
+                    && (nr == Sysno::read as usize || nr == Sysno::pread64 as usize)
+                {
+                    let off = if nr == Sysno::pread64 as usize {
+                        uctx.arg3() as u64
+                    } else {
+                        burst.current_pos().unwrap_or(0).saturating_sub(n as u64)
+                    };
+                    let (sva, slen, sstart, send) = try_arm_read_skip(ctx.thr, burst, nr, uctx.arg1(), n, off);
+                    ctx.burst_rd_skip_va = sva;
+                    ctx.burst_rd_skip_len = slen;
+                    ctx.burst_rd_skip_start = sstart;
+                    ctx.burst_rd_skip_end = if sva != 0 { send } else { 0 };
+                }
             }
             return axhal::uspace::FastSyscallRet { retval: n, handled: 1 };
         }
@@ -1397,6 +1646,43 @@ fn run_file_calls(
             uctx.set_retval(n);
             let mut page_ptrs = [core::mem::MaybeUninit::<usize>::uninit(); 256];
             let (pos_ptr, file_len, pages_len, file_flags) = burst.asm_snapshot(&mut page_ptrs);
+            let eof_cap = if uctx.sysno() == Sysno::write as usize
+                || uctx.sysno() == Sysno::pwrite64 as usize
+            {
+                burst.arm_eof_window(&mut page_ptrs, pages_len)
+            } else {
+                pages_len
+            };
+            #[cfg(target_arch = "riscv64")]
+            let (rd_skip_va, rd_skip_len, rd_skip_start, rd_skip_end) = {
+                let nr = uctx.sysno();
+                let off = if nr == Sysno::pread64 as usize {
+                    uctx.arg3() as u64
+                } else {
+                    burst.current_pos().unwrap_or(0).saturating_sub(n as u64)
+                };
+                let armed = try_arm_read_skip(thr, &burst, nr, uctx.arg1(), n, off);
+                if armed.0 != 0 {
+                    armed
+                } else if let Some((s, e)) = burst.repeat_proof_range() {
+                    (0, 0, s, e)
+                } else {
+                    (0, 0, 0, 0)
+                }
+            };
+            #[cfg(not(target_arch = "riscv64"))]
+            let (rd_skip_va, rd_skip_len, rd_skip_start, rd_skip_end) = (0usize, 0usize, 0u64, 0u64);
+            let mut wr_tracker = WriteProofTracker {
+                head: 0,
+                period: [0; 4],
+                valid_end: 0,
+                active: 0,
+                start_off: u64::MAX,
+            };
+            #[cfg(target_arch = "riscv64")]
+            let wr_proof_ptr = &raw mut wr_tracker;
+            #[cfg(not(target_arch = "riscv64"))]
+            let wr_proof_ptr = core::ptr::null_mut();
             let mut burst_ctx = FileBurstCtx {
                 fast_ppid: usize::MAX,
                 dev_null_fd: usize::MAX,
@@ -1411,6 +1697,12 @@ fn run_file_calls(
                 burst_pages_ptr: page_ptrs.as_mut_ptr(),
                 burst_pages_len: pages_len,
                 burst_file_flags: file_flags,
+                burst_eof_cap: eof_cap,
+                burst_rd_skip_va: rd_skip_va,
+                burst_rd_skip_len: rd_skip_len,
+                burst_rd_skip_end: rd_skip_end,
+                burst_rd_skip_start: rd_skip_start,
+                burst_wr_proof_ptr: wr_proof_ptr,
                 curr,
                 thr,
                 guard,
@@ -1422,11 +1714,28 @@ fn run_file_calls(
             let reason = unsafe {
                 uctx.run_irq_off_fast(file_burst_dispatch, (&raw mut burst_ctx) as usize)
             };
-            burst.finish_asm_dirty(burst_ctx.burst_file_flags, burst_ctx.burst_pages_len);
+            burst.finish_asm_eof(
+                burst_ctx.burst_file_len,
+                burst_ctx.burst_file_flags,
+                burst_ctx.burst_pages_len,
+            );
+            #[cfg(target_arch = "riscv64")]
+            if wr_tracker.active == 1 && wr_tracker.valid_end.saturating_sub(wr_tracker.start_off) >= 4096 {
+                burst.record_repeat_proof(
+                    wr_tracker.start_off,
+                    wr_tracker.valid_end,
+                    wr_tracker.head,
+                    wr_tracker.period,
+                );
+            }
             drop(burst);
             if !matches!(reason, ReturnReason::Syscall) { return Err(UserExit::Trap(reason)); }
             let next_nr = uctx.sysno();
-            if uctx.arg0() as i32 != fd || (!is_file_op(next_nr) && next_nr != Sysno::readv as usize) {
+            if uctx.arg0() as i32 != fd
+                || (!is_file_op(next_nr)
+                    && next_nr != Sysno::readv as usize
+                    && next_nr != Sysno::writev as usize)
+            {
                 return Ok(());
             }
             continue;
@@ -1626,6 +1935,7 @@ fn run_user_fast_trap(
     uctx: &mut UserContext,
     guard: &NoPreemptIrqSave,
     hint_fd: i32,
+    select_cache: &mut Option<alloc::boxed::Box<crate::syscall::SelectCache>>,
 ) -> ReturnReason {
     use syscalls::Sysno;
     let can_fast = !return_pending(curr, thr)
@@ -1702,6 +2012,9 @@ fn run_user_fast_trap(
         fstat_extended,
         fstat_len,
         fstat_bytes,
+        select_cache: select_cache
+            .as_deref_mut()
+            .map_or(core::ptr::null_mut(), |c| c as *mut crate::syscall::SelectCache),
     };
     // SAFETY: the saved guard covers every entry. A user IRQ is
     // delivered normally and exits this loop before scheduling.
@@ -1714,6 +2027,8 @@ fn run_user(
     irq: &mut Option<NoPreemptIrqSave>,
     #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
     fast_trap: &mut bool,
+    #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+    select_cache: &mut Option<alloc::boxed::Box<crate::syscall::SelectCache>>,
 ) -> UserExit {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     if axtask::SINGLE_CPU {
@@ -1727,7 +2042,7 @@ fn run_user(
                 *fast_trap = false;
                 let fd = fast_fd;
                 fast_fd = -1;
-                run_user_fast_trap(curr, thr, uctx, guard, fd)
+                run_user_fast_trap(curr, thr, uctx, guard, fd, select_cache)
             } else {
                 // SAFETY: the saved guard covers every entry.
                 unsafe { uctx.run_irq_off() }
@@ -1761,10 +2076,11 @@ fn run_user(
                 if !(1..memory_addr::PAGE_SIZE_4K).contains(&uctx.arg2()) {
                     return UserExit::Trap(reason);
                 }
-                if let Err(exit) = run_socket_calls(curr, thr, uctx, guard) {
+                if let Err(exit) = run_socket_calls(curr, thr, uctx, irq) {
                     return exit;
                 }
             }
+            let guard = irq.as_ref().unwrap();
             // These bounded VM operations do not need descriptor lookup
             // or the suspendable dispatcher. Keep normal timer accounting
             // and the full syscall fallback on a failed probe.
@@ -1803,9 +2119,7 @@ fn run_user(
                     })
                 }.flatten();
                 if let Some(file) = pin {
-                    if uctx.sysno() != Sysno::writev as usize
-                        && let Some(cache) = file.inner().resident()
-                    {
+                    if let Some(cache) = file.inner().resident() {
                         if let Err(exit) = run_file_calls(curr, thr, uctx, guard, &cache) {
                             return exit;
                         }
@@ -2043,7 +2357,17 @@ fn run_user(
                 return UserExit::Trap(reason);
             }
             let accounting = crate::profile::SyscallGuard::enter(nr);
-            let Some(result) = crate::syscall::try_complete_irq_off(uctx, thr, guard) else {
+            #[cfg(not(feature = "profile"))]
+            let result = if nr == Sysno::pselect6 as usize {
+                let cache = select_cache
+                    .get_or_insert_with(|| alloc::boxed::Box::new(crate::syscall::SelectCache::new()));
+                crate::syscall::try_pselect6_cached_irq_off(uctx, guard, cache)
+            } else {
+                crate::syscall::try_complete_irq_off(uctx, thr, guard)
+            };
+            #[cfg(feature = "profile")]
+            let result = crate::syscall::try_complete_irq_off(uctx, thr, guard);
+            let Some(result) = result else {
                 return UserExit::Retry(accounting);
             };
             crate::profile::record_syscall_entry(true);

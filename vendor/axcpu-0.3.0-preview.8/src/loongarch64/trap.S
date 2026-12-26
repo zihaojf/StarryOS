@@ -374,23 +374,22 @@ exception_entry_fast:
     STD     $t2, $sp, 3
     move    $t2, $sp
     move    $sp, $t1
-    // Unrolled full-prefix word comparison for prefix_idx in [0..=6] (6 requires shift==0).
+    // Unrolled full-prefix word comparison for tail_off in [0,8,16,24,32,40,48] (48 requires shift==0).
     // Hot order from probe: p3 (48%), p5 (34%), p4 (15%), p2 (3%), p6 (PID overflow), p1 (0%).
-    LDD     $t6, $t0, 19
-    addi.d  $t1, $zero, 3
+    LDD     $t6, $t0, 15
+    addi.d  $t1, $zero, 24
     beq     $t6, $t1, .Lfast_unl_p3
-    addi.d  $t1, $zero, 5
+    addi.d  $t1, $zero, 40
     beq     $t6, $t1, .Lfast_unl_p5
-    addi.d  $t1, $zero, 4
+    addi.d  $t1, $zero, 32
     beq     $t6, $t1, .Lfast_unl_p4
-    addi.d  $t1, $zero, 2
+    addi.d  $t1, $zero, 16
     beq     $t6, $t1, .Lfast_unl_p2
-    addi.d  $t1, $zero, 6
+    addi.d  $t1, $zero, 48
     beq     $t6, $t1, .Lfast_unl_p6
-    addi.d  $t1, $zero, 1
+    addi.d  $t1, $zero, 8
     beq     $t6, $t1, .Lfast_unl_p1
     bnez    $t6, .Lfast_unlink_fault
-    move    $t1, $zero
     b       .Lfast_unl_last
 .Lfast_unl_p6:
 116: ld.d   $t4, $a1, 40
@@ -416,29 +415,24 @@ exception_entry_fast:
 111: ld.d   $t4, $a1, 0
     LDD     $t5, $t0, 22
     bne     $t4, $t5, .Lfast_unlink_fault
-    slli.d  $t1, $t6, 3
 .Lfast_unl_last:
-    add.d   $t1, $a1, $t1
+    add.d   $t1, $a1, $t6
 12: ld.d    $t4, $t1, 0
     LDD     $t6, $t0, 20
     beqz    $t6, .Lfast_unl_cmp
-    addi.d  $t5, $t0, 22 * 8
-    add.d   $t5, $t5, $t1
-    sub.d   $t5, $t5, $a1
-    ld.d    $t5, $t5, 0
-    LDD     $t1, $t0, 21
-    and     $t1, $t4, $t1
-    bne     $t1, $t5, .Lfast_unlink_fault
+    // Check partial prefix bytes in word t4 against precomputed tail_word (slot 16).
+    // Keep t1 = a1 + tail_off intact for optional cross-word load 8(t1).
+    LDD     $t5, $t0, 21
+    and     $t5, $t4, $t5
+    LDD     $t6, $t0, 16
+    bne     $t5, $t6, .Lfast_unlink_fault
+    LDD     $t6, $t0, 20
     srl.d   $t4, $t4, $t6
-    sltui   $t5, $t6, 41
-    bnez    $t5, .Lfast_unl_cmp
-    LDD     $t5, $t0, 19
-    slli.d  $t5, $t5, 3
-    add.d   $t1, $a1, $t5
+    // Precomputed rshift = (shift > 40) ? (64 - shift) : 0 (slot 17).
+    LDD     $t6, $t0, 17
+    beqz    $t6, .Lfast_unl_cmp
 13: ld.d    $t5, $t1, 8
-    addi.d  $t1, $zero, 64
-    sub.d   $t1, $t1, $t6
-    sll.d   $t5, $t5, $t1
+    sll.d   $t5, $t5, $t6
     or      $t4, $t4, $t5
 .Lfast_unl_cmp:
     // t3 still holds cursor from header check; slot_ptr = files_ptr + (cursor << 4).
@@ -1052,7 +1046,7 @@ exception_entry_fast:
     STD     $t5, $t0, 33
     LDD     $t5, $t0, 34
     sub.d   $t5, $t5, $t6
-    STD     $t5, $t0, 33
+    STD     $t5, $t0, 34
     move    $a0, $a2
     csrrd   $t0, LA_CSR_ERA
     addi.d  $t0, $t0, 4
@@ -1303,7 +1297,18 @@ exception_entry_fast:
     // chosen page before using its pointer. Holes and tails use Rust.
     srli.d  $t4, $t3, 12
     LDD     $t5, $t0, 15
+    bltu    $t4, $t5, .Lfast_file_page_ok
+    // Private EOF write window: strictly contiguous `write(64)` or `pwrite64(68)` at local EOF.
+    li.d    $t2, 64
+    beq     $a7, $t2, .Lfast_file_eof_ok
+    li.d    $t2, 68
+    bne     $a7, $t2, .Lfast_blocks_fault_tf
+.Lfast_file_eof_ok:
+    LDD     $t2, $t0, 13
+    bne     $t3, $t2, .Lfast_blocks_fault_tf
+    LDD     $t5, $t0, 17
     bgeu    $t4, $t5, .Lfast_blocks_fault_tf
+.Lfast_file_page_ok:
     bstrpick.d $t3, $t3, 11, 0
     add.d   $t2, $t3, $a2
     li.d    $t5, 4096
@@ -1361,11 +1366,24 @@ exception_entry_fast:
     move    $t1, $zero
 .Lfast_file_commit:
     addi.d  $t3, $a7, -67
-    bge     $t3, $zero, .Lfast_file_mark_dirty
+    bge     $t3, $zero, .Lfast_file_pwrite_eof
     LDD     $t3, $t0, 12
     ld.d    $t4, $t3, 0
     add.d   $t4, $t4, $a2
     st.d    $t4, $t3, 0
+    li.d    $t3, 64
+    bne     $a7, $t3, .Lfast_file_mark_dirty
+    LDD     $t5, $t0, 13
+    bgeu    $t5, $t4, .Lfast_file_mark_dirty
+    STD     $t4, $t0, 13
+    b       .Lfast_file_mark_dirty
+.Lfast_file_pwrite_eof:
+    li.d    $t3, 68
+    bne     $a7, $t3, .Lfast_file_mark_dirty
+    add.d   $t4, $a3, $a2
+    LDD     $t5, $t0, 13
+    bgeu    $t5, $t4, .Lfast_file_mark_dirty
+    STD     $t4, $t0, 13
 .Lfast_file_mark_dirty:
     LDD     $t3, $t0, 16
     andi    $t4, $a7, 1

@@ -73,6 +73,7 @@ pub fn init(args: &[String], envs: &[String]) {
             crate::mm::phys_frame_ptr,
             crate::mm::matches_staged,
         );
+        axnet::register_staged_match_id(crate::mm::matches_staged_id);
     }
     #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
     axhal::uspace::init_fast_clock(

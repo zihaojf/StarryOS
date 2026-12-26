@@ -37,8 +37,24 @@ pub type StageTxFn = fn(usize, usize, &mut Vec<usize>) -> usize;
 pub type ReleaseTxFn = fn(&[usize]);
 pub type PhysToVirtFn = fn(usize) -> *const u8;
 pub type MatchStagedFn = fn(usize, &[usize], bool) -> bool;
+pub type MatchStagedIdFn = fn(u64, usize, &[usize], bool) -> bool;
 
 static MATCH_STAGED: AtomicUsize = AtomicUsize::new(0);
+static MATCH_STAGED_ID: AtomicUsize = AtomicUsize::new(0);
+static NEXT_BATCH_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Registers an optional ID-keyed fast matcher for immutable `CowFrames`.
+///
+/// # Safety
+/// Register once at boot before networking starts.
+pub unsafe fn register_staged_match_id(f: MatchStagedIdFn) {
+    MATCH_STAGED_ID.store(f as usize, Ordering::Release);
+}
+
+#[inline(always)]
+pub(crate) fn next_batch_id() -> u64 {
+    NEXT_BATCH_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 static STAGE_TX: AtomicUsize = AtomicUsize::new(0);
 static RELEASE_TX: AtomicUsize = AtomicUsize::new(0);
@@ -76,9 +92,14 @@ pub(crate) fn staged_tx_fns() -> Option<(StageTxFn, PhysToVirtFn)> {
     })
 }
 
-pub(crate) struct CowFrames(pub(crate) Vec<usize>);
+pub(crate) struct CowFrames(pub(crate) Vec<usize>, pub(crate) u64);
 
 impl CowFrames {
+    #[inline(always)]
+    pub(crate) fn new(pages: Vec<usize>) -> Self {
+        Self(pages, next_batch_id())
+    }
+
     /// Only accept an exact match of complete pages. In particular, a
     /// partially consumed queue entry must never skip its leading offset.
     fn matches(&self, va: usize, len: usize, rx: bool) -> bool {
@@ -92,6 +113,12 @@ impl CowFrames {
     /// must copy partial receive pages and account for any inline prefix.
     pub(crate) fn matches_pages(&self, va: usize, count: usize, rx: bool) -> bool {
         let Some(frames) = self.0.get(..count) else { return false };
+        let fast = MATCH_STAGED_ID.load(Ordering::Acquire);
+        if fast != 0 {
+            // SAFETY: only register_staged_match_id publishes a MatchStagedIdFn.
+            let matches = unsafe { core::mem::transmute::<usize, MatchStagedIdFn>(fast) };
+            return matches(self.1, va, frames, rx);
+        }
         let addr = MATCH_STAGED.load(Ordering::Acquire);
         if addr == 0 {
             return false;
@@ -119,6 +146,9 @@ enum StagedItem {
         frames: Arc<CowFrames>,
         offset: usize,
         len: usize,
+        /// Additional complete repetitions of `(frames, 0..frames.0.len()*4096)`
+        /// queued directly behind the head copy without extra queue entries or pins.
+        tail_reps: usize,
     },
     Inline {
         data: Vec<u8>,
@@ -140,25 +170,57 @@ use crate::{
 
 pub(crate) const MSS: usize = crate::consts::LOOPBACK_MTU - 40;
 
+const REPEATED_WINDOW_MULT: usize = 6;
+
 struct Stream {
     bytes: smol::SocketBuffer<'static>,
     staged: VecDeque<StagedItem>,
     staged_bytes: usize,
     fin: bool,
     read_closed: bool,
+    allow_repeated_ext: bool,
 }
 
 impl Stream {
     // A direct connection has no intermediate TCP stack queue. For a
     // staged transfer, account for the send and receive windows together.
     // Keep plain copies on the original ring and allocate no extra ring.
-    fn staged_room(&self) -> usize {
+    #[inline]
+    fn base_staged_cap(&self) -> usize {
         self.bytes.capacity().saturating_add(crate::consts::TCP_TX_BUF_LEN)
-            .saturating_sub(self.staged_bytes)
     }
 
+    #[inline]
+    fn staged_room(&self) -> usize {
+        self.base_staged_cap().saturating_sub(self.staged_bytes)
+    }
+
+    /// Extended logical window allowed when the queue holds a single
+    /// coalesced immutable `Cow` frame group (same pinned physical pages).
+    #[inline]
+    fn repeated_staged_room(&self) -> usize {
+        if self.allow_repeated_ext
+            && self.bytes.is_empty()
+            && self.staged.len() == 1
+            && let Some(StagedItem::Cow { frames, .. }) = self.staged.back()
+        {
+            let unit = frames.0.len() * 4096;
+            if unit >= 16384 && unit <= self.base_staged_cap() {
+                return self
+                    .base_staged_cap()
+                    .saturating_mul(REPEATED_WINDOW_MULT)
+                    .saturating_sub(self.staged_bytes);
+            }
+        }
+        0
+    }
+
+    #[inline]
     fn is_full(&self) -> bool {
-        self.bytes.is_full() || (self.staged_bytes != 0 && self.staged_room() == 0)
+        self.bytes.is_full()
+            || (self.staged_bytes != 0
+                && self.staged_room() == 0
+                && self.repeated_staged_room() == 0)
     }
 }
 
@@ -181,6 +243,7 @@ impl Channel {
                 staged_bytes: 0,
                 fin: false,
                 read_closed: false,
+                allow_repeated_ext: true,
             }),
             readers: PollSet::new(),
             short: ShortReader::new(),
@@ -200,6 +263,7 @@ impl Channel {
         let stream = self.stream.get_mut();
         stream.staged.clear();
         stream.staged_bytes = 0;
+        stream.allow_repeated_ext = true;
         let mut buf = mem::replace(&mut stream.bytes, smol::SocketBuffer::new(Vec::new()));
         buf.clear();
         buf
@@ -357,38 +421,70 @@ impl Endpoint {
                 && let Some((va, len)) = src.user_slice()
             {
                 let avail = stream.staged_room();
+                let ext = avail.max(stream.repeated_staged_room());
+                if ext < 16384 {
+                    break;
+                }
+                // Borrow pins only from this live queue. An intervening
+                // COW, unmap or permission change invalidates the match.
+                let matched_len = if let Some(StagedItem::Cow { frames, .. }) = stream.staged.back() {
+                    let cap_len = len.min(ext);
+                    frames.matches(va, cap_len, false).then_some(cap_len)
+                } else {
+                    None
+                };
+                if let Some(n) = matched_len {
+                    if let Some(StagedItem::Cow { frames, offset, len: back_len, tail_reps }) =
+                        stream.staged.back_mut()
+                        && *offset == 0
+                        && *back_len == n
+                        && n == frames.0.len() * 4096
+                    {
+                        *tail_reps += 1;
+                        stream.staged_bytes += n;
+                        src.advance_user(n);
+                        *sent += n;
+                        continue;
+                    }
+                    if avail >= n
+                        && let Some(StagedItem::Cow { frames, .. }) = stream.staged.back()
+                    {
+                        let frames = Arc::clone(frames);
+                        stream.staged.push_back(StagedItem::Cow {
+                            frames,
+                            offset: va & 4095,
+                            len: n,
+                            tail_reps: 0,
+                        });
+                        stream.staged_bytes += n;
+                        src.advance_user(n);
+                        *sent += n;
+                        continue;
+                    }
+                }
                 if avail < 16384 {
+                    stream.allow_repeated_ext = false;
                     break;
                 }
                 let cap_len = len.min(avail);
-                // Borrow pins only from this live queue. An intervening
-                // COW, unmap or permission change invalidates the match.
-                let (frames, n) = if let Some(StagedItem::Cow { frames, .. }) = stream.staged.back()
-                    && frames.matches(va, cap_len, false)
-                {
-                    (Arc::clone(frames), cap_len)
-                } else {
+                drop(stream);
+                let mut raw_frames = Vec::new();
+                let n = stage_fn(va, cap_len, &mut raw_frames);
+                let frames = (n != 0).then(|| Arc::new(CowFrames::new(raw_frames)));
+                stream = channel.stream.lock();
+                if stream.fin || stream.read_closed {
                     drop(stream);
-                    let mut raw_frames = Vec::new();
-                    let n = stage_fn(va, cap_len, &mut raw_frames);
-                    let frames = (n != 0).then(|| Arc::new(CowFrames(raw_frames)));
-                    stream = channel.stream.lock();
-                    if stream.fin || stream.read_closed {
-                        drop(stream);
-                        return Err(AxError::BrokenPipe);
-                    }
-                    let Some(frames) = frames else { break };
-                    if !stream.bytes.is_empty()
-                        || n > stream.staged_room()
-                    {
-                        break;
-                    }
-                    (frames, n)
-                };
+                    return Err(AxError::BrokenPipe);
+                }
+                let Some(frames) = frames else { break };
+                if !stream.bytes.is_empty() || n > stream.staged_room() {
+                    break;
+                }
                 stream.staged.push_back(StagedItem::Cow {
                     frames,
                     offset: va & 4095,
                     len: n,
+                    tail_reps: 0,
                 });
                 stream.staged_bytes += n;
                 src.advance_user(n);
@@ -407,6 +503,10 @@ impl Endpoint {
             }
             if !stream.staged.is_empty() {
                 let avail = stream.staged_room();
+                if avail == 0 {
+                    stream.allow_repeated_ext = false;
+                    break Err(AxError::WouldBlock);
+                }
                 let want = src.remaining().min(avail);
                 let mut data = alloc::vec![0u8; want];
                 let res = src.read(&mut data);
@@ -458,21 +558,30 @@ impl Endpoint {
             // No space for even one byte. Just like send(), only report
             // WouldBlock for a nonblocking socket. A partial window, FIN,
             // fault or pending wait still takes the regular path.
-            let room = stream.staged_room();
-            if room == 0 && nonblock {
+            let avail = stream.staged_room();
+            let eff_room = avail.max(stream.repeated_staged_room());
+            if eff_room == 0 && nonblock {
                 return Some(Err(AxError::WouldBlock));
             }
-            if room < len || channel.readers.has_waiters()
-                || stream.staged.len() == stream.staged.capacity()
-            {
+            if eff_room < len || channel.readers.has_waiters() {
                 return None;
             }
-            let StagedItem::Cow { frames, .. } = stream.staged.back()? else { return None };
+            let can_push = avail >= len && stream.staged.len() < stream.staged.capacity();
+            let Some(StagedItem::Cow { frames, offset, len: back_len, tail_reps }) =
+                stream.staged.back_mut()
+                else { return None };
             if !frames.matches(va, len, false) {
                 return None;
             }
-            let frames = Arc::clone(frames);
-            stream.staged.push_back(StagedItem::Cow { frames, offset: 0, len });
+            if *offset == 0 && *back_len == len && len == frames.0.len() * 4096 {
+                *tail_reps += 1;
+            } else {
+                if !can_push {
+                    return None;
+                }
+                let frames = Arc::clone(frames);
+                stream.staged.push_back(StagedItem::Cow { frames, offset: 0, len, tail_reps: 0 });
+            }
             stream.staged_bytes += len;
             drop(stream);
             channel.short.notify();
@@ -480,13 +589,24 @@ impl Endpoint {
             if channel.writers.has_waiters() {
                 return None;
             }
-            let StagedItem::Cow { frames, offset: 0, len: queued } = stream.staged.front()?
+            let Some(StagedItem::Cow { frames, offset: 0, len: queued, tail_reps }) =
+                stream.staged.front_mut()
                 else { return None };
-            if *queued != len || Arc::strong_count(frames) < 2 || !frames.matches(va, len, true) {
+            if *queued != len || !frames.matches(va, len, true) {
                 return None;
             }
-            stream.staged.pop_front();
+            if *tail_reps > 0 {
+                *tail_reps -= 1;
+            } else {
+                if Arc::strong_count(frames) < 2 {
+                    return None;
+                }
+                stream.staged.pop_front();
+            }
             stream.staged_bytes -= len;
+            if stream.staged_bytes < stream.base_staged_cap() {
+                stream.allow_repeated_ext = true;
+            }
         }
         Some(Ok(len))
     }
@@ -758,6 +878,7 @@ impl Endpoint {
         if dst.remaining_mut() != 0 && stream.bytes.is_empty() && !stream.staged.is_empty() {
             let p2v = staged_tx_fns().map(|(_, p)| p);
             let mut peek_idx = 0usize;
+            let mut peek_rep = 0usize;
             let mut consumed_staged = 0usize;
             while dst.remaining_mut() != 0 {
                 let item = if peek {
@@ -772,10 +893,13 @@ impl Endpoint {
                     }
                 };
                 match item {
-                    StagedItem::Cow { frames, offset, len } => {
+                    StagedItem::Cow { frames, offset, len, tail_reps } => {
                         let Some(p2v) = p2v else { break };
-                        let mut item_off = *offset;
-                        let mut item_rem = *len;
+                        let (mut item_off, mut item_rem) = if peek && peek_rep > 0 {
+                            (0usize, frames.0.len() * 4096)
+                        } else {
+                            (*offset, *len)
+                        };
                         // The destination may already own these very same
                         // read-only frames. Validate while the queue pins
                         // every byte. PEEK has exactly the same data path.
@@ -858,7 +982,11 @@ impl Endpoint {
                         }
                         if !peek {
                             if item_rem == 0 {
-                                if let Some(StagedItem::Cow { frames, .. }) = stream.staged.pop_front() {
+                                if *tail_reps > 0 {
+                                    *tail_reps -= 1;
+                                    *offset = 0;
+                                    *len = frames.0.len() * 4096;
+                                } else if let Some(StagedItem::Cow { frames, .. }) = stream.staged.pop_front() {
                                     if let Some(prev) = retired.0.replace(frames) {
                                         retired.1.push(prev);
                                     }
@@ -869,9 +997,14 @@ impl Endpoint {
                                 break;
                             }
                         } else {
-                            peek_idx += 1;
                             if item_rem != 0 {
                                 break;
+                            }
+                            if peek_rep < *tail_reps {
+                                peek_rep += 1;
+                            } else {
+                                peek_idx += 1;
+                                peek_rep = 0;
                             }
                         }
                     }
@@ -906,6 +1039,9 @@ impl Endpoint {
             }
             if !peek {
                 stream.staged_bytes -= consumed_staged;
+                if stream.staged_bytes < stream.base_staged_cap() {
+                    stream.allow_repeated_ext = true;
+                }
             }
         }
         if !peek && total != 0 {
