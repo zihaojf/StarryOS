@@ -206,10 +206,72 @@ impl HeapWrites {
     }
 }
 
+/// Authoritative compact descriptor for a small (<= 64 page) private anonymous
+/// 4K mapping. Entries stored in `CompactAnonTable` do NOT exist in
+/// `AddrSpace.areas`; they are materialized into `MemoryArea<Backend::Cow>`
+/// only on complex operations (fork, partial edit, non-fast lookup).
+#[derive(Clone, Copy)]
+struct CompactAnon {
+    start: usize,
+    end: usize,
+    /// `0` when no guard prefix is active; otherwise `start < guard_end < end`.
+    guard_end: usize,
+    flags: MappingFlags,
+    /// True once at least one page in `[start, end)` may have a PTE installed.
+    dirty: bool,
+}
+
+#[derive(Default)]
+struct CompactAnonTable {
+    entries: alloc::vec::Vec<CompactAnon>,
+    gap_start: usize,
+    gap_end: usize,
+    last: usize,
+}
+
+impl CompactAnonTable {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline(always)]
+    fn invalidate_gap(&mut self) {
+        self.gap_start = 0;
+        self.gap_end = 0;
+    }
+
+    #[inline(always)]
+    fn gap_disjoint(&self, start: usize, end: usize) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        let idx = self.entries.partition_point(|e| e.end <= start);
+        self.entries.get(idx).is_none_or(|e| e.start >= end)
+    }
+
+    #[inline(always)]
+    fn find_idx(&self, addr: usize) -> Option<usize> {
+        let len = self.entries.len();
+        if len == 0 {
+            return None;
+        }
+        let hint = self.last.min(len - 1);
+        let e = unsafe { self.entries.get_unchecked(hint) };
+        if addr >= e.start && addr < e.end {
+            return Some(hint);
+        }
+        let idx = self.entries.partition_point(|x| x.end <= addr);
+        let cand = self.entries.get(idx)?;
+        (addr >= cand.start && addr < cand.end).then_some(idx)
+    }
+}
+
 /// The virtual memory address space.
 pub struct AddrSpace {
     va_range: VirtAddrRange,
     areas: MemorySet<Backend>,
+    compact: CompactAnonTable,
     mmap_hint: VirtAddr,
     pt: PageTable,
     last_anon_fault: VirtAddr,
@@ -275,6 +337,7 @@ impl AddrSpace {
         Ok(Self {
             va_range: VirtAddrRange::from_start_size(base, size),
             areas: MemorySet::new(),
+            compact: CompactAnonTable::default(),
             mmap_hint: base,
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
             last_anon_fault: VirtAddr::from(0),
@@ -392,8 +455,269 @@ impl AddrSpace {
         self.areas.find_free_area(hint, size, limit, align)
     }
 
+    #[inline(always)]
+    pub(crate) fn compact_flags(&self, vaddr: VirtAddr) -> Option<MappingFlags> {
+        let idx = self.compact.find_idx(vaddr.as_usize())?;
+        let e = &self.compact.entries[idx];
+        Some(if vaddr.as_usize() < e.guard_end {
+            MappingFlags::USER
+        } else {
+            e.flags
+        })
+    }
+
+    #[inline(always)]
+    fn materialize_compact_in_range(&mut self, start: VirtAddr, end: VirtAddr) -> AxResult {
+        if self.compact.is_empty() {
+            return Ok(());
+        }
+        self.materialize_compact_range_slow(start.as_usize(), end.as_usize())
+    }
+
+    #[inline(never)]
+    fn materialize_compact_range_slow(&mut self, start: usize, end: usize) -> AxResult {
+        let first = self.compact.entries.partition_point(|e| e.end <= start);
+        let mut last = first;
+        while last < self.compact.entries.len() && self.compact.entries[last].start < end {
+            last += 1;
+        }
+        if first == last {
+            return Ok(());
+        }
+        self.compact.invalidate_gap();
+        self.compact.last = 0;
+        let drained: alloc::vec::Vec<CompactAnon> =
+            self.compact.entries.drain(first..last).collect();
+        for e in drained {
+            let backend = Backend::new_alloc(VirtAddr::from(e.start), PageSize::Size4K);
+            if e.guard_end != 0 {
+                if let Backend::Cow(cow) = &backend {
+                    cow.set_guard_end(e.guard_end);
+                }
+                self.guard_vma_count += 1;
+            }
+            let area = MemoryArea::new(
+                VirtAddr::from(e.start),
+                e.end - e.start,
+                e.flags,
+                backend,
+            );
+            self.areas.map(area, &mut self.pt, false)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn materialize_compact_all(&mut self) -> AxResult {
+        if self.compact.is_empty() {
+            return Ok(());
+        }
+        self.materialize_compact_range_slow(0, usize::MAX)
+    }
+
+    /// Authoritative fast-path `mmap` for small (<= 64 page) unhinted private
+    /// anonymous 4K mappings. Inserts directly into `self.compact` without
+    /// creating a `CowBackend`, `MemoryArea`, or touching `self.areas`.
+    #[inline]
+    pub(crate) fn try_mmap_compact_anon(
+        &mut self,
+        size: usize,
+        flags: MappingFlags,
+    ) -> Option<AxResult<VirtAddr>> {
+        if size == 0 || size > 64 * PAGE_SIZE_4K {
+            return None;
+        }
+        let align = if cfg!(target_arch = "loongarch64") && size >= 16384 {
+            32 * 1024
+        } else {
+            PAGE_SIZE_4K
+        };
+        let mut start = (self.compact.gap_start + (align - 1)) & !(align - 1);
+        let mut end = start.checked_add(size)?;
+        if self.compact.gap_start >= self.compact.gap_end || end > self.compact.gap_end {
+            const CHUNK: usize = 16 * 1024 * 1024;
+            let gap = self
+                .areas
+                .find_free_area(self.mmap_hint, CHUNK, self.va_range, 32 * 1024)
+                .or_else(|| self.areas.find_free_area(self.base(), CHUNK, self.va_range, 32 * 1024))?;
+            let g_start = gap.as_usize();
+            let g_end = g_start.checked_add(CHUNK)?;
+            if !self.compact.gap_disjoint(g_start, g_end) {
+                return None;
+            }
+            self.compact.gap_start = g_start;
+            self.compact.gap_end = g_end;
+            start = g_start;
+            end = start.checked_add(size)?;
+        }
+        self.compact.gap_start = end;
+        self.mmap_hint = VirtAddr::from(end);
+        let entry = CompactAnon {
+            start,
+            end,
+            guard_end: 0,
+            flags,
+            dirty: false,
+        };
+        let idx = if self.compact.entries.last().is_none_or(|e| e.end <= start) {
+            let i = self.compact.entries.len();
+            self.compact.entries.push(entry);
+            i
+        } else {
+            let i = self.compact.entries.partition_point(|e| e.start < start);
+            self.compact.entries.insert(i, entry);
+            i
+        };
+        self.compact.last = idx;
+        Some(Ok(VirtAddr::from(start)))
+    }
+
+    /// Authoritative in-place `mprotect` for a `CompactAnon` entry's RW suffix.
+    #[inline]
+    pub(crate) fn try_protect_compact_anon(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+    ) -> Option<AxResult> {
+        let s = start.as_usize();
+        let end = s.checked_add(size)?;
+        let idx = self.compact.find_idx(s)?;
+        let e = &mut self.compact.entries[idx];
+        if size == 0 || !start.is_aligned_4k() {
+            return None;
+        }
+        if s > e.start
+            && end == e.end
+            && e.guard_end == 0
+            && e.flags == MappingFlags::USER
+            && flags == (MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER)
+        {
+            anon_fault_disarm();
+            e.guard_end = s;
+            e.flags = flags;
+            self.compact.last = idx;
+            return Some(Ok(()));
+        }
+        if s == e.start && end == e.end && e.guard_end == 0 {
+            anon_fault_disarm();
+            e.flags = flags;
+            self.compact.last = idx;
+            return Some(Ok(()));
+        }
+        None
+    }
+
+    /// Authoritative `madvise(MADV_DONTNEED)` for a `CompactAnon` entry.
+    /// Reclaims any resident pages without materializing into `self.areas`.
+    #[inline]
+    pub(crate) fn try_discard_compact_anon(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+    ) -> Option<AxResult> {
+        let s = start.as_usize();
+        let end = s.checked_add(size)?;
+        let idx = self.compact.find_idx(s)?;
+        let e = self.compact.entries[idx];
+        if end > e.end {
+            return None;
+        }
+        anon_fault_disarm();
+        let res = if e.dirty {
+            backend::cow::CowBackend::discard_small_anon_range(
+                VirtAddrRange::new(VirtAddr::from(s), VirtAddr::from(end)),
+                &mut self.pt.cursor(),
+            )
+        } else {
+            Ok(())
+        };
+        if s == e.start && end == e.end {
+            self.compact.entries[idx].dirty = false;
+        }
+        self.compact.last = idx;
+        Some(res)
+    }
+
+    /// Authoritative `munmap` for an exact `CompactAnon` entry.
+    #[inline]
+    pub(crate) fn try_unmap_compact_anon(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+    ) -> Option<AxResult> {
+        let s = start.as_usize();
+        let end = s.checked_add(size)?;
+        let idx = self.compact.find_idx(s)?;
+        let e = self.compact.entries[idx];
+        if e.start != s || e.end != end {
+            return None;
+        }
+        anon_fault_disarm();
+        let res = if e.dirty {
+            backend::cow::CowBackend::discard_small_anon_range(
+                VirtAddrRange::new(VirtAddr::from(s), VirtAddr::from(end)),
+                &mut self.pt.cursor(),
+            )
+        } else {
+            Ok(())
+        };
+        self.compact.entries.remove(idx);
+        self.compact.last = idx.saturating_sub(1);
+        self.mmap_hint = self.mmap_hint.min(start);
+        if self.last_anon_fault >= start && self.last_anon_fault < VirtAddr::from(end) {
+            self.last_anon_fault = VirtAddr::from(0);
+            self.anon_fault_streak = 0;
+        }
+        #[cfg(target_arch = "loongarch64")]
+        if self.last_group_fault >= start && self.last_group_fault < VirtAddr::from(end) {
+            self.last_group_fault = VirtAddr::from(0);
+            self.scattered_writes = 0;
+        }
+        Some(res)
+    }
+
+    /// Authoritative single-page fault handler for `CompactAnon` entries.
+    #[inline]
+    fn try_fault_compact_anon(
+        &mut self,
+        vaddr: VirtAddr,
+        access: PageFaultFlags,
+    ) -> Option<bool> {
+        let va = vaddr.as_usize();
+        let idx = self.compact.find_idx(va)?;
+        let e = self.compact.entries[idx];
+        if va < e.guard_end || !e.flags.contains(access) {
+            return Some(false);
+        }
+        let write = access.contains(MappingFlags::WRITE);
+        if !write {
+            return None;
+        }
+        let page = vaddr.align_down_4k();
+        #[cfg(target_arch = "riscv64")]
+        let ok = try_install_from_fast_slot_rv(page)
+            || backend::cow::CowBackend::try_single_write(page, e.flags, &mut self.pt);
+        #[cfg(not(target_arch = "riscv64"))]
+        let ok = backend::cow::CowBackend::try_single_write(page, e.flags, &mut self.pt);
+        if !ok {
+            return None;
+        }
+        self.compact.entries[idx].dirty = true;
+        self.compact.last = idx;
+        crate::profile::inc_pf_anon();
+        self.last_anon_fault = page;
+        self.anon_fault_streak = 0;
+        #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+        {
+            let eff_start = VirtAddr::from(e.start.max(e.guard_end));
+            self.arm_anon_fault_fast(page, eff_start, VirtAddr::from(e.end), e.flags);
+        }
+        Some(true)
+    }
+
     /// Continue unhinted mmap searches near the last usable gap. Fall back
     /// to the full range if the tail cannot accommodate the request.
+    /// Avoids materializing `self.compact` unless a candidate actually overlaps.
     pub fn find_mmap_area(
         &mut self,
         hint: VirtAddr,
@@ -401,12 +725,39 @@ impl AddrSpace {
         align: usize,
     ) -> Option<VirtAddr> {
         let unhinted = hint.as_usize() == 0;
+        let mut start = if unhinted { self.mmap_hint } else { hint };
+        for _ in 0..2 {
+            let mut probe = start;
+            for _ in 0..8 {
+                let candidate = self
+                    .find_free_area(probe, size, self.va_range, align)?;
+                let cs = candidate.as_usize();
+                let Some(ce) = cs.checked_add(size) else { break };
+                if self.compact.gap_disjoint(cs, ce) {
+                    if unhinted {
+                        self.mmap_hint = candidate;
+                    }
+                    return Some(candidate);
+                }
+                // Advance past the overlapping compact entry without materializing.
+                let idx = self.compact.entries.partition_point(|e| e.end <= cs);
+                let next = (self.compact.entries[idx].end + (align - 1)) & !(align - 1);
+                if next <= probe.as_usize() {
+                    break;
+                }
+                probe = VirtAddr::from(next);
+            }
+            if start == self.base() {
+                break;
+            }
+            start = self.base();
+        }
+        let _ = self.materialize_compact_all();
         let start = if unhinted { self.mmap_hint } else { hint };
         let address = self
             .find_free_area(start, size, self.va_range, align)
             .or_else(|| self.find_free_area(self.base(), size, self.va_range, align))?;
         if unhinted {
-            // Start at the same address if the caller subsequently fails to map it.
             self.mmap_hint = address;
         }
         Some(address)
@@ -523,7 +874,6 @@ impl AddrSpace {
     pub(crate) fn try_sparse_anon_discard(
         &mut self, start: VirtAddr, size: usize,
     ) -> Option<AxResult<()>> {
-        anon_fault_disarm();
         if size > 128 * PAGE_SIZE_4K || self.validate_region(start, size).is_err() {
             return None;
         }
@@ -560,6 +910,7 @@ impl AddrSpace {
         if end - first > 64 * PAGE_SIZE_4K {
             return None;
         }
+        anon_fault_disarm();
         Some(cow.discard(VirtAddrRange::new(first, end), &mut self.pt.cursor()))
     }
 
@@ -589,6 +940,8 @@ impl AddrSpace {
         }
 
         let offset = start_vaddr.as_usize() as isize - start_paddr.as_usize() as isize;
+        self.compact.invalidate_gap();
+        self.materialize_compact_in_range(start_vaddr, start_vaddr + size)?;
         let area = MemoryArea::new(start_vaddr, size, flags, Backend::new_linear(offset));
         self.areas.map(area, &mut self.pt, false)?;
         self.invalidate_fresh(start_vaddr, start_vaddr + size);
@@ -611,6 +964,8 @@ impl AddrSpace {
                 Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K
             );
 
+        self.compact.invalidate_gap();
+        self.materialize_compact_in_range(start, start + size)?;
         let area = MemoryArea::new(start, size, flags, backend);
         self.areas.map(area, &mut self.pt, false)?;
         if self.mmap_hint == start {
@@ -801,7 +1156,19 @@ impl AddrSpace {
     /// Expand an anonymous 4K heap mapping, extending the adjacent heap VMA
     /// in-place when flags match to avoid VMA fragmentation across `brk` calls.
     pub fn map_brk<const NOWAIT: bool>(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
-        self.validate_region(start, size)?;
+        if !NOWAIT {
+            self.validate_region(start, size)?;
+        }
+        if !self.compact.is_empty() {
+            let s = start.as_usize();
+            let e = s + size;
+            if s < self.compact.gap_end && e > self.compact.gap_start {
+                self.compact.invalidate_gap();
+            }
+            if !self.compact.gap_disjoint(s, e) {
+                self.materialize_compact_in_range(start, start + size)?;
+            }
+        }
 
         if self.areas.try_extend_prev(start, size, |prev| {
             prev.flags() == flags
@@ -810,9 +1177,7 @@ impl AddrSpace {
                     Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K
                 )
         })? {
-            if NOWAIT && axtask::SINGLE_CPU && flags.contains(MappingFlags::WRITE)
-                && (cfg!(target_arch = "riscv64") || size == PAGE_SIZE_4K)
-            {
+            if NOWAIT && axtask::SINGLE_CPU && flags.contains(MappingFlags::WRITE) {
                 extend_anon_fault_fast(start, size);
             }
             #[cfg(target_arch = "riscv64")]
@@ -925,6 +1290,7 @@ impl AddrSpace {
         anon_fault_disarm();
         self.validate_region(start, size)?;
         self.invalidate_fresh(start, start + size);
+        self.materialize_compact_in_range(start, start + size)?;
         self.materialize_guards_in_range(start, start + size)?;
         // The same containment proof as prepare_edges: both boundaries
         // lie in a single base-page VMA too small to hold a complete THP.
@@ -965,6 +1331,7 @@ impl AddrSpace {
         anon_fault_disarm();
         self.validate_region(start, size)?;
         self.invalidate_fresh(start, start + size);
+        self.materialize_compact_in_range(start, start + size)?;
         if self.guard_vma_count != 0 {
             if let Some(area) = self.areas.find(start)
                 && area.start() == start
@@ -1072,7 +1439,52 @@ impl AddrSpace {
             .visit_user_writable_4k_runs(start, start + len, visit)
     }
 
-    /// Write-protect a range of private anonymous 4 KiB COW pages and record
+    /// Check that `[start, end)` is completely covered by contiguous private
+    /// writable 4 KiB COW VMAs (regular `areas` or `compact` anonymous entries).
+    /// Returns `Some(all_anonymous)` on success.
+    #[inline]
+    fn covers_private_cow_4k(&self, start: VirtAddr, end: VirtAddr) -> Option<bool> {
+        let mut cur = start;
+        let mut all_anon = true;
+        while cur < end {
+            if let Some(area) = self.areas.find(cur) {
+                let next = area.end().min(end);
+                if next <= cur
+                    || !area.flags().contains(MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE)
+                {
+                    return None;
+                }
+                match area.backend() {
+                    Backend::Cow(cow) if cow.page_size() == PageSize::Size4K => {
+                        if !cow.is_anonymous() {
+                            all_anon = false;
+                        }
+                    }
+                    _ => return None,
+                }
+                cur = next;
+            } else if !self.compact.is_empty()
+                && let Some(idx) = self.compact.find_idx(cur.as_usize())
+            {
+                let e = &self.compact.entries[idx];
+                if cur.as_usize() < e.guard_end
+                    || !e.flags.contains(MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE)
+                {
+                    return None;
+                }
+                let next = VirtAddr::from(e.end).min(end);
+                if next <= cur {
+                    return None;
+                }
+                cur = next;
+            } else {
+                return None;
+            }
+        }
+        Some(all_anon)
+    }
+
+    /// Write-protect a range of private 4 KiB COW pages and record
     /// their exact raw PTE values and `'static` frame counter addresses.
     pub fn arm_readonly_private_4k(
         &mut self,
@@ -1084,15 +1496,36 @@ impl AddrSpace {
         if pages == 0 || pages > out_raw.len() || pages > out_ctrs.len() || !start.is_aligned_4k() {
             return false;
         }
-        let Some(area) = self.areas.find(start) else {
+        let end = start + pages * PAGE_SIZE_4K;
+        let Some(all_anon) = self.covers_private_cow_4k(start, end) else {
             return false;
         };
-        let end = start + pages * PAGE_SIZE_4K;
-        if end > area.end()
-            || !area.flags().contains(MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE)
-            || !matches!(area.backend(), Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K)
-        {
-            return false;
+        if !all_anon {
+            // For file-backed MAP_PRIVATE COW VMAs, only arm frames that are
+            // currently writable so page-cache / shared-zero frames can never
+            // be mistaken for private COW frames via `frame_counter == 0`.
+            let mut cur = start;
+            while cur < end {
+                if let Some(area) = self.areas.find(cur) {
+                    let next = area.end().min(end);
+                    if matches!(area.backend(), Backend::Cow(cow) if !cow.is_anonymous()) {
+                        let mut p = cur;
+                        while p < next {
+                            if self.query_user_writable(p).is_none() {
+                                return false;
+                            }
+                            p += PAGE_SIZE_4K;
+                        }
+                    }
+                    cur = next;
+                } else if !self.compact.is_empty()
+                    && let Some(idx) = self.compact.find_idx(cur.as_usize())
+                {
+                    cur = VirtAddr::from(self.compact.entries[idx].end).min(end);
+                } else {
+                    return false;
+                }
+            }
         }
         let _guard = kernel_guard::NoPreempt::new();
         let mut pt = self.pt.cursor();
@@ -1112,9 +1545,9 @@ impl AddrSpace {
         true
     }
 
-    /// Verify that `[start, start + expected_raw.len() * 4K)` still belongs to a
-    /// private anonymous 4 KiB writable COW VMA and every page matches its exact
-    /// armed raw PTE word and unshared `'static` frame counter.
+    /// Verify that `[start, start + expected_raw.len() * 4K)` still belongs to
+    /// contiguous private writable 4 KiB COW VMAs and every page matches its
+    /// exact armed raw PTE word and unshared `'static` frame counter.
     pub fn verify_readonly_private_4k(
         &mut self,
         start: VirtAddr,
@@ -1127,13 +1560,8 @@ impl AddrSpace {
         {
             return false;
         }
-        let Some(area) = self.areas.find(start) else {
-            return false;
-        };
-        if start + expected_raw.len() * PAGE_SIZE_4K > area.end()
-            || !area.flags().contains(MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE)
-            || !matches!(area.backend(), Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K)
-        {
+        let end = start + expected_raw.len() * PAGE_SIZE_4K;
+        if self.covers_private_cow_4k(start, end).is_none() {
             return false;
         }
         self.pt
@@ -1169,6 +1597,7 @@ impl AddrSpace {
     pub fn protect(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
         anon_fault_disarm();
         self.validate_region(start, size)?;
+        self.materialize_compact_in_range(start, start + size)?;
         if size != 0
             && self.fresh_anon.is_some_and(|r| r.start <= start && start + size <= r.end)
         {
@@ -1213,6 +1642,20 @@ impl AddrSpace {
     pub fn clear(&mut self) {
         anon_fault_disarm();
         self.guard_vma_count = 0;
+        self.compact.invalidate_gap();
+        self.compact.last = 0;
+        if !self.compact.entries.is_empty() {
+            let entries = core::mem::take(&mut self.compact.entries);
+            let mut cursor = self.pt.cursor();
+            for e in entries {
+                if e.dirty {
+                    let _ = backend::cow::CowBackend::discard_small_anon_range(
+                        VirtAddrRange::new(VirtAddr::from(e.start), VirtAddr::from(e.end)),
+                        &mut cursor,
+                    );
+                }
+            }
+        }
         if !self.areas.is_empty() && axhal::cpu_num() == 1 {
             // COW unmap releases frames as it walks. Exclude user execution
             // on this CPU until the stale translations have been invalidated.
@@ -1375,7 +1818,7 @@ impl AddrSpace {
             anon_fault_disarm();
             return;
         };
-        const RING_CAP: usize = 64;
+        const RING_CAP: usize = 128;
         static mut ANON_RING: [usize; RING_CAP] = [0; RING_CAP];
         let pt_root: usize;
         #[cfg(target_arch = "riscv64")]
@@ -1429,6 +1872,11 @@ impl AddrSpace {
         &mut self, vaddr: VirtAddr, access: PageFaultFlags,
         _irq: &kernel_guard::NoPreemptIrqSave,
     ) -> bool {
+        if !self.compact.is_empty()
+            && let Some(res) = self.try_fault_compact_anon(vaddr, access)
+        {
+            return res;
+        }
         self.invalidate_fresh_addr(vaddr);
         let Some(area) = self.areas.find(vaddr) else { return false };
         let flags = area.flags();
@@ -1486,7 +1934,7 @@ impl AddrSpace {
                         1
                     } else {
                         if page != base || self.scattered_writes >= 2 { return false; }
-                        limit.max(4)
+                        limit
                     }
                 } else if page != base {
                     limit.min((base + 16384 - page) / PAGE_SIZE_4K)
@@ -1547,6 +1995,9 @@ impl AddrSpace {
         anon_fault_disarm();
         if !self.va_range.contains(vaddr) {
             return false;
+        }
+        if !self.compact.is_empty() && self.compact.find_idx(vaddr.as_usize()).is_some() {
+            let _ = self.materialize_compact_in_range(vaddr, vaddr + PAGE_SIZE_4K);
         }
         self.invalidate_fresh_addr(vaddr);
         if let Some(area) = self.areas.find(vaddr) {
@@ -1814,6 +2265,7 @@ impl AddrSpace {
     pub fn try_clone(&mut self) -> AxResult<Arc<Mutex<Self>>> {
         anon_fault_disarm();
         self.fresh_anon = None;
+        let _ = self.materialize_compact_all();
         let _ = self.materialize_guards_in_range(self.va_range.start, self.va_range.end);
         let new_aspace = Arc::new(Mutex::new(Self::new_empty(self.base(), self.size())?));
         let new_aspace_clone = new_aspace.clone();

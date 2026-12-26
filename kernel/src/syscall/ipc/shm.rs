@@ -443,6 +443,7 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> AxResult<isize> {
 
     // alloc the virtual address range
     assert!(shm_inner.get_addr_range(pid).is_none());
+    aspace.materialize_compact_all()?;
     let start_addr = aspace
         .find_free_area(
             VirtAddr::from(start_aligned),

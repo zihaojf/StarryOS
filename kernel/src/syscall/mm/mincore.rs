@@ -81,10 +81,14 @@ pub fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> AxResult<isize> 
         let addr = start_addr + i * PAGE_SIZE_4K;
 
         // ENOMEM: Check if this page is within a valid VMA
-        let area = aspace.find_area(addr).ok_or(AxError::NoMemory)?;
+        let flags = aspace
+            .find_area(addr)
+            .map(|a| a.flags())
+            .or_else(|| aspace.compact_flags(addr))
+            .ok_or(AxError::NoMemory)?;
 
         // Verify we have at least USER access permission
-        if !area.flags().contains(MappingFlags::USER) {
+        if !flags.contains(MappingFlags::USER) {
             return Err(AxError::NoMemory);
         }
 

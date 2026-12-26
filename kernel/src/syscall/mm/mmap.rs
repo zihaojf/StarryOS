@@ -137,6 +137,9 @@ pub(crate) fn try_anon_syscall(
             return None;
         }
         let prot = MmapProt::from_bits(ctx.arg2() as u32)?;
+        if let Some(res) = space.try_mmap_compact_anon(length, prot.into()) {
+            return Some(res.map(|addr| addr.as_usize() as isize));
+        }
         let start = match place_mapping(&mut space, 0, length, PageSize::Size4K, true) {
             Ok(addr) => addr,
             Err(err) => return Some(Err(err)),
@@ -151,6 +154,9 @@ pub(crate) fn try_anon_syscall(
         if prot.intersects(MmapProt::GROWDOWN | MmapProt::GROWSUP) {
             return Some(Err(AxError::InvalidInput));
         }
+        if let Some(res) = space.try_protect_compact_anon(start, length, prot.into()) {
+            return Some(res.map(|()| 0));
+        }
         if let Some(res) = space.try_protect_simple_anon(start, length, prot.into()) {
             return Some(res.map(|()| 0));
         }
@@ -160,14 +166,22 @@ pub(crate) fn try_anon_syscall(
         return Some(space.protect(start, length, prot.into()).map(|()| 0));
     }
     let discard = nr == Sysno::madvise as usize && ctx.arg2() as i32 == MADV_DONTNEED as i32;
-    if discard && length > 64 * 4096 {
-        return space.try_sparse_anon_discard(start, length).map(|r| r.map(|()| 0));
+    if discard {
+        if length <= 64 * 4096 {
+            if let Some(res) = space.try_discard_compact_anon(start, length) {
+                return Some(res.map(|()| 0));
+            }
+        } else {
+            return space.try_sparse_anon_discard(start, length).map(|r| r.map(|()| 0));
+        }
     }
-    if !discard
-        && nr == Sysno::munmap as usize
-        && let Some(res) = space.try_unmap_simple_anon(start, length)
-    {
-        return Some(res.map(|()| 0));
+    if !discard && nr == Sysno::munmap as usize {
+        if let Some(res) = space.try_unmap_compact_anon(start, length) {
+            return Some(res.map(|()| 0));
+        }
+        if let Some(res) = space.try_unmap_simple_anon(start, length) {
+            return Some(res.map(|()| 0));
+        }
     }
     if (!discard && nr != Sysno::munmap as usize) || !space.simple_anon_edit(start, length, discard) {
         return None;
@@ -400,7 +414,11 @@ pub fn sys_mremap(addr: usize, old_size: usize, new_size: usize, flags: u32) -> 
     let old_size = align_up_4k(old_size);
     let new_size = align_up_4k(new_size);
 
-    let flags = aspace.find_area(addr).ok_or(AxError::NoMemory)?.flags();
+    let flags = aspace
+        .find_area(addr)
+        .map(|a| a.flags())
+        .or_else(|| aspace.compact_flags(addr))
+        .ok_or(AxError::NoMemory)?;
     drop(aspace);
     let new_addr = sys_mmap(
         addr.as_usize(),

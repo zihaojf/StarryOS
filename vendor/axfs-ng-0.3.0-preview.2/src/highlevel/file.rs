@@ -3128,6 +3128,67 @@ pub struct DirectMemBurst<'a> {
 }
 
 impl DirectMemBurst<'_> {
+    /// Returns a contiguous single-run slice covering `[pos, pos + count)`
+    /// plus the resulting `end` offset, bypassing `DirectMemFile::copy` and
+    /// closure indirection on the common resident fast path.
+    #[inline(always)]
+    pub fn single_run(&mut self, write: bool, len: usize) -> Option<(&mut [u8], usize)> {
+        if len == 0 || len > 4 * PAGE_SIZE {
+            return None;
+        }
+        if write {
+            if !self.can_write {
+                return None;
+            }
+        } else if !self.can_read {
+            return None;
+        }
+        let data = self.state.as_mut()?;
+        let offset = if write && self.append {
+            data.len
+        } else {
+            usize::try_from(*self.pos).ok()?
+        };
+        if write && offset != data.len {
+            return None;
+        }
+        let count = if write {
+            len
+        } else {
+            len.min(data.len.saturating_sub(offset))
+        };
+        if count == 0 || offset < PAGE_SIZE {
+            return None;
+        }
+        let end = offset.checked_add(count)?;
+        let off = offset - PAGE_SIZE;
+        let index = 1 + off / MEM_CHUNK;
+        let within = off % MEM_CHUNK;
+        if index >= data.runs.len() || count > MEM_CHUNK - within {
+            return None;
+        }
+        // SAFETY: pinned by the inode mutex; single contiguous run.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut((data.runs[index].base + within) as *mut u8, count)
+        };
+        Some((bytes, end))
+    }
+
+    #[inline(always)]
+    pub fn commit_single_run(&mut self, write: bool, end: usize) {
+        if write {
+            if let Some(data) = self.state.as_mut() {
+                data.len = end;
+            }
+            self.dirty_len = Some(end);
+        }
+        *self.pos = end as u64;
+        #[cfg(feature = "times")]
+        {
+            self.dirty_access = self.dirty_access.max(if write { 3 } else { 1 });
+        }
+    }
+
     #[inline]
     pub fn io(
         &mut self,

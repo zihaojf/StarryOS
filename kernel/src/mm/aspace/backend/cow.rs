@@ -1030,6 +1030,41 @@ impl CowBackend {
         free
     }
 
+    /// Discard a small (<= 64 page) 4K anonymous range without a `CowBackend`
+    /// allocation, zero-initializing the batch buffer, or touching a `SmallVec`.
+    pub(in crate::mm::aspace) fn discard_small_anon_range(
+        range: VirtAddrRange,
+        pt: &mut PageTableCursor,
+    ) -> AxResult {
+        const SMALL_PAGES: usize = 64;
+        debug_assert!(range.size() <= SMALL_PAGES * 4096);
+        use core::mem::MaybeUninit;
+        let mut frames = [const { MaybeUninit::<usize>::uninit() }; SMALL_PAGES];
+        let mut count = 0usize;
+        let result = pt.unmap_mixed_range(
+            range.start,
+            range.end,
+            |pa| {
+                if count < SMALL_PAGES {
+                    frames[count].write(pa.as_usize());
+                    count += 1;
+                }
+            },
+            None,
+        );
+        pt.flush();
+        if count != 0 {
+            // SAFETY: frames[..count] were initialized by the callback above.
+            let slice = unsafe {
+                core::slice::from_raw_parts_mut(frames.as_mut_ptr().cast::<usize>(), count)
+            };
+            let free = Self::release_batch(slice);
+            global_allocator().dealloc_pages_4k_batch(&slice[..free], UsageKind::VirtMem);
+        }
+        result?;
+        Ok(())
+    }
+
     /// Gather frames for a live address space. Keep references until the
     /// cursor has invalidated every old translation, including partial errors.
     /// The teardown path has a separate outer no-preempt/root-flush guard.
@@ -1042,36 +1077,9 @@ impl CowBackend {
                 Ok(())
             });
         }
-        // Fast path for small regions (e.g. thread stacks <= 256 KiB):
-        // avoid zero-initializing a buffer, avoid a 4 KiB SmallVec<[usize; 512]>,
-        // and skip SmallVec::push capacity/spill branches on every leaf PTE.
-        const SMALL_PAGES: usize = 64;
-        if range.size() <= SMALL_PAGES * 4096 {
-            use core::mem::MaybeUninit;
-            let mut frames = [const { MaybeUninit::<usize>::uninit() }; SMALL_PAGES];
-            let mut count = 0usize;
-            let result = pt.unmap_mixed_range(
-                range.start,
-                range.end,
-                |pa| {
-                    if count < SMALL_PAGES {
-                        frames[count].write(pa.as_usize());
-                        count += 1;
-                    }
-                },
-                None,
-            );
-            pt.flush();
-            if count != 0 {
-                // SAFETY: frames[..count] were initialized by the callback above.
-                let slice = unsafe {
-                    core::slice::from_raw_parts_mut(frames.as_mut_ptr().cast::<usize>(), count)
-                };
-                let free = Self::release_batch(slice);
-                global_allocator().dealloc_pages_4k_batch(&slice[..free], UsageKind::VirtMem);
-            }
-            result?;
-            return Ok(());
+        // Fast path for small regions (e.g. thread stacks <= 256 KiB).
+        if range.size() <= 64 * 4096 {
+            return Self::discard_small_anon_range(range, pt);
         }
         // Bound metadata under pressure. One inline batch covers a whole
         // leaf table. Larger batches are optional and never split a THP.

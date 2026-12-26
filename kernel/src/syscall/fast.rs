@@ -468,20 +468,31 @@ fn scalar_io(
     Some(FastCall::Done(result.map(|n| n as isize)))
 }
 
-/// Locked-once read/write/short-writev on a `DirectMemBurst`.
+/// Locked-once read/write/short-writev on a `DirectMemBurst` using trap
+/// register arguments directly (avoids reloading from `UserContext`).
 #[inline]
-pub(crate) fn direct_mem_burst_io(
+pub(crate) fn direct_mem_burst_io_args(
     burst: &mut axfs::DirectMemBurst<'_>,
-    uctx: &UserContext,
+    nr: usize,
+    arg1: usize,
+    arg2: usize,
     guard: &NoPreemptIrqSave,
 ) -> Option<usize> {
     use crate::mm::{read_resident_top_level, read_resident_words, write_resident_top_level};
     use memory_addr::PAGE_SIZE_4K;
 
-    let nr = uctx.sysno();
     if nr == Sysno::read as usize {
-        let buf = uctx.arg1() as *mut u8;
-        let len = uctx.arg2();
+        if let Some((dst, end)) = burst.single_run(false, arg2) {
+            let n = dst.len();
+            if !write_resident_top_level(arg1 as *mut u8, dst, guard) {
+                return None;
+            }
+            burst.commit_single_run(false, end);
+            crate::profile::memory_io();
+            return Some(n);
+        }
+        let buf = arg1 as *mut u8;
+        let len = arg2;
         let count = burst.io(false, len, |off, bytes| {
             write_resident_top_level(buf.wrapping_add(off), bytes, guard)
         })?;
@@ -489,8 +500,17 @@ pub(crate) fn direct_mem_burst_io(
         return Some(count);
     }
     if nr == Sysno::write as usize {
-        let buf = uctx.arg1() as *const u8;
-        let len = uctx.arg2();
+        if let Some((dst, end)) = burst.single_run(true, arg2) {
+            let n = dst.len();
+            if !read_resident_top_level(arg1 as *const u8, dst, guard) {
+                return None;
+            }
+            burst.commit_single_run(true, end);
+            crate::profile::memory_io();
+            return Some(n);
+        }
+        let buf = arg1 as *const u8;
+        let len = arg2;
         let count = burst.io(true, len, |off, bytes| {
             read_resident_top_level(buf.wrapping_add(off), bytes, guard)
         })?;
@@ -500,11 +520,11 @@ pub(crate) fn direct_mem_burst_io(
     if nr != Sysno::writev as usize {
         return None;
     }
-    let count = uctx.arg2();
+    let count = arg2;
     if !(1..=2).contains(&count) {
         return None;
     }
-    let addr = uctx.arg1();
+    let addr = arg1;
     let mut raw = [0usize; 4];
     let bytes = bytemuck::cast_slice_mut::<usize, u8>(&mut raw[..2 * count]);
     if !read_resident_words(addr as _, bytes, guard) {
@@ -520,6 +540,14 @@ pub(crate) fn direct_mem_burst_io(
         if len > PAGE_SIZE_4K - (base & (PAGE_SIZE_4K - 1)) {
             return None;
         }
+        if let Some((dst, end)) = burst.single_run(true, len) {
+            if !read_resident_top_level(base as *const u8, dst, guard) {
+                return None;
+            }
+            burst.commit_single_run(true, end);
+            crate::profile::memory_io();
+            return Some(len);
+        }
         let written = burst.io(true, len, |off, dst| {
             read_resident_top_level((base as *const u8).wrapping_add(off), dst, guard)
         })?;
@@ -527,6 +555,16 @@ pub(crate) fn direct_mem_burst_io(
         return Some(written);
     }
     if m <= size_of::<usize>() {
+        if let Some((dst, end)) = burst.single_run(true, len) {
+            if !read_resident_top_level(first as *const u8, &mut dst[..n], guard)
+                || !read_resident_top_level(second as *const u8, &mut dst[n..n + m], guard)
+            {
+                return None;
+            }
+            burst.commit_single_run(true, end);
+            crate::profile::memory_io();
+            return Some(len);
+        }
         let mut word = [0u8; size_of::<usize>()];
         let trailer = word.get_mut(..m)?;
         if !read_resident_top_level(second as _, trailer, guard) {
@@ -545,6 +583,16 @@ pub(crate) fn direct_mem_burst_io(
         return Some(written);
     }
     None
+}
+
+/// Locked-once read/write/short-writev on a `DirectMemBurst`.
+#[inline]
+pub(crate) fn direct_mem_burst_io(
+    burst: &mut axfs::DirectMemBurst<'_>,
+    uctx: &UserContext,
+    guard: &NoPreemptIrqSave,
+) -> Option<usize> {
+    direct_mem_burst_io_args(burst, uctx.sysno(), uctx.arg1(), uctx.arg2(), guard)
 }
 
 /// Direct nonblocking read/write/short-writev on an already-resolved
