@@ -16,6 +16,9 @@ enum Test {
 
 pub(crate) struct Proof {
     pub(crate) start: usize,
+    // Pin complete pages but never extend the verified negative interval
+    // past the last actually checked word in its final page.
+    checked_end: usize,
     test: Test,
     pub(crate) frames: Vec<usize>,
     pub(super) retries: u8,
@@ -23,11 +26,11 @@ pub(crate) struct Proof {
 
 impl Proof {
     fn end(&self) -> usize {
-        self.start + self.frames.len() * PAGE
+        self.checked_end
     }
 
     pub(crate) fn intersects(&self, start: usize, end: usize) -> bool {
-        start < self.end() && self.start < end
+        start < self.start + self.frames.len() * PAGE && self.start < end
     }
 }
 
@@ -53,10 +56,24 @@ impl Memory<'_> {
         if len == 0 {
             return 0;
         }
+        // The slice passed by walk is entirely inside one physical page.
+        // Adjacent private pages can map the exact same immutable bytes.
+        // The last visit must have consumed its full slice or walk stopped.
+        // This proof is local to a single interrupt, never carried over.
+        let mut prior = (0usize, 0usize);
+        let mut duplicate = |words: &[usize]| {
+            let p = words.as_ptr() as usize;
+            let known = prior.0 == p && prior.1 >= words.len();
+            prior = (p, words.len());
+            known
+        };
         #[cfg(target_arch = "loongarch64")]
         {
             let Test::ZeroOr(byte) = test;
-            self.walk(addr, len, |words| super::la::scan(words, byte))
+            self.walk(addr, len, |words| {
+                if duplicate(words) { words.len() * 8 }
+                else { super::la::scan(words, byte) }
+            })
         }
         #[cfg(target_arch = "riscv64")]
         {
@@ -70,6 +87,7 @@ impl Memory<'_> {
                 |x: usize| x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 == 0;
             let carry = |x: usize| x.wrapping_add(0x7efe_fefe_fefe_feff) ^ x;
             self.walk(addr, len, |words| {
+                if duplicate(words) { return words.len() * 8; }
                 let pass = |&&x: &&usize| match test {
                     Test::ZeroOr(0) => nonzero(x),
                     Test::ZeroOr(_) => nonzero(x) && nonzero(x ^ pattern),
@@ -153,10 +171,10 @@ impl Memory<'_> {
         let done = self.scan_raw(at, budget.min(end - at), test);
         let new_end = at + done;
         let mut first = addr.next_multiple_of(PAGE);
-        let last = new_end & !(PAGE - 1);
+        let last = new_end.next_multiple_of(PAGE);
         if let Some((start, stop)) = previous {
             first = start.min(first);
-            if last < stop || (last == stop && first == start) {
+            if new_end < stop || (new_end == stop && first == start) {
                 return new_end - addr;
             }
         }
@@ -164,6 +182,7 @@ impl Memory<'_> {
         if bytes >= 4 * PAGE && bytes <= SCAN_LIMIT && self.private_range(first, bytes) {
             let mut proof = Proof {
                 start: first,
+                checked_end: new_end,
                 test,
                 frames: Vec::new(),
                 retries: 0,

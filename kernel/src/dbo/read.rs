@@ -152,7 +152,7 @@ pub(crate) fn try_read(
 }
 
 impl Memory<'_> {
-    pub(super) fn sum_snapshot(&self, addr: usize, len: usize) -> Option<(usize, usize)> {
+    pub(super) fn sum_snapshot(&mut self, addr: usize, len: usize) -> Option<(usize, usize)> {
         let reads = &self.space.reads;
         let (base, idx, count) = reads.active?;
         let off = addr.checked_sub(base)?;
@@ -163,22 +163,20 @@ impl Memory<'_> {
         let first = addr + lead;
         let pages = (len - lead) / PAGE;
         let mut frames = [0usize; MAX];
-        let ready = self.space.page_table().user_data_frames(
-            VirtAddr::from(first),
-            Perm::READ,
-            &mut frames[..pages],
-        );
-        if ready != pages {
-            return None;
-        }
+
         let mut sum = 0usize;
         let j = idx + (first - base) / PAGE;
-        for (i, &frame) in frames[..pages].iter().enumerate() {
+        for (i, frame) in frames[..pages].iter_mut().enumerate() {
             let s = reads.frames[(j + i) % SLOTS].as_ref()?;
-            if s.frame != frame {
-                return None;
-            }
+            *frame = s.frame;
             sum = sum.wrapping_add(s.sum);
+        }
+        if !self
+            .space
+            .page_table_mut()
+            .matches_readonly_4k(VirtAddr::from(first), &frames[..pages])
+        {
+            return None;
         }
         let (n, front) = if lead == 0 {
             (0, 0)

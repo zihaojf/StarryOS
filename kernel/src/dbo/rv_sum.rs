@@ -236,8 +236,8 @@ mod tests {
                         let limit = 4 * step + extra;
                         let (plan, index) = decode(&view, head + off, 0, &r).unwrap();
                         assert_eq!(index, pos);
-                        let m = super::super::Memory::new(BASE, &mut data[..limit]);
-                        let next = plan.execute(index, &mut r, &m).unwrap();
+                        let mut m = super::super::Memory::new(BASE, &mut data[..limit]);
+                        let next = plan.execute(index, &mut r, &mut m).unwrap();
                         let mut ip = pos;
                         for _ in 0..pcs.len() * 6 {
                             match ip {

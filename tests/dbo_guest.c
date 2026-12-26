@@ -140,6 +140,21 @@ static void test_reuse(void) {
     b[40960] = 'z';
     check_scan(b, n - 1);
     repeat_check(b, n - 1);
+    // The negative scan proof can end inside a private page. Exercise
+    // both an earlier match in that page and removal of a former match.
+    memset(b, 'a', n);
+    b[n - 1025] = 0;
+    for (size_t i = 0; i < 33; i++) {
+        CHECK(strlen(b) == n - 1025);
+        CHECK(strchr(b, 'q') == NULL);
+    }
+    b[n - 2017] = 'q';
+    for (size_t i = 0; i < 19; i++) CHECK(strchr(b, 'q') == b + n - 2017);
+    b[n - 2017] = 'a';
+    b[n - 1025] = 'a';
+    b[n - 1] = 0;
+    CHECK(strlen(b) == n - 1);
+    CHECK(strchr(b, 'q') == NULL);
     CHECK(munmap(b + 49152, 4096) == 0);
     CHECK(mmap(b + 49152, 4096, PROT_READ | PROT_WRITE,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == b + 49152);
@@ -276,7 +291,30 @@ static void test_read_snapshots(void) {
     int rd = open(path, O_RDONLY);
     CHECK(rd >= 0);
     memset(dst, 0x55, bytes);
-    for (unsigned round=0; round<32; round++) {
+    uint64_t *alias1 = MAP_FAILED, *alias2 = MAP_FAILED;
+    for (unsigned round=0; round<42; round++) {
+        if (round == 23) {
+            alias1=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,wr,0);
+            alias2=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,wr,0);
+            CHECK(alias1 != MAP_FAILED && alias2 != MAP_FAILED);
+            alias1[at] ^= 21;
+            src[at] ^= 21;
+            CHECK(alias2[at] == src[at]);
+        }
+        if (round == 24) CHECK(munmap(alias1,bytes)==0);
+        if (round >= 24 && round <= 28) {
+            alias2[at]++;
+            src[at]++;
+        }
+        if (round == 29) CHECK(munmap(alias2,bytes)==0);
+        if (round == 35) {
+            // A second mapping lifetime must revoke a rebuilt snapshot.
+            alias2=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,wr,0);
+            CHECK(alias2!=MAP_FAILED);
+            alias2[at] ^= 137;
+            src[at] ^= 137;
+            CHECK(munmap(alias2,bytes)==0);
+        }
         CHECK(lseek(rd, 0, SEEK_SET) == 0);
         for (size_t j=0; j<2; j++) {
             size_t done=0;

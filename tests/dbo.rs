@@ -91,7 +91,7 @@ const PAGE: usize = 4096;
 mod cache;
 impl Memory<'_> {
     fn apply_reduction(
-        &self,
+        &mut self,
         block: reduce::Block,
         index: usize,
         regs: &mut [usize; 32],
@@ -238,6 +238,21 @@ mod inline {
         r[14] = 4096;
         r[15] = usize::MAX;
         r
+    }
+    #[test]
+    fn resume_after_cursor_store_without_repeating_it() {
+        let mut m = Map::new(true, DATA + 1, 4095);
+        m.ram.0.get_mut()[4096] = 1;
+        let mut r = inputs();
+        r[1] = 0x100c;
+        r[8] = DATA;
+        let mut invalid = r;
+        invalid[8] = DATA + 4096;
+        m.decline(BODY + 20, invalid);
+        assert_eq!(m.run(BODY + 20, &mut r), Some(0x1018));
+        assert_eq!(r[15], 4095 * 255);
+        assert_eq!(r[14], 0);
+        assert_eq!(&m.ram.0.get_mut()[64..72], &(DATA + 4096).to_ne_bytes());
     }
     #[test]
     fn reduce_unsigned_bytes_at_max_and_wrap() {

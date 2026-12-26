@@ -294,7 +294,7 @@ impl Memory<'_> {
         done
     }
 
-    fn sum64(&self, addr: usize, len: usize) -> (usize, usize) {
+    fn sum64(&mut self, addr: usize, len: usize) -> (usize, usize) {
         #[cfg(target_arch = "loongarch64")]
         if !self.vector {
             return (0, 0);
@@ -326,7 +326,7 @@ impl Memory<'_> {
     // Reuse complete, unmodified file pages only. Both the current user
     // translations and the actual cache frames are checked on each visit.
     // Cold pages are bounded separately from the fast path for hot pages.
-    fn sum_mapping(&self, addr: usize, len: usize) -> Option<(usize, usize)> {
+    fn sum_mapping(&mut self, addr: usize, len: usize) -> Option<(usize, usize)> {
         let n = len.min(self.region(addr, Perm::READ)?).min(SCAN_LIMIT) & !7;
         if n < PAGE * 2 {
             return None;
@@ -547,7 +547,7 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
             let left = mem.space.probe_stream;
             mem.space.probe_stream = left - 1;
             axtask::future::request_early_interrupt(
-                axhal::time::monotonic_time_nanos() + 2_800 + left as u64 * 1_200,
+                axhal::time::monotonic_time_nanos() + 1_600 + left as u64 * 1_100,
             );
             return;
         }
@@ -571,8 +571,8 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
     ctx.regs = unsafe { core::mem::transmute(r) };
     ctx.set_ip(next);
     if inline {
-        mem.space.probe_stream = 3;
-        axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 6_000);
+        mem.space.probe_stream = 2;
+        axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 3_100);
         return;
     }
     // For a staged read the next read already requests discovery. Do

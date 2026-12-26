@@ -371,8 +371,8 @@ impl Default for OpenOptions {
 const PAGE_SIZE: usize = 4096;
 
 // A page may acquire a writable alias without holding the cache lock.
-// Once a potentially writable mapping has escaped, never memoize the page
-// again. A cache write through data() only invalidates the current value.
+// While a potentially writable mapping can exist, do not memoize a page
+// again. Revoke both the sum and snapshot identity on writable exposure.
 #[cfg(feature = "page-sum")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SumState { Empty, Ready, Aliased }
@@ -437,7 +437,10 @@ impl PageCache {
     /// Exposing a frame to a shared mapping allows writes outside the cache lock.
     pub fn mapping_paddr(&mut self) -> PhysAddr {
         #[cfg(feature = "page-sum")]
-        { self.sum_state = SumState::Aliased; }
+        {
+            self.sum_state = SumState::Aliased;
+            self.snapshot_id = None;
+        }
         self.mapped = true;
         self.paddr()
     }
@@ -3436,10 +3439,27 @@ impl ResidentFileBurst<'_> {
         }
         let first = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
         let count = len / PAGE_SIZE;
+        let mut unmapped = false;
         for i in 0..count {
             let idx = first.checked_add(i as u32)?;
             let page = self.pages.get_mut(idx)?;
-            if page.sum_state == SumState::Aliased { return None; }
+            if page.sum_state == SumState::Aliased {
+                // Every shared VMA (including a child after fork) registers
+                // a file listener before exposing a PTE. A resident burst
+                // holds the cache lock with preemption/IRQs disabled on UP.
+                // Never block on a second lock. If even a read-only VMA
+                // remains, fall back and leave the page untrusted.
+                if !unmapped {
+                    if !self.cache.shared.evict_listeners.try_lock()?.is_empty() {
+                        return None;
+                    }
+                    unmapped = true;
+                }
+                // The old ID must not survive a writable alias. Do not
+                // change mapped: other cache consumers use it separately.
+                page.snapshot_id = None;
+                page.sum_state = SumState::Empty;
+            }
             let id = *page.snapshot_id.get_or_insert_with(|| NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed));
             if !prepare(ctx,idx as usize, id, page.bytes()) { return None; }
         }

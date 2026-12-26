@@ -18,7 +18,7 @@ impl Block {
         self,
         index: usize,
         regs: &mut [usize; 32],
-        mem: &super::Memory<'_>,
+        mem: &mut super::Memory<'_>,
     ) -> Option<usize> {
         let Self {
             head,

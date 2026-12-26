@@ -455,6 +455,53 @@ fn sum(bytes: &[u8]) -> usize {
     }
     total
 }
+// A sample may be after the last observable store, with the callee's
+// stack still active. Interpret just its straight-line, read-only suffix in
+// a private register copy. A failed check never changes the guest state.
+fn finish_return<M: Pages>(
+    mem: &M,
+    code: &Block<'_>,
+    mut pc: usize,
+    link: usize,
+    mut r: [usize; 32],
+) -> Option<[usize; 32]> {
+    let mut cache = None;
+    for _ in 0..10 {
+        let (op, next) = code.at(pc)?;
+        let (dst, value) = match op {
+            Op::Ret if r[1] == link => return Some(r),
+            Op::Mov(d, a) => (d, r[a as usize]),
+            Op::AddI(d, a, k) => (d, r[a as usize].wrapping_add_signed(k as isize)),
+            Op::Ld(d, a, k) | Op::Lbu(d, a, k) => {
+                let addr = r[a as usize].checked_add_signed(k as isize)?;
+                let base = page(addr);
+                let p = match cache {
+                    Some((b, p)) if base == b => p,
+                    _ => {
+                        let p = mem.data(base, false)?;
+                        cache = Some((base, p));
+                        p
+                    }
+                };
+                let pa = p + (addr & MASK);
+                // SAFETY: a stable normal read mapping until this call ends,
+                // and the alignment check keeps a word within its page.
+                let value = match op {
+                    Op::Ld(..) if addr & 7 == 0 => unsafe { (pa as *const usize).read() },
+                    Op::Lbu(..) => unsafe { (pa as *const u8).read() as usize },
+                    _ => return None,
+                };
+                (d, value)
+            }
+            _ => return None,
+        };
+        if dst == 0 { return None; }
+        r[dst as usize] = value;
+        pc = next;
+    }
+    None
+}
+
 pub(super) fn run<M: Pages>(
     mem: &M,
     code: &[u8; 4096],
@@ -506,10 +553,10 @@ pub(super) fn run<M: Pages>(
         }
         (c, outer, here, true)
     };
-    let at_ret = inside && inner.at(pc)?.0 == Op::Ret;
-    let resume = if at_ret { caller.link } else { pc };
-    let body = inside && !at_ret;
-    let mut r = *regs;
+    let returned = inside.then(|| finish_return(mem, &inner, pc, caller.link, *regs)).flatten();
+    let resume = if returned.is_some() { caller.link } else { pc };
+    let body = inside && returned.is_none();
+    let mut r = returned.unwrap_or(*regs);
     let from_head = caller.normalize(resume, body, &mut r)?;
     let count = r[caller.counter as usize];
     if count < 256 {
