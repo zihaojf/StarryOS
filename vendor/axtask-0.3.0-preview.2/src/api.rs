@@ -123,6 +123,21 @@ pub fn init_scheduler_secondary() {
     crate::run_queue::init_secondary();
 }
 
+/// End an ordinary RR task's turn after the last guard is released.
+/// Do not block for I/O or disturb the priority of a real-time task.
+#[inline]
+pub fn defer_voluntary_yield() {
+    #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
+    {
+        let mut rq = current_run_queue::<NoPreemptIrqSave>();
+        let curr = current();
+        if !curr.is_realtime() && !curr.is_idle() && rq.has_ready_tasks() {
+            curr.expire_time_slice();
+            curr.set_preempt_pending(true);
+        }
+    }
+}
+
 /// Whether an interrupt requested a switch inside a non-preemptible region.
 #[inline]
 pub fn preempt_pending() -> bool {

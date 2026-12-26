@@ -45,6 +45,12 @@ impl<T, const S: usize> RRTask<T, S> {
         self.time_slice.load(Ordering::Acquire)
     }
 
+    /// Give up the current budget at the next safe scheduling point.
+    #[inline]
+    pub fn expire_time_slice(&self) {
+        self.time_slice.store(0, Ordering::Release);
+    }
+
     /// Reset the budget when waking directly into the next dispatch slot.
     pub fn reset_time_slice(&self) {
         self.time_slice.store(S as isize, Ordering::Release);

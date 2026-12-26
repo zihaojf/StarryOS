@@ -1,4 +1,4 @@
-dfe6ec8b94a060db41ca90c1da6ff09d27e04253a93c5501388b6366cfaff224  vendor-sources.tar.xz
+b7e0a99781fa5d4ec41138bdaa8d1afb3244398d67e40a526a1ed287139804ef  vendor-sources.tar.xz
 034ea2de9604eec0d03bea88aa4a995782f9e850ef108cfc1b3c9371912cc135  third_party/axfs-ng-vfs/Cargo.lock
 b59b54c0d7b9557f2d8c53e529c5482800b7d4bb86d32b4ba6b8b77e97f340c1  third_party/axfs-ng-vfs/Cargo.toml
 57879bed5f507a029155fa0b1b2928ef68ff35f046ecef8cb0b3d96b50225d7d  third_party/axfs-ng-vfs/Cargo.toml.orig
@@ -1226,7 +1226,7 @@ a6e9930fe4b9bf9de9d4baf51a42f2549a7b788feb2f16100925c9c1f46234ab  vendor/axnet-0
 558c81810aca1d243003fd41ce21fc737f11322c42162d3a1204b6d336d86dae  vendor/axnet-ng-0.3.0-preview.2/Cargo.lock
 72896f5149a1bec6c17bd9f34bac28487c7030a515d34e9a91fefab514017481  vendor/axnet-ng-0.3.0-preview.2/Cargo.toml
 7c21d3c1b4cbdf20ef2c4c947ff7933d2898de4d88bd59f14ad30c9f5be9c744  vendor/axnet-ng-0.3.0-preview.2/Cargo.toml.orig
-81eb3a95f33fd7f9a2b4897b97b1a5ce88efff610cb5ba79274e8673df20300d  vendor/axnet-ng-0.3.0-preview.2/cargo-checksum.json
+f85250b00e8820af8ba586986e9eb17fbbe9980d38dfe0b5fb48561218fad013  vendor/axnet-ng-0.3.0-preview.2/cargo-checksum.json
 00e9bd2785a3ad8a97452db9ffd6a0aa4c2a34eb7509fe97b6b46dc79e4db8f9  vendor/axnet-ng-0.3.0-preview.2/src/consts.rs
 1aa59956141da06d9b0c4ce5a1b093e88bacce0269726ef83a103b13e967761e  vendor/axnet-ng-0.3.0-preview.2/src/device/ethernet.rs
 b1f4b0c252adb3b93d81d826443e3c57357922efe05ac05c448680d6542130c1  vendor/axnet-ng-0.3.0-preview.2/src/device/loopback.rs
@@ -1235,7 +1235,7 @@ b1f4b0c252adb3b93d81d826443e3c57357922efe05ac05c448680d6542130c1  vendor/axnet-n
 6781d799dd006b99b86bf976b77999b2ab0bc5ba9ede7d2d26372af129398011  vendor/axnet-ng-0.3.0-preview.2/src/general.rs
 5e9a0bb4ddac9dfb7f43b8ea65fac9b6b28cd9798346a5d2a426ce1c66c71444  vendor/axnet-ng-0.3.0-preview.2/src/lib.rs
 2414f51fd25b39f9bd338eecbe51696b864e071865282ff39b064f21565fd7f1  vendor/axnet-ng-0.3.0-preview.2/src/listen_table.rs
-774e75079d620d19cf51ca9bf5ab3e81d3c3cf15866e6375ac38ae1cccb97a76  vendor/axnet-ng-0.3.0-preview.2/src/local_tcp.rs
+83f28e80528216e2891fe355344c1fbdc1f0018eaca23ebb2fb57d5af3c8a220  vendor/axnet-ng-0.3.0-preview.2/src/local_tcp.rs
 dc5ea2bc168f35700f36e99942534ba937189ca8c2c3c50ea6a4a13f3bd37c8a  vendor/axnet-ng-0.3.0-preview.2/src/options.rs
 448b96ce8ac1332293ebc6b5949befaec7521011f4e3b0e574abfc15936b3e72  vendor/axnet-ng-0.3.0-preview.2/src/router.rs
 06574613086db76e3620d09ad76f9d5bef5cf772430ef5f59c980ee858df4e03  vendor/axnet-ng-0.3.0-preview.2/src/service.rs
@@ -1391,11 +1391,11 @@ e66db2cacfc010641d3a85c2b92b46fc5b2a61803d6a330953c2359685d7f6c3  vendor/axrunti
 cff5e93c084240047dc9c153b04a884c5d43f533b99d97ae264c1090a3660705  vendor/axsched-0.3.1/Cargo.toml
 374d6e997e4cf9db00d57c89af6c9b8b6cd3c8f31af27b5d3b95f23ad9a0ca89  vendor/axsched-0.3.1/Cargo.toml.orig
 6afbf01babedb1bcc2504fd326cd20e7ff8b8043b256f274fac99f5e51e59af0  vendor/axsched-0.3.1/README.md
-d487054caf70d6c59ab6ac26276ff28e7c82c719fad12675cdfb363e9ea18e1d  vendor/axsched-0.3.1/cargo-checksum.json
+8e0ba466a6af2df7f488035fb45fa766717844ea45bc38e1c766202b51b53b47  vendor/axsched-0.3.1/cargo-checksum.json
 cf0edeb02f769690e6c910e688794a70c1750a4d5d751fe0fc4d4aaaaee20d46  vendor/axsched-0.3.1/src/cfs.rs
 836f62a05e0ba0dc1bfb83205e02b2e3e54c7dd6c1930736168b66dcc331727e  vendor/axsched-0.3.1/src/fifo.rs
 3b04648fc3c1494b8867d76ac136177b8a193b146b55f51b376b3ada9ffc66b6  vendor/axsched-0.3.1/src/lib.rs
-cc783f24789b1ce710b6276a54f04de064eac2965e348dab92b4d025044b1a0d  vendor/axsched-0.3.1/src/round_robin.rs
+5781e84dab40e869fce5ff79359547952e519b6a3fe767df6f6f7a4e561614c2  vendor/axsched-0.3.1/src/round_robin.rs
 e0e762d50fd823a18ca5f557e80610e01f8866bd2a268a7beca09ba34e589c48  vendor/axsched-0.3.1/src/tests.rs
 c2fcd085d804571e573a0b4ff016334f59131d6ecff665b5e8203843849e3ef9  vendor/axsync-0.3.0-preview.2/Cargo.lock
 fb2230da1af279cec7ed79ab9f0f193edfebbe864be80815c68768bc41bfeebd  vendor/axsync-0.3.0-preview.2/Cargo.toml
@@ -1408,8 +1408,8 @@ ba7e2812ad31adf59327905a1467717a39156f7afe2610add056c160de2f2bbf  vendor/axsync-
 8dd98d100d2d119f6eacad4a0025b9440c626b6d77040138daf12a4a3e4d0a91  vendor/axtask-0.3.0-preview.2/Cargo.toml
 6c89e66d9e8755e6a7d9dcbba97db45612f62f7df398e80759ec930bb6a744b9  vendor/axtask-0.3.0-preview.2/Cargo.toml.orig
 e44c863ba5c4ae0599c72fa1a5272a8a37a780d14a64383dd16ad01f50a57fb3  vendor/axtask-0.3.0-preview.2/README.md
-85f0d6c3932214366a3ae16341e640b88ff22e4db5b551a37e9f85b48925e158  vendor/axtask-0.3.0-preview.2/cargo-checksum.json
-c9318b363cee2c14d86118b93bbc82d462e9e2b2fb41160c4a1f928c5d15c27f  vendor/axtask-0.3.0-preview.2/src/api.rs
+6514c7fd949ec480c5a0220faf3fd44854c9227f547b118038f89e50bc7e3041  vendor/axtask-0.3.0-preview.2/cargo-checksum.json
+e4ad3b565cb6f950fdc0b087e8d7e927a3f0fd35b7311d8d6d4e140ca6976ab4  vendor/axtask-0.3.0-preview.2/src/api.rs
 58f029240c65729efb051e2c2844906a0df4d4196c7f79f3af18a26afd894c49  vendor/axtask-0.3.0-preview.2/src/api_s.rs
 363b4e15dd801e98e49171993718af3ad3c6591f5b132aa72426ec664f8e1cc5  vendor/axtask-0.3.0-preview.2/src/future/mod.rs
 f1689e7ee27acac2a9123d2c19254986673f2f760f930b26a7c866f07c54829c  vendor/axtask-0.3.0-preview.2/src/future/poll.rs

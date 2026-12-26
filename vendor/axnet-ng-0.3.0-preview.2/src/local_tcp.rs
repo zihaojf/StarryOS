@@ -476,6 +476,11 @@ impl Endpoint {
             stream.staged_bytes += len;
             drop(stream);
             channel.short.notify();
+            // A nonblocking producer has committed the last free byte.
+            // Yield only after the stream lock and outer syscall guard drop.
+            if nonblock && room == len {
+                axtask::defer_voluntary_yield();
+            }
         } else {
             if channel.writers.has_waiters() {
                 return None;
