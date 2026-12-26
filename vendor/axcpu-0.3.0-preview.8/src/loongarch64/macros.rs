@@ -68,6 +68,36 @@ macro_rules! include_asm_macros {
         .macro PUSH_GENERAL_REGS
             PUSH_POP_GENERAL_REGS STD
         .endm
+        .macro PUSH_GENERAL_REGS_NO_T0_T1
+            STD    $ra, $sp, 1
+            STD    $tp, $sp, 2
+            STD    $a0, $sp, 4
+            STD    $a1, $sp, 5
+            STD    $a2, $sp, 6
+            STD    $a3, $sp, 7
+            STD    $a4, $sp, 8
+            STD    $a5, $sp, 9
+            STD    $a6, $sp, 10
+            STD    $a7, $sp, 11
+            STD    $t2, $sp, 14
+            STD    $t3, $sp, 15
+            STD    $t4, $sp, 16
+            STD    $t5, $sp, 17
+            STD    $t6, $sp, 18
+            STD    $t7, $sp, 19
+            STD    $t8, $sp, 20
+            STD    $r21,$sp, 21
+            STD    $fp, $sp, 22
+            STD    $s0, $sp, 23
+            STD    $s1, $sp, 24
+            STD    $s2, $sp, 25
+            STD    $s3, $sp, 26
+            STD    $s4, $sp, 27
+            STD    $s5, $sp, 28
+            STD    $s6, $sp, 29
+            STD    $s7, $sp, 30
+            STD    $s8, $sp, 31
+        .endm
         .macro POP_GENERAL_REGS
             PUSH_POP_GENERAL_REGS LDD
         .endm

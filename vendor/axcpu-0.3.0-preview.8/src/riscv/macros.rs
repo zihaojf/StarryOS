@@ -188,6 +188,36 @@ macro_rules! include_asm_macros {
             .macro PUSH_GENERAL_REGS
                 PUSH_POP_GENERAL_REGS STR
             .endm
+            .macro PUSH_GENERAL_REGS_NO_T0_T1
+                STR ra, sp, 1
+                STR gp, sp, 3
+                STR tp, sp, 4
+                STR t2, sp, 7
+                STR s0, sp, 8
+                STR s1, sp, 9
+                STR a0, sp, 10
+                STR a1, sp, 11
+                STR a2, sp, 12
+                STR a3, sp, 13
+                STR a4, sp, 14
+                STR a5, sp, 15
+                STR a6, sp, 16
+                STR a7, sp, 17
+                STR s2, sp, 18
+                STR s3, sp, 19
+                STR s4, sp, 20
+                STR s5, sp, 21
+                STR s6, sp, 22
+                STR s7, sp, 23
+                STR s8, sp, 24
+                STR s9, sp, 25
+                STR s10, sp, 26
+                STR s11, sp, 27
+                STR t3, sp, 28
+                STR t4, sp, 29
+                STR t5, sp, 30
+                STR t6, sp, 31
+            .endm
             .macro POP_GENERAL_REGS
                 PUSH_POP_GENERAL_REGS LDR
             .endm

@@ -168,6 +168,12 @@ impl TimeManager {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn reset_fast(&mut self) {
+        self.utime_ns = 0;
+        self.stime_ns = 0;
+    }
+
     /// Returns the current user time and system time as a tuple of `TimeValue`.
     pub fn output(&self) -> (TimeValue, TimeValue) {
         let utime = time_value_from_nanos(self.utime_ns);

@@ -374,13 +374,24 @@ impl FutexTable {
     /// No queue mutation while UP IRQs and preemption are excluded. Do
     /// not clone an entry or perform lazy garbage collection on a miss.
     #[inline]
-    pub(crate) fn empty_irq_off(&self, addr: usize, guard: &kernel_guard::NoPreemptIrqSave) -> bool {
-        if self.len.load(Ordering::Relaxed) == 0 { return true; }
-        // SAFETY: called on syscall entry with no map guard held. No
-        // scheduler or user-memory calls occur inside the borrow.
-        unsafe { self.map.with_irq_guard(guard, |map| {
-            map.get(&addr).is_none_or(|entry| entry.wq.is_empty())
-        }) }
+    pub(crate) fn wake_irq_off(
+        &self, addr: usize, count: usize, guard: &kernel_guard::NoPreemptIrqSave,
+    ) -> usize {
+        if self.len.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        // SAFETY: called on syscall entry with no map guard held.
+        // Drop the map borrow before calling wake() so unblock_owned_task runs cleanly.
+        let entry = unsafe {
+            self.map.with_irq_guard(guard, |map| match map.get(&addr) {
+                Some(entry) if !entry.wq.is_empty() => Some(entry.clone()),
+                _ => None,
+            })
+        };
+        match entry {
+            Some(entry) => entry.wq.wake(count, u32::MAX),
+            None => 0,
+        }
     }
 
     /// Gets the wait queue associated with a raw key address, without allocating

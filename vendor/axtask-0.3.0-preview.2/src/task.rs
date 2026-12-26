@@ -90,7 +90,7 @@ pub struct TaskInner {
     is_idle: bool,
     is_init: bool,
 
-    id: TaskId,
+    id: AtomicU64,
     park_state: AtomicU64,
     /// Used to indicate the CPU ID where the task is running or will run.
     cpu_id: AtomicU32,
@@ -230,8 +230,18 @@ impl TaskInner {
     }
 
     /// Gets the ID of the task.
-    pub const fn id(&self) -> TaskId {
-        self.id
+    #[inline(always)]
+    pub fn id(&self) -> TaskId {
+        TaskId(self.id.load(Ordering::Relaxed))
+    }
+
+    /// Assigns a fresh ID to a parked worker task before republishing it.
+    #[cfg(not(feature = "smp"))]
+    #[inline(always)]
+    pub fn renew_id(&self) -> TaskId {
+        let id = TaskId::new();
+        self.id.store(id.as_u64(), Ordering::Relaxed);
+        id
     }
 
     /// Clones the shared task name handle without allocating a `String`.
@@ -257,7 +267,7 @@ impl TaskInner {
 
     /// Get a combined string of the task ID and name.
     pub fn id_name(&self) -> alloc::string::String {
-        alloc::format!("Task({}, {:?})", self.id.as_u64(), self.name())
+        alloc::format!("Task({}, {:?})", self.id().as_u64(), self.name())
     }
 
     /// Wait for the task to exit, and return the exit code.
@@ -480,7 +490,7 @@ impl TaskInner {
     #[inline(always)]
     fn new_common(id: TaskId, name: Arc<str>) -> Self {
         Self {
-            id,
+            id: AtomicU64::new(id.as_u64()),
             name: SpinNoIrq::new(name),
             is_idle: false,
             is_init: false,
@@ -810,7 +820,7 @@ impl TaskInner {
 impl fmt::Debug for TaskInner {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("TaskInner")
-            .field("id", &self.id)
+            .field("id", &self.id())
             .field("name", &self.name)
             .field("state", &self.state())
             .finish()

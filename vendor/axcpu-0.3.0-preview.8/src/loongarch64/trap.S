@@ -3,11 +3,214 @@
 .global exception_entry_base
 exception_entry_base:
     csrwr   $sp, KSAVE_KSP
-    bnez    $sp, .Ltrap_entry
+    bnez    $sp, .Ltrap_entry_user
 
     csrrd   $sp, KSAVE_KSP
     addi.d  $sp, $sp, -{trapframe_size}
     b       .Ltrap_entry
+
+.Ltrap_entry_user:
+    STD     $t0, $sp, 12
+    STD     $t1, $sp, 13
+    csrrd   $t0, 0x5
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d  $t0, $t1, -2       // PIS: Store page invalid
+    beqz    $t0, .Lbase_try_anon
+    addi.d  $t0, $t1, -11      // Syscall
+    bnez    $t0, .Lbase_not_store_pf
+    // Ultra-fast in-assembly __NR_rt_sigprocmask (135) with sigsetsize == 8.
+    addi.d  $t0, $a7, -135
+    bnez    $t0, .Lbase_not_store_pf
+    addi.d  $t0, $a3, -8
+    bnez    $t0, .Lbase_not_store_pf
+    la.abs  $t0, AXCPU_SIGMASK_FAST
+    ld.d    $t1, $t0, 0
+    beqz    $t1, .Lbase_not_store_pf
+    STD     $t2, $sp, 14
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    // Validate optional set ($a1) and oldset ($a2) are 8B-aligned low user addresses.
+    beqz    $a1, 20f
+    andi    $t1, $a1, 7
+    bnez    $t1, .Lbase_anon_miss
+    srli.d  $t1, $a1, 38
+    bnez    $t1, .Lbase_anon_miss
+20:
+    beqz    $a2, 21f
+    andi    $t1, $a2, 7
+    bnez    $t1, .Lbase_anon_miss
+    srli.d  $t1, $a2, 38
+    bnez    $t1, .Lbase_anon_miss
+21:
+    ld.d    $t4, $t0, 8        // blocked_ptr
+    ld.d    $t5, $t4, 0        // old
+    // Prepare fault-safe user-access frame (save KSAVE_KSP in sp[3], PRMD/ERA in sp[32/33]).
+    csrrd   $t1, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $t1, $sp, 3
+    csrrd   $t1, LA_CSR_PRMD
+    STD     $t1, $sp, 32
+    csrrd   $t1, LA_CSR_ERA
+    STD     $t1, $sp, 33
+    move    $t2, $sp           // UserContext*
+    LDD     $sp, $sp, 0        // kernel stack for __ex_table safety
+    move    $t3, $t5           // default new = old
+    beqz    $a1, 22f
+201:
+    ld.d    $t1, $a1, 0
+    beqz    $a0, 23f           // SIG_BLOCK = 0
+    addi.d  $t3, $a0, -1
+    beqz    $t3, 24f           // SIG_UNBLOCK = 1
+    addi.d  $t3, $a0, -2
+    beqz    $t3, 25f           // SIG_SETMASK = 2
+    b       .Lbase_sigmask_fault
+23:
+    or      $t3, $t5, $t1
+    b       26f
+24:
+    andn    $t3, $t5, $t1
+    b       26f
+25:
+    move    $t3, $t1
+26:
+    // Clear SIGKILL (bit 8) and SIGSTOP (bit 18).
+    lu12i.w $t1, 0x40
+    ori     $t1, $t1, 0x100
+    andn    $t3, $t3, $t1
+    // If unblocking a bit while has_pending_local != 0, let Rust handle it.
+    andn    $t1, $t5, $t3
+    beqz    $t1, 22f
+    ld.d    $t1, $t0, 16       // pending_ptr
+    ld.bu   $t1, $t1, 0
+    bnez    $t1, .Lbase_sigmask_fault
+22:
+    beqz    $a2, 27f
+202:
+    st.d    $t5, $a2, 0
+27:
+    beqz    $a1, 28f
+    beq     $t3, $t5, 28f
+    st.d    $t3, $t4, 0
+28:
+    move    $sp, $t2
+    LDD     $t0, $sp, 3
+    csrwr   $t0, KSAVE_KSP
+    csrrd   $t1, LA_CSR_ERA
+    addi.d  $t1, $t1, 4
+    csrwr   $t1, LA_CSR_ERA
+    move    $a0, $zero
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    csrwr   $sp, KSAVE_KSP
+    ertn
+.Lbase_sigmask_fault:
+    move    $sp, $t2
+    LDD     $t0, $sp, 32
+    csrwr   $t0, LA_CSR_PRMD
+    LDD     $t0, $sp, 33
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 3
+    csrwr   $t0, KSAVE_KSP
+    b       .Lbase_anon_miss
+.pushsection __ex_table, "a"
+.balign 8
+.quad 201b, .Lbase_sigmask_fault
+.quad 202b, .Lbase_sigmask_fault
+.popsection
+
+.Lbase_try_anon:
+    la.abs  $t0, AXCPU_ANON_FAULT_FAST
+    ld.d    $t1, $t0, 0
+    beqz    $t1, .Lbase_not_store_pf
+    STD     $t2, $sp, 14
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    // Verify hardware PGDL (0x19) matches armed pt_root.
+    csrrd   $t1, 0x19
+    ld.d    $t2, $t0, 8
+    bne     $t1, $t2, .Lbase_anon_miss
+    // Check ring_len > 0.
+    ld.d    $t3, $t0, 24
+    beqz    $t3, .Lbase_anon_miss
+    // Compute 8-way slot pointer $t5 = &slots[(badv >> 21) & 7].
+    csrrd   $t1, 0x7
+    srli.d  $t2, $t1, 21
+    andi    $t5, $t2, 7
+    slli.d  $t5, $t5, 6
+    add.d   $t5, $t5, $t0
+    addi.d  $t5, $t5, 32
+    // Check slot.region == (badv >> 21).
+    ld.d    $t4, $t5, 16
+    bne     $t2, $t4, .Lbase_anon_miss
+    // Check slot.vma_start <= badv < slot.vma_end.
+    ld.d    $t2, $t5, 0
+    bltu    $t1, $t2, .Lbase_anon_miss
+    ld.d    $t2, $t5, 8
+    bgeu    $t1, $t2, .Lbase_anon_miss
+    // Check leaf_ptr[idx] == 0.
+    srli.d  $t2, $t1, 12
+    andi    $t2, $t2, 511
+    ld.d    $t4, $t5, 24
+    slli.d  $t2, $t2, 3
+    add.d   $t4, $t4, $t2
+    ld.d    $t2, $t4, 0
+    bnez    $t2, .Lbase_anon_miss
+    // Pop pre-zeroed frame pa from ring.
+    addi.d  $t3, $t3, -1
+    st.d    $t3, $t0, 24
+    ld.d    $t2, $t0, 16
+    slli.d  $t3, $t3, 3
+    add.d   $t2, $t2, $t3
+    ld.d    $t2, $t2, 0
+    // Compose LA64 leaf PTE: pa | slot.pte_flags (PFN starts at bit 12).
+    ld.d    $t3, $t5, 40
+    or      $t2, $t2, $t3
+    st.d    $t2, $t4, 0
+    // Update TableFrame.dirty bit if slot.dirty_ptr != 0.
+    ld.d    $t2, $t5, 32
+    beqz    $t2, 1f
+    srli.d  $t4, $t1, 16
+    andi    $t4, $t4, 31
+    ori     $t3, $zero, 1
+    sll.d   $t4, $t3, $t4
+    ld.w    $t3, $t2, 0
+    or      $t3, $t3, $t4
+    st.w    $t3, $t2, 0
+1:
+    // Drop the invalid TLB pair for (current ASID, badv).
+    dbar    0
+    csrrd   $t4, 0x18
+    andi    $t4, $t4, 0x3ff
+    invtlb  0x06, $t4, $t1
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    csrwr   $sp, KSAVE_KSP
+    ertn
+.Lbase_anon_miss:
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+.Lbase_not_store_pf:
+    PUSH_GENERAL_REGS_NO_T0_T1
+    csrrd   $t0, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    csrrd   $t1, LA_CSR_PRMD
+    csrrd   $t2, LA_CSR_ERA
+    STD     $t0, $sp, 3
+    STD     $t1, $sp, 32
+    STD     $t2, $sp, 33
+    b       .Ltrap_after_save
 
 .balign 4096
 exception_entry_fast:
@@ -1262,6 +1465,7 @@ exception_entry_fast:
     STD     $t0, $sp, 3
     STD     $t1, $sp, 32    // prmd
     STD     $t2, $sp, 33    // era
+.Ltrap_after_save:
 
     .if {lazy_fp}
     csrrd   $t0, 0x5

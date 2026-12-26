@@ -15,6 +15,92 @@ pub mod trap;
 #[cfg(feature = "uspace")]
 mod uspace_common;
 
+/// One 64-byte slot for the 4-way direct-mapped (`region & 3`) anonymous
+/// store page-fault fast cache.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AnonLeafSlot {
+    /// Page-aligned inclusive start of the cached private anon RW 4K VMA.
+    pub vma_start: usize,
+    /// Page-aligned exclusive end of the cached private anon RW 4K VMA.
+    pub vma_end: usize,
+    /// Cached 2 MiB region (`va >> 21`), or `usize::MAX` if empty.
+    pub region: usize,
+    /// Direct-mapped kernel VA of the 4 KiB leaf page table (512 x 8-byte PTEs).
+    pub leaf_ptr: usize,
+    /// Pointer to `TableFrame.dirty: u32`, or 0 if `owned_tables` is `None`.
+    pub dirty_ptr: usize,
+    /// Precomputed hardware leaf PTE attribute bits for `pa = 0`.
+    pub pte_flags: usize,
+    /// Padding to 64 bytes for shift-only indexing in `trap.S`.
+    pub _pad: [usize; 2],
+}
+
+impl AnonLeafSlot {
+    const EMPTY: Self = Self {
+        vma_start: 0,
+        vma_end: 0,
+        region: usize::MAX,
+        leaf_ptr: 0,
+        dirty_ptr: 0,
+        pte_flags: 0,
+        _pad: [0; 2],
+    };
+}
+
+/// Shared ABI state for single-CPU in-assembly anonymous store page-fault fast path.
+#[repr(C)]
+pub struct AnonFaultFast {
+    /// Non-zero iff armed and safe to consume on the current CPU.
+    pub valid: usize,
+    /// Expected hardware page-table root (`satp` on RV64, `PGDL` on LA64).
+    pub pt_root: usize,
+    /// Pointer to the pre-zeroed 4 KiB physical frame address stack.
+    pub ring_ptr: usize,
+    /// Current number of pre-zeroed frames available in the stack.
+    pub ring_len: usize,
+    /// Eight 64-byte leaf slots indexed by `(va >> 21) & 7`.
+    pub slots: [AnonLeafSlot; 8],
+}
+
+/// Global single-CPU state read by `trap.S` on user store page faults.
+#[unsafe(no_mangle)]
+pub static mut AXCPU_ANON_FAULT_FAST: AnonFaultFast = AnonFaultFast {
+    valid: 0,
+    pt_root: 0,
+    ring_ptr: 0,
+    ring_len: 0,
+    slots: [AnonLeafSlot::EMPTY; 8],
+};
+
+/// Shared ABI state for single-CPU in-assembly `rt_sigprocmask` fast path.
+#[repr(C)]
+pub struct SigmaskFast {
+    /// Non-zero iff armed for the currently executing thread.
+    pub valid: usize,
+    /// Pointer to `ThreadSignalManager::blocked: AtomicU64`.
+    pub blocked_ptr: usize,
+    /// Pointer to `ThreadSignalManager::has_pending_local: AtomicBool`.
+    pub pending_ptr: usize,
+}
+
+/// Global single-CPU state read by `trap.S` on `rt_sigprocmask` (135).
+#[unsafe(no_mangle)]
+pub static mut AXCPU_SIGMASK_FAST: SigmaskFast = SigmaskFast {
+    valid: 0,
+    blocked_ptr: 0,
+    pending_ptr: 0,
+};
+
+/// Disarm the in-assembly anonymous store page-fault fast path.
+#[inline(always)]
+pub fn anon_fault_disarm() {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    unsafe {
+        core::ptr::write_volatile(&raw mut AXCPU_ANON_FAULT_FAST.valid, 0);
+    }
+}
+
 /// Lightweight profiling counters for CPU-level operations.
 #[cfg(feature = "profile")]
 pub mod profile {

@@ -250,9 +250,11 @@ pub struct Thread {
     vfork: Option<Arc<VforkDone>>,
     /// Only a thread pidfd needs exit state that outlives the task.
     exit_watch: SpinNoIrq<Option<ThreadExitWatch>>,
+    pub(crate) pool_eligible: AtomicBool,
+    pub(crate) park_state: AtomicU8,
     // Only the clone creator (before registration) and the new task's
     // entry point use this slot. Its storage follows the Thread allocation.
-    initial: SpinNoIrq<Option<(axhal::uspace::UserContext, usize)>>,
+    pub(crate) initial: AssumeSync<core::cell::UnsafeCell<Option<(axhal::uspace::UserContext, usize)>>>,
     /// Per-thread profiling state (zero-sized when `profile` feature is disabled).
     #[allow(dead_code)]
     pub(crate) profile: crate::profile::ThreadProfileState,
@@ -349,7 +351,9 @@ impl Thread {
             pipe_word: AtomicU64::new(0),
             pipe_len: AtomicU8::new(0),
             exit_watch: SpinNoIrq::new(None),
-            initial: SpinNoIrq::new(None),
+            pool_eligible: AtomicBool::new(false),
+            park_state: AtomicU8::new(0),
+            initial: AssumeSync(core::cell::UnsafeCell::new(None)),
             profile: crate::profile::ThreadProfileState::new(),
         });
         ThreadSlot(Some(slot))
@@ -443,7 +447,8 @@ impl Thread {
 
     /// Serialize first pidfd creation with exit, and publish the flag before
     /// waking pollers. No callback runs while the watch lock is held.
-    pub fn set_exit(&self) {
+    /// Returns `true` if a pidfd watcher existed.
+    pub fn set_exit(&self) -> bool {
         let watch = {
             let mut slot = self.exit_watch.lock();
             if let Some(watch) = slot.as_ref() {
@@ -454,7 +459,21 @@ impl Thread {
         };
         if let Some(watch) = watch {
             watch.event.wake();
+            true
+        } else {
+            false
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_exit_for_reuse(&self) {
+        self.exit.store(false, Ordering::Relaxed);
+        self.pool_eligible.store(false, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_vfork(&self) -> bool {
+        self.vfork.is_some()
     }
 
     /// Check if the thread is accessing user memory.
@@ -473,6 +492,43 @@ impl Thread {
     }
 }
 
+#[repr(C)]
+struct SigmaskFast {
+    valid: usize,
+    blocked_ptr: usize,
+    pending_ptr: usize,
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+unsafe extern "C" {
+    static mut AXCPU_SIGMASK_FAST: SigmaskFast;
+}
+
+#[inline(always)]
+fn arm_sigmask_fast(thr: &Thread) {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if axtask::SINGLE_CPU {
+        let (blocked_ptr, pending_ptr) = thr.signal.blocked_and_pending_ptrs();
+        unsafe {
+            let sm = &raw mut AXCPU_SIGMASK_FAST;
+            core::ptr::write_volatile(&raw mut (*sm).blocked_ptr, blocked_ptr as usize);
+            core::ptr::write_volatile(&raw mut (*sm).pending_ptr, pending_ptr as usize);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+            core::ptr::write_volatile(&raw mut (*sm).valid, 1);
+        }
+    }
+}
+
+#[inline(always)]
+fn disarm_sigmask_fast() {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if axtask::SINGLE_CPU {
+        unsafe {
+            core::ptr::write_volatile(&raw mut AXCPU_SIGMASK_FAST.valid, 0);
+        }
+    }
+}
+
 #[extern_trait]
 impl TaskExt for ThreadSlot {
     fn on_switch_to(&self, next: &Self) {
@@ -482,17 +538,20 @@ impl TaskExt for ThreadSlot {
             // passing through the global scope or querying either key twice.
             unsafe { ActiveScope::set(&next.proc_data.scope) };
         }
+        arm_sigmask_fast(next);
         crate::profile::on_task_enter(next);
     }
 
     fn on_enter(&self) {
         // The running thread owns ProcessData. Its scope is immutable after fork.
         unsafe { ActiveScope::set(&self.proc_data.scope) };
+        arm_sigmask_fast(self);
         crate::profile::on_task_enter(self);
     }
 
     fn on_leave(&self) {
         crate::profile::on_task_leave(self);
+        disarm_sigmask_fast();
         ActiveScope::set_global();
     }
 }

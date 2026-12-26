@@ -33,15 +33,137 @@ pub fn new_user_task_shared(
 
 impl super::Thread {
     pub(crate) fn prepare_start(&self, ctx: UserContext, set_child_tid: usize) {
-        *self.initial.lock() = Some((ctx, set_child_tid));
+        // SAFETY: called exclusively by the clone creator before the child is published.
+        unsafe { *self.initial.0.get() = Some((ctx, set_child_tid)); }
     }
+}
+
+const WORKER_POOL_CAP: usize = 8;
+
+struct WorkerPool {
+    slots: [Option<axtask::AxTaskRef>; WORKER_POOL_CAP],
+    len: usize,
+}
+
+static WORKER_POOL: kspin::SpinNoIrq<WorkerPool> = kspin::SpinNoIrq::new(WorkerPool {
+    slots: [const { None }; WORKER_POOL_CAP],
+    len: 0,
+});
+
+pub(crate) fn drain_worker_pool_for_proc(proc_data: &Arc<super::ProcessData>) {
+    if !axtask::SINGLE_CPU {
+        return;
+    }
+    let mut to_wake: [Option<axtask::AxTaskRef>; WORKER_POOL_CAP] = [const { None }; WORKER_POOL_CAP];
+    let mut count = 0;
+    {
+        let mut pool = WORKER_POOL.lock();
+        let mut i = 0;
+        while i < pool.len {
+            let match_proc = pool.slots[i]
+                .as_ref()
+                .is_some_and(|t| Arc::ptr_eq(&t.as_thread().proc_data, proc_data));
+            if match_proc {
+                pool.len -= 1;
+                let last = pool.len;
+                let task = pool.slots[i].take();
+                if i != last {
+                    pool.slots[i] = pool.slots[last].take();
+                }
+                to_wake[count] = task;
+                count += 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for task in to_wake[..count].iter_mut().filter_map(Option::take) {
+        task.as_thread()
+            .park_state
+            .store(2, core::sync::atomic::Ordering::Release);
+        axtask::unblock_owned_task(task);
+    }
+}
+
+pub(crate) fn take_pooled_worker(
+    proc_data: &Arc<super::ProcessData>,
+    files: &crate::file::SharedFileTable,
+) -> Option<axtask::AxTaskRef> {
+    let mut pool = WORKER_POOL.lock();
+    let mut i = pool.len;
+    while i > 0 {
+        i -= 1;
+        let matches = pool.slots[i].as_ref().is_some_and(|t| {
+            let thr = t.as_thread();
+            Arc::ptr_eq(&thr.proc_data, proc_data)
+                && Arc::ptr_eq(&*thr.file_table.read(), files)
+        });
+        if matches {
+            pool.len -= 1;
+            let last = pool.len;
+            let task = pool.slots[i].take()?;
+            if i != last {
+                pool.slots[i] = pool.slots[last].take();
+            }
+            return Some(task);
+        }
+    }
+    None
+}
+
+fn try_park_worker(curr: &axtask::CurrentTask) -> bool {
+    if !axtask::SINGLE_CPU {
+        return false;
+    }
+    let thr = curr.as_thread();
+    if !thr.pool_eligible.swap(false, core::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    thr.park_state.store(0, core::sync::atomic::Ordering::Relaxed);
+    let parked = axtask::park_with(&WORKER_POOL, |task, pool| {
+        let len = pool.len;
+        if len >= WORKER_POOL_CAP {
+            return false;
+        }
+        pool.slots[len] = Some(task.clone());
+        pool.len = len + 1;
+        true
+    });
+    if !parked {
+        // Remove ourselves if park_with aborted before blocking took effect.
+        let mut pool = WORKER_POOL.lock();
+        let mut i = pool.len;
+        while i > 0 {
+            i -= 1;
+            if pool.slots[i]
+                .as_ref()
+                .is_some_and(|t| t.id() == curr.id())
+            {
+                pool.len -= 1;
+                let last = pool.len;
+                pool.slots[i] = None;
+                if i != last {
+                    pool.slots[i] = pool.slots[last].take();
+                }
+                break;
+            }
+        }
+        return false;
+    }
+    thr.park_state.swap(0, core::sync::atomic::Ordering::Relaxed) == 1
 }
 
 pub(crate) fn new_clone_task(name: Arc<str>) -> TaskInner {
     fn start() {
         let curr = axtask::current();
-        let (ctx, tid) = curr.as_thread().initial.lock().take().unwrap();
-        run_user_task(ctx, tid);
+        loop {
+            // SAFETY: read once exclusively by the newly scheduled child after publication.
+            let (ctx, tid) = unsafe { (*curr.as_thread().initial.0.get()).take().unwrap() };
+            run_user_task(ctx, tid);
+            if !try_park_worker(&curr) {
+                break;
+            }
+        }
     }
     TaskInner::new_shared(start, name, crate::config::KERNEL_STACK_SIZE)
 }
@@ -1294,6 +1416,63 @@ fn run_file_calls(
     }
 }
 
+/// Bounded consecutive-call fast loop for `DirectMemFile` read/write/short-writev.
+/// Holds the inode position and memory-file locks once across up to 32 calls.
+#[inline(never)]
+fn run_direct_mem_calls(
+    curr: &axtask::CurrentTask,
+    thr: &super::Thread,
+    uctx: &mut UserContext,
+    guard: &NoPreemptIrqSave,
+    file: &crate::file::File,
+) -> Result<(), UserExit> {
+    use syscalls::Sysno;
+    let fd = uctx.arg0() as i32;
+    let mut burst = file.inner().try_begin_direct_mem_burst();
+    let mut remaining = 32usize;
+    loop {
+        if remaining == 0
+            || return_pending(curr, thr)
+            || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            drop(burst);
+            return Err(UserExit::Trap(ReturnReason::Syscall));
+        }
+        remaining -= 1;
+        let nr = uctx.sysno();
+        let accounting = crate::profile::SyscallGuard::enter(nr);
+        let done = if let Some(b) = burst.as_mut() {
+            crate::syscall::direct_mem_burst_io(b, uctx, guard)
+        } else {
+            crate::syscall::direct_mem_file_io(file, uctx, guard)
+        };
+        let Some(n) = done else {
+            drop(burst);
+            return Err(UserExit::Retry(accounting));
+        };
+        crate::profile::record_syscall_entry(true);
+        uctx.set_retval(n);
+        let reason = {
+            let _user_prof = crate::profile::UserGuard::enter();
+            // SAFETY: the same UP guard still excludes scheduling and fd mutation.
+            unsafe { uctx.run_irq_off() }
+        };
+        if !matches!(reason, ReturnReason::Syscall) {
+            drop(burst);
+            return Err(UserExit::Trap(reason));
+        }
+        let next_nr = uctx.sysno();
+        if uctx.arg0() as i32 != fd
+            || (next_nr != Sysno::read as usize
+                && next_nr != Sysno::write as usize
+                && next_nr != Sysno::writev as usize)
+        {
+            drop(burst);
+            return Ok(());
+        }
+    }
+}
+
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
 #[inline(never)]
 fn run_user_fast_trap(
@@ -1465,6 +1644,7 @@ fn run_user(
             }
             if (is_file_op(uctx.sysno()) && (uctx.sysno() == Sysno::lseek as usize || uctx.arg2() > 64))
                 || uctx.sysno() == Sysno::readv as usize
+                || uctx.sysno() == Sysno::writev as usize
             {
                 // SAFETY: the table borrow under UP exclusion only clones
                 // an existing Arc. No reference to the table escapes.
@@ -1474,11 +1654,20 @@ fn run_user(
                         _ => None,
                     })
                 }.flatten();
-                if let Some(file) = pin
-                    && let Some(cache) = file.inner().resident()
-                    && let Err(exit) = run_file_calls(curr, thr, uctx, guard, &cache)
-                {
-                    return exit;
+                if let Some(file) = pin {
+                    if uctx.sysno() != Sysno::writev as usize
+                        && let Some(cache) = file.inner().resident()
+                    {
+                        if let Err(exit) = run_file_calls(curr, thr, uctx, guard, &cache) {
+                            return exit;
+                        }
+                    } else if uctx.sysno() != Sysno::lseek as usize
+                        && uctx.sysno() != Sysno::readv as usize
+                        && file.direct_memory()
+                        && let Err(exit) = run_direct_mem_calls(curr, thr, uctx, guard, &file)
+                    {
+                        return exit;
+                    }
                 }
             }
             // run_file_calls may have reached a different syscall.

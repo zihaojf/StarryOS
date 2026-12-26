@@ -151,6 +151,9 @@ pub(crate) fn try_anon_syscall(
         if prot.intersects(MmapProt::GROWDOWN | MmapProt::GROWSUP) {
             return Some(Err(AxError::InvalidInput));
         }
+        if let Some(res) = space.try_protect_simple_anon(start, length, prot.into()) {
+            return Some(res.map(|()| 0));
+        }
         if !space.simple_anon_edit(start, length, true) {
             return None;
         }
@@ -159,6 +162,12 @@ pub(crate) fn try_anon_syscall(
     let discard = nr == Sysno::madvise as usize && ctx.arg2() as i32 == MADV_DONTNEED as i32;
     if discard && length > 64 * 4096 {
         return space.try_sparse_anon_discard(start, length).map(|r| r.map(|()| 0));
+    }
+    if !discard
+        && nr == Sysno::munmap as usize
+        && let Some(res) = space.try_unmap_simple_anon(start, length)
+    {
+        return Some(res.map(|()| 0));
     }
     if (!discard && nr != Sysno::munmap as usize) || !space.simple_anon_edit(start, length, discard) {
         return None;

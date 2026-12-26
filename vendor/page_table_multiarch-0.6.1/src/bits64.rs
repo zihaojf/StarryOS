@@ -212,7 +212,8 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         assert!(addr.is_multiple_of(PAGE_SIZE_4K) && end.is_multiple_of(PAGE_SIZE_4K));
 
         'search: while addr < end {
-            let mut table = self.table_of(self.root_paddr);
+            let mut frame = self.root_paddr;
+            let mut table = self.table_of(frame);
             for level in (1..M::LEVELS).rev() {
                 let shift = 12 + 9 * level;
                 let index = (addr >> shift) & (ENTRY_COUNT - 1);
@@ -225,19 +226,35 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
                     addr = boundary;
                     continue 'search;
                 }
-                table = self.table_of(entry.paddr());
+                frame = entry.paddr();
+                table = self.table_of(frame);
             }
 
             let index = p1_index(addr);
             let count = ((end - addr) / PAGE_SIZE_4K).min(ENTRY_COUNT - index);
+            let dirty = self.leaf_dirty(frame);
+            if dirty == 0 {
+                addr += count * PAGE_SIZE_4K;
+                continue;
+            }
             let leaves = &table[index..index + count];
-            if let Some(first) = leaves.iter().position(|entry| !entry.is_unused()) {
-                let run = leaves[first..]
-                    .iter()
-                    .take_while(|entry| !entry.is_unused())
-                    .count();
-                let first = addr + first * PAGE_SIZE_4K;
-                return Some((first.into(), (first + run * PAGE_SIZE_4K).into()));
+            let mut off = 0usize;
+            while off < count {
+                let pte_idx = index + off;
+                let g = pte_idx / 16;
+                if (dirty & (1u32 << g)) == 0 {
+                    off += (16 - (pte_idx & 15)).min(count - off);
+                    continue;
+                }
+                if !leaves[off].is_unused() {
+                    let run = leaves[off..]
+                        .iter()
+                        .take_while(|entry| !entry.is_unused())
+                        .count();
+                    let first = addr + off * PAGE_SIZE_4K;
+                    return Some((first.into(), (first + run * PAGE_SIZE_4K).into()));
+                }
+                off += 1;
             }
             addr += count * PAGE_SIZE_4K;
         }
@@ -328,6 +345,39 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         let Some(pa) = supply() else { return false };
         *entry = PTE::new_page(pa.align_down(PageSize::Size4K), flags, false);
         true
+    }
+
+    /// Return raw pointers for the single-CPU in-assembly anonymous store
+    /// page-fault fast path: `(region, leaf_ptr, dirty_ptr, pte_flags)`.
+    #[inline]
+    pub fn leaf_hint_raw(
+        &mut self,
+        va: M::VirtAddr,
+        flags: MappingFlags,
+    ) -> Option<(usize, usize, usize, usize)> {
+        if M::FLUSH_ON_MAP {
+            return None;
+        }
+        let addr = va.into();
+        #[cfg(feature = "copy-from")]
+        if self.lent_subtrees.load(core::sync::atomic::Ordering::Acquire)
+            || self.borrowed_entries.get((addr >> (12 + 9 * (M::LEVELS - 1))) & (ENTRY_COUNT - 1))
+        {
+            return None;
+        }
+        let region = addr >> 21;
+        let slot = region & 3;
+        let hint = self.leaves.as_ref().filter(|s| s[slot].region == region)?[slot];
+        let leaf_ptr = H::phys_to_virt(hint.frame).as_usize();
+        let dirty_ptr = match &mut self.owned_tables {
+            Some(tables) => {
+                debug_assert_eq!(tables[hint.owner].frame, hint.frame);
+                core::ptr::addr_of_mut!(tables[hint.owner].dirty) as usize
+            }
+            None => 0,
+        };
+        let pte_flags = PTE::new_page(PhysAddr::from(0), flags, false).bits() as usize;
+        Some((region, leaf_ptr, dirty_ptr, pte_flags))
     }
 
     /// Gets a cursor to modify the page table.
@@ -534,6 +584,18 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     // The inline list covers small, unshared trees. Mark one range per
     // mapping operation, including failed partial inserts. A borrowed subtree
     // is freed by its lender using the uncached recursive path.
+    #[inline]
+    fn leaf_dirty(&self, frame: PhysAddr) -> u32 {
+        match &self.owned_tables {
+            Some(tables) => tables
+                .iter()
+                .rev()
+                .find(|t| t.frame == frame)
+                .map_or(u32::MAX, |t| t.dirty),
+            None => u32::MAX,
+        }
+    }
+
     #[inline]
     fn mark_written(&mut self, entry: &PTE, count: usize) {
         let Some(tables) = &mut self.owned_tables else { return };

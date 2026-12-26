@@ -813,16 +813,41 @@ struct CowFile {
 /// Copy-on-write mapping backend.
 ///
 /// This corresponds to the `MAP_PRIVATE` flag.
-#[derive(Clone)]
 pub struct CowBackend {
     start: VirtAddr,
     size: PageSize,
     file: Option<Arc<CowFile>>,
+    /// Non-zero when `[area.start(), guard_end)` is an untouched PROT_NONE
+    /// guard prefix folded into this anonymous 4K VMA.
+    guard_end: core::sync::atomic::AtomicUsize,
+}
+
+impl Clone for CowBackend {
+    fn clone(&self) -> Self {
+        Self {
+            start: self.start,
+            size: self.size,
+            file: self.file.clone(),
+            guard_end: core::sync::atomic::AtomicUsize::new(
+                self.guard_end.load(Ordering::Relaxed),
+            ),
+        }
+    }
 }
 
 impl CowBackend {
     pub fn is_anonymous(&self) -> bool {
         self.file.is_none()
+    }
+
+    #[inline(always)]
+    pub(in crate::mm::aspace) fn guard_end(&self) -> usize {
+        self.guard_end.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(in crate::mm::aspace) fn set_guard_end(&self, end: usize) {
+        self.guard_end.store(end, Ordering::Relaxed);
     }
 
     /// The caller has checked that this entire aligned extent lies in one
@@ -1017,6 +1042,37 @@ impl CowBackend {
                 Ok(())
             });
         }
+        // Fast path for small regions (e.g. thread stacks <= 256 KiB):
+        // avoid zero-initializing a buffer, avoid a 4 KiB SmallVec<[usize; 512]>,
+        // and skip SmallVec::push capacity/spill branches on every leaf PTE.
+        const SMALL_PAGES: usize = 64;
+        if range.size() <= SMALL_PAGES * 4096 {
+            use core::mem::MaybeUninit;
+            let mut frames = [const { MaybeUninit::<usize>::uninit() }; SMALL_PAGES];
+            let mut count = 0usize;
+            let result = pt.unmap_mixed_range(
+                range.start,
+                range.end,
+                |pa| {
+                    if count < SMALL_PAGES {
+                        frames[count].write(pa.as_usize());
+                        count += 1;
+                    }
+                },
+                None,
+            );
+            pt.flush();
+            if count != 0 {
+                // SAFETY: frames[..count] were initialized by the callback above.
+                let slice = unsafe {
+                    core::slice::from_raw_parts_mut(frames.as_mut_ptr().cast::<usize>(), count)
+                };
+                let free = Self::release_batch(slice);
+                global_allocator().dealloc_pages_4k_batch(&slice[..free], UsageKind::VirtMem);
+            }
+            result?;
+            return Ok(());
+        }
         // Bound metadata under pressure. One inline batch covers a whole
         // leaf table. Larger batches are optional and never split a THP.
         let mut frames = SmallVec::<[usize; THP_PAGES]>::new();
@@ -1035,8 +1091,20 @@ impl CowBackend {
                     end = (start + frames.capacity() * 4096).align_down(THP);
                 }
             }
+            let cap = frames.capacity();
             let result = pt.unmap_mixed_range(start, end,
-                |pa| frames.push(pa.as_usize()),
+                |pa| {
+                    if frames.len() < cap {
+                        // SAFETY: len < cap was just checked, so push cannot reallocate.
+                        unsafe {
+                            let len = frames.len();
+                            frames.as_mut_ptr().add(len).write(pa.as_usize());
+                            frames.set_len(len + 1);
+                        }
+                    } else {
+                        frames.push(pa.as_usize());
+                    }
+                },
                 Some(&mut |pa| huge.push(pa)));
             // The cursor selects targeted fences for up to 32 translations
             // and a single address-space invalidation above that threshold.
@@ -1776,6 +1844,7 @@ impl Backend {
                 elf_pages: None,
                 elf_ws: None,
             })),
+            guard_end: core::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -1802,6 +1871,7 @@ impl Backend {
             start,
             size,
             file: None,
+            guard_end: core::sync::atomic::AtomicUsize::new(0),
         })
     }
 }

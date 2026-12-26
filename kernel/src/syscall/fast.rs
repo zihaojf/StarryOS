@@ -4,7 +4,7 @@ use axerrno::AxError;
 use axhal::uspace::UserContext;
 use axio::SeekFrom;
 use kernel_guard::NoPreemptIrqSave;
-use linux_raw_sys::general::{FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
+use linux_raw_sys::general::{FUTEX_WAIT, FUTEX_WAIT_PRIVATE, FUTEX_WAKE, FUTEX_WAKE_PRIVATE};
 use syscalls::Sysno;
 
 use super::{sys_getpid, sys_getppid, sys_gettid};
@@ -150,7 +150,7 @@ pub(crate) fn try_irq_off(
         let addr = uctx.arg0();
         if addr & 3 != 0 { return None; }
         match uctx.arg1() as u32 {
-            FUTEX_WAIT_PRIVATE if uctx.arg3() == 0 => {
+            FUTEX_WAIT | FUTEX_WAIT_PRIVATE if uctx.arg3() == 0 => {
                 let mut bytes = [0u8; 4];
                 if !read_resident_guarded(addr as _, &mut bytes, guard)
                     || u32::from_ne_bytes(bytes) == uctx.arg2() as u32
@@ -159,7 +159,24 @@ pub(crate) fn try_irq_off(
                 }
                 Err(AxError::WouldBlock)
             }
-            FUTEX_WAKE_PRIVATE if thr.proc_data.memory.read().futex_table.empty_irq_off(addr, guard) => Ok(0),
+            FUTEX_WAKE_PRIVATE => {
+                let woke = thr
+                    .proc_data
+                    .memory
+                    .read()
+                    .futex_table
+                    .wake_irq_off(addr, uctx.arg2(), guard);
+                Ok(woke as isize)
+            }
+            FUTEX_WAKE if !crate::task::has_shared_futex_tables() => {
+                let woke = thr
+                    .proc_data
+                    .memory
+                    .read()
+                    .futex_table
+                    .wake_irq_off(addr, uctx.arg2(), guard);
+                Ok(woke as isize)
+            }
             _ => return None,
         }
     } else if nr == Sysno::lseek as usize {
@@ -427,6 +444,164 @@ fn scalar_io(
         file.read_device(buf, len, guard)?
     };
     Some(FastCall::Done(result.map(|n| n as isize)))
+}
+
+/// Locked-once read/write/short-writev on a `DirectMemBurst`.
+#[inline]
+pub(crate) fn direct_mem_burst_io(
+    burst: &mut axfs::DirectMemBurst<'_>,
+    uctx: &UserContext,
+    guard: &NoPreemptIrqSave,
+) -> Option<usize> {
+    use crate::mm::{read_resident_top_level, read_resident_words, write_resident_top_level};
+    use memory_addr::PAGE_SIZE_4K;
+
+    let nr = uctx.sysno();
+    if nr == Sysno::read as usize {
+        let buf = uctx.arg1() as *mut u8;
+        let len = uctx.arg2();
+        let count = burst.io(false, len, |off, bytes| {
+            write_resident_top_level(buf.wrapping_add(off), bytes, guard)
+        })?;
+        crate::profile::memory_io();
+        return Some(count);
+    }
+    if nr == Sysno::write as usize {
+        let buf = uctx.arg1() as *const u8;
+        let len = uctx.arg2();
+        let count = burst.io(true, len, |off, bytes| {
+            read_resident_top_level(buf.wrapping_add(off), bytes, guard)
+        })?;
+        crate::profile::memory_io();
+        return Some(count);
+    }
+    if nr != Sysno::writev as usize {
+        return None;
+    }
+    let count = uctx.arg2();
+    if !(1..=2).contains(&count) {
+        return None;
+    }
+    let addr = uctx.arg1();
+    let mut raw = [0usize; 4];
+    let bytes = bytemuck::cast_slice_mut::<usize, u8>(&mut raw[..2 * count]);
+    if !read_resident_words(addr as _, bytes, guard) {
+        return None;
+    }
+    let [first, n, second, m] = raw;
+    let len = n.checked_add(m)?;
+    if len == 0 || len > 4 * PAGE_SIZE_4K {
+        return None;
+    }
+    if n == 0 || m == 0 || first.checked_add(n)? == second {
+        let base = if n == 0 { second } else { first };
+        if len > PAGE_SIZE_4K - (base & (PAGE_SIZE_4K - 1)) {
+            return None;
+        }
+        let written = burst.io(true, len, |off, dst| {
+            read_resident_top_level((base as *const u8).wrapping_add(off), dst, guard)
+        })?;
+        crate::profile::memory_io();
+        return Some(written);
+    }
+    if m <= size_of::<usize>() {
+        let mut word = [0u8; size_of::<usize>()];
+        let trailer = word.get_mut(..m)?;
+        if !read_resident_top_level(second as _, trailer, guard) {
+            return None;
+        }
+        let written = burst.io(true, len, |off, dst| {
+            let (head, tail) = dst.split_at_mut(n.saturating_sub(off).min(dst.len()));
+            if !head.is_empty() && !read_resident_top_level((first + off) as _, head, guard) {
+                return false;
+            }
+            let start = off.saturating_sub(n);
+            tail.copy_from_slice(&trailer[start..start + tail.len()]);
+            true
+        })?;
+        crate::profile::memory_io();
+        return Some(written);
+    }
+    None
+}
+
+/// Direct nonblocking read/write/short-writev on an already-resolved
+/// `DirectMemFile` open description. Skips repeated descriptor lookups
+/// and generic syscall dispatch inside `run_direct_mem_calls`.
+#[inline]
+pub(crate) fn direct_mem_file_io(
+    file: &File, uctx: &UserContext, guard: &NoPreemptIrqSave,
+) -> Option<usize> {
+    use crate::mm::{read_resident_top_level, read_resident_words, write_resident_top_level};
+    use memory_addr::PAGE_SIZE_4K;
+
+    let nr = uctx.sysno();
+    if nr == Sysno::read as usize {
+        let buf = uctx.arg1() as *mut u8;
+        let len = uctx.arg2();
+        let count = file.inner().try_resident_memory_io(false, len, |off, bytes| {
+            write_resident_top_level(buf.wrapping_add(off), bytes, guard)
+        })?;
+        crate::profile::memory_io();
+        return Some(count);
+    }
+    if nr == Sysno::write as usize {
+        let buf = uctx.arg1() as *const u8;
+        let len = uctx.arg2();
+        let count = file.inner().try_resident_memory_io(true, len, |off, bytes| {
+            read_resident_top_level(buf.wrapping_add(off), bytes, guard)
+        })?;
+        crate::profile::memory_io();
+        return Some(count);
+    }
+    if nr != Sysno::writev as usize {
+        return None;
+    }
+    let count = uctx.arg2();
+    if !(1..=2).contains(&count) {
+        return None;
+    }
+    let addr = uctx.arg1();
+    let mut raw = [0usize; 4];
+    let bytes = bytemuck::cast_slice_mut::<usize, u8>(&mut raw[..2 * count]);
+    if !read_resident_words(addr as _, bytes, guard) {
+        return None;
+    }
+    let [first, n, second, m] = raw;
+    let len = n.checked_add(m)?;
+    if len == 0 || len > 4 * PAGE_SIZE_4K {
+        return None;
+    }
+    if n == 0 || m == 0 || first.checked_add(n)? == second {
+        let base = if n == 0 { second } else { first };
+        if len > PAGE_SIZE_4K - (base & (PAGE_SIZE_4K - 1)) {
+            return None;
+        }
+        let written = file.inner().try_resident_memory_io(true, len, |off, dst| {
+            read_resident_top_level((base as *const u8).wrapping_add(off), dst, guard)
+        })?;
+        crate::profile::memory_io();
+        return Some(written);
+    }
+    if m <= size_of::<usize>() {
+        let mut word = [0u8; size_of::<usize>()];
+        let trailer = word.get_mut(..m)?;
+        if !read_resident_top_level(second as _, trailer, guard) {
+            return None;
+        }
+        let written = file.inner().try_resident_memory_io(true, len, |off, dst| {
+            let (head, tail) = dst.split_at_mut(n.saturating_sub(off).min(dst.len()));
+            if !head.is_empty() && !read_resident_top_level((first + off) as _, head, guard) {
+                return false;
+            }
+            let start = off.saturating_sub(n);
+            tail.copy_from_slice(&trailer[start..start + tail.len()]);
+            true
+        })?;
+        crate::profile::memory_io();
+        return Some(written);
+    }
+    None
 }
 
 // Snapshot a short trailer in a machine word. A failed user load cannot

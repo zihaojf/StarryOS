@@ -175,15 +175,6 @@ impl CloneArgs {
             None
         };
 
-        let mut new_uctx = *uctx;
-        if stack != 0 {
-            new_uctx.set_sp(stack);
-        }
-        if flags.contains(CloneFlags::SETTLS) {
-            new_uctx.set_tls(tls);
-        }
-        new_uctx.set_retval(0);
-
         let set_child_tid = if flags.contains(CloneFlags::CHILD_SETTID) {
             child_tid
         } else {
@@ -192,6 +183,80 @@ impl CloneArgs {
 
         let curr = current();
         let old_proc_data = &curr.as_thread().proc_data;
+
+        // Fast path on UP: reuse a parked CLONE_THREAD worker from the same
+        // process & file table without destroying/recreating TaskInner, kstack,
+        // Thread, SignalSlot, or Arc handles.
+        if axtask::SINGLE_CPU
+            && flags.contains(CloneFlags::THREAD | CloneFlags::VM | CloneFlags::FS | CloneFlags::FILES | CloneFlags::SIGHAND)
+            && !flags.contains(CloneFlags::PIDFD)
+            && !flags.contains(CloneFlags::VFORK)
+        {
+            let parent_files = curr.as_thread().file_table.read();
+            if let Some(task) = crate::task::take_pooled_worker(old_proc_data, &parent_files) {
+                drop(parent_files);
+                let tid = task.renew_id().as_u64() as Pid;
+                task.set_sched_param(curr.sched_policy(), curr.rt_priority());
+                task.set_sched_reset_on_fork(curr.sched_reset_on_fork());
+                if flags.contains(CloneFlags::PARENT_SETTID) && parent_tid != 0 {
+                    (parent_tid as *mut Pid).vm_write(tid).ok();
+                }
+                let thr = task.as_thread();
+                // Single copy of UserContext directly into initial slot.
+                let slot = unsafe { &mut *thr.initial.0.get() };
+                *slot = Some((*uctx, set_child_tid));
+                let dst_uctx = &mut slot.as_mut().unwrap().0;
+                if stack != 0 {
+                    dst_uctx.set_sp(stack);
+                }
+                if flags.contains(CloneFlags::SETTLS) {
+                    dst_uctx.set_tls(tls);
+                }
+                dst_uctx.set_retval(0);
+
+                // Reset per-thread state in place.
+                thr.clear_exit_for_reuse();
+                thr.set_clear_child_tid(if flags.contains(CloneFlags::CHILD_CLEARTID) {
+                    child_tid
+                } else {
+                    0
+                });
+                thr.set_robust_list_head(0);
+                thr.timer_state.store(crate::task::TimerState::Kernel as u8, core::sync::atomic::Ordering::Relaxed);
+                thr.timers_armed.store(false, core::sync::atomic::Ordering::Relaxed);
+                thr.real_timer_armed.store(false, core::sync::atomic::Ordering::Relaxed);
+                thr.time.borrow_mut().reset_fast();
+                // Keep credentials in sync without cloning Arc<[u32]> when unchanged.
+                {
+                    let src = curr.as_thread().credentials.read();
+                    let mut dst = thr.credentials.write();
+                    dst.uid = src.uid;
+                    dst.gid = src.gid;
+                    if !alloc::sync::Arc::ptr_eq(&dst.groups, &src.groups) {
+                        dst.groups = src.groups.clone();
+                    }
+                }
+                thr.signal.reset_for_reuse(tid);
+                let workers = old_proc_data.proc.add_thread_counted(tid);
+                add_thread_to_table(&task);
+                thr.park_state.store(1, core::sync::atomic::Ordering::Release);
+                axtask::unblock_owned_task(task);
+                let give_turn = axtask::SINGLE_CPU
+                    && workers.is_multiple_of(32) && workers != 0
+                    && curr.sched_policy() == axtask::SCHED_OTHER;
+                return Ok(CloneOutcome { tid: tid as _, give_turn });
+            }
+            drop(parent_files);
+        }
+
+        let mut new_uctx = *uctx;
+        if stack != 0 {
+            new_uctx.set_sp(stack);
+        }
+        if flags.contains(CloneFlags::SETTLS) {
+            new_uctx.set_tls(tls);
+        }
+        new_uctx.set_retval(0);
 
         let mut prepared = PreparedTask::from(new_clone_task(curr.clone_name()));
         let new_task = prepared.task_mut();

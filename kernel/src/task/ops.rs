@@ -346,17 +346,21 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     // them, even if task/stack reclamation is deferred for RT sleepers.
     // CLONE_FILES peers retain their own references. Destructors must run
     // outside the handle guard (they may wake another task).
-    static EMPTY_FILES: Lazy<crate::file::SharedFileTable> = Lazy::new(Default::default);
-    let files = {
-        let mut handle = thr.file_table.write();
-        core::mem::replace(&mut *handle, EMPTY_FILES.clone())
-    };
-    if let Some(mut table) = Arc::into_inner(files) {
-        table.get_mut().close_on_exit();
+    if Arc::strong_count(&*thr.file_table.read()) == 1 {
+        static EMPTY_FILES: Lazy<crate::file::SharedFileTable> = Lazy::new(Default::default);
+        let files = {
+            let mut handle = thr.file_table.write();
+            core::mem::replace(&mut *handle, EMPTY_FILES.clone())
+        };
+        if let Some(mut table) = Arc::into_inner(files) {
+            table.get_mut().close_on_exit();
+        }
     }
 
     let process = &thr.proc_data.proc;
-    if process.exit_thread(curr.id().as_u64() as Pid, exit_code) {
+    let was_last_thread = process.exit_thread(curr.id().as_u64() as Pid, exit_code);
+    if was_last_thread {
+        super::drain_worker_pool_for_proc(&thr.proc_data);
         process.exit();
         if let Some(parent) = process.parent() {
             if let Some(signo) = thr.proc_data.exit_signal {
@@ -380,7 +384,19 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             let _ = send_signal_to_thread(None, tid, Some(sig.clone()));
         }
     }
-    thr.set_exit();
+    let had_watch = thr.set_exit();
     thr.complete_vfork();
     TASK_TABLE.lock().remove(&(curr.id().as_u64() as Pid));
+    if axtask::SINGLE_CPU
+        && !group_exit
+        && !was_last_thread
+        && !had_watch
+        && !thr.has_vfork()
+        && !process.is_group_exited()
+    {
+        let shared_files = Arc::strong_count(&*thr.file_table.read()) > 1;
+        if shared_files {
+            thr.pool_eligible.store(true, Ordering::Relaxed);
+        }
+    }
 }

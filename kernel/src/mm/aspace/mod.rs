@@ -17,6 +17,138 @@ mod backend;
 
 pub use self::backend::*;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AnonLeafSlot {
+    vma_start: usize,
+    vma_end: usize,
+    region: usize,
+    leaf_ptr: usize,
+    dirty_ptr: usize,
+    pte_flags: usize,
+    _pad: [usize; 2],
+}
+
+#[repr(C)]
+struct AnonFaultFast {
+    valid: usize,
+    pt_root: usize,
+    ring_ptr: usize,
+    ring_len: usize,
+    slots: [AnonLeafSlot; 8],
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+unsafe extern "C" {
+    static mut AXCPU_ANON_FAULT_FAST: AnonFaultFast;
+}
+
+#[inline(always)]
+fn anon_fault_disarm() {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    unsafe {
+        let fast = &raw mut AXCPU_ANON_FAULT_FAST;
+        core::ptr::write_volatile(&raw mut (*fast).valid, 0);
+        core::ptr::write_volatile(&raw mut (*fast).pt_root, 0);
+    }
+}
+
+/// Synchronize an already-armed anonymous leaf slot when `map_brk` extends
+/// its adjacent writable anonymous 4K VMA in-place within the same 2 MiB region.
+#[inline(always)]
+fn extend_anon_fault_fast(start: VirtAddr, size: usize) {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    {
+        if size == 0 {
+            return;
+        }
+        let s = start.as_usize();
+        let Some(end) = s.checked_add(size) else { return };
+        let region_start = s >> 21;
+        let region_end = (end - 1) >> 21;
+        if region_start != region_end {
+            return;
+        }
+        let pt_root: usize;
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            core::arch::asm!("csrr {}, satp", out(reg) pt_root, options(nomem, nostack));
+        }
+        #[cfg(target_arch = "loongarch64")]
+        unsafe {
+            core::arch::asm!("csrrd {}, 0x19", out(reg) pt_root, options(nomem, nostack));
+        }
+        // SAFETY: SINGLE_CPU with interrupts disabled (NOWAIT brk fast path).
+        unsafe {
+            let fast = &raw mut AXCPU_ANON_FAULT_FAST;
+            if core::ptr::read_volatile(&raw const (*fast).valid) == 0
+                || core::ptr::read_volatile(&raw const (*fast).pt_root) != pt_root
+            {
+                return;
+            }
+            let slot = &raw mut (*fast).slots[region_start & 7];
+            if core::ptr::read_volatile(&raw const (*slot).region) == region_start
+                && core::ptr::read_volatile(&raw const (*slot).vma_end) == s
+            {
+                core::ptr::write_volatile(&raw mut (*slot).vma_end, end);
+            }
+        }
+    }
+}
+
+/// Install a pre-zeroed 4K anonymous writable page directly via the armed
+/// RV64 leaf slot without walking the page table or locking the allocator.
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn try_install_from_fast_slot_rv(page: VirtAddr) -> bool {
+    if !axtask::SINGLE_CPU || axtask::future::has_realtime_timer() {
+        return false;
+    }
+    let va = page.as_usize();
+    let region = va >> 21;
+    let idx = (va >> 12) & 511;
+    let pt_root: usize;
+    unsafe {
+        core::arch::asm!("csrr {}, satp", out(reg) pt_root, options(nomem, nostack));
+    }
+    // SAFETY: SINGLE_CPU with interrupts disabled and address space locked.
+    unsafe {
+        let fast = &raw mut AXCPU_ANON_FAULT_FAST;
+        if core::ptr::read_volatile(&raw const (*fast).valid) == 0
+            || core::ptr::read_volatile(&raw const (*fast).pt_root) != pt_root
+        {
+            return false;
+        }
+        let len = core::ptr::read_volatile(&raw const (*fast).ring_len);
+        if len == 0 {
+            return false;
+        }
+        let slot = &raw const (*fast).slots[region & 7];
+        if core::ptr::read_volatile(&raw const (*slot).region) != region
+            || va < core::ptr::read_volatile(&raw const (*slot).vma_start)
+            || va >= core::ptr::read_volatile(&raw const (*slot).vma_end)
+        {
+            return false;
+        }
+        let leaf = core::ptr::read_volatile(&raw const (*slot).leaf_ptr) as *mut usize;
+        let pte_ptr = leaf.add(idx);
+        if *pte_ptr != 0 {
+            return false;
+        }
+        let ring = core::ptr::read_volatile(&raw const (*fast).ring_ptr) as *const usize;
+        let new_len = len - 1;
+        let pa = *ring.add(new_len);
+        core::ptr::write_volatile(&raw mut (*fast).ring_len, new_len);
+        let pte_flags = core::ptr::read_volatile(&raw const (*slot).pte_flags);
+        *pte_ptr = ((pa >> 12) << 10) | pte_flags;
+        let dirty = core::ptr::read_volatile(&raw const (*slot).dirty_ptr) as *mut u32;
+        if !dirty.is_null() {
+            *dirty |= 1u32 << (idx >> 4);
+        }
+        true
+    }
+}
+
 // Avoid splitting 2 MiB leaves or iterating over an empty virtual reservation.
 // With no RT deadline this retains the single sparse walk for the entire VMA.
 #[inline]
@@ -94,6 +226,8 @@ pub struct AddrSpace {
     next_file_fault: Option<VirtAddr>,
     file_window: usize,
     fresh_anon: Option<VirtAddrRange>,
+    /// Number of anonymous 4K VMAs with a folded PROT_NONE guard prefix.
+    guard_vma_count: usize,
 }
 
 impl AddrSpace {
@@ -157,7 +291,59 @@ impl AddrSpace {
             next_file_fault: None,
             file_window: 4,
             fresh_anon: None,
+            guard_vma_count: 0,
         })
+    }
+
+    /// Materialize folded guard prefixes in `[start, end)` into real PROT_NONE VMAs.
+    #[inline(always)]
+    fn materialize_guards_in_range(&mut self, start: VirtAddr, end: VirtAddr) -> AxResult {
+        if self.guard_vma_count == 0 {
+            return Ok(());
+        }
+        self.materialize_guards_slow(start, end)
+    }
+
+    #[inline(never)]
+    fn materialize_guards_slow(&mut self, start: VirtAddr, end: VirtAddr) -> AxResult {
+        let mut to_split: alloc::vec::Vec<(VirtAddr, VirtAddr)> = alloc::vec::Vec::new();
+        if let Some(first) = self.areas.find(start)
+            && first.start() < end
+            && let Backend::Cow(cow) = first.backend()
+        {
+            let ge = cow.guard_end();
+            if ge != 0 {
+                to_split.push((first.start(), VirtAddr::from(ge)));
+            }
+        }
+        for area in self.areas.iter_from(start) {
+            if area.start() >= end {
+                break;
+            }
+            if let Backend::Cow(cow) = area.backend() {
+                let ge = cow.guard_end();
+                if ge != 0 && to_split.last().is_none_or(|&(s, _)| s != area.start()) {
+                    to_split.push((area.start(), VirtAddr::from(ge)));
+                }
+            }
+        }
+        for (vma_start, guard_end) in to_split {
+            let guard_len = guard_end - vma_start;
+            self.areas
+                .protect_meta_only(vma_start, guard_len, |_| Some(MappingFlags::USER))?;
+            if let Some(a) = self.areas.find(vma_start)
+                && let Backend::Cow(cow) = a.backend()
+            {
+                cow.set_guard_end(0);
+            }
+            if let Some(a) = self.areas.find(guard_end)
+                && let Backend::Cow(cow) = a.backend()
+            {
+                cow.set_guard_end(0);
+            }
+            self.guard_vma_count = self.guard_vma_count.saturating_sub(1);
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -231,6 +417,95 @@ impl AddrSpace {
         self.areas.len() <= 128
     }
 
+    /// Fast single-check guard-prefix fold for `mprotect` on a freshly mapped
+    /// anonymous 4K VMA (e.g. musl thread stack RW suffix).
+    /// Returns `None` without side effects if the range does not match.
+    pub(crate) fn try_protect_simple_anon(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+    ) -> Option<AxResult> {
+        let fresh = self.fresh_anon?;
+        if size == 0
+            || size > 64 * PAGE_SIZE_4K
+            || !start.is_aligned_4k()
+            || start <= fresh.start
+            || start.checked_add(size) != Some(fresh.end)
+            || flags != (MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER)
+        {
+            return None;
+        }
+        let area = self.areas.find(fresh.start)?;
+        if area.start() != fresh.start
+            || area.end() != fresh.end
+            || area.flags() != MappingFlags::USER
+            || area.size() >= PageSize::Size2M as usize
+        {
+            return None;
+        }
+        let Backend::Cow(cow) = area.backend() else { return None };
+        if !cow.is_anonymous() || cow.page_size() != PageSize::Size4K || cow.guard_end() != 0 {
+            return None;
+        }
+        anon_fault_disarm();
+        cow.set_guard_end(start.as_usize());
+        self.guard_vma_count += 1;
+        let res = self
+            .areas
+            .protect_meta_only(fresh.start, fresh.size(), |_| Some(flags))
+            .map_err(Into::into);
+        Some(res)
+    }
+
+    /// Fast single-lookup unmap for an exact whole small anonymous 4K VMA
+    /// (e.g. a 140 KiB musl thread stack with optional guard prefix).
+    /// Returns `None` without side effects if the range does not match.
+    pub(crate) fn try_unmap_simple_anon(&mut self, start: VirtAddr, size: usize) -> Option<AxResult> {
+        if size == 0 || size > 64 * PAGE_SIZE_4K || !start.is_aligned_4k() {
+            return None;
+        }
+        let area = self.areas.find(start)?;
+        let Backend::Cow(cow) = area.backend() else { return None };
+        if area.size() >= PageSize::Size2M as usize
+            || area.start() != start
+            || size != area.size()
+            || !cow.is_anonymous()
+            || cow.page_size() != PageSize::Size4K
+        {
+            return None;
+        }
+        let has_guard = cow.guard_end() != 0;
+        anon_fault_disarm();
+        let end = start + size;
+        self.invalidate_fresh(start, end);
+        if has_guard {
+            self.guard_vma_count = self.guard_vma_count.saturating_sub(1);
+        }
+        let res = self.areas.unmap(start, size, &mut self.pt).map_err(Into::into);
+        self.mmap_hint = self.mmap_hint.min(start);
+        if start.as_usize() < self.heap_writes.start + self.heap_writes.len
+            && end.as_usize() > self.heap_writes.start
+        {
+            self.heap_writes = HeapWrites::default();
+        }
+        #[cfg(target_arch = "riscv64")]
+        if self.brk_probe >= start && self.brk_probe < end {
+            self.brk_probe = VirtAddr::from(0);
+            self.brk_prefetch_left = 0;
+        }
+        if self.last_anon_fault >= start && self.last_anon_fault < end {
+            self.last_anon_fault = VirtAddr::from(0);
+            self.anon_fault_streak = 0;
+        }
+        #[cfg(target_arch = "loongarch64")]
+        if self.last_group_fault >= start && self.last_group_fault < end {
+            self.last_group_fault = VirtAddr::from(0);
+            self.scattered_writes = 0;
+        }
+        Some(res)
+    }
+
     /// One base-page anonymous mapping, no THP demotion, file callbacks,
     /// VMA split or unbounded frame release under the interrupt guard.
     pub(crate) fn simple_anon_edit(&self, start: VirtAddr, size: usize, discard: bool) -> bool {
@@ -248,6 +523,7 @@ impl AddrSpace {
     pub(crate) fn try_sparse_anon_discard(
         &mut self, start: VirtAddr, size: usize,
     ) -> Option<AxResult<()>> {
+        anon_fault_disarm();
         if size > 128 * PAGE_SIZE_4K || self.validate_region(start, size).is_err() {
             return None;
         }
@@ -327,6 +603,7 @@ impl AddrSpace {
         populate: bool,
         backend: Backend,
     ) -> AxResult {
+        anon_fault_disarm();
         self.validate_region(start, size)?;
         let is_fresh_anon = !populate
             && matches!(
@@ -510,9 +787,11 @@ impl AddrSpace {
         }
 
         // The extension has committed under this same address-space lock.
-        // Only install an empty 4K slot in an existing leaf table. If the
-        // table or spare frame is missing, normal demand paging takes over.
-        if backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt) {
+        // First try the already-armed leaf slot + pre-zeroed ring (no PT walk,
+        // no allocator lock, no PTE composition). Fall back to try_single_write.
+        if try_install_from_fast_slot_rv(page)
+            || backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt)
+        {
             crate::profile::inc_pf_anon();
             self.last_anon_fault = page;
             self.anon_fault_streak = 0;
@@ -531,6 +810,11 @@ impl AddrSpace {
                     Backend::Cow(cow) if cow.is_anonymous() && cow.page_size() == PageSize::Size4K
                 )
         })? {
+            if NOWAIT && axtask::SINGLE_CPU && flags.contains(MappingFlags::WRITE)
+                && (cfg!(target_arch = "riscv64") || size == PAGE_SIZE_4K)
+            {
+                extend_anon_fault_fast(start, size);
+            }
             #[cfg(target_arch = "riscv64")]
             if NOWAIT && axtask::SINGLE_CPU && size < PageSize::Size2M as usize
                 && flags.contains(MappingFlags::WRITE)
@@ -547,7 +831,12 @@ impl AddrSpace {
                     // entire window to 16 speculative pages, then retrain.
                     while mask != 0 {
                         let page = start + mask.trailing_zeros() as usize * PAGE_SIZE_4K;
-                        if !backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt) {
+                        #[cfg(target_arch = "riscv64")]
+                        let ok = try_install_from_fast_slot_rv(page)
+                            || backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt);
+                        #[cfg(not(target_arch = "riscv64"))]
+                        let ok = backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt);
+                        if !ok {
                             break;
                         }
                         crate::profile::inc_pf_anon();
@@ -574,6 +863,7 @@ impl AddrSpace {
         self.validate_region(start, size)?;
         let end = start + size;
         self.invalidate_fresh(start, end);
+        self.materialize_guards_in_range(start, end)?;
 
         let mut modify = self.pt.cursor();
         while let Some(area) = self.areas.find(start) {
@@ -632,8 +922,10 @@ impl AddrSpace {
     /// Shared file mappings refault from their cache. Shared anonymous frames
     /// are pinned by SharedPages, so the hint cannot reclaim those frames.
     pub fn discard_pages(&mut self, start: VirtAddr, size: usize) -> AxResult {
+        anon_fault_disarm();
         self.validate_region(start, size)?;
         self.invalidate_fresh(start, start + size);
+        self.materialize_guards_in_range(start, start + size)?;
         // The same containment proof as prepare_edges: both boundaries
         // lie in a single base-page VMA too small to hold a complete THP.
         if size != 0 && let Some(area) = self.areas.find(start)
@@ -670,8 +962,23 @@ impl AddrSpace {
     /// Returns an error if the address range is out of the address space or not
     /// aligned.
     pub fn unmap(&mut self, start: VirtAddr, size: usize) -> AxResult {
+        anon_fault_disarm();
         self.validate_region(start, size)?;
         self.invalidate_fresh(start, start + size);
+        if self.guard_vma_count != 0 {
+            if let Some(area) = self.areas.find(start)
+                && area.start() == start
+                && area.size() == size
+            {
+                if let Backend::Cow(cow) = area.backend()
+                    && cow.guard_end() != 0
+                {
+                    self.guard_vma_count = self.guard_vma_count.saturating_sub(1);
+                }
+            } else {
+                self.materialize_guards_in_range(start, start + size)?;
+            }
+        }
 
         self.prepare_edges(start, size, None)?;
         self.areas.unmap(start, size, &mut self.pt)?;
@@ -860,15 +1167,40 @@ impl AddrSpace {
     /// Returns an error if the address range is out of the address space or not
     /// aligned.
     pub fn protect(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
+        anon_fault_disarm();
         self.validate_region(start, size)?;
         if size != 0
             && self.fresh_anon.is_some_and(|r| r.start <= start && start + size <= r.end)
         {
+            let fresh = self.fresh_anon.unwrap();
+            // P2: Keep a PROT_NONE guard prefix + RW stack suffix inside one
+            // anonymous 4K VMA so mprotect avoids splitting the BTreeMap and
+            // full-stack munmap stays on the fast single-VMA path.
+            if start > fresh.start
+                && start + size == fresh.end
+                && flags == (MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER)
+                && let Some(area) = self.areas.find(fresh.start)
+                && area.start() == fresh.start
+                && area.end() == fresh.end
+                && area.flags() == MappingFlags::USER
+                && let Backend::Cow(cow) = area.backend()
+                && cow.is_anonymous()
+                && cow.page_size() == PageSize::Size4K
+                && cow.guard_end() == 0
+            {
+                cow.set_guard_end(start.as_usize());
+                self.guard_vma_count += 1;
+                self.areas
+                    .protect_meta_only(fresh.start, fresh.size(), |_| Some(flags))?;
+                return Ok(());
+            }
+            self.materialize_guards_in_range(start, start + size)?;
             self.areas
                 .protect_meta_only(start, size, |old| (old != flags).then_some(flags))?;
             return Ok(());
         }
         self.invalidate_fresh(start, start + size);
+        self.materialize_guards_in_range(start, start + size)?;
 
         self.prepare_edges(start, size, Some(flags))?;
         self.areas
@@ -879,6 +1211,8 @@ impl AddrSpace {
 
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
+        anon_fault_disarm();
+        self.guard_vma_count = 0;
         if !self.areas.is_empty() && axhal::cpu_num() == 1 {
             // COW unmap releases frames as it walks. Exclude user execution
             // on this CPU until the stale translations have been invalidated.
@@ -1028,6 +1362,69 @@ impl AddrSpace {
 
     /// The caller holds the address space via try_lock and has not
     /// re-enabled interrupts since returning from the user trap.
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[inline]
+    fn arm_anon_fault_fast(&mut self, page: VirtAddr, vma_start: VirtAddr, vma_end: VirtAddr, flags: MappingFlags) {
+        if !axtask::SINGLE_CPU || axtask::future::has_realtime_timer() || !flags.contains(MappingFlags::WRITE) {
+            anon_fault_disarm();
+            return;
+        }
+        // Only arm for single-CPU 4K private anonymous writable regions
+        // (skip huge-page-eligible spans unless already inside a leaf table).
+        let Some((region, leaf_ptr, dirty_ptr, pte_flags)) = self.pt.leaf_hint_raw(page, flags) else {
+            anon_fault_disarm();
+            return;
+        };
+        const RING_CAP: usize = 64;
+        static mut ANON_RING: [usize; RING_CAP] = [0; RING_CAP];
+        let pt_root: usize;
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            core::arch::asm!("csrr {}, satp", out(reg) pt_root, options(nomem, nostack));
+        }
+        #[cfg(target_arch = "loongarch64")]
+        unsafe {
+            core::arch::asm!("csrrd {}, 0x19", out(reg) pt_root, options(nomem, nostack));
+        }
+        // SAFETY: SINGLE_CPU with interrupts disabled (try_fault_irq_off).
+        unsafe {
+            let ring_ptr = core::ptr::addr_of_mut!(ANON_RING) as *mut usize;
+            let fast = &raw mut AXCPU_ANON_FAULT_FAST;
+            let prev_root = core::ptr::read_volatile(&raw const (*fast).pt_root);
+            if prev_root != pt_root {
+                core::ptr::write_volatile(&raw mut (*fast).valid, 0);
+                for i in 0..8 {
+                    core::ptr::write_volatile(&raw mut (*fast).slots[i].region, usize::MAX);
+                }
+                core::ptr::write_volatile(&raw mut (*fast).pt_root, pt_root);
+            }
+            let mut len = core::ptr::read_volatile(&raw const (*fast).ring_len);
+            if len == 0 {
+                let mut tmp = [0usize; RING_CAP];
+                let got = axalloc::global_allocator().take_clean_anon(&mut tmp, false);
+                for &va in &tmp[..got] {
+                    *ring_ptr.add(len) = axhal::mem::virt_to_phys(VirtAddr::from(va)).as_usize();
+                    len += 1;
+                }
+                core::ptr::write_volatile(&raw mut (*fast).ring_ptr, ring_ptr as usize);
+                core::ptr::write_volatile(&raw mut (*fast).ring_len, len);
+            }
+            if len == 0 {
+                core::ptr::write_volatile(&raw mut (*fast).valid, 0);
+                return;
+            }
+            let slot = &raw mut (*fast).slots[region & 7];
+            core::ptr::write_volatile(&raw mut (*slot).vma_start, vma_start.as_usize());
+            core::ptr::write_volatile(&raw mut (*slot).vma_end, vma_end.as_usize());
+            core::ptr::write_volatile(&raw mut (*slot).leaf_ptr, leaf_ptr);
+            core::ptr::write_volatile(&raw mut (*slot).dirty_ptr, dirty_ptr);
+            core::ptr::write_volatile(&raw mut (*slot).pte_flags, pte_flags);
+            core::ptr::write_volatile(&raw mut (*slot).region, region);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+            core::ptr::write_volatile(&raw mut (*fast).valid, 1);
+        }
+    }
+
     pub(crate) fn try_fault_irq_off(
         &mut self, vaddr: VirtAddr, access: PageFaultFlags,
         _irq: &kernel_guard::NoPreemptIrqSave,
@@ -1036,7 +1433,13 @@ impl AddrSpace {
         let Some(area) = self.areas.find(vaddr) else { return false };
         let flags = area.flags();
         if !flags.contains(access) { return false; }
+        let (vma_start, vma_end) = (area.start(), area.end());
         let Backend::Cow(cow) = area.backend() else { return false };
+        let guard_end = cow.guard_end();
+        if vaddr.as_usize() < guard_end {
+            return false;
+        }
+        let vma_start = VirtAddr::from(vma_start.as_usize().max(guard_end));
         let page = vaddr.align_down_4k();
         if cow.is_anonymous() && cow.page_size() == PageSize::Size4K {
             let write = access.contains(MappingFlags::WRITE);
@@ -1111,6 +1514,10 @@ impl AddrSpace {
             }
             for _ in 0..n { crate::profile::inc_pf_anon(); }
             self.note_anon_run(page, n, sequential, write);
+            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+            if write && limit == 1 {
+                self.arm_anon_fault_fast(page, vma_start, vma_end, flags);
+            }
             return true;
         }
         if flags.contains(MappingFlags::WRITE) || !cow.has_snapshots() { return false; }
@@ -1137,6 +1544,7 @@ impl AddrSpace {
     /// Returns `true` if the page fault is handled successfully (not a real
     /// fault).
     pub fn handle_page_fault(&mut self, vaddr: VirtAddr, access_flags: PageFaultFlags) -> bool {
+        anon_fault_disarm();
         if !self.va_range.contains(vaddr) {
             return false;
         }
@@ -1148,6 +1556,9 @@ impl AddrSpace {
                     && cow.is_anonymous()
                     && cow.page_size() == PageSize::Size4K
                 {
+                    if vaddr.as_usize() < cow.guard_end() {
+                        return false;
+                    }
                     let fault_page = vaddr.align_down_4k();
                     #[cfg(feature = "profile")]
                     if access_flags.contains(MappingFlags::WRITE)
@@ -1401,7 +1812,9 @@ impl AddrSpace {
     /// size, then iterates over all memory areas in the original address
     /// space to copy or share their mappings into the new one.
     pub fn try_clone(&mut self) -> AxResult<Arc<Mutex<Self>>> {
+        anon_fault_disarm();
         self.fresh_anon = None;
+        let _ = self.materialize_guards_in_range(self.va_range.start, self.va_range.end);
         let new_aspace = Arc::new(Mutex::new(Self::new_empty(self.base(), self.size())?));
         let new_aspace_clone = new_aspace.clone();
 

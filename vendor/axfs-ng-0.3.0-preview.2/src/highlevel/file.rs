@@ -1320,6 +1320,18 @@ impl DirectMemFile {
     // both the open description position and the inode length unchanged.
     fn copy(&mut self, mut pos: usize, count: usize, write: bool,
             mut transfer: impl FnMut(usize, &mut [u8]) -> bool) -> bool {
+        if pos >= PAGE_SIZE {
+            let off = pos - PAGE_SIZE;
+            let index = 1 + off / MEM_CHUNK;
+            let within = off % MEM_CHUNK;
+            if index < self.runs.len() && count <= MEM_CHUNK - within {
+                // SAFETY: pinned by the inode mutex, single-run fast path.
+                let bytes = unsafe {
+                    core::slice::from_raw_parts_mut((self.runs[index].base + within) as *mut u8, count)
+                };
+                return transfer(0, bytes);
+            }
+        }
         let mut done = 0;
         while done < count {
             let (index, within, size) = if pos < PAGE_SIZE {
@@ -3100,6 +3112,103 @@ impl File {
     }
 }
 
+/// Locked position + `DirectMemFile` guard for consecutive UP IRQ-off calls.
+/// Flushes inode length metadata once on drop.
+pub struct DirectMemBurst<'a> {
+    file: &'a File,
+    cache: &'a CachedFile,
+    pos: axsync::MutexGuard<'a, u64>,
+    state: axsync::MutexGuard<'a, Option<DirectMemFile>>,
+    can_read: bool,
+    can_write: bool,
+    append: bool,
+    dirty_len: Option<usize>,
+    #[allow(dead_code)]
+    dirty_access: u8,
+}
+
+impl DirectMemBurst<'_> {
+    #[inline]
+    pub fn io(
+        &mut self,
+        write: bool,
+        len: usize,
+        copy: impl FnMut(usize, &mut [u8]) -> bool,
+    ) -> Option<usize> {
+        if len == 0 || len > 4 * PAGE_SIZE {
+            return None;
+        }
+        if write {
+            if !self.can_write {
+                return None;
+            }
+        } else if !self.can_read {
+            return None;
+        }
+        let data = self.state.as_mut()?;
+        let offset = if write && self.append {
+            data.len
+        } else {
+            usize::try_from(*self.pos).ok()?
+        };
+        if write && offset != data.len {
+            return None;
+        }
+        let count = if write {
+            len
+        } else {
+            len.min(data.len.saturating_sub(offset))
+        };
+        if count == 0 {
+            return Some(0);
+        }
+        let end = offset.checked_add(count)?;
+        if end.div_ceil(PAGE_SIZE) > u32::MAX as usize {
+            return None;
+        }
+        if write {
+            let required = 1 + end.saturating_sub(PAGE_SIZE).div_ceil(MEM_CHUNK);
+            if required > data.runs.len() {
+                return None;
+            }
+        }
+        if !data.copy(offset, count, write, copy) {
+            return None;
+        }
+        if write {
+            data.len = end;
+            self.dirty_len = Some(end);
+        }
+        *self.pos = end as u64;
+        #[cfg(feature = "times")]
+        {
+            self.dirty_access = self.dirty_access.max(if write { 3 } else { 1 });
+        }
+        Some(count)
+    }
+}
+
+impl Drop for DirectMemBurst<'_> {
+    fn drop(&mut self) {
+        if let Some(end) = self.dirty_len {
+            if let Ok(node) = self.cache.inner.entry().as_file() {
+                let _ = node.try_set_memory_len(end as u64);
+            }
+            let order = if axhal::cpu_num() == 1 {
+                Ordering::Relaxed
+            } else {
+                Ordering::Release
+            };
+            self.cache.shared.cached_len.store(end as u64, order);
+            self.cache.shared.on_disk_len.store(end as u64, order);
+        }
+        #[cfg(feature = "times")]
+        if self.dirty_access != 0 {
+            self.file.mark_access(self.dirty_access);
+        }
+    }
+}
+
 /// An immutable open description and its resolved cache. Cursor, contents
 /// and length are acquired afresh on each operation.
 pub struct ResidentFile<'a> {
@@ -3606,6 +3715,45 @@ impl File {
         Some(next)
     }
 
+    /// Lock position and memory-file state once across a bounded UP IRQ-off burst.
+    /// Flushes the final length to the inode metadata when dropped.
+    #[inline]
+    pub fn try_begin_direct_mem_burst(&self) -> Option<DirectMemBurst<'_>> {
+        if self.sync_writes || self.is_path() {
+            return None;
+        }
+        let can_read = self.flags.contains(FileFlags::READ);
+        let can_write = self.flags.contains(FileFlags::WRITE);
+        if !can_read && !can_write {
+            return None;
+        }
+        let cache = match &self.inner {
+            OpenBackend::Ready(FileBackend::Cached(file)) if file.shared.memory.is_some() => file,
+            OpenBackend::Lazy(_, once) => match once.get()? {
+                FileBackend::Cached(file) if file.shared.memory.is_some() => file,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let memory = cache.shared.memory.as_ref()?;
+        let pos = self.position.as_ref()?.try_lock()?;
+        let state = memory.try_lock()?;
+        if state.is_none() {
+            return None;
+        }
+        Some(DirectMemBurst {
+            file: self,
+            cache,
+            pos,
+            state,
+            can_read,
+            can_write,
+            append: self.flags.contains(FileFlags::APPEND),
+            dirty_len: None,
+            dirty_access: 0,
+        })
+    }
+
     /// Nonblocking variant for a resident scalar or short vectored buffer.
     /// Never allocate an extent, wait for a mutex, or publish a partial append.
     pub fn try_resident_memory_io(
@@ -3677,8 +3825,13 @@ impl File {
                 node.set_len(end as u64).ok()?;
             }
             data.len = end;
-            cache.shared.cached_len.store(end as u64, Ordering::Release);
-            cache.shared.on_disk_len.store(end as u64, Ordering::Release);
+            let order = if RESIDENT && axhal::cpu_num() == 1 {
+                Ordering::Relaxed
+            } else {
+                Ordering::Release
+            };
+            cache.shared.cached_len.store(end as u64, order);
+            cache.shared.on_disk_len.store(end as u64, order);
         }
         if let Some(pos) = position.as_mut() {
             **pos = end as u64;

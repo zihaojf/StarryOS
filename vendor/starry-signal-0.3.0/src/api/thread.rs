@@ -213,6 +213,31 @@ impl ThreadSignalManager {
         this
     }
 
+    /// Reset a retired worker's signal state in place for a new TID in the same process.
+    /// Caller must ensure the task was removed from the thread table before reuse.
+    pub fn reset_for_reuse(&self, tid: u32) {
+        if self.has_pending_local.load(Ordering::Relaxed) {
+            let mut pending = self.pending.lock();
+            *pending = PendingSignals::default();
+            self.has_pending_local.store(false, Ordering::Relaxed);
+        }
+        self.blocked.store(0, Ordering::Relaxed);
+        {
+            let mut stack = self.stack.lock();
+            if !stack.disabled() {
+                *stack = SignalStack::default();
+            }
+        }
+        self.possibly_has_signal.store(false, Ordering::Relaxed);
+        let idx = self.child_idx.load(Ordering::Relaxed);
+        if idx != usize::MAX {
+            let mut children = self.proc.children.lock();
+            if let Some(entry) = children.get_mut(idx) {
+                entry.0 = tid;
+            }
+        }
+    }
+
     /// Dequeues a signal from the thread's pending signals.
     #[must_use]
     pub fn dequeue_signal(&self, mask: &SignalSet) -> Option<SignalInfo> {
@@ -537,6 +562,15 @@ impl ThreadSignalManager {
     #[inline]
     pub fn blocked(&self) -> SignalSet {
         SignalSet::from_u64(self.blocked.load(Ordering::Acquire))
+    }
+
+    /// Raw pointers for the single-CPU in-assembly `rt_sigprocmask` fast path.
+    #[inline(always)]
+    pub fn blocked_and_pending_ptrs(&self) -> (*mut u64, *const bool) {
+        (
+            self.blocked.as_ptr(),
+            self.has_pending_local.as_ptr() as *const bool,
+        )
     }
 
     /// Sets the blocked signals. Return the old value.

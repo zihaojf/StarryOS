@@ -15,13 +15,219 @@
 
 trap_vector_base:
     csrrw sp, sscratch, sp
-    bnez sp, .Lexit_user
+    bnez sp, .Lexit_user_base
     csrr sp, sscratch
     addi sp, sp, -{trapframe_size}
     SAVE_TRAP_FRAME
     mv      a0, sp
     la      ra, .Ltrap_return
     j       riscv_trap_handler
+
+.Lexit_user_base:
+    STR     t0, sp, 5
+    STR     t1, sp, 6
+    csrr    t0, scause
+    addi    t1, t0, -15
+    beqz    t1, .Lbase_try_anon
+    addi    t1, t0, -8
+    bnez    t1, .Lbase_not_store_pf
+    // Ultra-fast in-assembly __NR_rt_sigprocmask (135) with sigsetsize == 8.
+    addi    t0, a7, -135
+    bnez    t0, .Lbase_not_store_pf
+    addi    t0, a3, -8
+    bnez    t0, .Lbase_not_store_pf
+    la      t0, AXCPU_SIGMASK_FAST
+    ld      t1, 0(t0)
+    beqz    t1, .Lbase_not_store_pf
+    STR     t2, sp, 7
+    STR     t3, sp, 28
+    STR     t4, sp, 29
+    STR     t5, sp, 30
+    // Validate optional set (a1) and oldset (a2) are 8B-aligned low user addresses.
+    beqz    a1, 20f
+    andi    t1, a1, 7
+    bnez    t1, .Lbase_anon_miss
+    srli    t1, a1, 38
+    bnez    t1, .Lbase_anon_miss
+20:
+    beqz    a2, 21f
+    andi    t1, a2, 7
+    bnez    t1, .Lbase_anon_miss
+    srli    t1, a2, 38
+    bnez    t1, .Lbase_anon_miss
+21:
+    // Load old blocked mask.
+    ld      t4, 8(t0)          // blocked_ptr
+    ld      t5, 0(t4)          // old
+    // Prepare fault-safe user-access frame (keep sscratch in sp[2], sepc/sstatus in sp[32/33]).
+    csrrw   t1, sscratch, zero
+    STR     t1, sp, 2
+    csrr    t1, sepc
+    STR     t1, sp, 32
+    csrr    t1, sstatus
+    STR     t1, sp, 33
+    mv      t2, sp             // save UserContext* in t2
+    LDR     sp, sp, 0          // switch sp to kernel stack for __ex_table safety
+    // Read *set if non-null.
+    mv      t3, t5             // default new = old
+    beqz    a1, 22f
+201:
+    ld      t1, 0(a1)
+    // Compute new mask based on how (a0).
+    beqz    a0, 23f            // SIG_BLOCK = 0
+    addi    t3, a0, -1
+    beqz    t3, 24f            // SIG_UNBLOCK = 1
+    addi    t3, a0, -2
+    beqz    t3, 25f            // SIG_SETMASK = 2
+    // Unknown how -> bail to Rust.
+    j       .Lbase_sigmask_fault
+23:
+    or      t3, t5, t1
+    j       26f
+24:
+    not     t1, t1
+    and     t3, t5, t1
+    j       26f
+25:
+    mv      t3, t1
+26:
+    // Clear SIGKILL (bit 8) and SIGSTOP (bit 18).
+    li      t1, 0x40100
+    not     t1, t1
+    and     t3, t3, t1
+    // If unblocking a bit while has_pending_local != 0, let Rust handle it.
+    not     t1, t3
+    and     t1, t5, t1
+    beqz    t1, 22f
+    ld      t1, 16(t0)         // pending_ptr
+    lbu     t1, 0(t1)
+    bnez    t1, .Lbase_sigmask_fault
+22:
+    // Write old mask to *oldset if non-null.
+    beqz    a2, 27f
+202:
+    sd      t5, 0(a2)
+27:
+    // Commit new mask if set != NULL and new != old.
+    beqz    a1, 28f
+    beq     t3, t5, 28f
+    sd      t3, 0(t4)
+28:
+    // Restore sscratch, advance sepc, return 0.
+    mv      sp, t2
+    LDR     t0, sp, 2
+    csrr    t1, sepc
+    addi    t1, t1, 4
+    csrw    sepc, t1
+    li      a0, 0
+    csrw    sscratch, t0
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+    csrrw   sp, sscratch, sp
+    sret
+.Lbase_sigmask_fault:
+    mv      sp, t2
+    LDR     t0, sp, 32
+    csrw    sepc, t0
+    LDR     t0, sp, 33
+    csrw    sstatus, t0
+    LDR     t0, sp, 2
+    csrw    sscratch, t0
+    j       .Lbase_anon_miss
+.pushsection __ex_table, "a"
+.balign 8
+.quad 201b, .Lbase_sigmask_fault
+.quad 202b, .Lbase_sigmask_fault
+.popsection
+
+.Lbase_try_anon:
+    la      t0, AXCPU_ANON_FAULT_FAST
+    ld      t1, 0(t0)
+    beqz    t1, .Lbase_not_store_pf
+    STR     t2, sp, 7
+    STR     t3, sp, 28
+    STR     t4, sp, 29
+    STR     t5, sp, 30
+    // Verify hardware satp matches armed pt_root.
+    csrr    t1, satp
+    ld      t2, 8(t0)
+    bne     t1, t2, .Lbase_anon_miss
+    // Check ring_len > 0.
+    ld      t3, 24(t0)
+    beqz    t3, .Lbase_anon_miss
+    // Compute 8-way slot pointer t5 = &slots[(stval >> 21) & 7].
+    csrr    t1, stval
+    srli    t2, t1, 21
+    andi    t5, t2, 7
+    slli    t5, t5, 6
+    add     t5, t5, t0
+    addi    t5, t5, 32
+    // Check slot.region == (stval >> 21).
+    ld      t4, 16(t5)
+    bne     t2, t4, .Lbase_anon_miss
+    // Check slot.vma_start <= stval < slot.vma_end.
+    ld      t2, 0(t5)
+    bltu    t1, t2, .Lbase_anon_miss
+    ld      t2, 8(t5)
+    bgeu    t1, t2, .Lbase_anon_miss
+    // Check leaf_ptr[idx] == 0.
+    srli    t1, t1, 12
+    andi    t1, t1, 511
+    ld      t2, 24(t5)
+    slli    t4, t1, 3
+    add     t4, t2, t4
+    ld      t2, 0(t4)
+    bnez    t2, .Lbase_anon_miss
+    // Pop pre-zeroed frame pa from ring.
+    addi    t3, t3, -1
+    sd      t3, 24(t0)
+    ld      t2, 16(t0)
+    slli    t3, t3, 3
+    add     t2, t2, t3
+    ld      t2, 0(t2)
+    // Compose RV64 leaf PTE: ((pa >> 12) << 10) | slot.pte_flags.
+    srli    t2, t2, 2
+    ld      t3, 40(t5)
+    or      t2, t2, t3
+    sd      t2, 0(t4)
+    // Update TableFrame.dirty bit if slot.dirty_ptr != 0.
+    ld      t2, 32(t5)
+    beqz    t2, 1f
+    srli    t1, t1, 4
+    li      t3, 1
+    sll     t1, t3, t1
+    lw      t3, 0(t2)
+    or      t3, t3, t1
+    sw      t3, 0(t2)
+1:
+    LDR     t0, sp, 5
+    LDR     t1, sp, 6
+    LDR     t2, sp, 7
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+    csrrw   sp, sscratch, sp
+    sret
+.Lbase_anon_miss:
+    LDR     t2, sp, 7
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+.Lbase_not_store_pf:
+    PUSH_GENERAL_REGS_NO_T0_T1
+    csrrw   t0, sscratch, zero
+    csrr    t1, sepc
+    csrr    t2, sstatus
+    STR     t0, sp, 2
+    STR     t1, sp, 32
+    STR     t2, sp, 33
+    csrr    a0, scause
+    LDR     sp, sp, 0
+    j       .Lpop_kernel_regs
 
 .balign 4
 trap_vector_fast:
