@@ -213,6 +213,285 @@ exception_entry_base:
     b       .Ltrap_after_save
 
 .balign 4096
+.balign 64
+exception_entry_unlink:
+    csrwr   $sp, KSAVE_KSP
+    bnez    $sp, .Lexit_unlink_check
+
+    csrrd   $sp, KSAVE_KSP
+    addi.d  $sp, $sp, -{trapframe_size}
+    b       .Ltrap_entry
+
+.Lexit_unlink_check:
+    STD     $t0, $sp, 12
+    STD     $t1, $sp, 13
+    STD     $t2, $sp, 14
+    csrrd   $t0, 0x5
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d  $t1, $t1, -11
+    bnez    $t1, .Lexit_user_slow
+    LDD     $t1, $sp, 0
+    addi.d  $t0, $a7, -35
+    bnez    $t0, .Lfast_call
+    LDD     $t0, $t1, 14
+.Lfast_unlink_body:
+    addi.w  $t2, $a0, 100
+    bnez    $t2, .Lfast_call
+    bnez    $a2, .Lfast_call
+    beqz    $a1, .Lfast_call
+    andi    $t2, $a1, 7
+    bnez    $t2, .Lfast_call
+    addi.d  $t2, $a1, 56
+    bltu    $t2, $a1, .Lfast_call
+    srli.d  $t2, $t2, 38
+    bnez    $t2, .Lfast_call
+    // From here a0 == -100 and a2 == 0 are guaranteed; reuse a0/a2 as scratch.
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    LDD     $t3, $t0, 13
+    LDD     $t4, $t0, 14
+    bgeu    $t3, $t4, .Lfast_unlink_bail
+    // Switch to kernel stack without touching ERA/PRMD until hit commit.
+    csrrd   $t2, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $t2, $sp, 3
+    move    $t2, $sp
+    move    $sp, $t1
+    // Unrolled full-prefix word comparison for tail_off in [0,8,16,24,32,40,48] (48 requires shift==0).
+    // Hot order from probe: p3 (48%), p5 (34%), p4 (15%), p2 (3%), p6 (PID overflow), p1 (0%).
+    LDD     $a0, $t0, 15
+    addi.d  $t1, $zero, 24
+    beq     $a0, $t1, .Lfast_unl_p3
+    addi.d  $t1, $zero, 40
+    beq     $a0, $t1, .Lfast_unl_p5
+    addi.d  $t1, $zero, 32
+    beq     $a0, $t1, .Lfast_unl_p4
+    addi.d  $t1, $zero, 16
+    beq     $a0, $t1, .Lfast_unl_p2
+    addi.d  $t1, $zero, 48
+    beq     $a0, $t1, .Lfast_unl_p6
+    addi.d  $t1, $zero, 8
+    beq     $a0, $t1, .Lfast_unl_p1
+    bnez    $a0, .Lfast_unlink_fault
+    b       .Lfast_unl_last
+.Lfast_unl_p6:
+116: ld.d   $t4, $a1, 40
+    LDD     $t5, $t0, 27
+    bne     $t4, $t5, .Lfast_unlink_fault
+.Lfast_unl_p5:
+115: ld.d   $t4, $a1, 32
+    LDD     $t5, $t0, 26
+    bne     $t4, $t5, .Lfast_unlink_fault
+.Lfast_unl_p4:
+114: ld.d   $t4, $a1, 24
+    LDD     $t5, $t0, 25
+    bne     $t4, $t5, .Lfast_unlink_fault
+.Lfast_unl_p3:
+113: ld.d   $t4, $a1, 16
+    LDD     $t5, $t0, 24
+    bne     $t4, $t5, .Lfast_unlink_fault
+.Lfast_unl_p2:
+112: ld.d   $t4, $a1, 8
+    LDD     $t5, $t0, 23
+    bne     $t4, $t5, .Lfast_unlink_fault
+.Lfast_unl_p1:
+111: ld.d   $t4, $a1, 0
+    LDD     $t5, $t0, 22
+    bne     $t4, $t5, .Lfast_unlink_fault
+.Lfast_unl_last:
+    add.d   $t1, $a1, $a0
+.Lfast_unl_last_ptr:
+12: ld.d    $t4, $t1, 0
+    LDD     $a0, $t0, 20
+    beqz    $a0, .Lfast_unl_cmp
+    // Check partial prefix bytes in word t4 against precomputed tail_word (slot 16).
+    // Keep t1 = a1 + tail_off intact for optional cross-word load 8(t1), and keep a0 = shift.
+    LDD     $t5, $t0, 21
+    and     $t5, $t4, $t5
+    LDD     $a2, $t0, 16
+    bne     $t5, $a2, .Lfast_unlink_fault
+    srl.d   $t4, $t4, $a0
+    // Precomputed rshift = (shift > 40) ? (64 - shift) : 0 (slot 17).
+    LDD     $a0, $t0, 17
+    beqz    $a0, .Lfast_unl_cmp
+13: ld.d    $t5, $t1, 8
+    sll.d   $t5, $t5, $a0
+    or      $t4, $t4, $t5
+.Lfast_unl_cmp:
+    // t3 still holds cursor from header check; slot_ptr = files_ptr + (cursor << 4).
+    LDD     $t1, $t0, 12
+    slli.d  $a0, $t3, 4
+    add.d   $t1, $t1, $a0
+    ld.d    $a0, $t1, 0
+    beqz    $a0, .Lfast_unlink_fault
+    bne     $a0, $t4, .Lfast_unl_norm
+.Lfast_unl_seq_hit:
+    st.d    $zero, $t1, 0
+    addi.d  $t3, $t3, 1
+    STD     $t3, $t0, 13
+    move    $sp, $t2
+    move    $t0, $sp
+    csrwr   $t0, KSAVE_KSP
+    csrrd   $t0, LA_CSR_ERA
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    move    $a0, $zero
+    move    $a2, $zero
+    LDD     $t0, $sp, 12
+    LDD     $t1, $sp, 13
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    LDD     $sp, $sp, 3
+    ertn
+.Lfast_unl_norm:
+    // Fast NUL-terminated match for 1-2 byte short names (ignores garbage after NUL).
+    srli.d  $t5, $a0, 8
+    beqz    $t5, .Lfast_unl_norm1
+    srli.d  $t5, $a0, 16
+    bnez    $t5, .Lfast_unlink_fault
+    bstrpick.d $t5, $t4, 23, 0
+    beq     $a0, $t5, .Lfast_unl_seq_hit
+    b       .Lfast_unlink_fault
+.Lfast_unl_norm1:
+    bstrpick.d $t5, $t4, 15, 0
+    beq     $a0, $t5, .Lfast_unl_seq_hit
+.Lfast_unlink_fault:
+    move    $sp, $t2
+    LDD     $t0, $sp, 3
+    csrwr   $t0, KSAVE_KSP
+.Lfast_unlink_bail:
+    addi.d  $a0, $zero, -100
+    move    $a2, $zero
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    LDD     $t1, $sp, 0
+    b       .Lfast_call
+.pushsection __ex_table, "a"
+.balign 8
+.quad 111b, .Lfast_unlink_fault
+.quad 112b, .Lfast_unlink_fault
+.quad 113b, .Lfast_unlink_fault
+.quad 114b, .Lfast_unlink_fault
+.quad 115b, .Lfast_unlink_fault
+.quad 116b, .Lfast_unlink_fault
+.quad 12b, .Lfast_unlink_fault
+.quad 13b, .Lfast_unlink_fault
+.popsection
+
+.macro DEFINE_UNLINK_TAIL_VECTOR name, tail_off
+.balign 64
+\name:
+    csrwr   $sp, KSAVE_KSP
+    bnez    $sp, 91f
+    csrrd   $sp, KSAVE_KSP
+    addi.d  $sp, $sp, -{trapframe_size}
+    b       .Ltrap_entry
+91:
+    STD     $t0, $sp, 12
+    STD     $t1, $sp, 13
+    STD     $t2, $sp, 14
+    csrrd   $t0, 0x5
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d  $t1, $t1, -11
+    bnez    $t1, .Lexit_user_slow
+    LDD     $t1, $sp, 0
+    addi.d  $t0, $a7, -35
+    bnez    $t0, .Lfast_call
+    LDD     $t0, $t1, 14
+    addi.w  $t2, $a0, 100
+    bnez    $t2, .Lfast_call
+    bnez    $a2, .Lfast_call
+    beqz    $a1, .Lfast_call
+    andi    $t2, $a1, 7
+    bnez    $t2, .Lfast_call
+    addi.d  $t2, $a1, 56
+    bltu    $t2, $a1, .Lfast_call
+    srli.d  $t2, $t2, 38
+    bnez    $t2, .Lfast_call
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    LDD     $t3, $t0, 13
+    LDD     $t4, $t0, 14
+    bgeu    $t3, $t4, .Lfast_unlink_bail
+    csrrd   $t2, KSAVE_KSP
+    csrwr   $r0, KSAVE_KSP
+    STD     $t2, $sp, 3
+    move    $t2, $sp
+    move    $sp, $t1
+    addi.d  $t1, $a1, \tail_off
+    .if \tail_off == 40
+92: ld.d    $t4, $a1, 32
+    LDD     $t5, $t0, 26
+    bne     $t4, $t5, .Lfast_unlink_fault
+    .pushsection __ex_table, "a"
+    .balign 8
+    .quad 92b, .Lfast_unlink_fault
+    .popsection
+    .endif
+    .if \tail_off >= 32
+93: ld.d    $t4, $a1, 24
+    LDD     $t5, $t0, 25
+    bne     $t4, $t5, .Lfast_unlink_fault
+    .pushsection __ex_table, "a"
+    .balign 8
+    .quad 93b, .Lfast_unlink_fault
+    .popsection
+    .endif
+94: ld.d    $t4, $a1, 16
+    LDD     $t5, $t0, 24
+    bne     $t4, $t5, .Lfast_unlink_fault
+95: ld.d    $t4, $a1, 8
+    LDD     $t5, $t0, 23
+    bne     $t4, $t5, .Lfast_unlink_fault
+96: ld.d    $t4, $a1, 0
+    LDD     $t5, $t0, 22
+    bne     $t4, $t5, .Lfast_unlink_fault
+    .pushsection __ex_table, "a"
+    .balign 8
+    .quad 94b, .Lfast_unlink_fault
+    .quad 95b, .Lfast_unlink_fault
+    .quad 96b, .Lfast_unlink_fault
+    .popsection
+    b       .Lfast_unl_last_ptr
+.endm
+
+DEFINE_UNLINK_TAIL_VECTOR exception_entry_unlink_p3, 24
+DEFINE_UNLINK_TAIL_VECTOR exception_entry_unlink_p4, 32
+DEFINE_UNLINK_TAIL_VECTOR exception_entry_unlink_p5, 40
+
+.balign 64
+exception_entry_create:
+    csrwr   $sp, KSAVE_KSP
+    bnez    $sp, .Lexit_create_check
+
+    csrrd   $sp, KSAVE_KSP
+    addi.d  $sp, $sp, -{trapframe_size}
+    b       .Ltrap_entry
+
+.Lexit_create_check:
+    STD     $t0, $sp, 12
+    STD     $t1, $sp, 13
+    STD     $t2, $sp, 14
+    csrrd   $t0, 0x5
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d  $t1, $t1, -11
+    bnez    $t1, .Lexit_user_slow
+    LDD     $t1, $sp, 0
+    LDD     $t0, $t1, 14
+    addi.d  $t2, $a7, -56
+    beqz    $t2, .Lfast_create_body
+    addi.d  $t2, $a7, -64
+    beqz    $t2, .Lfast_create_write_body
+    addi.d  $t2, $a7, -57
+    beqz    $t2, .Lfast_close_body
+    b       .Lfast_call
+
+.balign 64
 exception_entry_fast:
     csrwr   $sp, KSAVE_KSP
     bnez    $sp, .Lexit_user_check
@@ -327,6 +606,7 @@ exception_entry_fast:
     blt     $zero, $t0, .Lfast_check_sigaction
     blt     $t0, $zero, .Lfast_check_unlink
     LDD     $t0, $t1, 14
+.Lfast_close_body:
     LDD     $t2, $t0, 3
     bne     $a0, $t2, .Lfast_call
     addi.d  $t2, $zero, -1
@@ -351,151 +631,7 @@ exception_entry_fast:
     LDD     $t2, $t0, 11
     addi.d  $t2, $t2, 2
     bnez    $t2, .Lfast_call
-    addi.w  $t2, $a0, 100
-    bnez    $t2, .Lfast_call
-    bnez    $a2, .Lfast_call
-    beqz    $a1, .Lfast_call
-    andi    $t2, $a1, 7
-    bnez    $t2, .Lfast_call
-    addi.d  $t2, $a1, 56
-    bltu    $t2, $a1, .Lfast_call
-    srli.d  $t2, $t2, 38
-    bnez    $t2, .Lfast_call
-    STD     $t3, $sp, 15
-    STD     $t4, $sp, 16
-    STD     $t5, $sp, 17
-    STD     $t6, $sp, 18
-    LDD     $t3, $t0, 13
-    LDD     $t4, $t0, 14
-    bgeu    $t3, $t4, .Lfast_unlink_bail
-    // Switch to kernel stack without touching ERA/PRMD until hit commit.
-    csrrd   $t2, KSAVE_KSP
-    csrwr   $r0, KSAVE_KSP
-    STD     $t2, $sp, 3
-    move    $t2, $sp
-    move    $sp, $t1
-    // Unrolled full-prefix word comparison for tail_off in [0,8,16,24,32,40,48] (48 requires shift==0).
-    // Hot order from probe: p3 (48%), p5 (34%), p4 (15%), p2 (3%), p6 (PID overflow), p1 (0%).
-    LDD     $t6, $t0, 15
-    addi.d  $t1, $zero, 24
-    beq     $t6, $t1, .Lfast_unl_p3
-    addi.d  $t1, $zero, 40
-    beq     $t6, $t1, .Lfast_unl_p5
-    addi.d  $t1, $zero, 32
-    beq     $t6, $t1, .Lfast_unl_p4
-    addi.d  $t1, $zero, 16
-    beq     $t6, $t1, .Lfast_unl_p2
-    addi.d  $t1, $zero, 48
-    beq     $t6, $t1, .Lfast_unl_p6
-    addi.d  $t1, $zero, 8
-    beq     $t6, $t1, .Lfast_unl_p1
-    bnez    $t6, .Lfast_unlink_fault
-    b       .Lfast_unl_last
-.Lfast_unl_p6:
-116: ld.d   $t4, $a1, 40
-    LDD     $t5, $t0, 27
-    bne     $t4, $t5, .Lfast_unlink_fault
-.Lfast_unl_p5:
-115: ld.d   $t4, $a1, 32
-    LDD     $t5, $t0, 26
-    bne     $t4, $t5, .Lfast_unlink_fault
-.Lfast_unl_p4:
-114: ld.d   $t4, $a1, 24
-    LDD     $t5, $t0, 25
-    bne     $t4, $t5, .Lfast_unlink_fault
-.Lfast_unl_p3:
-113: ld.d   $t4, $a1, 16
-    LDD     $t5, $t0, 24
-    bne     $t4, $t5, .Lfast_unlink_fault
-.Lfast_unl_p2:
-112: ld.d   $t4, $a1, 8
-    LDD     $t5, $t0, 23
-    bne     $t4, $t5, .Lfast_unlink_fault
-.Lfast_unl_p1:
-111: ld.d   $t4, $a1, 0
-    LDD     $t5, $t0, 22
-    bne     $t4, $t5, .Lfast_unlink_fault
-.Lfast_unl_last:
-    add.d   $t1, $a1, $t6
-12: ld.d    $t4, $t1, 0
-    LDD     $t6, $t0, 20
-    beqz    $t6, .Lfast_unl_cmp
-    // Check partial prefix bytes in word t4 against precomputed tail_word (slot 16).
-    // Keep t1 = a1 + tail_off intact for optional cross-word load 8(t1).
-    LDD     $t5, $t0, 21
-    and     $t5, $t4, $t5
-    LDD     $t6, $t0, 16
-    bne     $t5, $t6, .Lfast_unlink_fault
-    LDD     $t6, $t0, 20
-    srl.d   $t4, $t4, $t6
-    // Precomputed rshift = (shift > 40) ? (64 - shift) : 0 (slot 17).
-    LDD     $t6, $t0, 17
-    beqz    $t6, .Lfast_unl_cmp
-13: ld.d    $t5, $t1, 8
-    sll.d   $t5, $t5, $t6
-    or      $t4, $t4, $t5
-.Lfast_unl_cmp:
-    // t3 still holds cursor from header check; slot_ptr = files_ptr + (cursor << 4).
-    LDD     $t1, $t0, 12
-    slli.d  $t6, $t3, 4
-    add.d   $t1, $t1, $t6
-    ld.d    $t6, $t1, 0
-    beqz    $t6, .Lfast_unlink_fault
-    bne     $t6, $t4, .Lfast_unl_norm
-.Lfast_unl_seq_hit:
-    st.d    $zero, $t1, 0
-    addi.d  $t3, $t3, 1
-    STD     $t3, $t0, 13
-    move    $sp, $t2
-    move    $t0, $sp
-    csrwr   $t0, KSAVE_KSP
-    csrrd   $t0, LA_CSR_ERA
-    addi.d  $t0, $t0, 4
-    csrwr   $t0, LA_CSR_ERA
-    move    $a0, $zero
-    LDD     $t0, $sp, 12
-    LDD     $t1, $sp, 13
-    LDD     $t2, $sp, 14
-    LDD     $t3, $sp, 15
-    LDD     $t4, $sp, 16
-    LDD     $t5, $sp, 17
-    LDD     $t6, $sp, 18
-    LDD     $sp, $sp, 3
-    ertn
-.Lfast_unl_norm:
-    // Fast NUL-terminated match for 1-2 byte short names (ignores garbage after NUL).
-    srli.d  $t5, $t6, 8
-    beqz    $t5, .Lfast_unl_norm1
-    srli.d  $t5, $t6, 16
-    bnez    $t5, .Lfast_unlink_fault
-    bstrpick.d $t5, $t4, 23, 0
-    beq     $t6, $t5, .Lfast_unl_seq_hit
-    b       .Lfast_unlink_fault
-.Lfast_unl_norm1:
-    bstrpick.d $t5, $t4, 15, 0
-    beq     $t6, $t5, .Lfast_unl_seq_hit
-.Lfast_unlink_fault:
-    move    $sp, $t2
-    LDD     $t0, $sp, 3
-    csrwr   $t0, KSAVE_KSP
-.Lfast_unlink_bail:
-    LDD     $t3, $sp, 15
-    LDD     $t4, $sp, 16
-    LDD     $t5, $sp, 17
-    LDD     $t6, $sp, 18
-    LDD     $t1, $sp, 0
-    b       .Lfast_call
-.pushsection __ex_table, "a"
-.balign 8
-.quad 111b, .Lfast_unlink_fault
-.quad 112b, .Lfast_unlink_fault
-.quad 113b, .Lfast_unlink_fault
-.quad 114b, .Lfast_unlink_fault
-.quad 115b, .Lfast_unlink_fault
-.quad 116b, .Lfast_unlink_fault
-.quad 12b, .Lfast_unlink_fault
-.quad 13b, .Lfast_unlink_fault
-.popsection
+    b       .Lfast_unlink_body
 
 .Lfast_check_create:
     // Ultra-fast in-assembly __NR_openat (56) for active FlatArena create burst.
@@ -505,6 +641,7 @@ exception_entry_fast:
     LDD     $t2, $t0, 11
     addi.d  $t2, $t2, 3
     bnez    $t2, .Lfast_call
+.Lfast_create_body:
     LDD     $t2, $t0, 3
     addi.d  $t2, $t2, 1
     bnez    $t2, .Lfast_call
@@ -899,6 +1036,7 @@ exception_entry_fast:
     bge     $t2, $zero, .Lfast_write_burst
     addi.d  $t2, $t2, 3
     bnez    $t2, .Lfast_call
+.Lfast_create_write_body:
     STD     $t3, $sp, 15
     STD     $t4, $sp, 16
     STD     $t5, $sp, 17
@@ -1681,6 +1819,31 @@ enter_user_fast:
 
     STD     $sp, $a0, 0
     la.abs  $t0, exception_entry_fast
+    beqz    $a2, 2f
+    LDD     $t1, $a2, 11
+    addi.d  $t1, $t1, 2
+    bnez    $t1, 3f
+    la.abs  $t0, exception_entry_unlink
+    LDD     $t1, $a2, 15
+    addi.d  $t1, $t1, -24
+    bnez    $t1, 4f
+    la.abs  $t0, exception_entry_unlink_p3
+    b       2f
+4:
+    addi.d  $t1, $t1, -16
+    bnez    $t1, 5f
+    la.abs  $t0, exception_entry_unlink_p5
+    b       2f
+5:
+    addi.d  $t1, $t1, 8
+    bnez    $t1, 2f
+    la.abs  $t0, exception_entry_unlink_p4
+    b       2f
+3:
+    addi.d  $t1, $t1, 1
+    bnez    $t1, 2f
+    la.abs  $t0, exception_entry_create
+2:
     csrwr   $t0, 0xc
     move    $sp, $a0
     csrwr   $a0, KSAVE_KSP
