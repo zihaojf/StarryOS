@@ -1,4 +1,4 @@
-06795e29c35cf12132053182f4012361b48c6a5504c0c2c725715463fbaa2e3b  vendor-sources.tar.xz
+a5d01ca71bc9a33f3234e215fcbdb66c57304da44eb89cd383649fe11e72f384  vendor-sources.tar.xz
 034ea2de9604eec0d03bea88aa4a995782f9e850ef108cfc1b3c9371912cc135  third_party/axfs-ng-vfs/Cargo.lock
 b59b54c0d7b9557f2d8c53e529c5482800b7d4bb86d32b4ba6b8b77e97f340c1  third_party/axfs-ng-vfs/Cargo.toml
 57879bed5f507a029155fa0b1b2928ef68ff35f046ecef8cb0b3d96b50225d7d  third_party/axfs-ng-vfs/Cargo.toml.orig
@@ -881,7 +881,7 @@ c39ce5e7849233fc5dd306957eb648942877febb973b8df653e6064e6288ce4f  vendor/axcpu-0
 59fb1c371f81e3ac86ab56f44e59e759714a12b3a70831f25b164e3221ab87c9  vendor/axcpu-0.3.0-preview.8/src/loongarch64/init.rs
 80debbf44a8098572f8e51190ae0429e84e97e2a508f5e3e950b12eb9145647f  vendor/axcpu-0.3.0-preview.8/src/loongarch64/macros.rs
 d4942e00805245ca1ae23e7aa54aebc97414ed1cc8a0be80eefab8a61721fd48  vendor/axcpu-0.3.0-preview.8/src/loongarch64/mod.rs
-956981db6719ef037fc338c0eab141b927276b77e095a5e00535dddb7f766eee  vendor/axcpu-0.3.0-preview.8/src/loongarch64/trap.S
+87350761a06f384a8269b7fd465147643e60701a66b9d331c048f61c28ea0ef9  vendor/axcpu-0.3.0-preview.8/src/loongarch64/trap.S
 e9a35419d32171b67e6cf4be72e65889f5cc447a7f15e606fcdb7f2937390a20  vendor/axcpu-0.3.0-preview.8/src/loongarch64/trap.rs
 1ea2bd18e4088d052ed910d50b87972276ddba4bdbc7e6c1fdb6d6852d56260e  vendor/axcpu-0.3.0-preview.8/src/loongarch64/unaligned.S
 446df5cf664f70ef235260e945a2184fffb50c32282a2acf7c4ed50cdeacf03e  vendor/axcpu-0.3.0-preview.8/src/loongarch64/unaligned.rs
@@ -892,7 +892,7 @@ e4d2b362eb761ecc8a6a1b0e9ac04820c4a8a8ded1fb7b76b493ce6dedd3384d  vendor/axcpu-0
 98c2da91fdeae428d6b2d645e9e0ba12a87ca8aeecd6175e045b7d785d8a9ea2  vendor/axcpu-0.3.0-preview.8/src/riscv/init.rs
 8f884ccde5761444037e1e95f1dd4d127cdb01724a3c3f945685ca3bb1c51076  vendor/axcpu-0.3.0-preview.8/src/riscv/macros.rs
 766f1a8c5fb26656c54b47669d7b6c5aa6444924756aa9897455e82bd8ad1ba5  vendor/axcpu-0.3.0-preview.8/src/riscv/mod.rs
-b765f0b8d608577fad7bc80357642d09b5d59574c15fe01507a904fa5645dfaa  vendor/axcpu-0.3.0-preview.8/src/riscv/trap.S
+c137500d2e2ee74542e55a7b1396990e80725013a3f6d402e22de49af0be92d2  vendor/axcpu-0.3.0-preview.8/src/riscv/trap.S
 6d86e73911fe4dfc4985e08b6b6d4121e35d4c9e76580387c530b546a1992000  vendor/axcpu-0.3.0-preview.8/src/riscv/trap.rs
 3f1ed2ae4c3f1b8e1aef3c08b38aeecf8d627467bc1766f813859f22a0e7778f  vendor/axcpu-0.3.0-preview.8/src/riscv/user_copy.S
 d2c3821d5832ade6417d0babe3b396f0bcc625ca5732867f3efae8729a203fe3  vendor/axcpu-0.3.0-preview.8/src/riscv/uspace.rs
