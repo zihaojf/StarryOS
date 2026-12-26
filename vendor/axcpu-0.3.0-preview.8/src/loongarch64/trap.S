@@ -274,8 +274,8 @@ exception_entry_fast:
     addi.d  $t0, $a7, -63
     bnez    $t0, .Lfast_check_close
     LDD     $t0, $t1, 14
-    LDD     $t0, $t0, 2
-    bne     $a0, $t0, .Lfast_check_file_burst
+    LDD     $t2, $t0, 2
+    bne     $a0, $t2, .Lfast_read_burst
     addi.d  $t0, $a2, -1
     bnez    $t0, .Lfast_call
     srli.d  $t0, $a1, 38
@@ -291,13 +291,14 @@ exception_entry_fast:
     move    $sp, $t1
 2:
     st.b    $zero, $a1, 0
+    addi.d  $a0, $zero, 1
+.Lfast_short_return:
     move    $sp, $t2
     move    $t0, $sp
     csrwr   $t0, KSAVE_KSP
     LDD     $t0, $sp, 33
     addi.d  $t0, $t0, 4
     csrwr   $t0, LA_CSR_ERA
-    addi.d  $a0, $zero, 1
     LDD     $t0, $sp, 12
     LDD     $t1, $sp, 13
     LDD     $t2, $sp, 14
@@ -901,8 +902,9 @@ exception_entry_fast:
     // .Lfast_call, cpucfg, and 3 extra vector saves/restores.
     LDD     $t0, $t1, 14
     LDD     $t2, $t0, 11
+    bge     $t2, $zero, .Lfast_write_burst
     addi.d  $t2, $t2, 3
-    bnez    $t2, .Lfast_check_file_burst
+    bnez    $t2, .Lfast_call
     STD     $t3, $sp, 15
     STD     $t4, $sp, 16
     STD     $t5, $sp, 17
@@ -1084,10 +1086,11 @@ exception_entry_fast:
 .popsection
 
 .Lfast_check_file_burst:
-    // Ultra-fast in-assembly lseek(62)/read(63)/write(64)/pread64(67)/pwrite64(68)
-    // and LocalTcp sendto(206) for an active burst (ctx[11] == fd).
+    // Ultra-fast in-assembly lseek(62)/pread64(67)/pwrite64(68)
+    // and LocalTcp sendto/recvfrom (206/207) for an active burst (ctx[11] == fd).
     LDD     $t0, $t1, 14
     LDD     $t2, $t0, 11
+    blt     $a0, $zero, .Lfast_call
     bne     $a0, $t2, .Lfast_call
     addi.d  $t2, $a7, -62
     bnez    $t2, .Lfast_file_chk_sendto
@@ -1121,6 +1124,19 @@ exception_entry_fast:
     ertn
 
 .Lfast_file_chk_sendto:
+    addi.d  $t2, $a7, -207
+    bnez    $t2, .Lfast_check_tx
+    // Connected recvfrom with no peer output. Only MSG_DONTWAIT may
+    // be set. PEEK, WAITALL and other flags go to the ordinary path.
+    LDD     $t2, $t0, 16
+    andi    $t2, $t2, 8
+    beqz    $t2, .Lfast_call
+    bnez    $a4, .Lfast_call
+    li.d    $t2, -65
+    and     $t2, $a3, $t2
+    bnez    $t2, .Lfast_call
+    b       .Lfast_ring_copy
+.Lfast_check_tx:
     addi.d  $t2, $a7, -206
     bnez    $t2, .Lfast_file_rw
     // LocalTcp sendto(fd, buf, len, flags: MSG_DONTWAIT/MSG_NOSIGNAL, addr==NULL || addrlen==0)
@@ -1133,6 +1149,7 @@ exception_entry_fast:
     beqz    $a4, 1f
     bnez    $a5, .Lfast_call
 1:
+.Lfast_ring_copy:
     beqz    $a2, .Lfast_call
     li.d    $t2, 4096
     bltu    $t2, $a2, .Lfast_call
@@ -1151,6 +1168,35 @@ exception_entry_fast:
     STD     $t2, $sp, 32
     csrrd   $t2, LA_CSR_ERA
     STD     $t2, $sp, 33
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    // Both ring directions have already passed flag and span checks.
+    // The reserved ring span is contiguous, even across kernel pages.
+    // Only the user address needs the single-page test. The combined
+    // alignment check still covers both buffers and the transfer length.
+    // Use word granularity like the ordinary LASX user_copy path.
+    sltui   $t2, $a2, 256
+    bnez    $t2, .Lfast_ring_generic
+    LDD     $t4, $t0, 12
+    or      $t3, $t4, $a1
+    or      $t2, $t3, $a2
+    andi    $t2, $t2, 7
+    bnez    $t2, .Lfast_ring_generic
+    andi    $t3, $a1, 4095
+    add.d   $t3, $t3, $a2
+    li.d    $t2, 4096
+    bltu    $t2, $t3, .Lfast_ring_generic
+    li.w    $t2, 2
+    cpucfg  $t2, $t2
+    andi    $t2, $t2, 0x80
+    beqz    $t2, .Lfast_ring_generic
+    move    $sp, $t1
+    bl      __ax_file_blocks
+    bnez    $t2, .Lfast_blocks_fault
+    LDD     $t2, $sp, 15
+    b       .Lfast_ring_commit
+.Lfast_ring_generic:
     STD     $a0, $sp, 4
     STD     $a1, $sp, 5
     STD     $a2, $sp, 6
@@ -1159,35 +1205,47 @@ exception_entry_fast:
     STD     $a5, $sp, 9
     STD     $a6, $sp, 10
     STD     $a7, $sp, 11
-    STD     $t3, $sp, 15
-    STD     $t4, $sp, 16
-    STD     $t5, $sp, 17
     STD     $t6, $sp, 18
     STD     $t7, $sp, 19
     STD     $t8, $sp, 20
     move    $sp, $t1
+    andi    $t2, $a7, 1
+    bnez    $t2, .Lfast_ring_rx
     LDD     $a0, $t0, 12
+    b       .Lfast_ring_transfer
+.Lfast_ring_rx:
+    move    $a0, $a1
+    LDD     $a1, $t0, 12
+.Lfast_ring_transfer:
     bl      user_copy
     bnez    $a0, .Lfast_file_fault
     LDD     $t2, $sp, 15
     LDD     $t0, $sp, 14
     LDD     $a2, $t2, 6
+    move    $t1, $zero
+.Lfast_ring_commit:
     LDD     $t3, $t0, 12
     add.d   $t3, $t3, $a2
     STD     $t3, $t0, 12
     LDD     $t3, $t0, 13
     sub.d   $t3, $t3, $a2
     STD     $t3, $t0, 13
-    LDD     $t3, $t0, 14
-    add.d   $t3, $t3, $a2
-    STD     $t3, $t0, 14
+    bnez    $t1, .Lfast_blocks_done
     b       .Lfast_file_done
 
+    // read/write already tested the device slot. Reuse the context
+    // and checked syscall number; permissions are still checked below.
+.Lfast_read_burst:
+    LDD     $t2, $t0, 11
+    blt     $a0, $zero, .Lfast_call
+    bne     $a0, $t2, .Lfast_call
+    b       .Lfast_file_is_read
+.Lfast_write_burst:
+    bne     $a0, $t2, .Lfast_call
+    b       .Lfast_file_is_write
+
 .Lfast_file_rw:
-    addi.d  $t2, $a7, -63
-    beqz    $t2, .Lfast_file_is_read
-    addi.d  $t2, $a7, -64
-    beqz    $t2, .Lfast_file_is_write
+    // Only positioned I/O still needs dispatch here.
     addi.d  $t2, $a7, -67
     beqz    $t2, .Lfast_file_is_pread
     addi.d  $t2, $a7, -68
@@ -1217,7 +1275,8 @@ exception_entry_fast:
     li.d    $t0, 4096
     bltu    $t0, $t2, .Lfast_call
     LDD     $t0, $t1, 14
-    // Save caller-saved registers clobbered by user_copy + prmd/era/user sp
+    // Save only state clobbered by the aligned block leaf first.
+    // Keep all original syscall arguments live in case the copy faults.
     csrrd   $t2, KSAVE_KSP
     csrwr   $r0, KSAVE_KSP
     STD     $ra, $sp, 1
@@ -1226,6 +1285,49 @@ exception_entry_fast:
     STD     $t2, $sp, 32
     csrrd   $t2, LA_CSR_ERA
     STD     $t2, $sp, 33
+    STD     $t3, $sp, 15
+    STD     $t4, $sp, 16
+    STD     $t5, $sp, 17
+    // Compute offset into $t3
+    addi.d  $t2, $a7, -67
+    bge     $t2, $zero, .Lfast_file_use_a3
+    LDD     $t3, $t0, 12
+    beqz    $t3, .Lfast_blocks_fault_tf
+    ld.d    $t3, $t3, 0
+    b       .Lfast_file_chk_off
+.Lfast_file_use_a3:
+    move    $t3, $a3
+.Lfast_file_chk_off:
+    // Index bound includes EOF: only whole, initialized page slots
+    // are published under the cache lock. Check the offset within the
+    // chosen page before using its pointer. Holes and tails use Rust.
+    srli.d  $t4, $t3, 12
+    LDD     $t5, $t0, 15
+    bgeu    $t4, $t5, .Lfast_blocks_fault_tf
+    bstrpick.d $t3, $t3, 11, 0
+    add.d   $t2, $t3, $a2
+    li.d    $t5, 4096
+    bltu    $t5, $t2, .Lfast_blocks_fault_tf
+    LDD     $t5, $t0, 14
+    alsl.d  $t5, $t4, $t5, 3
+    ld.d    $t4, $t5, 0
+    beqz    $t4, .Lfast_blocks_fault_tf
+    add.d   $t4, $t4, $t3
+    andi    $t2, $a2, 255
+    bnez    $t2, .Lfast_file_generic
+    or      $t2, $t4, $a1
+    andi    $t2, $t2, 31
+    bnez    $t2, .Lfast_file_generic
+    li.w    $t2, 2
+    cpucfg  $t2, $t2
+    andi    $t2, $t2, 0x80
+    beqz    $t2, .Lfast_file_generic
+    move    $sp, $t1
+    bl      __ax_file_blocks
+    bnez    $t2, .Lfast_blocks_fault
+    LDD     $t2, $sp, 15
+    b       .Lfast_file_commit
+.Lfast_file_generic:
     STD     $a0, $sp, 4
     STD     $a1, $sp, 5
     STD     $a2, $sp, 6
@@ -1234,42 +1336,10 @@ exception_entry_fast:
     STD     $a5, $sp, 9
     STD     $a6, $sp, 10
     STD     $a7, $sp, 11
-    STD     $t3, $sp, 15
-    STD     $t4, $sp, 16
-    STD     $t5, $sp, 17
     STD     $t6, $sp, 18
     STD     $t7, $sp, 19
     STD     $t8, $sp, 20
     move    $sp, $t1
-    // Compute offset into $t3
-    addi.d  $t2, $a7, -67
-    bge     $t2, $zero, .Lfast_file_use_a3
-    LDD     $t3, $t0, 12
-    beqz    $t3, .Lfast_file_fault
-    ld.d    $t3, $t3, 0
-    b       .Lfast_file_chk_off
-.Lfast_file_use_a3:
-    move    $t3, $a3
-.Lfast_file_chk_off:
-    add.d   $t4, $t3, $a2
-    bltu    $t4, $t3, .Lfast_file_fault
-    LDD     $t5, $t0, 13
-    bltu    $t5, $t4, .Lfast_file_fault
-    bstrpick.d $t4, $t3, 11, 0
-    add.d   $t4, $t4, $a2
-    li.d    $t5, 4096
-    bltu    $t5, $t4, .Lfast_file_fault
-    // Lookup page_ptr = burst_pages_ptr[offset >> 12]
-    srli.d  $t4, $t3, 12
-    LDD     $t5, $t0, 15
-    bgeu    $t4, $t5, .Lfast_file_fault
-    LDD     $t5, $t0, 14
-    slli.d  $t4, $t4, 3
-    add.d   $t5, $t5, $t4
-    ld.d    $t4, $t5, 0
-    beqz    $t4, .Lfast_file_fault
-    bstrpick.d $t5, $t3, 11, 0
-    add.d   $t4, $t4, $t5
     // Set up user_copy(dst=$a0, src=$a1, len=$a2)
     andi    $t5, $a7, 1
     bnez    $t5, .Lfast_file_do_read
@@ -1288,6 +1358,8 @@ exception_entry_fast:
     LDD     $t0, $sp, 14
     LDD     $a2, $t2, 6
     LDD     $a7, $t2, 11
+    move    $t1, $zero
+.Lfast_file_commit:
     addi.d  $t3, $a7, -67
     bge     $t3, $zero, .Lfast_file_mark_dirty
     LDD     $t3, $t0, 12
@@ -1304,6 +1376,7 @@ exception_entry_fast:
     ori     $t3, $t3, 0x100
 .Lfast_file_store_dirty:
     STD     $t3, $t0, 16
+    bnez    $t1, .Lfast_blocks_done
 .Lfast_file_done:
     // Return len in $a0, advance ERA by 4, restore saved regs
     move    $a0, $a2
@@ -1334,6 +1407,24 @@ exception_entry_fast:
     LDD     $t8, $sp, 20
     LDD     $sp, $sp, 3
     ertn
+    // Generic calls zero t1. The block leaf keeps the kernel stack in t1.
+.Lfast_blocks_fault:
+    LDD     $sp, $sp, 15
+.Lfast_blocks_fault_tf:
+    LDD     $ra, $sp, 1
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    move    $t2, $sp
+    b       .Lfast_read_fault
+.Lfast_blocks_done:
+    LDD     $ra, $t2, 1
+    LDD     $t3, $t2, 15
+    LDD     $t4, $t2, 16
+    LDD     $t5, $t2, 17
+    move    $a0, $a2
+    b       .Lfast_short_return
+
 .Lfast_file_fault:
     LDD     $t2, $sp, 15
     move    $sp, $t2

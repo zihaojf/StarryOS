@@ -454,17 +454,30 @@ impl GlobalAllocator {
         { None }
         #[cfg(not(feature = "level-1"))]
         {
-            let addr = {
+            // Consume surplus clean frames first. An idle-
+            // scrubbed frame has already been cleared; consuming it through
+            // the ordinary slow allocator would clear it a second time.
+            // Preserve several batches for latency-sensitive anon faults.
+            let (addr, clean) = {
                 let mut cache = self.page_cache_4k.try_lock()?;
-                // Leave the scrubbed reserve for anonymous faults.
-                cache.file.pop().or_else(|| cache.general.pop())?
+                if cache.zero.len > FILE_PAGE_CACHE_CAP {
+                    (cache.zero.pop()?, true)
+                } else if let Some(addr) = cache.file.pop() {
+                    (addr, false)
+                } else if cache.zero.len > 4 * PAGE_CACHE_REFILL {
+                    (cache.zero.pop()?, true)
+                } else {
+                    (cache.general.pop()?, false)
+                }
             };
-            // SAFETY: the frame was removed from the free stack. Its entire
-            // tail must be initialized before exposure through a file mapping.
-            #[cfg(target_pointer_width = "64")]
-            unsafe { page_table_multiarch::zero_page_4k(addr as *mut u8) };
-            #[cfg(not(target_pointer_width = "64"))]
-            unsafe { core::ptr::write_bytes(addr as *mut u8, 0, PAGE_SIZE) };
+            if !clean {
+                // SAFETY: the frame was removed from the free stack. Its
+                // whole tail must be initialized before any file mapping.
+                #[cfg(target_pointer_width = "64")]
+                unsafe { page_table_multiarch::zero_page_4k(addr as *mut u8) };
+                #[cfg(not(target_pointer_width = "64"))]
+                unsafe { core::ptr::write_bytes(addr as *mut u8, 0, PAGE_SIZE) };
+            }
             self.record_usage_alloc(UsageKind::PageCache, PAGE_SIZE);
             #[cfg(feature = "profile")]
             crate::profile::record_alloc(UsageKind::PageCache, 1);

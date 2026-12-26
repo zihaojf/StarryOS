@@ -292,8 +292,8 @@ trap_vector_fast:
     addi    t0, a7, -63
     bnez    t0, .Lfast_check_close
     LDR     t0, t1, 16
-    LDR     t0, t0, 2
-    bne     a0, t0, .Lfast_check_file_burst
+    LDR     t2, t0, 2
+    bne     a0, t2, .Lfast_read_burst
     addi    t0, a2, -1
     bnez    t0, .Lfast_call
     srli    t0, a1, 38
@@ -308,12 +308,13 @@ trap_vector_fast:
     mv      sp, t1
 2:
     sb      zero, 0(a1)
+    li      a0, 1
+.Lfast_short_return:
     mv      sp, t2
     csrw    sscratch, sp
     LDR     t0, sp, 32
     addi    t0, t0, 4
     csrw    sepc, t0
-    li      a0, 1
     LDR     t0, sp, 5
     LDR     t1, sp, 6
     LDR     t2, sp, 7
@@ -927,8 +928,9 @@ trap_vector_fast:
     // and writes directly into the uncommitted FlatFile slot (size == 0).
     LDR     t0, t1, 16
     LDR     t2, t0, 11
+    bgez    t2, .Lfast_write_burst
     addi    t2, t2, 3
-    bnez    t2, .Lfast_check_file_burst
+    bnez    t2, .Lfast_call
     STR     t3, sp, 28
     STR     t4, sp, 29
     STR     t5, sp, 30
@@ -1074,10 +1076,11 @@ trap_vector_fast:
     j       .Lfast_call
 
 .Lfast_check_file_burst:
-    // Ultra-fast in-assembly lseek(62)/read(63)/write(64)/pread64(67)/pwrite64(68)
-    // and LocalTcp sendto(206) for an active burst (ctx[11] == fd).
+    // Ultra-fast in-assembly lseek(62)/pread64(67)/pwrite64(68)
+    // and LocalTcp sendto/recvfrom (206/207) for an active burst (ctx[11] == fd).
     LDR     t0, t1, 16
     LDR     t2, t0, 11
+    bltz    a0, .Lfast_call
     bne     a0, t2, .Lfast_call
     addi    t2, a7, -62
     bnez    t2, .Lfast_file_chk_sendto
@@ -1111,6 +1114,18 @@ trap_vector_fast:
     sret
 
 .Lfast_file_chk_sendto:
+    addi    t2, a7, -207
+    bnez    t2, .Lfast_check_tx
+    // Connected recvfrom with no peer output. Never consume PEEK or
+    // WAITALL and never continue across the end of this occupied span.
+    LDR     t2, t0, 16
+    andi    t2, t2, 8
+    beqz    t2, .Lfast_call
+    bnez    a4, .Lfast_call
+    andi    t2, a3, -65
+    bnez    t2, .Lfast_call
+    j       .Lfast_ring_copy
+.Lfast_check_tx:
     addi    t2, a7, -206
     bnez    t2, .Lfast_file_rw
     // LocalTcp sendto(fd, buf, len, flags: MSG_DONTWAIT/MSG_NOSIGNAL, addr==NULL || addrlen==0)
@@ -1123,6 +1138,7 @@ trap_vector_fast:
     beqz    a4, 1f
     bnez    a5, .Lfast_call
 1:
+.Lfast_ring_copy:
     beqz    a2, .Lfast_call
     li      t2, 4096
     bltu    t2, a2, .Lfast_call
@@ -1140,6 +1156,32 @@ trap_vector_fast:
     STR     t2, sp, 32
     csrr    t2, sstatus
     STR     t2, sp, 33
+    STR     t3, sp, 28
+    STR     t4, sp, 29
+    STR     t5, sp, 30
+    // Both ring directions have already passed flag and span checks.
+    // The reserved ring span is contiguous, even across kernel pages.
+    // Only the user address needs the single-page test. The combined
+    // alignment check still covers both buffers and the transfer length.
+    // Both ranges and the length must have word granularity.
+    sltiu   t2, a2, 256
+    bnez    t2, .Lfast_ring_generic
+    LDR     t4, t0, 12
+    or      t3, t4, a1
+    or      t2, t3, a2
+    andi    t2, t2, 7
+    bnez    t2, .Lfast_ring_generic
+    slli    t3, a1, 52
+    srli    t3, t3, 52
+    add     t3, t3, a2
+    li      t2, 4096
+    bltu    t2, t3, .Lfast_ring_generic
+    mv      sp, t1
+    call    __ax_file_blocks
+    bnez    t2, .Lfast_blocks_fault
+    LDR     t2, sp, 17
+    j       .Lfast_ring_commit
+.Lfast_ring_generic:
     STR     a0, sp, 10
     STR     a1, sp, 11
     STR     a2, sp, 12
@@ -1148,34 +1190,45 @@ trap_vector_fast:
     STR     a5, sp, 15
     STR     a6, sp, 16
     STR     a7, sp, 17
-    STR     t3, sp, 28
-    STR     t4, sp, 29
-    STR     t5, sp, 30
     STR     t6, sp, 31
     mv      sp, t1
+    andi    t2, a7, 1
+    bnez    t2, .Lfast_ring_rx
     LDR     a0, t0, 12
+    j       .Lfast_ring_transfer
+.Lfast_ring_rx:
+    mv      a0, a1
+    LDR     a1, t0, 12
+.Lfast_ring_transfer:
     call    user_copy
     bnez    a0, .Lfast_file_fault
     LDR     t2, sp, 17
     LDR     t0, sp, 16
     LDR     a2, t2, 12
+    li      t1, 0
+.Lfast_ring_commit:
     LDR     t3, t0, 12
     add     t3, t3, a2
     STR     t3, t0, 12
     LDR     t3, t0, 13
     sub     t3, t3, a2
     STR     t3, t0, 13
-    LDR     t3, t0, 14
-    add     t3, t3, a2
-    STR     t3, t0, 14
+    bnez    t1, .Lfast_blocks_done
     j       .Lfast_file_done
 
+    // read/write already tested the device slot. Reuse the context
+    // and checked syscall number; permissions are still checked below.
+.Lfast_read_burst:
+    LDR     t2, t0, 11
+    bltz    a0, .Lfast_call
+    bne     a0, t2, .Lfast_call
+    j       .Lfast_file_is_read
+.Lfast_write_burst:
+    bne     a0, t2, .Lfast_call
+    j       .Lfast_file_is_write
+
 .Lfast_file_rw:
-    // Only 63(read), 64(write), 67(pread64), 68(pwrite64)
-    addi    t2, a7, -63
-    beqz    t2, .Lfast_file_is_read
-    addi    t2, a7, -64
-    beqz    t2, .Lfast_file_is_write
+    // Only positioned I/O still needs dispatch here.
     addi    t2, a7, -67
     beqz    t2, .Lfast_file_is_pread
     addi    t2, a7, -68
@@ -1206,7 +1259,8 @@ trap_vector_fast:
     li      t0, 4096
     bltu    t0, t2, .Lfast_call
     LDR     t0, t1, 16
-    // Save caller-saved registers clobbered by user_copy + sepc/sstatus/user sp
+    // Save only state clobbered by the aligned block leaf first.
+    // Keep all original syscall arguments live in case the copy faults.
     csrrw   t2, sscratch, zero
     STR     ra, sp, 1
     STR     t2, sp, 2
@@ -1214,6 +1268,47 @@ trap_vector_fast:
     STR     t2, sp, 32
     csrr    t2, sstatus
     STR     t2, sp, 33
+    STR     t3, sp, 28
+    STR     t4, sp, 29
+    STR     t5, sp, 30
+    // Compute offset into t3
+    addi    t2, a7, -67
+    bgez    t2, .Lfast_file_use_a3
+    LDR     t3, t0, 12
+    beqz    t3, .Lfast_blocks_fault_tf
+    ld      t3, 0(t3)
+    j       .Lfast_file_chk_off
+.Lfast_file_use_a3:
+    mv      t3, a3
+.Lfast_file_chk_off:
+    // Index bound includes EOF: only whole, initialized page slots
+    // are published under the cache lock. Check the offset within the
+    // chosen page before using its pointer. Holes and tails use Rust.
+    srli    t4, t3, 12
+    LDR     t5, t0, 15
+    bgeu    t4, t5, .Lfast_blocks_fault_tf
+    slli    t3, t3, 52
+    srli    t3, t3, 52
+    add     t2, t3, a2
+    li      t5, 4096
+    bltu    t5, t2, .Lfast_blocks_fault_tf
+    LDR     t5, t0, 14
+    slli    t4, t4, 3
+    add     t5, t5, t4
+    ld      t4, 0(t5)
+    beqz    t4, .Lfast_blocks_fault_tf
+    add     t4, t4, t3
+    andi    t2, a2, 255
+    bnez    t2, .Lfast_file_generic
+    or      t2, t4, a1
+    andi    t2, t2, 7
+    bnez    t2, .Lfast_file_generic
+    mv      sp, t1
+    call    __ax_file_blocks
+    bnez    t2, .Lfast_blocks_fault
+    LDR     t2, sp, 17
+    j       .Lfast_file_commit
+.Lfast_file_generic:
     STR     a0, sp, 10
     STR     a1, sp, 11
     STR     a2, sp, 12
@@ -1222,43 +1317,8 @@ trap_vector_fast:
     STR     a5, sp, 15
     STR     a6, sp, 16
     STR     a7, sp, 17
-    STR     t3, sp, 28
-    STR     t4, sp, 29
-    STR     t5, sp, 30
     STR     t6, sp, 31
     mv      sp, t1
-    // Compute offset into t3
-    addi    t2, a7, -67
-    bgez    t2, .Lfast_file_use_a3
-    LDR     t3, t0, 12
-    beqz    t3, .Lfast_file_fault
-    ld      t3, 0(t3)
-    j       .Lfast_file_chk_off
-.Lfast_file_use_a3:
-    mv      t3, a3
-.Lfast_file_chk_off:
-    // Check offset + len <= burst_file_len and single 4K page
-    add     t4, t3, a2
-    bltu    t4, t3, .Lfast_file_fault
-    LDR     t5, t0, 13
-    bltu    t5, t4, .Lfast_file_fault
-    slli    t4, t3, 52
-    srli    t4, t4, 52
-    add     t4, t4, a2
-    li      t5, 4096
-    bltu    t5, t4, .Lfast_file_fault
-    // Lookup page_ptr = burst_pages_ptr[offset >> 12]
-    srli    t4, t3, 12
-    LDR     t5, t0, 15
-    bgeu    t4, t5, .Lfast_file_fault
-    LDR     t5, t0, 14
-    slli    t4, t4, 3
-    add     t5, t5, t4
-    ld      t4, 0(t5)
-    beqz    t4, .Lfast_file_fault
-    slli    t5, t3, 52
-    srli    t5, t5, 52
-    add     t4, t4, t5
     // Set up user_copy(dst=a0, src=a1, len=a2)
     andi    t5, a7, 1
     bnez    t5, .Lfast_file_do_read
@@ -1277,6 +1337,8 @@ trap_vector_fast:
     LDR     t0, sp, 16
     LDR     a2, t2, 12
     LDR     a7, t2, 17
+    li      t1, 0
+.Lfast_file_commit:
     addi    t3, a7, -67
     bgez    t3, .Lfast_file_mark_dirty
     LDR     t3, t0, 12
@@ -1293,6 +1355,7 @@ trap_vector_fast:
     ori     t3, t3, 0x100
 .Lfast_file_store_dirty:
     STR     t3, t0, 16
+    bnez    t1, .Lfast_blocks_done
 .Lfast_file_done:
     // Return len in a0, advance sepc by 4, restore saved regs
     mv      a0, a2
@@ -1320,6 +1383,24 @@ trap_vector_fast:
     LDR     t6, sp, 31
     LDR     sp, sp, 2
     sret
+    // Generic calls zero t1. The block leaf keeps the kernel stack in t1.
+.Lfast_blocks_fault:
+    LDR     sp, sp, 17
+.Lfast_blocks_fault_tf:
+    LDR     ra, sp, 1
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+    mv      t2, sp
+    j       .Lfast_read_fault
+.Lfast_blocks_done:
+    LDR     ra, t2, 1
+    LDR     t3, t2, 28
+    LDR     t4, t2, 29
+    LDR     t5, t2, 30
+    mv      a0, a2
+    j       .Lfast_short_return
+
 .Lfast_file_fault:
     LDR     t2, sp, 17
     mv      sp, t2

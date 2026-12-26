@@ -1,7 +1,7 @@
 use alloc::{vec, vec::Vec};
 use core::{
     net::{Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, Ordering},
     task::Context,
 };
 
@@ -84,6 +84,9 @@ pub struct TcpSocket {
 
     general: GeneralOptions,
     rx_closed: AtomicBool,
+    // Immutable after listen() publishes State::Listening. Only the port
+    // is cached. The pending queue must still be checked on every probe.
+    listen_port: AtomicU16,
     // Accepted loopback endpoints have no smoltcp option storage.
     accepted_nodelay: AtomicBool,
     was_connected: AtomicBool,
@@ -102,6 +105,7 @@ impl TcpSocket {
             local: spin::Once::new(),
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
+            listen_port: AtomicU16::new(0),
             accepted_nodelay: AtomicBool::new(false),
             was_connected: AtomicBool::new(false),
             poll_rx_closed: PollSet::new(),
@@ -114,6 +118,8 @@ impl TcpSocket {
             guard.transit(State::Listening, || {
                 let bound_endpoint = self.with_smol_socket(|socket| socket.get_bound_endpoint());
                 LISTEN_TABLE.listen(bound_endpoint, backlog)?;
+                // StateGuard::transit publishes this with a release store.
+                self.listen_port.store(bound_endpoint.port, Ordering::Relaxed);
                 debug!("listening on {}", bound_endpoint);
                 Ok(())
             })?;
@@ -123,16 +129,16 @@ impl TcpSocket {
         Ok(())
     }
 
-    pub(crate) fn try_staged_io(&self, va: usize, len: usize, write: bool) -> Option<()> {
-        self.local.get()?.try_staged_io(va, len, write)
+    pub(crate) fn try_staged_io(&self, va: usize, len: usize, write: bool) -> Option<AxResult<usize>> {
+        self.local.get()?.try_staged_io(va, len, write, self.general.nonblocking())
+    }
+
+    pub(crate) fn try_begin_rx_burst(&self) -> Option<crate::local_tcp::LocalTcpRxBurst<'_>> {
+        self.local.get()?.try_begin_rx_burst()
     }
 
     pub(crate) fn try_begin_tx_burst(&self) -> Option<crate::local_tcp::LocalTcpTxBurst<'_>> {
         self.local.get()?.try_begin_tx_burst()
-    }
-
-    pub(crate) fn reserve_read(&self, len: usize) -> bool {
-        self.general.can_handoff(len) && self.local.get().is_some_and(Endpoint::reserve_read)
     }
 
     pub(crate) fn finish_read(&self) {
@@ -152,12 +158,14 @@ impl TcpSocket {
         &self,
         len: usize,
         flags: RecvFlags,
+        may_park: bool,
         copy: impl FnOnce(&[u8], SocketAddr) -> bool,
-    ) -> Option<AxResult<usize>> {
+    ) -> Option<crate::LoopbackRead> {
         self.local.get()?.try_recv(
             len,
             flags.contains(RecvFlags::PEEK),
             flags.contains(RecvFlags::DONTWAIT) || self.general.nonblocking(),
+            || may_park && self.general.can_handoff(len),
             copy,
         )
     }
@@ -206,6 +214,7 @@ impl TcpSocket {
             local: spin::Once::new(),
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
+            listen_port: AtomicU16::new(0),
             accepted_nodelay: AtomicBool::new(false),
             was_connected: AtomicBool::new(true),
             poll_rx_closed: PollSet::new(),
@@ -227,6 +236,7 @@ impl TcpSocket {
             local: spin::Once::new(),
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
+            listen_port: AtomicU16::new(0),
             accepted_nodelay: AtomicBool::new(no_delay),
             was_connected: AtomicBool::new(true),
             poll_rx_closed: PollSet::new(),
@@ -540,7 +550,10 @@ impl SocketOps for TcpSocket {
             ax_bail!(InvalidInput, "not listening");
         }
 
-        let bound_port = self.bound_endpoint()?.port;
+        let bound_port = self.listen_port.load(Ordering::Relaxed);
+        if bound_port == 0 {
+            ax_bail!(InvalidInput, "not bound");
+        }
         // A previous direct client may already be runnable. Give it one
         // turn before polling the NIC and registering a blocking accept.
         if axtask::SINGLE_CPU && !self.general.nonblocking()
@@ -775,10 +788,11 @@ impl TcpSocket {
             return local.try_select(read, write);
         }
         if !self.is_listening() { return None; }
-        let sockets = SOCKET_SET.inner.try_lock()?;
-        let endpoint = sockets.get::<smol::Socket>(self.handle?).get_bound_endpoint();
-        if endpoint.port == 0 { return None; }
-        LISTEN_TABLE.idle_listener(endpoint.port)?;
+        // is_listening() acquired the publication above. Do not take the
+        // global socket-set lock merely to recover the listener's port.
+        let port = self.listen_port.load(Ordering::Relaxed);
+        if port == 0 { return None; }
+        LISTEN_TABLE.idle_listener(port)?;
         Some((false, false))
     }
 

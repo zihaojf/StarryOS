@@ -509,10 +509,9 @@ struct SocketBurstCtx<'a> {
     sigaction_in: [u64; 3],
     sigaction_out: [u64; 3],
     burst_file_fd: usize,
-    sock_tx_ptr: *mut u8,
-    sock_tx_room: usize,
-    sock_tx_written: usize,
-    _pad15: usize,
+    ring_ptr: *mut u8,
+    ring_room: usize,
+    _pad14_15: [usize; 2],
     burst_flags: u64,
     curr: &'a axtask::CurrentTask,
     thr: &'a super::Thread,
@@ -520,6 +519,9 @@ struct SocketBurstCtx<'a> {
     uctx: *mut UserContext,
     pin: &'a Arc<crate::file::Socket>,
     fd: i32,
+    // Rust-only tail, outside the assembler's fixed prefix. A reservation
+    // is consumed on the very next return, while the UP guard is held.
+    deferred: core::cell::Cell<Option<FastCall>>,
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
@@ -529,7 +531,7 @@ unsafe extern "C" fn socket_burst_dispatch(
     use syscalls::Sysno;
     let miss = axhal::uspace::FastSyscallRet { retval: 0, handled: 0 };
     let ctx = unsafe { &*(ctx_ptr as *const SocketBurstCtx<'_>) };
-    if ctx.burst_flags & 4 != 0
+    if ctx.burst_flags & (4 | 8) != 0
         || return_pending(ctx.curr, ctx.thr)
         || ctx.thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
     {
@@ -542,10 +544,16 @@ unsafe extern "C" fn socket_burst_dispatch(
         return miss;
     }
     let uctx = unsafe { &*ctx.uctx };
-    let Some(FastCall::Done(res)) = crate::syscall::socket_io(ctx.pin, uctx, ctx.guard, false) else {
-        return miss;
-    };
-    fast_result(res)
+    match crate::syscall::socket_io(ctx.pin, uctx, ctx.guard, true) {
+        Some(FastCall::Done(res)) => fast_result(res),
+        Some(action @ (FastCall::Wait(_) | FastCall::YieldSocket(_))) => {
+            // The unhandled return goes straight to run_socket_calls on
+            // both arches. No user return or second queue probe in between.
+            ctx.deferred.set(Some(action));
+            miss
+        }
+        _ => miss,
+    }
 }
 
 /// Keep one socket pin across consecutive trap returns on a single CPU.
@@ -603,12 +611,26 @@ fn run_socket_calls(
             } else {
                 None
             };
-            let (bfd, tx_ptr, tx_room, bflags) = match &tx_burst {
-                Some(b) => {
-                    let (p, r) = b.buf_and_room();
-                    (fd as usize, p, r, 4u64)
-                }
-                None => (usize::MAX, core::ptr::null_mut(), 0, 0u64),
+            let rx_burst = if uctx.sysno() == Sysno::recvfrom as usize
+                && uctx.arg2() >= 512 && uctx.arg4() == 0
+            {
+                pin.0.try_begin_rx_burst()
+            } else {
+                None
+            };
+            // Prefix words 12..13 hold the pointer and remaining span.
+            // Only the assembly commit block reduces the span. Derive total
+            // progress once when the reservation ends, including on faults.
+            // The RX pointer is read-only. Both trap vectors check direction
+            // before dereferencing it, and fall back before crossing a wrap.
+            let (bfd, ring_ptr, ring_room, bflags) = if let Some(tx) = &tx_burst {
+                let (p, r) = tx.buf_and_room();
+                (fd as usize, p, r, 4u64)
+            } else if let Some(rx) = &rx_burst {
+                let (p, r) = rx.data();
+                (fd as usize, p.cast_mut(), r, 8u64)
+            } else {
+                (usize::MAX, core::ptr::null_mut(), 0, 0u64)
             };
             let mut burst_ctx = SocketBurstCtx {
                 fast_ppid: usize::MAX,
@@ -619,10 +641,9 @@ fn run_socket_calls(
                 sigaction_in: [0; 3],
                 sigaction_out: [0; 3],
                 burst_file_fd: bfd,
-                sock_tx_ptr: tx_ptr,
-                sock_tx_room: tx_room,
-                sock_tx_written: 0,
-                _pad15: 0,
+                ring_ptr,
+                ring_room,
+                _pad14_15: [0; 2],
                 burst_flags: bflags,
                 curr,
                 thr,
@@ -630,11 +651,26 @@ fn run_socket_calls(
                 uctx: uctx as *mut UserContext,
                 pin: &pin,
                 fd,
+                deferred: core::cell::Cell::new(None),
             };
             // SAFETY: the UP guard still excludes kernel preemption.
             let r = unsafe { uctx.run_irq_off_fast(socket_burst_dispatch, (&raw mut burst_ctx) as usize) };
             if let Some(b) = tx_burst {
-                b.commit(burst_ctx.sock_tx_written);
+                b.commit(ring_room - burst_ctx.ring_room);
+            }
+            if let Some(b) = rx_burst {
+                b.commit(ring_room - burst_ctx.ring_room);
+            }
+            if let Some(action) = burst_ctx.deferred.take() {
+                debug_assert!(matches!(r, ReturnReason::Syscall));
+                set_timer_state(curr, thr, TimerState::Kernel);
+                let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
+                crate::profile::record_syscall_entry(true);
+                return Err(match action {
+                    FastCall::Wait(endpoint) => UserExit::Park(PendingRead::new(endpoint, accounting)),
+                    FastCall::YieldSocket(socket) => UserExit::YieldSocket(socket, accounting),
+                    _ => unreachable!(),
+                });
             }
             r
         } else {
@@ -1289,7 +1325,7 @@ struct FileBurstCtx<'a> {
     burst_file_fd: usize,
     burst_file_pos: *mut u64,
     burst_file_len: u64,
-    burst_pages_ptr: *mut usize,
+    burst_pages_ptr: *mut core::mem::MaybeUninit<usize>,
     burst_pages_len: usize,
     burst_file_flags: u64,
     curr: &'a axtask::CurrentTask,
@@ -1317,7 +1353,11 @@ unsafe extern "C" fn file_burst_dispatch(
         let burst = unsafe { &mut *ctx.burst };
         if let Some(n) = crate::syscall::cached_file_burst_io(burst, uctx, ctx.guard) {
             if nr == Sysno::write as usize || nr == Sysno::pwrite64 as usize {
-                let pages = unsafe { &mut *(ctx.burst_pages_ptr as *mut [usize; 256]) };
+                // SAFETY: run_file_calls owns all 256 slots until the burst
+                // returns. The assembly caller reads only the published prefix.
+                let pages = unsafe {
+                    &mut *ctx.burst_pages_ptr.cast::<[core::mem::MaybeUninit<usize>; 256]>()
+                };
                 let (new_len, new_n) = burst.asm_refresh_tail(pages, ctx.burst_pages_len);
                 ctx.burst_file_len = new_len;
                 ctx.burst_pages_len = new_n;
@@ -1350,7 +1390,7 @@ fn run_file_calls(
                 return Err(UserExit::Retry(crate::profile::SyscallGuard::enter(uctx.sysno())));
             };
             uctx.set_retval(n);
-            let mut page_ptrs = [0usize; 256];
+            let mut page_ptrs = [core::mem::MaybeUninit::<usize>::uninit(); 256];
             let (pos_ptr, file_len, pages_len, file_flags) = burst.asm_snapshot(&mut page_ptrs);
             let mut burst_ctx = FileBurstCtx {
                 fast_ppid: usize::MAX,

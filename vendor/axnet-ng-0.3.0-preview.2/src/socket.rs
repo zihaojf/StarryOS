@@ -199,8 +199,10 @@ pub enum Socket {
     Vsock(VsockSocket),
 }
 
-/// The next action after a short read found an empty loopback queue.
+/// The result of a bounded loopback read under the queue's lock.
 pub enum LoopbackRead {
+    /// The call finished without installing a waiter.
+    Done(AxResult<usize>),
     /// A reader is registered and must be released on resume.
     Park,
     /// No registration. Yield once, then retry with the pinned socket.
@@ -231,9 +233,10 @@ impl Socket {
     }
 
     /// Try a whole, already resident TCP read or write on a single CPU.
-    /// Only exact private frame matches can bypass the normal I/O path.
+    /// A successful transfer requires an exact private frame match.
+    /// A full nonblocking writer can fail without attempting a transfer.
     #[inline]
-    pub fn try_staged_io(&self, va: usize, len: usize, write: bool) -> Option<()> {
+    pub fn try_staged_io(&self, va: usize, len: usize, write: bool) -> Option<AxResult<usize>> {
         if !axtask::SINGLE_CPU { return None; }
         let Self::Tcp(tcp) = self else { return None };
         tcp.try_staged_io(va, len, write)
@@ -247,29 +250,20 @@ impl Socket {
         tcp.try_begin_tx_burst()
     }
 
+    /// Hold the readable TCP ring prefix for an IRQ-off uniprocessor burst.
+    #[inline]
+    pub fn try_begin_rx_burst(&self) -> Option<crate::local_tcp::LocalTcpRxBurst<'_>> {
+        if !axtask::SINGLE_CPU { return None; }
+        let Self::Tcp(tcp) = self else { return None };
+        tcp.try_begin_rx_burst()
+    }
+
     /// Read current socket readiness without polling the network interfaces.
     pub fn readiness(&self) -> IoEvents {
         match self {
             Self::Tcp(tcp) => tcp.readiness(),
             Self::Udp(udp) => udp.readiness(),
             _ => self.poll(),
-        }
-    }
-
-    /// Only loopback-exclusive sockets may park here. A wildcard reader
-    /// remains runnable and must use the device-aware path on a retry miss.
-    ///
-    /// # Safety
-    /// Keep the socket pinned. For Park, hold the UP IRQ/preemption guard
-    /// from registration through UserWait entry and finish the wait on resume.
-    pub unsafe fn reserve_loopback_read(&self, len: usize) -> Option<LoopbackRead> {
-        if !axtask::USER_WAIT_SUPPORTED {
-            return None;
-        }
-        match self {
-            Self::Tcp(tcp) => tcp.reserve_read(len).then_some(LoopbackRead::Park),
-            Self::Udp(udp) => udp.reserve_read(len),
-            _ => None,
         }
     }
 
@@ -311,12 +305,34 @@ impl Socket {
         flags: RecvFlags,
         copy: impl FnOnce(&[u8], SocketAddr) -> bool,
     ) -> Option<AxResult<usize>> {
+        // SAFETY: no registration is possible when may_park is false.
+        match unsafe { self.try_recv_or_reserve_loopback(len, flags, false, copy) }? {
+            LoopbackRead::Done(result) => Some(result),
+            _ => unreachable!(),
+        }
+    }
+
+    /// On an empty queue check and register under the same lock. A miss,
+    /// failed copy or nonblocking request never leaves a waiter behind.
+    ///
+    /// # Safety
+    /// With may_park, keep the socket pinned and UP IRQ/preemption disabled
+    /// from this call through UserWait entry on Park. Finish that registration
+    /// even when a signal interrupts the wait. Retry has no registration.
+    pub unsafe fn try_recv_or_reserve_loopback(
+        &self,
+        len: usize,
+        flags: RecvFlags,
+        may_park: bool,
+        copy: impl FnOnce(&[u8], SocketAddr) -> bool,
+    ) -> Option<LoopbackRead> {
         if !axtask::SINGLE_CPU || !(1..4096).contains(&len) {
             return None;
         }
+        let park = may_park && axtask::USER_WAIT_SUPPORTED && !flags.contains(RecvFlags::DONTWAIT);
         match self {
-            Self::Tcp(tcp) => tcp.try_recv_local(len, flags, copy),
-            Self::Udp(udp) => udp.try_recv_local(len, flags, copy),
+            Self::Tcp(tcp) => tcp.try_recv_local(len, flags, park, copy),
+            Self::Udp(udp) => udp.try_recv_local(len, flags, park, copy),
             _ => None,
         }
     }

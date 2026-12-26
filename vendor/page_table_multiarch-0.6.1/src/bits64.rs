@@ -9,6 +9,9 @@ use crate::{
 };
 
 const ENTRY_COUNT: usize = 512;
+// Bounded, allocation-free working set for repeated zero-copy I/O. A run
+// describes a complete vector of frame numbers, never a probabilistic tag.
+const VERIFIED_RUNS: usize = 8;
 
 const fn p4_index(vaddr: usize) -> usize {
     (vaddr >> (12 + 27)) & (ENTRY_COUNT - 1)
@@ -62,10 +65,11 @@ pub struct PageTable64<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     root_dirty: u32,
     // One validity tag for the entire set keeps cursor invalidation cheap.
     leaves: Option<[LeafHint; 4]>,
-    // Up to 4 exact matches per address space (e.g. parallel TCP streams).
-    // ArrayVec::new() leaves storage uninitialized, so try_new() only zeroes len.
+    // Only the dense prefix [0, verified_len) is valid. Invalidating all
+    // translations takes one store, independent of the number of streams.
+    verified_len: u8,
     verified_next: u8,
-    verified: [(usize, ArrayVec<usize, 33>); 4],
+    verified: [(usize, ArrayVec<usize, 33>); VERIFIED_RUNS],
     #[cfg(feature = "copy-from")]
     borrowed_entries: bitmaps::Bitmap<ENTRY_COUNT>,
     #[cfg(feature = "copy-from")]
@@ -85,13 +89,9 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             owned_tables: Some(ArrayVec::new()),
             root_dirty: 0,
             leaves: None,
+            verified_len: 0,
             verified_next: 0,
-            verified: [
-                (0, ArrayVec::new()),
-                (0, ArrayVec::new()),
-                (0, ArrayVec::new()),
-                (0, ArrayVec::new()),
-            ],
+            verified: core::array::from_fn(|_| (0, ArrayVec::new())),
             #[cfg(feature = "copy-from")]
             borrowed_entries: bitmaps::Bitmap::new(),
             #[cfg(feature = "copy-from")]
@@ -137,25 +137,37 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             private &= !self.borrowed_entries.get(root_index)
                 && !self.lent_subtrees.load(core::sync::atomic::Ordering::Acquire);
         }
-        if private
-            && self.verified.iter().any(|(start, cached)| {
-                *start == addr && cached.as_slice() == frames
-            })
-        {
-            return true;
+        let used = self.verified_len as usize;
+        // Preserve a direct hit for a single stream. The second slot is
+        // often its other endpoint. Frame equality is still mandatory.
+        if private && used != 0 {
+            let same = |(va, pages): &(usize, ArrayVec<usize, 33>)|
+                *va == addr && pages.as_slice() == frames;
+            if same(&self.verified[0])
+                || (used >= 2 && same(&self.verified[1]))
+                || (used > 2 && self.verified[2..used].iter().any(same))
+            {
+                return true;
+            }
         }
         if !self.walk_readonly_4k(start, frames) { return false; }
-        if private {
-            let slot = self.verified.iter().position(|(s, c)| *s == addr || c.is_empty())
-                .unwrap_or_else(|| {
-                    let i = (self.verified_next & 3) as usize;
-                    self.verified_next = self.verified_next.wrapping_add(1);
-                    i
-                });
-            self.verified[slot].0 = addr;
-            self.verified[slot].1.clear();
-            self.verified[slot].1.try_extend_from_slice(frames).unwrap();
-        }
+        if !private { return true; }
+        let slot = if let Some(i) = self.verified[..used].iter().position(|(va, _)| *va == addr) {
+            i
+        } else if used < VERIFIED_RUNS {
+            self.verified_len += 1;
+            used
+        } else {
+            let i = self.verified_next as usize % VERIFIED_RUNS;
+            self.verified_next = self.verified_next.wrapping_add(1);
+            i
+        };
+        // Every slot, including a previously invalidated slot, is
+        // overwritten in full under the exclusive address-space lock.
+        let (va, cached) = &mut self.verified[slot];
+        *va = addr;
+        cached.clear();
+        cached.try_extend_from_slice(frames).unwrap();
         true
     }
 
@@ -388,12 +400,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         self.leaves = None;
         // Every software modification to a private leaf goes through a
         // cursor. Invalidate even if a caller will touch an unrelated range.
-        for (start, cached) in &mut self.verified {
-            if !cached.is_empty() {
-                *start = 0;
-                cached.clear();
-            }
-        }
+        self.verified_len = 0;
         PageTable64Cursor::new(self)
     }
 }

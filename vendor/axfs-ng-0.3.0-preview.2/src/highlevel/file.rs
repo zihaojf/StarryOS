@@ -3437,6 +3437,16 @@ impl ResidentFileBurst<'_> {
         let count = (self.cached_len - offset).min(len as u64) as usize;
         let first_pn = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
         let last_pn = u32::try_from((offset + count as u64 - 1) / PAGE_SIZE as u64).ok()?;
+        // A one-page scatter read can validate and borrow the same page
+        // once. Do not publish the new cursor on a partial user fault.
+        if first_pn == last_pn {
+            let page = self.pages.get_mut(first_pn)?;
+            let start = offset as usize & (PAGE_SIZE - 1);
+            if !copy(0, &page.bytes()[start..start + count]) { return None; }
+            **self.pos.as_mut()? = offset + count as u64;
+            self.dirty_access |= 1;
+            return Some(count);
+        }
         // Pre-verify all pages are resident before copying any bytes.
         for pn in first_pn..=last_pn {
             if self.pages.get_mut(pn).is_none() {
@@ -3545,20 +3555,27 @@ impl ResidentFileBurst<'_> {
         Some(len)
     }
 
+    /// Only complete file pages enter the assembly prefix. The burst lock
+    /// prevents truncation; a partial last page goes through the regular
+    /// EOF and extension checks. Every published slot is initialized, even
+    /// when it denotes a hole (zero). The suffix is never read by assembly.
     /// Snapshot direct page pointers and position pointer for in-assembly
     /// `lseek`/`read`/`write`/`pread64`/`pwrite64` during a UP IRQ-off burst.
     #[inline]
-    pub fn asm_snapshot(&mut self, out_pages: &mut [usize; 256]) -> (*mut u64, u64, usize, u64) {
+    pub fn asm_snapshot(
+        &mut self, out_pages: &mut [core::mem::MaybeUninit<usize>; 256],
+    ) -> (*mut u64, u64, usize, u64) {
         let pos_ptr = match self.pos.as_mut() {
             Some(p) => &mut **p as *mut u64,
             None => core::ptr::null_mut(),
         };
-        let n = self.pages.direct.len().min(out_pages.len());
+        let n = self.pages.direct.len().min(out_pages.len())
+            .min((self.cached_len / PAGE_SIZE as u64) as usize);
         for (dst, slot) in out_pages[..n].iter_mut().zip(self.pages.direct[..n].iter_mut()) {
-            *dst = match slot.as_mut() {
+            dst.write(match slot.as_mut() {
                 Some(page) => page.data().as_mut_ptr() as usize,
                 None => 0,
-            };
+            });
         }
         let mut flags = 0u64;
         if self.file.flags.contains(FileFlags::READ) {
@@ -3573,15 +3590,16 @@ impl ResidentFileBurst<'_> {
     /// O(1) incremental refresh after a write extends EOF or appends a page.
     #[inline]
     pub fn asm_refresh_tail(
-        &mut self, out_pages: &mut [usize; 256], old_pages_len: usize,
+        &mut self, out_pages: &mut [core::mem::MaybeUninit<usize>; 256], old_pages_len: usize,
     ) -> (u64, usize) {
-        let n = self.pages.direct.len().min(out_pages.len());
+        let n = self.pages.direct.len().min(out_pages.len())
+            .min((self.cached_len / PAGE_SIZE as u64) as usize);
         if n > old_pages_len {
             for i in old_pages_len..n {
-                out_pages[i] = match self.pages.direct[i].as_mut() {
+                out_pages[i].write(match self.pages.direct[i].as_mut() {
                     Some(page) => page.data().as_mut_ptr() as usize,
                     None => 0,
-                };
+                });
             }
         }
         (self.cached_len, n)
