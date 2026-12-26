@@ -39,6 +39,24 @@ struct AnonFaultFast {
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline(never)]
+unsafe fn refill_anon_ring_dirty(ring_ptr: *mut usize, cap: usize) -> usize {
+    let mut len = 0;
+    while len < cap {
+        let Some((addr, clean)) = axalloc::global_allocator().try_take_anon_page(true) else {
+            break;
+        };
+        let va = VirtAddr::from(addr);
+        if !clean {
+            unsafe { axhal::paging::zero_page_4k(va.as_mut_ptr()) };
+        }
+        unsafe { *ring_ptr.add(len) = axhal::mem::virt_to_phys(va).as_usize() };
+        len += 1;
+    }
+    len
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 unsafe extern "C" {
     static mut AXCPU_ANON_FAULT_FAST: AnonFaultFast;
 }
@@ -1848,6 +1866,9 @@ impl AddrSpace {
                 for &va in &tmp[..got] {
                     *ring_ptr.add(len) = axhal::mem::virt_to_phys(VirtAddr::from(va)).as_usize();
                     len += 1;
+                }
+                if len == 0 {
+                    len = refill_anon_ring_dirty(ring_ptr, 32);
                 }
                 core::ptr::write_volatile(&raw mut (*fast).ring_ptr, ring_ptr as usize);
                 core::ptr::write_volatile(&raw mut (*fast).ring_len, len);
