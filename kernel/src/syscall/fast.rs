@@ -852,6 +852,26 @@ pub(crate) fn try_clock_gettime_irq_off(
     write_resident_guarded(ts_ptr as _, &bytes, guard).then_some(Ok(0))
 }
 
+/// A discovered byte-output trace has reached the end of a buffer.
+/// Restart one opportunity for discovery on return, while keeping any
+/// already pending wakeup or earlier timer deadline.
+#[cfg(feature = "dbo")]
+#[inline]
+fn after_output(thr: &crate::task::Thread) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if thr.output_probe.load(Relaxed) {
+        thr.output_probe.store(false, Relaxed);
+        if !thr.timers_armed.load(Relaxed)
+            && !axtask::future::has_realtime_timer()
+            && !axtask::current().is_realtime()
+        {
+            axtask::future::request_early_interrupt(
+                axhal::time::monotonic_time_nanos() + 1_900,
+            );
+        }
+    }
+}
+
 /// Syscalls with one synchronous result, no wait registration and no
 /// scheduled signal delivery. A miss goes directly to the generic syscall.
 #[inline(always)]
@@ -904,6 +924,10 @@ pub(crate) fn try_complete_irq_off(
                 DescriptorFile::Ephemeral(handle) => handle.try_write_irq_off(write, pending),
                 _ => write(fd.as_file()?),
             }) }??;
+            #[cfg(feature = "dbo")]
+            if n > 0 && nr == Sysno::write as usize {
+                after_output(thr);
+            }
             Ok(n as isize)
         }
         n if n == Sysno::read as usize
@@ -917,7 +941,12 @@ pub(crate) fn try_complete_irq_off(
             Ok(n as isize)
         }
         n if n == Sysno::readv as usize || n == Sysno::writev as usize => {
-            Ok(resident_vector_io(uctx, guard)?)
+            let n = resident_vector_io(uctx, guard)?;
+            #[cfg(feature = "dbo")]
+            if n > 0 && nr == Sysno::writev as usize {
+                after_output(thr);
+            }
+            Ok(n)
         }
         n if n == Sysno::pselect6 as usize => try_pselect6_irq_off(uctx, guard)?,
         n if n == Sysno::brk as usize

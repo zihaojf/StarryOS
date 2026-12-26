@@ -20,6 +20,7 @@ pub(crate) struct Proof {
     // past the last actually checked word in its final page.
     checked_end: usize,
     test: Test,
+    tile: Option<super::trace::Tile>,
     pub(crate) frames: Vec<usize>,
     pub(super) retries: u8,
 }
@@ -44,12 +45,12 @@ impl Drop for Proof {
 
 impl Memory<'_> {
     pub(super) fn scan(&mut self, addr: usize, len: usize, other: Option<u8>) -> usize {
-        self.scan_checked(addr, len, Test::ZeroOr(other.unwrap_or(0)))
+        self.scan_checked(addr, len, Test::ZeroOr(other.unwrap_or(0)), None)
     }
 
     #[cfg(target_arch = "riscv64")]
     pub(super) fn scan_carry(&mut self, addr: usize, len: usize, other: u8) -> usize {
-        self.scan_checked(addr, len, Test::Carry(other))
+        self.scan_checked(addr, len, Test::Carry(other), None)
     }
 
     fn scan_raw(&self, addr: usize, len: usize, test: Test) -> usize {
@@ -120,7 +121,24 @@ impl Memory<'_> {
             })
     }
 
-    fn scan_checked(&mut self, addr: usize, len: usize, test: Test) -> usize {
+    fn scan_checked(
+        &mut self,
+        addr: usize,
+        len: usize,
+        test: Test,
+        tile: Option<&super::trace::Tile>,
+    ) -> usize {
+        let scan = |mem: &Self, p, n| {
+            if let Some(t) = tile {
+                if n == 0 {
+                    return 0;
+                }
+                let mut pat = super::trace::WordPattern::at(t, p);
+                mem.walk(p, n, |words| pat.consume(words))
+            } else {
+                mem.scan_raw(p, n, test)
+            }
+        };
         #[cfg(target_arch = "loongarch64")]
         if !self.vector {
             return 0;
@@ -142,7 +160,7 @@ impl Memory<'_> {
             LIMIT
         };
         if !self.exclusive {
-            return self.scan_raw(addr, len.min(fresh), test);
+            return scan(self, addr, len.min(fresh));
         }
 
         // The proof can span several batches. Only the *verified* range
@@ -152,6 +170,7 @@ impl Memory<'_> {
         let mut previous = None;
         if let Some(proof) = self.space.scan_proof.as_ref()
             && proof.test == test
+            && proof.tile.as_ref() == tile
             && proof.start < end
             && addr <= proof.end().saturating_add(2 * PAGE)
             && proof.start.saturating_sub(addr) < budget
@@ -160,7 +179,7 @@ impl Memory<'_> {
             let stop = proof.end();
             if self.private_range(start, stop - start) && self.space.check_scan_frames() {
                 let prefix = start.saturating_sub(addr);
-                let done = self.scan_raw(addr, prefix, test);
+                let done = scan(self, addr, prefix);
                 if done != prefix {
                     return done;
                 }
@@ -168,7 +187,7 @@ impl Memory<'_> {
                 let gap = addr.saturating_sub(stop);
                 // Verify any gap before the new start. Charge it against
                 // this interrupt's read budget, never against loop progress.
-                if gap <= budget && self.scan_raw(stop, gap, test) == gap {
+                if gap <= budget && scan(self, stop, gap) == gap {
                     budget -= gap;
                     at = stop.clamp(addr, end);
                     previous = Some((start, stop));
@@ -177,13 +196,21 @@ impl Memory<'_> {
                 self.space.scan_proof = None;
             }
         }
-        let done = self.scan_raw(at, budget.min(end - at), test);
+        let done = scan(self, at, budget.min(end - at));
         let new_end = at + done;
         let mut first = addr.next_multiple_of(PAGE);
-        let last = new_end.next_multiple_of(PAGE);
+        // Leave a mutable edge outside the snapshot. One change in a short
+        // tail should not discard a long verified prefix.
+        let last = if tile.is_some() {
+            new_end & !(PAGE - 1)
+        } else {
+            new_end.next_multiple_of(PAGE)
+        };
         if let Some((start, stop)) = previous {
             first = start.min(first);
-            if new_end < stop || (new_end == stop && first == start) {
+            if new_end < stop
+                || ((new_end == stop || (tile.is_some() && last == stop)) && first == start)
+            {
                 return new_end - addr;
             }
         }
@@ -191,8 +218,9 @@ impl Memory<'_> {
         if bytes >= 4 * PAGE && bytes <= SCAN_LIMIT && self.private_range(first, bytes) {
             let mut proof = Proof {
                 start: first,
-                checked_end: new_end,
+                checked_end: new_end.min(last),
                 test,
+                tile: tile.copied(),
                 frames: Vec::new(),
                 retries: 0,
             };
@@ -220,5 +248,28 @@ impl Memory<'_> {
             }
         }
         new_end - addr
+    }
+}
+
+impl super::trace::Stream for Memory<'_> {
+    fn verified(&mut self, addr: usize, len: usize, tile: &super::trace::Tile) -> usize {
+        // Trace formation has already verified two whole periods. Check
+        // this partial word independently to keep the trait self-contained.
+        let lead = addr.wrapping_neg() & 7;
+        if lead > len || addr.checked_add(len).is_none() {
+            return 0;
+        }
+        if lead != 0 {
+            let Some(w) = self.read_word(addr & !7) else {
+                return 0;
+            };
+            let b = w.to_ne_bytes();
+            for j in 0..lead {
+                if b[8 - lead + j] != tile.data[(addr + j) % tile.len] {
+                    return 0;
+                }
+            }
+        }
+        lead + self.scan_checked(addr + lead, len - lead, Test::ZeroOr(0), Some(tile))
     }
 }

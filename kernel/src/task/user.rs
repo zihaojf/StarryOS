@@ -1293,7 +1293,25 @@ fn run_file_calls(
                 uctx.set_retval(n);
                 // SAFETY: the original UP guard is still active and all
                 // file and address-space locks have been released.
-                let reason=unsafe {uctx.run_irq_off()};
+                let mut reason = unsafe { uctx.run_irq_off() };
+                if matches!(reason, ReturnReason::Interrupt)
+                    && !return_pending(curr, thr)
+                    && !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+                {
+                    // run_irq_off has dispatched the IRQ. Keep only the
+                    // descriptor pin, never a burst or a page lock. Reuse
+                    // the outer UP guard for one reduction and user return.
+                    crate::dbo::on_interrupt(thr, uctx, guard);
+                    axtask::future::poll_due_timers();
+                    if return_pending(curr, thr)
+                        || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(UserExit::Pending);
+                    }
+                    // SAFETY: same IRQ exclusion. A second interrupt or any
+                    // exception takes the ordinary trap path below.
+                    reason = unsafe { uctx.run_irq_off() };
+                }
                 if !matches!(reason, ReturnReason::Syscall) { return Err(UserExit::Trap(reason)); }
                 let next_nr=uctx.sysno();
                 if uctx.arg0() as i32 !=fd || (!is_file_op(next_nr) && next_nr!=Sysno::readv as usize) {

@@ -558,7 +558,7 @@ struct Template {
 }
 
 #[derive(Default)]
-pub(crate) struct Plans(Vec<Template>);
+pub(crate) struct Plans(Vec<Template>,pub(super) super::trace::Probe);
 impl Plans {
     fn put(&mut self, c: Caller, t: &Trace, outer: &Block<'_>, inner: &Block<'_>) -> Option<()> {
         if !t.reusable || t.after_ret.checked_sub(c.entry)? > 768 {
@@ -673,6 +673,7 @@ pub(super) fn run<M: Pages>(
     run_cached(mem, code, pc, regs, decode, sp, &mut Plans::default())
 }
 
+#[cfg(test)]
 pub(super) fn run_cached<M: Pages>(
     mem: &M,
     code: &[u8; 4096],
@@ -682,6 +683,20 @@ pub(super) fn run_cached<M: Pages>(
     sp: u8,
     plans: &mut Plans,
 ) -> Option<usize> {
+    run_sample(mem, code, pc, regs, decode, sp, plans).map(|(pc, _)| pc)
+}
+
+/// The second result requests discovery after a possible buffer flush.
+/// It never authorizes reusing a mapping or skipping a syscall.
+pub(super) fn run_sample<M: Pages>(
+    mem: &M,
+    code: &[u8; 4096],
+    pc: usize,
+    regs: &mut [usize; 32],
+    decode: Decode,
+    sp: u8,
+    plans: &mut Plans,
+) -> Option<(usize, bool)> {
     let here = Block {
         base: page(pc),
         code,
@@ -804,8 +819,9 @@ pub(super) fn run_cached<M: Pages>(
     };
     let byte = t.transfer?;
     let pos = t.start & MASK;
-    let n = count.min(t.end?.checked_sub(t.start)?).min(4096 - pos);
-    if n < 256 {
+    let available = count.min(t.end?.checked_sub(t.start)?);
+    let mut n = available.min(4096 - pos);
+    if available < 256 {
         return None;
     }
     let frame = mem.data(page(t.start), byte.is_some())?;
@@ -821,15 +837,49 @@ pub(super) fn run_cached<M: Pages>(
     } else {
         0
     };
-    let storage = frame + pos;
+    // A user buffer can cross multiple physical frames. Only extend
+    // across distinct resident pages with identical permissions. Stay
+    // within three physical pages per visit, and never speculate stores.
+    let mut segments = [(0usize, 0usize); 3];
+    segments[0] = (frame + pos, n);
+    for index in 1..segments.len() {
+        if n == available {
+            break;
+        }
+        let addr = t.start.checked_add(n)?;
+        let Some(next) = mem.data(addr, byte.is_some()) else {
+            break;
+        };
+        if !valid(next) || next == meta || next == stack
+            || segments[..index].iter().any(|&(a, _)| page(a) == next)
+        {
+            break;
+        }
+        let len = (available - n).min(4096);
+        segments[index] = (next, len);
+        n += len;
+    }
+    if n < 256 {
+        return None;
+    }
     let cursor = meta + t.cursor?;
     let (last, delta) = if let Some(b) = byte {
         (b as usize, 0)
     } else {
         // SAFETY: bounds and permissions were checked above. This immutable
         // borrow ends before committing any writes, including same-page ones.
-        let bytes = unsafe { core::slice::from_raw_parts(storage as *const u8, n) };
-        (bytes[n - 1] as usize, sum(bytes))
+        let mut last = 0;
+        let mut delta = 0;
+        for &(src, len) in &segments {
+            if len == 0 {
+                break;
+            }
+            // SAFETY: each read stays inside one verified page.
+            let bytes = unsafe { core::slice::from_raw_parts(src as *const u8, len) };
+            last = bytes[len - 1] as usize;
+            delta += sum(bytes);
+        }
+        (last, delta)
     };
     // Snapshot the *last* call entry, including the pre/post decrement
     // distinction. Spills remain observable after the function returns.
@@ -851,11 +901,17 @@ pub(super) fn run_cached<M: Pages>(
     if let Some((a, ..)) = caller.reduce {
         r[a as usize] = r[a as usize].wrapping_add(last)
     }
+    let filled_output = byte.is_some() && t.start + n == t.end?;
     // Commit point. No fallible operations from here to publishing the PC.
     // SAFETY: private resident pages, no alias between effects or with text.
     unsafe {
         if let Some(b) = byte {
-            core::ptr::write_bytes(storage as *mut u8, b, n)
+            for &(dst, len) in &segments {
+                if len == 0 {
+                    break;
+                }
+                core::ptr::write_bytes(dst as *mut u8, b, len);
+            }
         }
         (cursor as *mut usize).write(t.start + n);
         for (dst, value) in spills {
@@ -865,7 +921,7 @@ pub(super) fn run_cached<M: Pages>(
         }
     }
     *regs = r;
-    Some(if count == n { caller.exit } else { caller.head })
+    Some((if count == n { caller.exit } else { caller.head }, filled_output))
 }
 
 #[cfg(test)]

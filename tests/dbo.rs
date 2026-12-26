@@ -86,6 +86,8 @@ impl Memory<'_> {
 }
 
 extern crate alloc;
+#[path = "../kernel/src/dbo/trace/mod.rs"]
+mod trace;
 const PAGE: usize = 4096;
 #[path = "../kernel/src/dbo/cache.rs"]
 mod cache;
@@ -254,6 +256,89 @@ mod inline {
         r
     }
     #[test]
+    fn only_output_limit_hints_the_following_write() {
+        for (read, n, count, hint) in [
+            (false, 400, 4096, true),
+            (false, 4100, 5000, false),
+            (true, 400, 4096, false),
+            (false, 800, 400, false),
+        ] {
+            let m = Map::new(read, DATA, n);
+            let mut r = inputs();
+            r[14] = count;
+            let mut plans = ir::Plans::default();
+            let (_, full) = ir::run_sample(&m, &m.code, HEAD, &mut r, decode, 2, &mut plans)
+                .expect("valid trace");
+            assert_eq!(full, hint);
+        }
+    }
+
+    #[test]
+    fn multiple_segments_stop_at_inaccessible_or_repeated_frame() {
+        #[repr(align(4096))]
+        struct Extra(UnsafeCell<[u8; 8192]>);
+        struct Cross {
+            primary: Map,
+            extra: Box<Extra>,
+            count: usize,
+            alias: bool,
+        }
+        // SAFETY: all simulated data pages have stable separate backing.
+        // An alias maps the same frame at a second virtual address.
+        unsafe impl Pages for Cross {
+            fn text(&self, addr: usize) -> Option<&[u8; 4096]> {
+                self.primary.text(addr)
+            }
+            fn data(&self, addr: usize, write: bool) -> Option<usize> {
+                match addr {
+                    a if a == DATA + 4096 && self.count >= 2 => Some(self.extra.0.get() as usize),
+                    a if a == DATA + 8192 && self.count >= 3 => {
+                        if self.alias {
+                            self.primary.data(DATA, write)
+                        } else {
+                            Some(self.extra.0.get() as usize + 4096)
+                        }
+                    }
+                    _ => self.primary.data(addr, write),
+                }
+            }
+        }
+        for read in [false, true] {
+            for (count, alias, expected) in [(1,false,512), (2,false,4608), (3,true,4608), (3,false,6999)] {
+                let mut m = Cross {
+                    primary: Map::new(read, DATA + 3584, 6999),
+                    extra: Box::new(Extra(UnsafeCell::new([0x42; 8192]))),
+                    count,
+                    alias,
+                };
+                let mut r = inputs();
+                r[14] = 9000;
+                let mut plans = ir::Plans::default();
+                assert_eq!(
+                    ir::run_cached(&m, &m.primary.code, HEAD, &mut r, decode, 2, &mut plans),
+                    Some(HEAD)
+                );
+                assert_eq!(r[14], 9000 - expected);
+                assert_eq!(r[8], DATA + 3584 + expected - 1);
+                assert_eq!(r[10], DATA + 3584 + expected);
+                let old = m.primary.ram.0.get_mut();
+                assert_eq!(&old[64..72], &(DATA + 3584 + expected).to_ne_bytes());
+                assert_eq!(old[4096 + 3583], 0xff);
+                let extra = m.extra.0.get_mut();
+                if read {
+                    assert_eq!(r[15], 512 * 255 + (expected - 512) * 0x42 - 1);
+                    assert!(old[4096..].iter().all(|&b| b == 0xff));
+                    assert!(extra.iter().all(|&b| b == 0x42));
+                } else {
+                    assert!(old[4096 + 3584..].iter().all(|&b| b == 0xab));
+                    assert!(extra[..expected - 512].iter().all(|&b| b == 0xab));
+                    assert!(extra[expected - 512..].iter().all(|&b| b == 0x42));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn warm_plan_rechecks_code_data_access_cursor_and_limit() {
         let mut m = Map::new(false, DATA, 400);
         let mut plans = ir::Plans::default();
@@ -402,3 +487,40 @@ mod inline {
 mod prefix;
 #[path = "../kernel/src/dbo/runs.rs"]
 mod runs;
+
+// The cache-hit path borrows the trap frame instead of copying it. A rejected
+// probe may not expose scratch updates or overwrite the reserved r0 slot.
+#[test]
+fn in_place_reduction_preserves_trap_frame_on_every_short_restart() {
+    let base = 0x3000usize;
+    for pair in [6, 8] {
+        let b = reduce::Block {
+            head: 0x9000,
+            words: 16,
+            pair,
+            ptr: 5,
+            bound: 6,
+            acc: 7,
+            sum: 8,
+            tmp: 9,
+        };
+        let step = b.words * 8;
+        let mut data = [0xff; 1024];
+        for pc in 0..=2 * b.words + 1 {
+            let mut r = core::array::from_fn(|i| usize::MAX - i * 17);
+            r[b.ptr] = base + step + usize::from(pc == 2 * b.words + 1) * step;
+            r[b.bound] = base + data.len();
+            let saved = r;
+            let mut m = Memory::new(base, &mut data[..step + 8]);
+            assert_eq!(b.execute(pc, &mut r, &mut m), None);
+            assert_eq!(r, saved);
+            let mut m = Memory::new(base, &mut data);
+            assert!(b.execute(pc, &mut r, &mut m).is_some());
+            for i in 0..32 {
+                if ![b.ptr, b.acc, b.sum, b.tmp].contains(&i) {
+                    assert_eq!(r[i], saved[i]);
+                }
+            }
+        }
+    }
+}

@@ -228,6 +228,8 @@ pub struct Thread {
     pub real_timer_armed: AtomicBool,
     /// Indicates whether the thread is currently accessing user memory.
     accessing_user_memory: AtomicBool,
+    #[cfg(feature = "dbo")]
+    pub(crate) output_probe: AtomicBool,
     /// The OOM score adjustment value.
     oom_score_adj: AtomicI32,
 
@@ -346,6 +348,8 @@ impl Thread {
             real_timer_armed: AtomicBool::new(false),
             oom_score_adj: AtomicI32::new(200),
             accessing_user_memory: AtomicBool::new(false),
+            #[cfg(feature = "dbo")]
+            output_probe: AtomicBool::new(false),
             pipe_word: AtomicU64::new(0),
             pipe_len: AtomicU8::new(0),
             exit_watch: SpinNoIrq::new(None),

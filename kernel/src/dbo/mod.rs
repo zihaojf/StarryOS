@@ -24,6 +24,7 @@ mod rv_fill;
 mod rv_scan;
 #[cfg(target_arch = "riscv64")]
 mod rv_sum;
+mod trace;
 mod ir;
 pub(crate) use ir::Plans;
 #[cfg(target_arch = "loongarch64")]
@@ -541,16 +542,31 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
     // architectural order. Preserve the trap frame's slot for r0 verbatim.
     mem.code_frame = pa;
     let code = unsafe { &*(pa as *const [u8; PAGE]) };
-    let mut r: [usize; 32] = unsafe { core::mem::transmute(ctx.regs) };
-    let zero = core::mem::replace(&mut r[0], 0);
-    let next = if let Some((block, index)) = mem
+    // Cache::lookup revalidates every code word, and both decoders
+    // exclude register zero. Block::execute commits its four outputs only
+    // after *all* fallible steps, so a cache hit needs no full register copy.
+    if let Some((block, index)) = mem
         .space
         .loop_cache
         .as_ref()
         .and_then(|cache| cache.lookup(pc, &mem, code))
     {
-        mem.execute_reduction(block, index, &mut r)
-    } else {
+        // SAFETY: both GeneralRegisters types are repr(C), exactly 32
+        // consecutive usize fields. Only borrow the file until set_ip.
+        let r = unsafe { &mut *core::ptr::addr_of_mut!(ctx.regs).cast::<[usize; 32]>() };
+        if let Some(next) = mem.execute_reduction(block, index, r) {
+            ctx.set_ip(next);
+            if mem.space.reads.active.is_none() {
+                axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 4_000);
+            }
+        } else {
+            retry_probe(mem.space);
+        }
+        return;
+    }
+    let mut r: [usize; 32] = unsafe { core::mem::transmute(ctx.regs) };
+    let zero = core::mem::replace(&mut r[0], 0);
+    let next = {
         #[cfg(target_arch = "riscv64")]
         let next = rv_fill::run(code, pc, &mut r, &mut mem)
             .or_else(|| rv_scan::run(code, pc, &mut r, &mut mem))
@@ -565,34 +581,24 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
     let (decode, sp): (ir::Decode, u8) = (ir_la::decode, 3);
     #[cfg(target_arch = "riscv64")]
     let (decode, sp): (ir::Decode, u8) = (ir_rv::decode, 2);
+    let mut filled_output = false;
     let inline = next.is_none();
     let next = next.or_else(|| {
         if !mem.exclusive || mem.scanned || mem.space.loop_cache.is_some() {
             return None;
         }
         let mut plans = core::mem::take(&mut mem.space.inline_plans);
-        let next = ir::run_cached(&mem, code, pc, &mut r, decode, sp, &mut plans);
+        let next = plans.1.run(&mut mem, cfg!(target_arch="loongarch64"), pc, &mut r)
+            .or_else(||ir::run_sample(&mem, code, pc, &mut r, decode, sp, &mut plans)
+                .map(|(next, full)| {
+                    filled_output = full;
+                    next
+                }));
         mem.space.inline_plans = plans;
         next
     });
     let Some(next) = next else {
-        if mem.space.probe_stream > 0 {
-            let left = mem.space.probe_stream;
-            mem.space.probe_stream = left - 1;
-            axtask::future::request_early_interrupt(
-                axhal::time::monotonic_time_nanos() + 1_600 + left as u64 * 1_100,
-            );
-            return;
-        }
-        // A boundary can put the next sample just past the loop.
-        // Retry briefly after a hit. On misses the scheduler owns discovery,
-        // so an active syscall batch can run undisturbed.
-        if let Some(proof) = mem.space.scan_proof.as_mut()
-            && proof.retries > 0
-        {
-            proof.retries -= 1;
-            axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 6_000);
-        }
+        retry_probe(mem.space);
         return;
     };
     if mem.scanned
@@ -604,7 +610,15 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
     ctx.regs = unsafe { core::mem::transmute(r) };
     ctx.set_ip(next);
     if inline {
-        mem.space.probe_stream = 2;
+        mem.space.probe_stream = if filled_output { 4 } else { 2 };
+        if filled_output {
+            // A full output buffer often means the next user instructions
+            // enter write/writev. Keep a single bounded resampling hint for
+            // syscall return instead of probing inside the slow path.
+            thr.output_probe.store(true, core::sync::atomic::Ordering::Relaxed);
+            axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 18_000);
+            return;
+        }
         axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 3_100);
         return;
     }
@@ -625,4 +639,24 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
                 1200
             },
     );
+}
+
+fn retry_probe(space: &mut AddrSpace) {
+    if space.probe_stream > 0 {
+        let left = space.probe_stream;
+        space.probe_stream = left - 1;
+        axtask::future::request_early_interrupt(
+            axhal::time::monotonic_time_nanos() + 1_600 + left as u64 * 1_100,
+        );
+        return;
+    }
+    // A boundary can put the next sample just past the loop.
+    // Retry briefly after a hit. On misses the scheduler owns discovery,
+    // so an active syscall batch can run undisturbed.
+    if let Some(proof) = space.scan_proof.as_mut()
+        && proof.retries > 0
+    {
+        proof.retries -= 1;
+        axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 6_000);
+    }
 }
