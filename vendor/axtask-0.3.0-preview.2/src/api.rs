@@ -325,7 +325,20 @@ pub fn scheduler_tick() {
 #[cfg(feature = "irq")]
 pub fn scheduler_deadline(normal: u64, _now: u64) -> u64 {
     #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
-    return current_run_queue::<NoPreemptIrqSave>().tick_deadline(normal, _now);
+    {
+        let next = current_run_queue::<NoPreemptIrqSave>().tick_deadline(normal, _now);
+        // A discovery interrupt is a one-shot hint. Periodic accounting
+        // still uses the scheduler's own tick, and earlier deadlines win.
+        #[cfg(feature = "dbo-sample")]
+        if !crate::future::has_realtime_timer() {
+            if let Some(t) = current_may_uninit() {
+                if !t.is_idle() && !t.is_realtime() && t.task_ext().is_some() {
+                    return next.min(_now.saturating_add(384_000));
+                }
+            }
+        }
+        return next;
+    }
     #[cfg(not(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs"))))]
     normal
 }

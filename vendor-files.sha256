@@ -1,4 +1,4 @@
-acf77ca43f71f171b00740340b7032104762e3cb3b9e648bc377f59030a49654  vendor-sources.tar.xz
+c786bdcfbda36c4ceaa1c64b52cf22c1ccb659631eef9fc38ca72cf4f2463e2c  vendor-sources.tar.xz
 034ea2de9604eec0d03bea88aa4a995782f9e850ef108cfc1b3c9371912cc135  third_party/axfs-ng-vfs/Cargo.lock
 b59b54c0d7b9557f2d8c53e529c5482800b7d4bb86d32b4ba6b8b77e97f340c1  third_party/axfs-ng-vfs/Cargo.toml
 57879bed5f507a029155fa0b1b2928ef68ff35f046ecef8cb0b3d96b50225d7d  third_party/axfs-ng-vfs/Cargo.toml.orig
@@ -1405,15 +1405,15 @@ cba9f6ba20001bc30e002515a5916838406ffdb30863c24530c53a9d57c12ab9  vendor/axsync-
 ba7e2812ad31adf59327905a1467717a39156f7afe2610add056c160de2f2bbf  vendor/axsync-0.3.0-preview.2/src/lib.rs
 9db023ba967cbcd7dc75cda13b41aba1a8bdcd778f09a051ba461497c7f384bd  vendor/axsync-0.3.0-preview.2/src/mutex.rs
 3e62d75520da65ba981c43c000714a7a8ac2a8de78bcb9229af8833bf15f5f73  vendor/axtask-0.3.0-preview.2/Cargo.lock
-8dd98d100d2d119f6eacad4a0025b9440c626b6d77040138daf12a4a3e4d0a91  vendor/axtask-0.3.0-preview.2/Cargo.toml
+bb4f985955a3ade52f56b3a6ba02975824d28e5ef81203124dd37db24d0c2eee  vendor/axtask-0.3.0-preview.2/Cargo.toml
 6c89e66d9e8755e6a7d9dcbba97db45612f62f7df398e80759ec930bb6a744b9  vendor/axtask-0.3.0-preview.2/Cargo.toml.orig
 e44c863ba5c4ae0599c72fa1a5272a8a37a780d14a64383dd16ad01f50a57fb3  vendor/axtask-0.3.0-preview.2/README.md
-85f0d6c3932214366a3ae16341e640b88ff22e4db5b551a37e9f85b48925e158  vendor/axtask-0.3.0-preview.2/cargo-checksum.json
-3a3b8e01bd275e31382554241e4db5eba82f69e960e73acd2cbd3fbee0484c18  vendor/axtask-0.3.0-preview.2/src/api.rs
+77469d60a73d534a0739230ee4f65844132770b99a9fffc58bd3539d909d60b9  vendor/axtask-0.3.0-preview.2/cargo-checksum.json
+4f0ee4af2db4da378d83ed312d86ea5c450029383cd26176a232f47f1288514b  vendor/axtask-0.3.0-preview.2/src/api.rs
 58f029240c65729efb051e2c2844906a0df4d4196c7f79f3af18a26afd894c49  vendor/axtask-0.3.0-preview.2/src/api_s.rs
 363b4e15dd801e98e49171993718af3ad3c6591f5b132aa72426ec664f8e1cc5  vendor/axtask-0.3.0-preview.2/src/future/mod.rs
 f1689e7ee27acac2a9123d2c19254986673f2f760f930b26a7c866f07c54829c  vendor/axtask-0.3.0-preview.2/src/future/poll.rs
-01d01fd745422091f715fe36c10e9a51915f6334e2bf160b72f6e69f8725eaba  vendor/axtask-0.3.0-preview.2/src/future/time.rs
+5453c05a37bda0d53282f91988b95b3a66ae67e1aa062f63e68616c419fbab0c  vendor/axtask-0.3.0-preview.2/src/future/time.rs
 539d43f692988fe8830baaa106a7350099769fdf15c8a22f711923b330183e47  vendor/axtask-0.3.0-preview.2/src/lib.rs
 ebd07053d73a1ef13005d29d101fcdbe25870c826155f4015c90a2ac8030910c  vendor/axtask-0.3.0-preview.2/src/run_queue.rs
 63ae954ac1deb9599833b43635041d3370da90ea3f8b718db1ccc5f61fdea8ad  vendor/axtask-0.3.0-preview.2/src/task.rs
@@ -6137,7 +6137,7 @@ a828c8a94c0276ee82462d9a3d574ed1f8450b17a66515791c95140ca74cc148  vendor/page_ta
 0939466826e6aa8554f231c5f41a704009727fb1667a3847585d2e4734dff77a  vendor/page_table_multiarch-0.6.1/Cargo.toml
 a026f98bb2f3916edb316cec6a7018cbbc011a4cb560b8b63eceb22e2afc1f2b  vendor/page_table_multiarch-0.6.1/Cargo.toml.orig
 15cbcda71b490653e856d51d02b333da725718dc1ef41c9fac7136ddea11811d  vendor/page_table_multiarch-0.6.1/README.md
-61ecf6e151f827c9931c4e46e714b40ba8a46a4ae193000a63a374eed239beb3  vendor/page_table_multiarch-0.6.1/cargo-checksum.json
+028ba1ea967e5b7499dd524e48c84f7e14c8738cd73966550c1c93906de548d8  vendor/page_table_multiarch-0.6.1/cargo-checksum.json
 f1aee536ead8d3823a646b87fd751b91e5bd93dea120e30e68aa7ae9fd146ed9  vendor/page_table_multiarch-0.6.1/src/arch/aarch64.rs
 0cba3c276aeca43e2ba9af07b0fbf02f7e89c340236ebbfe76eb82a956b685a0  vendor/page_table_multiarch-0.6.1/src/arch/arm.rs
 ad779aa006201395408cfb53df469716207112021c60207effd0df43d51a7f4b  vendor/page_table_multiarch-0.6.1/src/arch/loongarch64.rs
@@ -6145,7 +6145,7 @@ ad779aa006201395408cfb53df469716207112021c60207effd0df43d51a7f4b  vendor/page_ta
 038f018315a5c7d467652132c85ffffa3c38c6d181ecec2203ad6218a0cf0616  vendor/page_table_multiarch-0.6.1/src/arch/riscv.rs
 52ddc026992ee0ec36a31740ae6a6c097ab9051a34f2b58fb8f01436174c423a  vendor/page_table_multiarch-0.6.1/src/arch/x86_64.rs
 7caac282dd6410a066109fd97c5928a24232e5f9dcfaf3498602cb3b2cba99d1  vendor/page_table_multiarch-0.6.1/src/bits32.rs
-ae09e834447f911f4d949fb3c869b7182463f6508b5417e31c844aaab0de7607  vendor/page_table_multiarch-0.6.1/src/bits64.rs
+5ca1a70174006f136a8091e9c64a0180e47980eda0cf0ae630aec78db9298a3a  vendor/page_table_multiarch-0.6.1/src/bits64.rs
 22efb33c040e51b884496d911742641eb8a81d0495d2cdb5077ebd7785616193  vendor/page_table_multiarch-0.6.1/src/lib.rs
 80b4915b2fe82f819ecc9aee6f77933422e1f051ac5183e4caf62523a247cf5d  vendor/page_table_multiarch-0.6.1/src/local_asid.rs
 73713f9ee29f516a1b823795d4814cddc9137c92aa900b7c3ae1ac5983707b0a  vendor/page_table_multiarch-0.6.1/tests/alloc_tests.rs

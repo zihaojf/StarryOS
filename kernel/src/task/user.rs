@@ -169,7 +169,16 @@ fn run_user_task(mut uctx: UserContext, set_child_tid: usize) {
                     drop(irq.take());
                     handle_user_exception(thr, &mut uctx, reason);
                 }
-                ReturnReason::Interrupt => drop(irq.take()),
+                ReturnReason::Interrupt => {
+                    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+                    if let Some(guard) = irq.as_ref()
+                        && !return_pending(&curr, thr)
+                        && !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+                    {
+                        crate::dbo::on_interrupt(thr, &mut uctx, guard);
+                    }
+                    drop(irq.take());
+                }
                 other => {
                     drop(irq.take());
                     handle_user_exception(thr, &mut uctx, other);

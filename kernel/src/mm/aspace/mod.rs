@@ -94,6 +94,8 @@ pub struct AddrSpace {
     next_file_fault: Option<VirtAddr>,
     file_window: usize,
     fresh_anon: Option<VirtAddrRange>,
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) scan_proof: Option<crate::dbo::Proof>,
 }
 
 impl AddrSpace {
@@ -157,11 +159,17 @@ impl AddrSpace {
             next_file_fault: None,
             file_window: 4,
             fresh_anon: None,
+            #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            scan_proof: None,
         })
     }
 
     #[inline(always)]
     fn invalidate_fresh(&mut self, start: VirtAddr, end: VirtAddr) {
+        #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        if self.scan_proof.as_ref().is_some_and(|p| p.intersects(start.as_usize(), end.as_usize())) {
+            self.scan_proof = None;
+        }
         if let Some(fresh) = self.fresh_anon
             && start < fresh.end
             && end > fresh.start
@@ -172,6 +180,10 @@ impl AddrSpace {
 
     #[inline(always)]
     fn invalidate_fresh_addr(&mut self, vaddr: VirtAddr) {
+        #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        if self.scan_proof.as_ref().is_some_and(|p| p.intersects(vaddr.as_usize(), vaddr.as_usize().saturating_add(1))) {
+            self.scan_proof = None;
+        }
         if let Some(fresh) = self.fresh_anon
             && fresh.contains(vaddr)
         {
@@ -284,7 +296,12 @@ impl AddrSpace {
         if end - first > 64 * PAGE_SIZE_4K {
             return None;
         }
-        Some(cow.discard(VirtAddrRange::new(first, end), &mut self.pt.cursor()))
+        let result = cow.discard(VirtAddrRange::new(first, end), &mut self.pt.cursor());
+        // Sparse MADV_DONTNEED bypasses discard_pages. Drop any pins
+        // covering the discarded suffix after the cursor's TLB fence.
+        #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        self.invalidate_fresh(first, end);
+        Some(result)
     }
 
     pub fn find_area(&self, vaddr: VirtAddr) -> Option<&MemoryArea<Backend>> {
@@ -374,6 +391,15 @@ impl AddrSpace {
             }
             _ => {}
         }
+    }
+
+    // Borrow disjoint fields so the verifier can update its leaf cache.
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) fn check_scan_frames(&mut self) -> bool {
+        let Some(proof) = self.scan_proof.as_ref() else { return false };
+        proof.frames.chunks(32).enumerate().all(|(i, chunk)| {
+            self.pt.matches_readonly_4k(VirtAddr::from(proof.start + i * 32 * PAGE_SIZE_4K), chunk)
+        })
     }
 
     /// A queued batch is only a hint. Always check the current VMA and
@@ -474,6 +500,12 @@ impl AddrSpace {
         });
         // Fence the entire batch before recycling any displaced frame.
         drop(pt);
+        // Whole-page receive can replace an anonymous mapping without
+        // going through a write fault. Do not keep its old frames pinned.
+        #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        if changed != 0 {
+            self.invalidate_fresh(start, start + done * PAGE_SIZE_4K);
+        }
         for &old in &retired[..changed] {
             backend::cow::release_frame(old, PageSize::Size4K);
         }
@@ -879,6 +911,8 @@ impl AddrSpace {
 
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
+        #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        { self.scan_proof = None; }
         if !self.areas.is_empty() && axhal::cpu_num() == 1 {
             // COW unmap releases frames as it walks. Exclude user execution
             // on this CPU until the stale translations have been invalidated.

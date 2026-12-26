@@ -1,0 +1,196 @@
+//! One bounded, negative scan result per address space. The result is not
+//! transferable to a different search or to a different mapping. Never
+//! cache a pointer to a user page or the position of a matching byte.
+use alloc::vec::Vec;
+use axhal::paging::MappingFlags as Perm;
+use memory_addr::VirtAddr;
+
+use super::{AddrSpace, Backend, LIMIT, Memory, PAGE, SCAN_LIMIT};
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Test {
+    ZeroOr(u8),
+    #[cfg(target_arch = "riscv64")]
+    Carry(u8),
+}
+
+pub(crate) struct Proof {
+    pub(crate) start: usize,
+    test: Test,
+    pub(crate) frames: Vec<usize>,
+    pub(super) retries: u8,
+}
+
+impl Proof {
+    fn end(&self) -> usize {
+        self.start + self.frames.len() * PAGE
+    }
+
+    pub(crate) fn intersects(&self, start: usize, end: usize) -> bool {
+        start < self.end() && self.start < end
+    }
+}
+
+impl Drop for Proof {
+    fn drop(&mut self) {
+        for &frame in &self.frames {
+            AddrSpace::release_tx_frame(frame.into());
+        }
+    }
+}
+
+impl Memory<'_> {
+    pub(super) fn scan(&mut self, addr: usize, len: usize, other: Option<u8>) -> usize {
+        self.scan_checked(addr, len, Test::ZeroOr(other.unwrap_or(0)))
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(super) fn scan_carry(&mut self, addr: usize, len: usize, other: u8) -> usize {
+        self.scan_checked(addr, len, Test::Carry(other))
+    }
+
+    fn scan_raw(&self, addr: usize, len: usize, test: Test) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        #[cfg(target_arch = "loongarch64")]
+        {
+            let Test::ZeroOr(byte) = test;
+            self.walk(addr, len, |words| super::la::scan(words, byte))
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            // Do not require Zbb. Carry-based probes may stop even without
+            // a matching byte. Preserve that exact predicate at word granularity.
+            let byte = match test {
+                Test::ZeroOr(b) | Test::Carry(b) => b,
+            };
+            let pattern = usize::from_ne_bytes([byte; 8]);
+            let nonzero =
+                |x: usize| x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 == 0;
+            let carry = |x: usize| x.wrapping_add(0x7efe_fefe_fefe_feff) ^ x;
+            self.walk(addr, len, |words| {
+                let pass = |&&x: &&usize| match test {
+                    Test::ZeroOr(0) => nonzero(x),
+                    Test::ZeroOr(_) => nonzero(x) && nonzero(x ^ pattern),
+                    Test::Carry(_) => {
+                        ((carry(x) & carry(x ^ pattern)) | 0x7efe_fefe_fefe_feff) == usize::MAX
+                    }
+                };
+                words.iter().take_while(pass).count() * 8
+            })
+        }
+    }
+
+    // Single private VMA. The page-table verifier also checks every
+    // physical frame, the 4 KiB granularity and lack of write permission.
+    fn private_range(&self, addr: usize, len: usize) -> bool {
+        self.space
+            .find_area(VirtAddr::from(addr))
+            .is_some_and(|area| {
+                area.flags().contains(Perm::USER | Perm::READ)
+                    && !area
+                        .flags()
+                        .intersects(Perm::EXECUTE | Perm::DEVICE | Perm::UNCACHED)
+                    && matches!(area.backend(), Backend::Cow(c) if c.is_anonymous())
+                    && area.end().as_usize() - addr >= len
+            })
+    }
+
+    fn scan_checked(&mut self, addr: usize, len: usize, test: Test) -> usize {
+        #[cfg(target_arch = "loongarch64")]
+        if !self.vector {
+            return 0;
+        }
+        let len = len.min(SCAN_LIMIT) & !7;
+        let Some(end) = addr.checked_add(len) else {
+            return 0;
+        };
+        if addr & 7 != 0 || len < 8 {
+            return 0;
+        }
+        self.scanned = true;
+        // Scalar scans on RV64 hold IRQ exclusion longer per word.
+        // Keep new work smaller than the discovery period on short loops
+        // and leave enough time to establish a bounded COW proof.
+        let fresh = if cfg!(target_arch = "riscv64") { LIMIT / 2 } else { LIMIT };
+        if !self.exclusive {
+            return self.scan_raw(addr, len.min(fresh), test);
+        }
+
+        // The proof can span several batches. Only the *verified* range
+        // can exceed LIMIT. Bound all fresh reads per interrupt.
+        let mut budget = fresh.min(len);
+        let mut at = addr;
+        let mut previous = None;
+        if let Some(proof) = self.space.scan_proof.as_ref()
+            && proof.test == test
+            && proof.start < end
+            && addr <= proof.end().saturating_add(2 * PAGE)
+            && proof.start.saturating_sub(addr) < budget
+        {
+            let start = proof.start;
+            let stop = proof.end();
+            if self.private_range(start, stop - start) && self.space.check_scan_frames() {
+                let prefix = start.saturating_sub(addr);
+                let done = self.scan_raw(addr, prefix, test);
+                if done != prefix {
+                    return done;
+                }
+                budget -= prefix;
+                let gap = addr.saturating_sub(stop);
+                // Verify any gap before the new start. Charge it against
+                // this interrupt's read budget, never against loop progress.
+                if gap <= budget && self.scan_raw(stop, gap, test) == gap {
+                    budget -= gap;
+                    at = stop.clamp(addr, end);
+                    previous = Some((start, stop));
+                }
+            } else {
+                self.space.scan_proof = None;
+            }
+        }
+        let done = self.scan_raw(at, budget.min(end - at), test);
+        let new_end = at + done;
+        let mut first = addr.next_multiple_of(PAGE);
+        let last = new_end & !(PAGE - 1);
+        if let Some((start, stop)) = previous {
+            first = start.min(first);
+            if last < stop || (last == stop && first == start) {
+                return new_end - addr;
+            }
+        }
+        let bytes = last.saturating_sub(first);
+        if bytes >= 4 * PAGE && bytes <= SCAN_LIMIT && self.private_range(first, bytes) {
+            let mut proof = Proof {
+                start: first,
+                test,
+                frames: Vec::new(),
+                retries: 0,
+            };
+            if proof.frames.try_reserve_exact(bytes / PAGE).is_ok() {
+                let mut ok = true;
+                for p in (first..last).step_by(LIMIT) {
+                    let count = (last - p).min(LIMIT);
+                    // stage_tx_pages takes an empty batch and transfers
+                    // ownership of every pinned frame even on a short result.
+                    let mut batch = Vec::new();
+                    if batch.try_reserve_exact(count / PAGE).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    let n = self.space.stage_tx_pages(p, count, &mut batch);
+                    proof.frames.append(&mut batch);
+                    if n != count {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && proof.frames.len() == bytes / PAGE {
+                    self.space.scan_proof = Some(proof);
+                }
+            }
+        }
+        new_end - addr
+    }
+}

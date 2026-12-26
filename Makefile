@@ -26,6 +26,12 @@ export PATH := /opt/riscv64-linux-musl-cross/bin:/opt/loongarch64-linux-musl-cro
 CARGO ?= cargo
 TARGET_DIR ?= target
 
+# Optional bounded loop translation for uniprocessor guests.
+DBO ?= 0
+ifeq ($(DBO),1)
+DBO_FEATURE := ,dbo
+endif
+
 # Experimental UP LoongArch walk cache. Use make LA_WALK_CACHE=1 la-profile
 # to cross-check every hit, or make LA_WALK_CACHE=1 la for release timings.
 LA_WALK_CACHE ?= 0
@@ -103,7 +109,7 @@ rv: prepare $(MKPHYSELF)
 	 $(COMMON_ENV) \
 	 RUSTFLAGS="$(LTO_INLINE) $(RV_RELAX) -C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(RV_TARGET)/release/linker_$(RV_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
 	 $(CARGO) build --release --offline --target $(RV_TARGET) --target-dir $(TARGET_DIR) \
-		--features "release-log-error,qemu,axfeat/bus-mmio"
+		--features "release-log-error,qemu,axfeat/bus-mmio$(DBO_FEATURE)"
 	@$(MKPHYSELF) $(RV_ELF) kernel-rv 0xffff_ffc0_0000_0000 0x8020_0000
 	@echo "==> kernel-rv is ready"
 
@@ -116,7 +122,7 @@ la: prepare $(MKPHYSELF)
 	 $(COMMON_ENV) \
 	 RUSTFLAGS="$(LTO_INLINE) -C link-arg=-T$(CURDIR)/$(TARGET_DIR)/$(LA_TARGET)/release/linker_$(LA_PLATFORM).lds -C link-arg=-no-pie -C link-arg=-znostart-stop-gc" \
 	 $(CARGO) build --release --offline --target $(LA_TARGET) --target-dir $(TARGET_DIR) \
-		--features "release-log-error,qemu$(LA_WALK_FEATURE)"
+		--features "release-log-error,qemu$(LA_WALK_FEATURE)$(DBO_FEATURE)"
 	@$(MKPHYSELF) $(LA_ELF) kernel-la 0xffff_8000_0000_0000 0x0020_0040
 	@echo "==> kernel-la is ready"
 
@@ -164,7 +170,7 @@ check-rv: prepare
 	 AX_TARGET=$(RV_TARGET) \
 	 $(COMMON_ENV) \
 	 $(CARGO) clippy --offline --target $(RV_TARGET) --target-dir $(TARGET_DIR) \
-		--features "release-log-error,qemu,axfeat/bus-mmio" $(CLIPPY_ARGS)
+		--features "release-log-error,qemu,axfeat/bus-mmio$(DBO_FEATURE)" $(CLIPPY_ARGS)
 
 check-la: prepare
 	@AX_CONFIG_PATH=$(CURDIR)/$(LA_CONFIG) \
@@ -173,7 +179,7 @@ check-la: prepare
 	 AX_TARGET=$(LA_TARGET) \
 	 $(COMMON_ENV) \
 	 $(CARGO) clippy --offline --target $(LA_TARGET) --target-dir $(TARGET_DIR) \
-		--features "release-log-error,qemu$(LA_WALK_FEATURE)" $(CLIPPY_ARGS)
+		--features "release-log-error,qemu$(LA_WALK_FEATURE)$(DBO_FEATURE)" $(CLIPPY_ARGS)
 
 check: check-rv check-la
 

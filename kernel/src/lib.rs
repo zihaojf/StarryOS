@@ -16,6 +16,8 @@ extern crate axlog;
 pub mod entry;
 
 mod config;
+#[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+mod dbo;
 mod file;
 mod mm;
 pub mod profile;

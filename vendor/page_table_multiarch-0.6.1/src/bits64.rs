@@ -121,6 +121,55 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         Ok((entry.paddr().add(off), entry.flags(), size))
     }
 
+    /// Fetch ordinary resident user frame addresses through one walk per
+    /// leaf table. Return the length of the accessible prefix in 4 KiB
+    /// frames. The caller must hold the VM lock for the lifetime of the
+    /// result. No caching across changes to permissions or page ownership.
+    pub fn user_data_frames(&self, start: M::VirtAddr, access: MappingFlags, frames: &mut [usize]) -> usize {
+        let mut addr = start.into();
+        if !PageSize::Size4K.is_aligned(addr)
+            || frames.len() > (usize::MAX - addr) / PAGE_SIZE_4K
+        {
+            return 0;
+        }
+        let require = access | MappingFlags::USER;
+        let exclude = MappingFlags::EXECUTE | MappingFlags::DEVICE | MappingFlags::UNCACHED;
+        let mut done = 0;
+        while done < frames.len() {
+            let mut table = self.table_of(self.root_paddr);
+            let mut count = frames.len() - done;
+            for level in (1..M::LEVELS).rev() {
+                let index = (addr >> (12 + 9 * level)) & (ENTRY_COUNT - 1);
+                let entry = &table[index];
+                if entry.is_huge() {
+                    // Use the regular query semantics for a huge leaf.
+                    let Ok((pa, flags, size)) = self.query(M::VirtAddr::from(addr)) else { return done };
+                    if !flags.contains(require) || flags.intersects(exclude) { return done; }
+                    count = count.min((size as usize - size.align_offset(addr)) / PAGE_SIZE_4K);
+                    for i in 0..count {
+                        frames[done + i] = pa.as_usize() + i * PAGE_SIZE_4K;
+                    }
+                    done += count;
+                    return done;
+                }
+                let Ok(next) = self.next_table(entry) else { return done };
+                table = next;
+            }
+            let i = p1_index(addr);
+            count = count.min(ENTRY_COUNT - i);
+            for (pte, dst) in table[i..i + count].iter().zip(&mut frames[done..]) {
+                let flags = pte.flags();
+                if !pte.is_present() || !flags.contains(require) || flags.intersects(exclude) {
+                    return done;
+                }
+                *dst = pte.paddr().as_usize();
+                done += 1;
+            }
+            addr += count * PAGE_SIZE_4K;
+        }
+        done
+    }
+
     /// Check current user-readable, non-writable 4 KiB mappings against
     /// pinned physical frames without editing any PTE or retaining pointers.
     #[inline]

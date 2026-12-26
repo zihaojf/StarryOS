@@ -269,6 +269,13 @@ pub fn next_deadline() -> Option<TimeValue> {
     with_current(|r| r.wheel.keys().next().map(|k| k.deadline))
 }
 
+/// Request an extra interrupt without postponing a tick or any queued wakeup.
+/// This hint neither enqueues a waiter nor modifies the periodic tick cadence.
+#[cfg(feature = "irq")]
+pub fn request_early_interrupt(mono_ns: u64) {
+    with_current(|r| r.arm_earliest(mono_ns));
+}
+
 /// Programs the hardware timer at `mono_ns`, overriding any earlier deadline.
 ///
 /// Used by the periodic tick handler; sleep deadlines go through the

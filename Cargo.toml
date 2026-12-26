@@ -49,6 +49,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
+dbo = ["starry-kernel/dbo"]
 la-walk-cache = ["starry-kernel/la-walk-cache"]
 default = []
 profile = ["starry-kernel/profile"]
