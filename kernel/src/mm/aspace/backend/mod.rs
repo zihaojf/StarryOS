@@ -125,6 +125,32 @@ fn alloc_frame(zeroed: bool, size: PageSize) -> AxResult<PhysAddr> {
 }
 
 impl AddrSpace {
+    /// Retain one more reference only for byte-identical content.
+    ///
+    /// # Safety
+    /// The caller must retain an immutable pin to an initialized page
+    /// at the supplied physical address for the whole call.
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) unsafe fn reuse_snapshot(pa:usize,data:&[u8])->Option<usize>{
+        if data.len()!=PAGE_SIZE_4K {return None;}
+        let frame=PhysAddr::from(pa);
+        // SAFETY: the caller holds an immutable snapshot for this comparison.
+        let old=unsafe { core::slice::from_raw_parts(phys_to_virt(frame).as_ptr(),PAGE_SIZE_4K) };
+        if old!=data {return None;}
+        cow::share_frame(frame).ok()?;
+        Some(pa)
+    }
+
+    /// Allocate one owned COW frame independent of the file's cache.
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) fn snapshot_page(data:&[u8])->Option<PhysAddr>{
+        if data.len()!=PAGE_SIZE_4K {return None;}
+        let frame=alloc_frame(false,PageSize::Size4K).ok()?;
+        // SAFETY: the allocation is fresh, exclusive and exactly one page.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(),phys_to_virt(frame).as_mut_ptr(),PAGE_SIZE_4K) };
+        Some(frame)
+    }
+
     /// Collapse complete, private anonymous destination pages to one
     /// immutable value. Each installed PTE holds a separate COW reference.
     /// The common RX remap primitive flushes translations before returning

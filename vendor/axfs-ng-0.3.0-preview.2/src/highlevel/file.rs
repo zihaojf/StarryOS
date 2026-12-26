@@ -3413,6 +3413,45 @@ impl ResidentFileBurst<'_> {
         Some(count)
     }
 
+    /// Offer a page-aligned read to a private snapshot consumer. Never
+    /// expose a page writable through a mapping. The token is invalidated
+    /// on every mutable access (PageCache::data); it is not the inode or
+    /// physical address, both of which may be reused.
+    #[cfg(feature = "page-sum")]
+    pub fn try_read_snapshots<T>(
+        &mut self,
+        len: usize,
+        ctx:&mut T,
+        mut prepare: impl FnMut(&mut T, usize, u64, &[u8]) -> bool,
+        commit: impl FnOnce(&mut T, usize) -> usize,
+    ) -> Option<usize> {
+        if !self.file.flags.contains(FileFlags::READ)
+            || self.file.flags.intersects(FileFlags::WRITE | FileFlags::PATH)
+            || len == 0 || len % PAGE_SIZE != 0 || len > 32 * PAGE_SIZE
+        { return None; }
+        let pos = self.pos.as_mut()?;
+        let offset = **pos;
+        if offset % PAGE_SIZE as u64 != 0 || offset.checked_add(len as u64)? > self.cached_len {
+            return None;
+        }
+        let first = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
+        let count = len / PAGE_SIZE;
+        for i in 0..count {
+            let idx = first.checked_add(i as u32)?;
+            let page = self.pages.get_mut(idx)?;
+            if page.sum_state == SumState::Aliased { return None; }
+            let id = *page.snapshot_id.get_or_insert_with(|| NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed));
+            if !prepare(ctx,idx as usize, id, page.bytes()) { return None; }
+        }
+        let n = commit(ctx,first as usize);
+        if n == 0 { return None; }
+        assert!(n <= count);
+        let copied = n * PAGE_SIZE;
+        **pos = offset + copied as u64;
+        self.dirty_access |= 1;
+        Some(copied)
+    }
+
     #[inline(always)]
     pub fn try_read_multi(
         &mut self, len: usize, mut copy: impl FnMut(usize, &[u8]) -> bool,
@@ -3546,6 +3585,12 @@ impl ResidentFileBurst<'_> {
         let n = self.pages.direct.len().min(out_pages.len());
         for (dst, slot) in out_pages[..n].iter_mut().zip(self.pages.direct[..n].iter_mut()) {
             *dst = match slot.as_mut() {
+                // A read-only burst may seek and load these pages, but
+                // both architectures check write bit 1 before a store.
+                // Do not invalidate immutable snapshots on a mere seek.
+                #[cfg(feature = "page-sum")]
+                Some(page) if !self.file.flags.contains(FileFlags::WRITE) =>
+                    page.bytes().as_ptr() as usize,
                 Some(page) => page.data().as_mut_ptr() as usize,
                 None => 0,
             };

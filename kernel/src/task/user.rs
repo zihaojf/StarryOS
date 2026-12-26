@@ -1249,6 +1249,22 @@ fn run_file_calls(
         }
         #[cfg(not(feature = "profile"))]
         if let Some(mut burst) = cache.try_begin_burst() {
+            #[cfg(feature="dbo")]
+            if uctx.sysno()==Sysno::read as usize && uctx.arg2()>=4*4096
+                && let Some(n)=crate::dbo::try_read(thr,&mut burst,uctx.arg1(),uctx.arg2(),guard)
+            {
+                drop(burst);
+                uctx.set_retval(n);
+                // SAFETY: the original UP guard is still active and all
+                // file and address-space locks have been released.
+                let reason=unsafe {uctx.run_irq_off()};
+                if !matches!(reason, ReturnReason::Syscall) { return Err(UserExit::Trap(reason)); }
+                let next_nr=uctx.sysno();
+                if uctx.arg0() as i32 !=fd || (!is_file_op(next_nr) && next_nr!=Sysno::readv as usize) {
+                    return Ok(());
+                }
+                continue;
+            }
             let Some(n) = crate::syscall::cached_file_burst_io(&mut burst, uctx, guard) else {
                 drop(burst);
                 return Err(UserExit::Retry(crate::profile::SyscallGuard::enter(uctx.sysno())));

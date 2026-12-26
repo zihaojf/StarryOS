@@ -24,7 +24,40 @@ mod rv_fill;
 mod rv_scan;
 #[cfg(target_arch = "riscv64")]
 mod rv_sum;
+mod ir;
+#[cfg(target_arch = "loongarch64")]
+mod ir_la;
+#[cfg(target_arch = "riscv64")]
+mod ir_rv;
+
+// SAFETY: on UP, IRQs disabled and the address space locked, validate
+// all current code and data mappings afresh before replaying a trace.
+unsafe impl ir::Pages for Memory<'_> {
+    fn text(&self, base: usize) -> Option<&[u8; PAGE]> {
+        self.rx_page(base)
+    }
+    fn data(&self, base: usize, write: bool) -> Option<usize> {
+        if base & (PAGE - 1) != 0 {
+            return None;
+        }
+        let need = if write {
+            Perm::READ | Perm::WRITE
+        } else {
+            Perm::READ
+        };
+        if self.region(base, need)? < PAGE {
+            return None;
+        }
+        let area = self.space.find_area(VirtAddr::from(base))?;
+        if !matches!(area.backend(), Backend::Cow(_)) {
+            return None;
+        }
+        self.page(base, need)
+    }
+}
 mod reduce;
+mod read;
+pub(crate) use read::{Reads, try_read};
 mod cache;
 pub(crate) use cache::Cache;
 mod scan;
@@ -105,9 +138,20 @@ impl Memory<'_> {
         index: usize,
         regs: &mut [usize; 32],
     ) -> Option<usize> {
-        let next = block.execute(index, regs, self)?;
         self.space.loop_cache = Cache::capture(block, self);
-        Some(next)
+        self.execute_reduction(block, index, regs)
+    }
+
+    fn execute_reduction(
+        &mut self,
+        block: reduce::Block,
+        index: usize,
+        regs: &mut [usize; 32],
+    ) -> Option<usize> {
+        if self.exclusive {
+            self.space.reads.hint = regs[block.ptr].saturating_sub(8);
+        }
+        block.execute(index, regs, self)
     }
 
     // Pin the translations for one visit to a VMA. Never retain them
@@ -289,7 +333,7 @@ impl Memory<'_> {
         }
         let area = self.space.find_area(VirtAddr::from(addr))?;
         let Backend::File(file) = area.backend() else {
-            return None;
+            return self.sum_snapshot(addr, n);
         };
         let lead = addr.wrapping_neg() & (PAGE - 1);
         let first = addr + lead;
@@ -475,7 +519,7 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
         .as_ref()
         .and_then(|cache| cache.lookup(pc, &mem))
     {
-        block.execute(index, &mut r, &mem)
+        mem.execute_reduction(block, index, &mut r)
     } else {
         #[cfg(target_arch = "riscv64")]
         let next = rv_fill::run(code, pc, &mut r, &mut mem)
@@ -487,7 +531,26 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
             .or_else(|| la_sum::run(code, pc, &mut r, &mut mem));
         next
     };
+    #[cfg(target_arch = "loongarch64")]
+    let (decode, sp): (ir::Decode, u8) = (ir_la::decode, 3);
+    #[cfg(target_arch = "riscv64")]
+    let (decode, sp): (ir::Decode, u8) = (ir_rv::decode, 2);
+    let inline = next.is_none();
+    let next = next.or_else(|| {
+        if !mem.exclusive || mem.scanned || mem.space.loop_cache.is_some() {
+            return None;
+        }
+        ir::run(&mem, code, pc, &mut r, decode, sp)
+    });
     let Some(next) = next else {
+        if mem.space.probe_stream > 0 {
+            let left = mem.space.probe_stream;
+            mem.space.probe_stream = left - 1;
+            axtask::future::request_early_interrupt(
+                axhal::time::monotonic_time_nanos() + 2_800 + left as u64 * 1_200,
+            );
+            return;
+        }
         // A boundary can put the next sample just past the loop.
         // Retry briefly after a hit. On misses the scheduler owns discovery,
         // so an active syscall batch can run undisturbed.
@@ -507,6 +570,16 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
     r[0] = zero;
     ctx.regs = unsafe { core::mem::transmute(r) };
     ctx.set_ip(next);
+    if inline {
+        mem.space.probe_stream = 3;
+        axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 6_000);
+        return;
+    }
+    // For a staged read the next read already requests discovery. Do
+    // not schedule a redundant sample inside the following syscall.
+    if mem.space.reads.active.is_some() && !mem.scanned {
+        return;
+    }
     // A matching loop often spans several batches. Re-sample only after a
     // hit, respecting any earlier tick, sleep deadline or preemption.
     axtask::future::request_early_interrupt(

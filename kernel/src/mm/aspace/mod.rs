@@ -99,6 +99,10 @@ pub struct AddrSpace {
     #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
     pub(crate) loop_cache: Option<crate::dbo::Cache>,
     #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) probe_stream: u8,
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) reads: crate::dbo::Reads,
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
     pub(crate) fill_window: Option<(usize,usize)>,
 }
 
@@ -167,6 +171,10 @@ impl AddrSpace {
             scan_proof: None,
             #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
             loop_cache: None,
+            #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            probe_stream: 0,
+            #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            reads: Default::default(),
             #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
             fill_window: None,
         })
@@ -413,7 +421,7 @@ impl AddrSpace {
     /// A queued batch is only a hint. Always check the current VMA and
     /// validate PTEs under the address-space lock. A writable VMA with read-only
     /// PTEs is required for a previously installed COW destination.
-    pub(super) fn matches_staged(&mut self, start: VirtAddr, frames: &[usize], rx: bool) -> bool {
+    pub(crate) fn matches_staged(&mut self, start: VirtAddr, frames: &[usize], rx: bool) -> bool {
         let Some(area) = self.areas.find(start) else { return false };
         let access = MappingFlags::USER | MappingFlags::READ;
         if !area.flags().contains(access)
@@ -471,7 +479,7 @@ impl AddrSpace {
     /// # Safety
     /// Each source must be a whole kernel direct-mapped 4 KiB COW frame
     /// pinned by an immutable staged TX reference until this call returns.
-    pub(super) unsafe fn map_staged_rx(&mut self, start: VirtAddr, pages: &[&[u8]]) -> usize {
+    pub(crate) unsafe fn map_staged_rx(&mut self, start: VirtAddr, pages: &[&[u8]]) -> usize {
         if !axtask::SINGLE_CPU || !start.is_aligned_4k() || pages.len() > 33 {
             return 0;
         }
@@ -920,7 +928,7 @@ impl AddrSpace {
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
         #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
-        { self.scan_proof = None; self.loop_cache = None; self.fill_window = None; }
+        { self.scan_proof = None; self.loop_cache = None; self.probe_stream = 0; self.reads = Default::default(); self.fill_window = None; }
         if !self.areas.is_empty() && axhal::cpu_num() == 1 {
             // COW unmap releases frames as it walks. Exclude user execution
             // on this CPU until the stale translations have been invalidated.

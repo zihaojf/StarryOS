@@ -256,7 +256,84 @@ static void test_repeat_fill(void) {
     CHECK(munmap(p,len)==0);
 }
 
+
+// Alternate identical neighboring pages with pages that have equal
+// 64-bit sums but different contents. Compare each byte after every read.
+static void test_read_snapshots(void) {
+    const char *path = "/var/tmp/dbo-snapshot";
+    const size_t bytes = 16 * 4096, n = bytes / sizeof(uint64_t);
+    const size_t at = 1511;
+    int wr = open(path, O_CREAT|O_TRUNC|O_RDWR, 0600);
+    CHECK(wr >= 0);
+    uint64_t *src = malloc(bytes*2);
+    uint64_t *dst = mmap(NULL, bytes, PROT_READ|PROT_WRITE, MAP_ANONYMOUS|MAP_PRIVATE, -1, 0);
+    CHECK(src && dst != MAP_FAILED);
+    for (size_t i=0; i<2*n; i++) {
+        uint64_t v = (i/4096) * 7789 + 5;
+        src[i] = i%2 ? -v : v;
+    }
+    CHECK(write(wr, src, bytes*2) == (ssize_t)bytes*2);
+    int rd = open(path, O_RDONLY);
+    CHECK(rd >= 0);
+    memset(dst, 0x55, bytes);
+    for (unsigned round=0; round<32; round++) {
+        CHECK(lseek(rd, 0, SEEK_SET) == 0);
+        for (size_t j=0; j<2; j++) {
+            size_t done=0;
+            while (done<bytes) {
+                ssize_t got=read(rd, (char *)dst+done, bytes-done);
+                CHECK(got>0 && (size_t)got<=bytes-done);
+                done += (size_t)got;
+            }
+            uint64_t sum=0;
+            for (size_t i=0; i<n; i++) sum+=src[j*n+i];
+            CHECK(reduce(dst,dst+n)==sum);
+            CHECK(memcmp(dst,src+j*n,bytes)==0);
+            CHECK(lseek(rd,0,SEEK_CUR)==(off_t)(bytes*(j+1)));
+        }
+        dst[at]^=3;
+        CHECK(dst[at+512]==src[n+at+512]);
+        if (round==10) {
+            CHECK(mprotect(dst,bytes,PROT_READ)==0);
+            CHECK(mprotect(dst,bytes,PROT_READ|PROT_WRITE)==0);
+            dst[at+512]+=115;
+        }
+        if (round==12) {
+            int status;
+            pid_t child=fork();
+            CHECK(child>=0);
+            if (child==0) {
+                dst[at+1024]^=0x42;
+                CHECK(dst[at+1024]==(src[n+at+1024]^0x42));
+                _exit(0);
+            }
+            CHECK(waitpid(child,&status,0)==child && status==0);
+            CHECK(dst[at+1024]==src[n+at+1024]);
+        }
+        if (round==18) {
+            src[n+at]+=23;
+            CHECK(pwrite(wr,&src[n+at],8,bytes+8*at)==8);
+            CHECK(dst[at]==((src[n+at]-23)^3));
+        }
+        if (round==21) {
+            uint64_t *alias=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,wr,0);
+            CHECK(alias!=MAP_FAILED);
+            alias[at]+=97;
+            src[at]+=97;
+            CHECK(munmap(alias,bytes)==0);
+        }
+    }
+    CHECK(read(rd,dst,bytes)==0);
+    CHECK(pread(rd,dst,bytes,bytes-11)==(ssize_t)bytes);
+    CHECK(memcmp(dst,(char *)src+bytes-11,bytes)==0);
+    CHECK(close(rd)==0 && close(wr)==0);
+    CHECK(unlink(path)==0 && munmap(dst,bytes)==0);
+    free(src);
+}
+
+
 int main(void) {
+    test_read_snapshots();
     test_shared();
     test_repeat_fill();
     test_reuse();
