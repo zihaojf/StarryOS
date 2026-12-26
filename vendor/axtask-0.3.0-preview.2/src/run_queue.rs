@@ -572,6 +572,31 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         self.inner.dispatch(curr);
     }
 
+    /// One voluntary yield under the user-loop guard. In UP round-robin
+    /// we can take the existing head first and put ourselves at the tail.
+    /// If the queue drains this uses the scheduler's single ready slot.
+    #[inline]
+    pub fn yield_user_current(&mut self) {
+        #[cfg(all(feature = "irq", not(feature = "smp"), feature = "sched-rr",
+                  not(feature = "sched-cfs"), not(feature = "profile")))]
+        {
+            let curr = &self.current_task;
+            if !curr.is_realtime() && !curr.is_idle() && self.inner.rt.get_mut().next.is_none() {
+                assert!(curr.is_running());
+                let scheduler = self.inner.scheduler.get_mut();
+                if let Some(next) = scheduler.pick_next_task() {
+                    // IRQs remain off until switch_to, so no other CPU or
+                    // interrupt can observe the intermediate queue state.
+                    curr.set_state(TaskState::Ready);
+                    scheduler.reserve_next(curr.clone());
+                    self.inner.switch_to(curr, next);
+                    return;
+                }
+            }
+        }
+        self.yield_current();
+    }
+
     /// Migrate the current task to a new run queue matching its CPU affinity and reschedule.
     /// This function will spawn a new `migration_task` to perform the migration, which will set
     /// current task to `Ready` state and select a proper run queue for it according to its CPU affinity,

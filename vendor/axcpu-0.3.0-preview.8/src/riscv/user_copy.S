@@ -15,8 +15,9 @@
 
 .section .text
 
-// Private trap.S ABI. Both ranges are aligned, confined to a page,
-// at least 256 bytes with word granularity. t4 is kernel, a1 user.
+// Private trap.S ABI. Both spans are word aligned, at least 256 bytes,
+// with word granularity. Ring I/O may cross a user page. Every access
+// has its own fixup. t4 is kernel, a1 user.
 // Clobber only t2-t5, preserving t0 (context), t1 (kernel stack) and a0-a7.
 // t2 returns zero on success. Re-enter the regular syscall on any fault.
 .balign 4
@@ -29,13 +30,15 @@ __ax_file_blocks:
     mv      t5, t4
     mv      t4, a1
 1:
-    // Larger aligned multiples use a wider loop. This copies the
-    // exact requested length. Give every load and store its own fixup;
-    // the original 256-byte loop still handles all other lengths.
+    // Jump into the first (possibly partial) KiB. Each 8-byte word has
+    // exactly two 4-byte instructions. Bias both bases by the skipped
+    // span so the first access is always at the original address.
     andi    t2, a2, 1023
-    bnez    t2, .Lfb_block256
+    bnez    t2, .Lfb_partial
     srli    t2, a2, 10
     beqz    t2, .Lfb_ret
+    .option push
+    .option norvc
 .Lfb_kib_loop:
     .set .Lfb_off, 0
     .rept 128
@@ -45,53 +48,22 @@ __ax_file_blocks:
     _asm_extable 8b, .Lfb_fault
     .set .Lfb_off, .Lfb_off + 8
     .endr
+    .option pop
+    addi    t2, t2, -1
+    beqz    t2, .Lfb_ret
     addi    t4, t4, 1024
     addi    t5, t5, 1024
-    addi    t2, t2, -1
-    bnez    t2, .Lfb_kib_loop
-    ret
-.Lfb_block256:
-    add     t2, t4, a2
-    addi    t2, t2, -256    // Last permissible full-block start.
-2:
-    .irp n,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248
-.Lfb_ld\n:
-    ld      t3, \n(t5)
-.Lfb_st\n:
-    sd      t3, \n(t4)
-    _asm_extable .Lfb_ld\n, .Lfb_fault
-    _asm_extable .Lfb_st\n, .Lfb_fault
-    .endr
-    addi    t4, t4, 256
-    addi    t5, t5, 256
-    bgeu    t2, t4, 2b
-    andi    t2, a2, 255
-    beqz    t2, .Lfb_ret
-    // Complete the suffix without writing any byte twice or reading
-    // beyond the ring reservation. The saved argument registers are live.
-    .macro fb_word off
-.Lfb_word_ld\@:
-    ld      t3, \off(t5)
-.Lfb_word_st\@:
-    sd      t3, \off(t4)
-    _asm_extable .Lfb_word_ld\@, .Lfb_fault
-    _asm_extable .Lfb_word_st\@, .Lfb_fault
-    .endm
-    .irp count,128,64,32,16,8
-    andi    t2, a2, \count
-    beqz    t2, .Lfb_skip\count
-    .irp off,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120
-    .if \off < \count
-    fb_word \off
-    .endif
-    .endr
-    .if \count > 8
-    addi    t4, t4, \count
-    addi    t5, t5, \count
-    .endif
-.Lfb_skip\count:
-    .endr
-    .purgem fb_word
+    j       .Lfb_kib_loop
+.Lfb_partial:
+    neg     t2, a2
+    andi    t2, t2, 1023
+    sub     t4, t4, t2
+    sub     t5, t5, t2
+    lla     t3, .Lfb_kib_loop
+    add     t3, t3, t2
+    srli    t2, a2, 10
+    addi    t2, t2, 1
+    jr      t3
 .Lfb_ret:
     li      t2, 0
     ret

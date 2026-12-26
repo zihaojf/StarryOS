@@ -605,14 +605,19 @@ fn run_socket_calls(
             return Err(UserExit::Pending);
         }
         #[cfg(not(feature = "profile"))]
-        let reason = if !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
-            let tx_burst = if uctx.sysno() == Sysno::sendto as usize && uctx.arg2() >= 512 {
+        // Short transfers cannot reserve a ring burst. Keep the socket pin
+        // and return the next syscall to this loop directly, without building
+        // a second callback frame just to defer a blocking receive.
+        let reason = if uctx.arg2() >= 512
+            && !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+        {
+            let tx_burst = if uctx.sysno() == Sysno::sendto as usize {
                 pin.0.try_begin_tx_burst()
             } else {
                 None
             };
             let rx_burst = if uctx.sysno() == Sysno::recvfrom as usize
-                && uctx.arg2() >= 512 && uctx.arg4() == 0
+                && uctx.arg4() == 0
             {
                 pin.0.try_begin_rx_burst()
             } else {

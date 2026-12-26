@@ -27,10 +27,12 @@ use crate::{
     poll_interfaces,
 };
 
+const UDP_RX_SLOTS: usize = 256;
+
 pub(crate) fn new_udp_socket() -> smol::Socket<'static> {
-    // TODO(mivik): buffer size
+    // Start with the default buffers. Grow only a saturated receive queue.
     smol::Socket::new(
-        smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_RX_BUF_LEN]),
+        smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; UDP_RX_SLOTS], vec![0; UDP_RX_BUF_LEN]),
         smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_TX_BUF_LEN]),
     )
 }
@@ -275,6 +277,34 @@ impl UdpSocket {
 
     fn with_smol_socket<R>(&self, f: impl FnOnce(&mut smol::Socket) -> R) -> R {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
+    }
+
+    // Keep the ordinary receive path allocation-free. On a drained, previously
+    // saturated socket allocate outside SOCKET_SET, then recheck before swapping.
+    fn with_rx_queue<R>(&self, read: impl FnOnce(&mut smol::Socket) -> R) -> R {
+        let (result, grow) = self.with_smol_socket(|socket| {
+            let result = read(socket);
+            (result, socket.take_local_rx_growth())
+        });
+        if let Some((slots, bytes)) = grow {
+            self.expand_empty_rx(slots, bytes);
+        }
+        result
+    }
+
+    #[cold]
+    fn expand_empty_rx(&self, slots: usize, bytes: usize) {
+        let mut metadata = Vec::new();
+        let mut payload = Vec::new();
+        if metadata.try_reserve_exact(slots).is_err() || payload.try_reserve_exact(bytes).is_err() {
+            return;
+        }
+        metadata.resize(slots, PacketMetadata::EMPTY);
+        payload.resize(bytes, 0);
+        let mut buffer = smol::PacketBuffer::new(metadata, payload);
+        SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, |socket| {
+            socket.swap_empty_local_rx(&mut buffer);
+        });
     }
 
     // Called with an open, empty queue. The guard remains held while a
@@ -557,6 +587,7 @@ impl UdpSocket {
         }) {
             Some(res) => res,
             None => {
+                receiver.note_local_rx_pressure(2 * UDP_RX_SLOTS, 2 * UDP_RX_BUF_LEN);
                 // No bytes have been consumed. Do not route a later datagram
                 // around this queue through the separate smoltcp TX ring.
                 if let Some(peer) = self.local_peer.lock().as_mut() {
@@ -622,7 +653,7 @@ impl Configurable for UdpSocket {
                 **size = UDP_TX_BUF_LEN;
             }
             O::ReceiveBuffer(size) => {
-                **size = UDP_RX_BUF_LEN;
+                **size = self.with_smol_socket(|socket| socket.payload_recv_capacity());
             }
             _ => return Ok(false),
         }
@@ -812,7 +843,7 @@ impl SocketOps for UdpSocket {
         let capacity = dst.remaining_mut();
         let mut read = || {
             let mut dequeued = false;
-            let result = self.with_smol_socket(|socket| {
+            let result = self.with_rx_queue(|socket| {
                 if !socket.is_open() {
                     // not bound
                     Err(ax_err_type!(NotConnected))

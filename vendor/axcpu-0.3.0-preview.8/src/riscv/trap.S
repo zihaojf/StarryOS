@@ -1161,9 +1161,9 @@ trap_vector_fast:
     STR     t5, sp, 30
     // Both ring directions have already passed flag and span checks.
     // The reserved ring span is contiguous, even across kernel pages.
-    // Only the user address needs the single-page test. The combined
-    // alignment check still covers both buffers and the transfer length.
-    // Both ranges and the length must have word granularity.
+    // The full user range was checked above. The aligned block leaf
+    // protects each access with an exception-table entry even when the
+    // next page faults. Only .Lfast_ring_commit advances the reservation.
     sltiu   t2, a2, 256
     bnez    t2, .Lfast_ring_generic
     LDR     t4, t0, 12
@@ -1171,11 +1171,6 @@ trap_vector_fast:
     or      t2, t3, a2
     andi    t2, t2, 7
     bnez    t2, .Lfast_ring_generic
-    slli    t3, a1, 52
-    srli    t3, t3, 52
-    add     t3, t3, a2
-    li      t2, 4096
-    bltu    t2, t3, .Lfast_ring_generic
     mv      sp, t1
     call    __ax_file_blocks
     bnez    t2, .Lfast_blocks_fault

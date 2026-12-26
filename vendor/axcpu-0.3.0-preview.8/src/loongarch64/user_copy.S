@@ -338,7 +338,8 @@ __user_vec_begin:
 	b	.Laligned8
 	.popsection
 
-// Private trap.S ABI. Both ranges are aligned and stay in one page.
+// Private trap.S ABI. Both spans are word aligned. Ring I/O may cross
+// a user page. Each fault returns with the original vector state.
 // IRQs are masked and LASX is available. Both pointers and length have
 // word granularity; a2 is at least 256 bytes. No loads beyond the span.
 // Preserve t0 (context), t1 (kernel stack) and all user argument registers.
@@ -358,11 +359,11 @@ __ax_file_blocks:
     csrwr   $t2, 0x2
     addi.d  $sp, $sp, -32
     xvst    $xr0, $sp, 0
-    // Larger aligned multiples use a wider loop. This copies the
-    // exact requested length. Give every load and store its own fixup;
-    // the original 256-byte loop still handles all other lengths.
+    // Both trap callers enter with sp == t1. Use t1 as temporary
+    // branch target and restore it, including on a vector fixup.
     andi    $t2, $a2, 1023
-    bnez    $t2, .Lfb_block256
+    bnez    $t2, .Lfb_partial
+.Lfb_whole:
     srli.d  $t2, $a2, 10
     beqz    $t2, .Lfb_restore
 .Lfb_kib_loop:
@@ -374,66 +375,49 @@ __ax_file_blocks:
     _asm_extable 8b, .Lfb_fault
     .set .Lfb_off, .Lfb_off + 32
     .endr
+    addi.d  $t2, $t2, -1
+    beqz    $t2, .Lfb_restore
     addi.d  $t4, $t4, 1024
     addi.d  $t5, $t5, 1024
-    addi.d  $t2, $t2, -1
-    bnez    $t2, .Lfb_kib_loop
-    b       .Lfb_restore
-.Lfb_block256:
-    add.d   $t2, $t4, $a2
-    addi.d  $t2, $t2, -256  // Last permissible full-block start.
-2:
-    .irp n,0,32,64,96,128,160,192,224
-.Lfb_ld\n:
-    xvld    $xr0, $t5, \n
-.Lfb_st\n:
-    xvst    $xr0, $t4, \n
-    _asm_extable .Lfb_ld\n, .Lfb_fault
-    _asm_extable .Lfb_st\n, .Lfb_fault
-    .endr
-    addi.d  $t4, $t4, 256
-    addi.d  $t5, $t5, 256
-    bgeu    $t2, $t4, 2b
-    andi    $t2, $a2, 255
-    beqz    $t2, .Lfb_restore
-    // The tail decomposes into independent powers of two. Keep t3 for
-    // EUEN. Every access can resume at the same register restore point.
-    .macro fb_small load, store, reg, off
-.Lfb_small_ld\@:
-    \load   \reg, $t5, \off
-.Lfb_small_st\@:
-    \store  \reg, $t4, \off
-    _asm_extable .Lfb_small_ld\@, .Lfb_fault
-    _asm_extable .Lfb_small_st\@, .Lfb_fault
-    .endm
-    .irp count,128,64,32,16,8
-    andi    $t2, $a2, \count
-    beqz    $t2, .Lfb_skip\count
-    .if \count >= 32
-    .irp off,0,32,64,96
-    .if \off < \count
-    fb_small xvld, xvst, $xr0, \off
-    .endif
-    .endr
-    .elseif \count == 16
-    fb_small vld, vst, $vr0, 0
-    .else
-    fb_small ld.d, st.d, $t2, 0
-    .endif
-    .if \count > 8
-    addi.d  $t4, $t4, \count
-    addi.d  $t5, $t5, \count
-    .endif
-.Lfb_skip\count:
-    .endr
-    .purgem fb_small
-    move    $t2, $zero
-    b       .Lfb_restore
+    b       .Lfb_kib_loop
+.Lfb_partial:
+    // Copy the exact 8/16-byte prefix before entering the vector loop.
+    andi    $t2, $a2, 8
+    beqz    $t2, 1f
+7:  ld.d    $t2, $t5, 0
+8:  st.d    $t2, $t4, 0
+    _asm_extable 7b, .Lfb_fault
+    _asm_extable 8b, .Lfb_fault
+    addi.d  $t5, $t5, 8
+    addi.d  $t4, $t4, 8
+1:  andi    $t2, $a2, 16
+    beqz    $t2, 2f
+7:  vld     $vr0, $t5, 0
+8:  vst     $vr0, $t4, 0
+    _asm_extable 7b, .Lfb_fault
+    _asm_extable 8b, .Lfb_fault
+    addi.d  $t5, $t5, 16
+    addi.d  $t4, $t4, 16
+2:  andi    $t2, $a2, 992
+    beqz    $t2, .Lfb_whole
+    // Each 32-byte vector occupies two 4-byte instructions. Bias the
+    // bases by the skipped span so no load or store leaves the request.
+    sub.d   $t2, $zero, $t2
+    andi    $t2, $t2, 1023
+    sub.d   $t4, $t4, $t2
+    sub.d   $t5, $t5, $t2
+    la.local $t1, .Lfb_kib_loop
+    srli.d  $t2, $t2, 2
+    add.d   $t1, $t1, $t2
+    srli.d  $t2, $a2, 10
+    addi.d  $t2, $t2, 1
+    jr      $t1
 .Lfb_fault:
     li.w    $t2, 1
 .Lfb_restore:
     xvld    $xr0, $sp, 0
     addi.d  $sp, $sp, 32
+    move    $t1, $sp
     csrwr   $t3, 0x2
     jr      $ra
 

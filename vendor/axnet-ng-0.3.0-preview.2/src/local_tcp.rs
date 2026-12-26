@@ -153,8 +153,22 @@ impl Stream {
     // staged transfer, account for the send and receive windows together.
     // Keep plain copies on the original ring and allocate no extra ring.
     fn staged_room(&self) -> usize {
-        self.bytes.capacity().saturating_add(crate::consts::TCP_TX_BUF_LEN)
-            .saturating_sub(self.staged_bytes)
+        let budget = self.bytes.capacity().saturating_add(crate::consts::TCP_TX_BUF_LEN);
+        // Each new snapshot starts a fresh Arc. Only a contiguous run can
+        // share it, because a sender can only borrow the last queue entry.
+        // Charge identical, pinned COW pages once while the whole queue
+        // shares them, but limit logical unread data to four windows.
+        if self.staged_bytes >= budget / 2
+            && self.staged.len() > 1
+            && let Some(StagedItem::Cow { frames: first, .. }) = self.staged.front()
+            && let Some(StagedItem::Cow { frames: last, .. }) = self.staged.back()
+            && Arc::ptr_eq(first, last)
+        {
+            let pinned = first.0.len().saturating_mul(4096);
+            let room = budget.saturating_sub(pinned);
+            return room.min(budget.saturating_mul(4).saturating_sub(self.staged_bytes));
+        }
+        budget.saturating_sub(self.staged_bytes)
     }
 
     fn is_full(&self) -> bool {

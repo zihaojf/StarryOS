@@ -464,6 +464,26 @@ pub fn yield_now() {
     crate::run_queue::reap_exited_tasks();
 }
 
+/// Yield a UP user task without dropping and immediately reacquiring the
+/// syscall guard. The caller must have dropped all other borrows and locks.
+/// Match yield_now's scheduler and exit cleanup, including a self-selection.
+#[inline]
+pub fn yield_user_irq_off(guard: NoPreemptIrqSave) -> NoPreemptIrqSave {
+    assert!(USER_WAIT_SUPPORTED);
+    debug_assert!(!axhal::asm::irqs_enabled());
+    #[cfg(feature = "preempt")]
+    assert!(current().can_preempt(1));
+    #[cfg(feature = "profile")]
+    crate::profile::inc_task_yield();
+    current_run_queue::<kernel_guard::NoOp>().yield_user_current();
+    if crate::run_queue::has_exited_tasks() {
+        drop(guard);
+        crate::run_queue::reap_exited_tasks();
+        return NoPreemptIrqSave::new();
+    }
+    guard
+}
+
 /// Current task is going to sleep for the given duration.
 ///
 /// If the feature `irq` is not enabled, it uses busy-wait instead.

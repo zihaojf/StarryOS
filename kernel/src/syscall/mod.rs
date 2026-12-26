@@ -52,9 +52,9 @@ impl PendingRead {
         socket: alloc::sync::Arc<crate::file::Socket>, _accounting: crate::profile::SyscallGuard,
         uctx: &mut UserContext, irq: &mut Option<kernel_guard::NoPreemptIrqSave>,
     ) {
-        drop(irq.take());
-        axtask::yield_now();
-        *irq = Some(kernel_guard::NoPreemptIrqSave::new());
+        // No queue lock or borrowed fd survives a retry. Keep the task
+        // runnable and use the ordinary scheduler with the guard we own.
+        *irq = Some(axtask::yield_user_irq_off(irq.take().unwrap()));
         Self::finish_socket(socket, uctx, irq);
     }
 
