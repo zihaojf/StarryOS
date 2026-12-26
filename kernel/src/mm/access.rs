@@ -373,6 +373,84 @@ pub(crate) fn write_resident_top_level(
 /// Check the whole range first. Each word has a separate exception fixup
 /// so aligned arrays may straddle a page without faulting under a lock.
 #[inline(always)]
+pub(crate) fn read_resident_iov2(
+    addr: usize, guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<[usize; 4]> {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if addr & 7 == 0 && (addr & (memory_addr::PAGE_SIZE_4K - 1)) <= memory_addr::PAGE_SIZE_4K - 32 {
+        debug_assert!(!current().as_thread().is_accessing_user_memory());
+        if check_access(addr, 32).is_err() {
+            return None;
+        }
+        let (w0, w1, w2, w3, ok): (usize, usize, usize, usize, usize);
+        // SAFETY: 8-byte aligned and fully contained in one 4K page inside
+        // the checked user range. IRQs and nested user copies are excluded.
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            core::arch::asm!(
+                "2: ld {w0}, 0({a})",
+                "3: ld {w1}, 8({a})",
+                "4: ld {w2}, 16({a})",
+                "5: ld {w3}, 24({a})",
+                "li {ok}, 1",
+                "j 7f",
+                "6: li {ok}, 0",
+                "7:",
+                ".pushsection __ex_table, \"a\"",
+                ".balign 8",
+                ".quad 2b, 6b",
+                ".quad 3b, 6b",
+                ".quad 4b, 6b",
+                ".quad 5b, 6b",
+                ".popsection",
+                a = in(reg) addr,
+                w0 = out(reg) w0,
+                w1 = out(reg) w1,
+                w2 = out(reg) w2,
+                w3 = out(reg) w3,
+                ok = lateout(reg) ok,
+                options(nostack),
+            );
+        }
+        #[cfg(target_arch = "loongarch64")]
+        unsafe {
+            core::arch::asm!(
+                "2: ld.d {w0}, {a}, 0",
+                "3: ld.d {w1}, {a}, 8",
+                "4: ld.d {w2}, {a}, 16",
+                "5: ld.d {w3}, {a}, 24",
+                "addi.d {ok}, $zero, 1",
+                "b 7f",
+                "6: addi.d {ok}, $zero, 0",
+                "7:",
+                ".pushsection __ex_table, \"a\"",
+                ".balign 8",
+                ".quad 2b, 6b",
+                ".quad 3b, 6b",
+                ".quad 4b, 6b",
+                ".quad 5b, 6b",
+                ".popsection",
+                a = in(reg) addr,
+                w0 = out(reg) w0,
+                w1 = out(reg) w1,
+                w2 = out(reg) w2,
+                w3 = out(reg) w3,
+                ok = lateout(reg) ok,
+                options(nostack),
+            );
+        }
+        return if unlikely(ok == 0) {
+            None
+        } else {
+            Some([w0, w1, w2, w3])
+        };
+    }
+    let mut raw = [0usize; 4];
+    let bytes = bytemuck::cast_slice_mut::<usize, u8>(&mut raw);
+    read_resident_words(addr as _, bytes, guard).then_some(raw)
+}
+
+#[inline(always)]
 pub(crate) fn read_resident_words(
     src: *const u8, dst: &mut [u8], guard: &kernel_guard::NoPreemptIrqSave,
 ) -> bool {

@@ -525,12 +525,16 @@ pub(crate) fn direct_mem_burst_io_args(
         return None;
     }
     let addr = arg1;
-    let mut raw = [0usize; 4];
-    let bytes = bytemuck::cast_slice_mut::<usize, u8>(&mut raw[..2 * count]);
-    if !read_resident_words(addr as _, bytes, guard) {
-        return None;
-    }
-    let [first, n, second, m] = raw;
+    let [first, n, second, m] = if count == 2 {
+        crate::mm::read_resident_iov2(addr, guard)?
+    } else {
+        let mut raw = [0usize; 4];
+        let bytes = bytemuck::cast_slice_mut::<usize, u8>(&mut raw[..2]);
+        if !read_resident_words(addr as _, bytes, guard) {
+            return None;
+        }
+        raw
+    };
     let len = n.checked_add(m)?;
     if len == 0 || len > 4 * PAGE_SIZE_4K {
         return None;
