@@ -42,12 +42,23 @@ impl Block {
         (i < self.words * 2).then_some(i)
     }
 
-    fn visit(self, mem: &Memory<'_>, mut visit: impl FnMut(&[usize]) -> Option<()>) -> Option<()> {
+    fn visit(
+        self,
+        mem: &Memory<'_>,
+        current: Option<(usize, &[u8; PAGE])>,
+        mut visit: impl FnMut(&[usize]) -> Option<()>,
+    ) -> Option<()> {
         let mut addr = self.head & !7;
         let last = self.head.checked_add(self.bytes())?.checked_add(7)? & !7;
         while addr < last {
             let offset = addr & (PAGE - 1);
-            let code = mem.rx_page(addr - offset)?;
+            // The interrupt handler has already verified the current RX
+            // page under the same address-space lock. Never reuse it for
+            // an adjacent virtual page, even if both frames alias.
+            let code = match current {
+                Some((base, bytes)) if base == addr - offset => bytes,
+                _ => mem.rx_page(addr - offset)?,
+            };
             let n = (last - addr).min(PAGE - offset);
             // SAFETY: RX pages are 4 KiB aligned and both ends were
             // rounded outwards to word boundaries inside the same pages.
@@ -66,28 +77,45 @@ impl Cache {
     pub(super) fn capture(block: Block, mem: &Memory<'_>) -> Option<Self> {
         let mut image = Vec::new();
         image.try_reserve_exact(block.bytes() / 8 + 2).ok()?;
-        block.visit(mem, |src| {
+        block.visit(mem, None, |src| {
             image.extend_from_slice(src);
             Some(())
         })?;
         Some(Self { block, image })
     }
 
-    pub(super) fn lookup(&self, pc: usize, mem: &Memory<'_>) -> Option<(Block, usize)> {
+    pub(super) fn lookup(
+        &self,
+        pc: usize,
+        mem: &Memory<'_>,
+        code: &[u8; PAGE],
+    ) -> Option<(Block, usize)> {
         let pos = self.block.position(pc)?;
         let mut at = 0;
-        self.block.visit(mem, |src| {
-            let end = at + src.len();
-            let expected = self.image.get(at..end)?;
-            // Accumulate differences over native words. No hash, no
-            // collisions and no trust in frame identity.
-            let mut diff = 0;
-            for (&a, &b) in expected.iter().zip(src) {
-                diff |= a ^ b;
-            }
-            at = end;
-            (diff == 0).then_some(())
-        })?;
+        self.block
+            .visit(mem, Some((pc & !(PAGE - 1), code)), |src| {
+                let end = at + src.len();
+                let expected = self.image.get(at..end)?;
+                // Compare every byte including the rounded tail. Check eight
+                // native words per iteration on immutable, aligned slices.
+                let mut a = expected.chunks_exact(8);
+                let mut b = src.chunks_exact(8);
+                for (x, y) in a.by_ref().zip(b.by_ref()) {
+                    if x[0] != y[0]
+                        || x[1] != y[1]
+                        || x[2] != y[2]
+                        || x[3] != y[3]
+                        || x[4] != y[4]
+                        || x[5] != y[5]
+                        || x[6] != y[6]
+                        || x[7] != y[7]
+                    {
+                        return None;
+                    }
+                }
+                at = end;
+                (a.remainder() == b.remainder()).then_some(())
+            })?;
         (at == self.image.len()).then_some((self.block, pos))
     }
 }

@@ -127,12 +127,12 @@ impl TcpSocket {
         self.local.get()?.try_staged_io(va, len, write)
     }
 
-    pub(crate) fn try_begin_tx_burst(&self) -> Option<crate::local_tcp::LocalTcpTxBurst<'_>> {
-        self.local.get()?.try_begin_tx_burst()
+    pub(crate) fn try_begin_rx_burst(&self) -> Option<crate::local_tcp::LocalTcpRxBurst<'_>> {
+        self.local.get()?.try_begin_rx_burst()
     }
 
-    pub(crate) fn reserve_read(&self, len: usize) -> bool {
-        self.general.can_handoff(len) && self.local.get().is_some_and(Endpoint::reserve_read)
+    pub(crate) fn try_begin_tx_burst(&self) -> Option<crate::local_tcp::LocalTcpTxBurst<'_>> {
+        self.local.get()?.try_begin_tx_burst()
     }
 
     pub(crate) fn finish_read(&self) {
@@ -152,12 +152,14 @@ impl TcpSocket {
         &self,
         len: usize,
         flags: RecvFlags,
+        may_park: bool,
         copy: impl FnOnce(&[u8], SocketAddr) -> bool,
-    ) -> Option<AxResult<usize>> {
+    ) -> Option<crate::LoopbackRead> {
         self.local.get()?.try_recv(
             len,
             flags.contains(RecvFlags::PEEK),
             flags.contains(RecvFlags::DONTWAIT) || self.general.nonblocking(),
+            || may_park && self.general.can_handoff(len),
             copy,
         )
     }

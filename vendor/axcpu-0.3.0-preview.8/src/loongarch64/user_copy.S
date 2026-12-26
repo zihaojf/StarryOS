@@ -164,6 +164,37 @@ __user_vec_begin:
 	addi.d	$a2, $a2, -256
 	sltui	$t4, $a2, 256
 	beqz	$t4, .Llasx_loop
+	// The complete LASX blocks use the same instructions regardless of
+	// alignment. Finish 128/64/32/16 byte tails before restoring the
+	// borrowed registers, with a fixup at the first uncopied vector.
+	beqz	$a2, .Llasx_done
+	.irp n,128,64,32,16
+	andi	$t4, $a2, \n
+	beqz	$t4, .Ltail_next\n
+	.irp off,0,32,64,96
+	.if \off < \n
+.Ltail_load\n\()_\off:
+	.if \n == 16
+	vld	$vr0, $a1, \off
+	.else
+	xvld	$xr0, $a1, \off
+	.endif
+.Ltail_store\n\()_\off:
+	.if \n == 16
+	vst	$vr0, $a0, \off
+	.else
+	xvst	$xr0, $a0, \off
+	.endif
+	_asm_extable .Ltail_load\n\()_\off, .Llasx_fault_\off
+	_asm_extable .Ltail_store\n\()_\off, .Llasx_fault_\off
+	.endif
+	.endr
+	addi.d	$a0, $a0, \n
+	addi.d	$a1, $a1, \n
+	addi.d	$a2, $a2, -\n
+.Ltail_next\n:
+	.endr
+.Llasx_done:
 	xvld	$xr0, $sp, 0
 	xvld	$xr1, $sp, 32
 	xvld	$xr2, $sp, 64
@@ -174,7 +205,11 @@ __user_vec_begin:
 	csrwr	$t6, 0x2
 11:
 	beqz	$a2, 3f
-	b	.Laligned64
+.Llasx_scalar:
+	or	$t4, $a0, $a1
+	andi	$t4, $t4, 7
+	bnez	$t4, .Lunaligned_small
+	b	.Laligned8
 
 	_asm_extable .Llasx_ld0, .Llasx_fault_0
 	_asm_extable .Llasx_ld1, .Llasx_fault_0
@@ -264,9 +299,9 @@ __user_vec_begin:
 	xvld	$xr3, $sp, 96
 	addi.d	$sp, $sp, 128
 	ori	$t7, $t6, 0x7
-	beq	$t6, $t7, .Laligned8
+	beq	$t6, $t7, .Llasx_scalar
 	csrwr	$t6, 0x2
-	b	.Laligned8
+	b	.Llasx_scalar
 
 	.irp off,0,64,128,192
 .Llsx_partial3_\off:
@@ -301,105 +336,48 @@ __user_vec_begin:
 	b	.Laligned8
 	.popsection
 
-.Llasx_unaligned:
-	csrrd	$t6, 0x2
-	ori	$t7, $t6, 0x7
-	beq	$t6, $t7, 14f
-	csrwr	$t7, 0x2
-14:
-	addi.d	$sp, $sp, -128
-	xvst	$xr0, $sp, 0
-	xvst	$xr1, $sp, 32
-	xvst	$xr2, $sp, 64
-	xvst	$xr3, $sp, 96
-.Llasx_u_loop:
-.Llasx_u_ld0:
-	xvld	$xr0, $a1, 0
-.Llasx_u_ld1:
-	xvld	$xr1, $a1, 32
-.Llasx_u_ld2:
-	xvld	$xr2, $a1, 64
-.Llasx_u_ld3:
-	xvld	$xr3, $a1, 96
-.Llasx_u_st0:
-	xvst	$xr0, $a0, 0
-.Llasx_u_st1:
-	xvst	$xr1, $a0, 32
-.Llasx_u_st2:
-	xvst	$xr2, $a0, 64
-.Llasx_u_st3:
-	xvst	$xr3, $a0, 96
-.Llasx_u_ld4:
-	xvld	$xr0, $a1, 128
-.Llasx_u_ld5:
-	xvld	$xr1, $a1, 160
-.Llasx_u_ld6:
-	xvld	$xr2, $a1, 192
-.Llasx_u_ld7:
-	xvld	$xr3, $a1, 224
-.Llasx_u_st4:
-	xvst	$xr0, $a0, 128
-.Llasx_u_st5:
-	xvst	$xr1, $a0, 160
-.Llasx_u_st6:
-	xvst	$xr2, $a0, 192
-.Llasx_u_st7:
-	xvst	$xr3, $a0, 224
-	addi.d	$a0, $a0, 256
-	addi.d	$a1, $a1, 256
-	addi.d	$a2, $a2, -256
-	sltui	$t4, $a2, 256
-	beqz	$t4, .Llasx_u_loop
-	xvld	$xr0, $sp, 0
-	xvld	$xr1, $sp, 32
-	xvld	$xr2, $sp, 64
-	xvld	$xr3, $sp, 96
-	addi.d	$sp, $sp, 128
-	ori	$t7, $t6, 0x7
-	beq	$t6, $t7, 15f
-	csrwr	$t6, 0x2
-15:
-	beqz	$a2, 3f
-	b	.Lunaligned_small
+// Private trap.S ABI. Both ranges are aligned and stay in one page.
+// IRQs are masked, LASX is available and a2 is a nonzero multiple of 256.
+// Preserve t0 (context), t1 (kernel stack) and all user argument registers.
+// Stay within the vector fixup range until EUEN and xr0 are restored.
+.balign 4
+.global __ax_file_blocks
+.hidden __ax_file_blocks
+__ax_file_blocks:
+    move    $t5, $a1
+    andi    $t2, $a7, 1
+    beqz    $t2, 1f
+    move    $t5, $t4
+    move    $t4, $a1
+1:
+    csrrd   $t3, 0x2
+    ori     $t2, $t3, 7
+    csrwr   $t2, 0x2
+    addi.d  $sp, $sp, -32
+    xvst    $xr0, $sp, 0
+    add.d   $t2, $t4, $a2
+2:
+    .irp n,0,32,64,96,128,160,192,224
+.Lfb_ld\n:
+    xvld    $xr0, $t5, \n
+.Lfb_st\n:
+    xvst    $xr0, $t4, \n
+    _asm_extable .Lfb_ld\n, .Lfb_fault
+    _asm_extable .Lfb_st\n, .Lfb_fault
+    .endr
+    addi.d  $t4, $t4, 256
+    addi.d  $t5, $t5, 256
+    bne     $t4, $t2, 2b
+    move    $t2, $zero
+    b       .Lfb_restore
+.Lfb_fault:
+    li.w    $t2, 1
+.Lfb_restore:
+    xvld    $xr0, $sp, 0
+    addi.d  $sp, $sp, 32
+    csrwr   $t3, 0x2
+    jr      $ra
 
-	_asm_extable .Llasx_u_ld0, .Llasx_u_fault_0
-	_asm_extable .Llasx_u_ld1, .Llasx_u_fault_0
-	_asm_extable .Llasx_u_ld2, .Llasx_u_fault_0
-	_asm_extable .Llasx_u_ld3, .Llasx_u_fault_0
-	_asm_extable .Llasx_u_st0, .Llasx_u_fault_0
-	_asm_extable .Llasx_u_st1, .Llasx_u_fault_32
-	_asm_extable .Llasx_u_st2, .Llasx_u_fault_64
-	_asm_extable .Llasx_u_st3, .Llasx_u_fault_96
-	_asm_extable .Llasx_u_ld4, .Llasx_u_fault_128
-	_asm_extable .Llasx_u_ld5, .Llasx_u_fault_128
-	_asm_extable .Llasx_u_ld6, .Llasx_u_fault_128
-	_asm_extable .Llasx_u_ld7, .Llasx_u_fault_128
-	_asm_extable .Llasx_u_st4, .Llasx_u_fault_128
-	_asm_extable .Llasx_u_st5, .Llasx_u_fault_160
-	_asm_extable .Llasx_u_st6, .Llasx_u_fault_192
-	_asm_extable .Llasx_u_st7, .Llasx_u_fault_224
-
-	.pushsection .text.unlikely,"ax"
-	.irp off,0,32,64,96,128,160,192,224
-.Llasx_u_fault_\off:
-	.if \off != 0
-	addi.d	$a0, $a0, \off
-	addi.d	$a1, $a1, \off
-	addi.d	$a2, $a2, -\off
-	.endif
-	b	.Llasx_u_fault_restore
-	.endr
-.Llasx_u_fault_restore:
-	xvld	$xr0, $sp, 0
-	xvld	$xr1, $sp, 32
-	xvld	$xr2, $sp, 64
-	xvld	$xr3, $sp, 96
-	addi.d	$sp, $sp, 128
-	ori	$t7, $t6, 0x7
-	beq	$t6, $t7, .Lunaligned_small
-	csrwr	$t6, 0x2
-	b	.Lunaligned_small
-	.popsection
 .global __user_vec_end
 __user_vec_end:
 .Laligned64:
@@ -461,7 +439,7 @@ __user_vec_end:
 	li.w	$t4, 2
 	cpucfg	$t4, $t4
 	andi	$t5, $t4, 0x80
-	bnez	$t5, .Llasx_unaligned
+	bnez	$t5, .Llasx_copy
 .Lunaligned_small:
     sltui $t1,$a2,9
     bnez $t1,.Ltiny_bytes
@@ -745,6 +723,44 @@ memcpy:
 .global memcmp
 .type memcmp, @function
 memcmp:
+    beqz    $a2, .Lkmcmp_eq
+    sltui   $t0, $a2, 8
+    bnez    $t0, .Lkmcmp_byte
+    // Compare long equal prefixes a cache line at a time. Only touch
+    // complete groups. On a mismatch restart at the current group to
+    // preserve the unsigned first-differing-byte ordering of memcmp.
+    sltui   $t0, $a2, 64
+    bnez    $t0, .Lkmcmp_w8
+.Lkmcmp_w64:
+    ld.d    $t0, $a0, 0
+    ld.d    $t1, $a1, 0
+    bne     $t0, $t1, .Lkmcmp_w8
+    ld.d    $t0, $a0, 8
+    ld.d    $t1, $a1, 8
+    bne     $t0, $t1, .Lkmcmp_w8
+    ld.d    $t0, $a0, 16
+    ld.d    $t1, $a1, 16
+    bne     $t0, $t1, .Lkmcmp_w8
+    ld.d    $t0, $a0, 24
+    ld.d    $t1, $a1, 24
+    bne     $t0, $t1, .Lkmcmp_w8
+    ld.d    $t0, $a0, 32
+    ld.d    $t1, $a1, 32
+    bne     $t0, $t1, .Lkmcmp_w8
+    ld.d    $t0, $a0, 40
+    ld.d    $t1, $a1, 40
+    bne     $t0, $t1, .Lkmcmp_w8
+    ld.d    $t0, $a0, 48
+    ld.d    $t1, $a1, 48
+    bne     $t0, $t1, .Lkmcmp_w8
+    ld.d    $t0, $a0, 56
+    ld.d    $t1, $a1, 56
+    bne     $t0, $t1, .Lkmcmp_w8
+    addi.d  $a0, $a0, 64
+    addi.d  $a1, $a1, 64
+    addi.d  $a2, $a2, -64
+    sltui   $t0, $a2, 64
+    beqz    $t0, .Lkmcmp_w64
     beqz    $a2, .Lkmcmp_eq
     sltui   $t0, $a2, 8
     bnez    $t0, .Lkmcmp_byte

@@ -252,9 +252,15 @@ pub(crate) fn cached_file_burst_io(
         if !(1..=2).contains(&count) { return None; }
         let addr = uctx.arg1();
         let mut raw = [0usize; 4];
-        let bytes = bytemuck::cast_slice_mut::<usize, u8>(&mut raw[..2 * count]);
-        let size = bytes.len();
-        if !read_resident_words(addr as _, bytes, guard) { return None; }
+        // Keep both small array lengths constant so the four aligned
+        // loads retain individual fault fixups without a variable loop.
+        let size = count * 2 * core::mem::size_of::<usize>();
+        let ok = if count == 2 {
+            read_resident_words(addr as _, bytemuck::bytes_of_mut(&mut raw), guard)
+        } else {
+            read_resident_words(addr as _, bytemuck::cast_slice_mut(&mut raw[..2]), guard)
+        };
+        if !ok { return None; }
         let [first, n, second, m] = raw;
         let len = n.checked_add(m)?;
         if len == 0 || len > 4 * PAGE_SIZE_4K { return None; }
@@ -330,10 +336,13 @@ pub(crate) fn socket_io(
         if flags & !(MSG_DONTWAIT | MSG_NOSIGNAL) != 0 {
             return None;
         }
+        // Like the payload, the address and length are copied at the
+        // top-level, IRQ-off syscall boundary. For aligned sockaddr_in
+        // this checks both words with the normal fault fixups.
         let dest = if addr != 0 && uctx.arg5() != 0 {
             let mut raw = [0; 16];
             if uctx.arg5() != raw.len()
-                || !read_resident_guarded(addr as _, &mut raw, guard)
+                || !crate::mm::read_resident_words(addr as _, &mut raw, guard)
                 || u16::from_ne_bytes([raw[0], raw[1]]) as u32 != AF_INET
             {
                 return None;
@@ -357,7 +366,7 @@ pub(crate) fn socket_io(
         let addrlen = uctx.arg5();
         if addr != 0 {
             let mut cap = [0; 4];
-            if !read_resident_guarded(addrlen as _, &mut cap, guard)
+            if !crate::mm::read_resident_top_level(addrlen as _, &mut cap, guard)
                 || u32::from_ne_bytes(cap) < 16
                 || overlaps(addrlen, 4, addr, 16)
                 || overlaps(addrlen, 4, ptr as usize, len)
@@ -366,7 +375,7 @@ pub(crate) fn socket_io(
                 return None;
             }
         }
-        let result = socket.try_recv_loopback(len, opts, |data, peer| {
+        let copy = |data: &[u8], peer: SocketAddr| {
             let SocketAddr::V4(peer) = peer else { return false };
             if !data.is_empty() && !user.store(data) {
                 return false;
@@ -378,22 +387,18 @@ pub(crate) fn socket_io(
             raw[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
             raw[2..4].copy_from_slice(&peer.port().to_be_bytes());
             raw[4..8].copy_from_slice(&peer.ip().octets());
-            write_resident_guarded(addr as _, &raw, guard)
-                && write_resident_guarded(addrlen as _, &16u32.to_ne_bytes(), guard)
-        });
-        if let Some(result) = result {
-            result
-        } else {
-            if !may_park || nonblock {
-                return None;
+            crate::mm::write_resident_words(addr as _, &raw, guard)
+                && crate::mm::write_resident_top_level(addrlen as _, &16u32.to_ne_bytes(), guard)
+        };
+        // SAFETY: Park transfers this pinned socket to PendingRead under
+        // the caller's UP guard. Neither the retry nor the resume path can
+        // install a second registration.
+        match unsafe { socket.try_recv_or_reserve_loopback(len, opts, may_park, copy) }? {
+            axnet::LoopbackRead::Done(result) => result,
+            axnet::LoopbackRead::Park => {
+                return Some(FastCall::Wait(super::ReadEndpoint::Socket(pin.clone())));
             }
-            // SAFETY: only the initial UP user loop passes may_park. It
-            // transfers the current guard into UserWait for Park only.
-            let action = unsafe { socket.reserve_loopback_read(len) }?;
-            return Some(match action {
-                axnet::LoopbackRead::Park => FastCall::Wait(super::ReadEndpoint::Socket(pin.clone())),
-                axnet::LoopbackRead::Retry => FastCall::YieldSocket(pin.clone()),
-            });
+            axnet::LoopbackRead::Retry => return Some(FastCall::YieldSocket(pin.clone())),
         }
     };
     Some(FastCall::Done(result.map(|n| n as isize)))
@@ -567,26 +572,33 @@ fn select_words(
     let mask = u64::MAX >> (64 - uctx.arg0());
     // SAFETY: interrupts and preemption are disabled on the single CPU.
     // No reference escapes. Socket probes only try locks, never wait.
-    let (read, write) = unsafe {
+    let (read, write, ready) = unsafe {
         crate::file::with_local_files(|table| {
             let fixed = u64::from_ne_bytes(table.always_ready().as_bytes()[..8].try_into().unwrap());
             let mut read = r & mask & fixed;
             let mut write = w & mask & fixed;
+            // Dynamic bits are disjoint from the fixed sets and from one
+            // another. Count both readiness directions as we probe them,
+            // avoiding two software popcounts on socket-only fd sets.
+            let mut ready = if (read | write) == 0 { 0 } else {
+                (read.count_ones() + write.count_ones()) as isize
+            };
             let mut bits = (r | w) & mask & !fixed;
             let mut budget = 16;
             while bits != 0 {
                 if budget == 0 { return None; }
                 budget -= 1;
                 let i = bits.trailing_zeros() as usize;
-                let bit = 1u64 << i;
+                let bit = bits & bits.wrapping_neg();
                 bits &= bits - 1;
                 let DescriptorFile::Other(file) = &table.get(i)?.inner else { return None };
                 let socket = file.downcast_ref::<crate::file::Socket>()?;
                 let (a, b) = socket.0.try_select(r & bit != 0, w & bit != 0)?;
+                ready += a as isize + b as isize;
                 if a { read |= bit; }
                 if b { write |= bit; }
             }
-            Some((read, write))
+            Some((read, write, ready))
         })
     }??;
     if (read | write) == 0 && !zero_timeout { return None; }
@@ -601,7 +613,7 @@ fn select_words(
     } else {
         store(rd, r) && store(wr, w) && store(rd, read) && store(wr, write)
     };
-    ok.then_some(Ok((read.count_ones() + write.count_ones()) as isize))
+    ok.then_some(Ok(ready))
 }
 
 // Single or dual resident read/write sets. Dynamic descriptors only probe

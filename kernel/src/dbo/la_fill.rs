@@ -90,9 +90,8 @@ fn execute(
         }
     }
 
-    // At ADDI all stores are done. At BNE the base has already advanced.
-    // For a mid-body interruption preserve the store index across the batch:
-    // finish this iteration's suffix and the same prefix of the last one.
+    // ADDI has not run at the increment, while BNE sees the next
+    // base already. Start at the first store that is still outstanding.
     let base = regs[ptr].checked_add(if pos == tail - 1 { step } else { 0 })?;
     let skip = if pos < tail - 1 { (pos - head) * 8 } else { 0 };
     let span = regs[limit].checked_sub(base)?;
@@ -100,23 +99,20 @@ fn execute(
         return None;
     }
     let len = span.checked_sub(skip)?;
-    if len < step {
+    if len < 8 {
         return None;
     }
-    let resume = if skip == 0 {
-        (pc & !4095) + head * 4
-    } else {
-        pc
-    };
-    let exit = (pc & !4095).checked_add((tail + 1) * 4)?;
-    // fill only commits complete strides within len. No fallible operations
-    // after a store. All computed addresses are bounded by regs[limit].
-    let done = fill(base + skip, len, byte, step);
+    // The memory layer may stop at any complete store, e.g. where
+    // a writable prefix meets a COW page in the middle of a stride.
+    // Restore the exact pending store (or ADDI), not a whole iteration.
+    let done = fill(base + skip, len, byte, 8);
     if done == 0 {
         return None;
     }
-    regs[ptr] = base + done;
-    Some(if done == span { exit } else { resume })
+    let advance = (skip + done - 1) / step * step;
+    let slot = (skip + done - advance) / 8;
+    regs[ptr] = base + advance;
+    Some((pc & !4095) | ((head + slot) * 4))
 }
 
 #[cfg(test)]
@@ -147,7 +143,7 @@ mod tests {
     fn every_restart_position_matches_scalar_execution() {
         let page = code();
         for pos in 0..5 {
-            for quota in [1, 4, 256] {
+            for quota in 1..=303 {
                 let mut regs = [0usize; 32];
                 regs[5] = START + if pos == 4 { STRIDE } else { 0 };
                 regs[6] = START + STRIDE * 100;
@@ -157,7 +153,7 @@ mod tests {
                 let mut scalar = counts;
                 let mut ip = pos;
                 let next = execute(&page, PC + 4 * pos, &mut regs, |addr, len, byte, step| {
-                    assert_eq!((byte, step), (0xc3, STRIDE));
+                    assert_eq!((byte, step), (0xc3, 8));
                     let bytes = (len / step).min(quota) * step;
                     for x in &mut counts[addr - START..addr - START + bytes] {
                         *x += 1;
@@ -168,7 +164,7 @@ mod tests {
 
                 // Independently interpret each scalar instruction up to the
                 // exact branch/partial position returned by the optimization.
-                for _ in 0..=500 {
+                for _ in 0..=501 {
                     match ip {
                         0..=2 => {
                             let offset = expected[5] - START + ip * 8;

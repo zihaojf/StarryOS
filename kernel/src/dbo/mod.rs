@@ -25,6 +25,7 @@ mod rv_scan;
 #[cfg(target_arch = "riscv64")]
 mod rv_sum;
 mod ir;
+pub(crate) use ir::Plans;
 #[cfg(target_arch = "loongarch64")]
 mod ir_la;
 #[cfg(target_arch = "riscv64")]
@@ -57,10 +58,13 @@ unsafe impl ir::Pages for Memory<'_> {
 }
 mod reduce;
 mod read;
+mod prefix;
 pub(crate) use read::{Reads, try_read};
 mod cache;
 pub(crate) use cache::Cache;
 mod scan;
+#[cfg(target_arch = "riscv64")]
+mod runs;
 pub(crate) use scan::Proof;
 
 const PAGE: usize = 4096;
@@ -73,6 +77,9 @@ struct Memory<'a> {
     scanned: bool,
     fault: Option<usize>,
     code_frame: usize,
+    // Verified only for this IRQ-off visit. Used to reconstruct the
+    // scratch sum of the last block, never across user execution.
+    snapshot_span: Option<(usize, usize)>,
     #[cfg(target_arch = "loongarch64")]
     vector: bool,
 }
@@ -265,6 +272,12 @@ impl Memory<'_> {
     }
 
     fn read_word(&self, addr: usize) -> Option<usize> {
+        if let Some((start, end)) = self.snapshot_span
+            && addr >= start
+            && end.saturating_sub(addr) >= 8
+        {
+            return self.space.reads.word(addr);
+        }
         if addr & 7 != 0 || self.region(addr, Perm::READ)? < 8 {
             return None;
         }
@@ -310,6 +323,14 @@ impl Memory<'_> {
             #[cfg(target_arch = "riscv64")]
             return (0, 0);
         }
+        if let Some((start, end)) = self.snapshot_span
+            && addr >= start
+            && addr <= end
+            && len <= end - addr
+            && let Some(value) = self.space.reads.page_sum(addr, len)
+        {
+            return (len, value);
+        }
         self.sum_prefix(addr, len)
     }
 
@@ -331,9 +352,16 @@ impl Memory<'_> {
         if n < PAGE * 2 {
             return None;
         }
+        // The active destination could have been remapped. Trust the
+        // captured bytes only after a fresh validation of the whole span.
+        if self.space.reads.active.is_some()
+            && let Some(sum) = self.sum_snapshot(addr, n)
+        {
+            return Some(sum);
+        }
         let area = self.space.find_area(VirtAddr::from(addr))?;
         let Backend::File(file) = area.backend() else {
-            return self.sum_snapshot(addr, n);
+            return None;
         };
         let lead = addr.wrapping_neg() & (PAGE - 1);
         let first = addr + lead;
@@ -444,6 +472,7 @@ pub(crate) fn on_cow(
         scanned: false,
         fault: Some(addr),
         code_frame: 0,
+        snapshot_span: None,
         #[cfg(target_arch = "loongarch64")]
         vector: la::available(),
     };
@@ -494,6 +523,7 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
         exclusive: alloc::sync::Arc::strong_count(&thr.proc_data) == 1
             && alloc::sync::Arc::strong_count(&*memory) == 1,
         code_frame: 0,
+        snapshot_span: None,
         #[cfg(target_arch = "loongarch64")]
         vector: la::available(),
     };
@@ -517,7 +547,7 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
         .space
         .loop_cache
         .as_ref()
-        .and_then(|cache| cache.lookup(pc, &mem))
+        .and_then(|cache| cache.lookup(pc, &mem, code))
     {
         mem.execute_reduction(block, index, &mut r)
     } else {
@@ -540,7 +570,10 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
         if !mem.exclusive || mem.scanned || mem.space.loop_cache.is_some() {
             return None;
         }
-        ir::run(&mem, code, pc, &mut r, decode, sp)
+        let mut plans = core::mem::take(&mut mem.space.inline_plans);
+        let next = ir::run_cached(&mem, code, pc, &mut r, decode, sp, &mut plans);
+        mem.space.inline_plans = plans;
+        next
     });
     let Some(next) = next else {
         if mem.space.probe_stream > 0 {

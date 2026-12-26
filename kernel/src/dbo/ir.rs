@@ -1,6 +1,8 @@
 //! Shared, single-call trace IR. Values are iteration-relative. The verified
 //! fast edge lowers to one bounded byte operation and an exit register map.
-//! No code cache, guest modification, symbol or address based dispatch.
+//! One revalidated decode plan per address space. No guest code changes,
+//! retained mappings, guest output cache or symbol-based dispatch.
+use alloc::vec::Vec;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Cond {
     Eq,
@@ -200,7 +202,14 @@ struct Spill {
     offset: usize,
     value: V,
 }
+#[derive(Clone, Copy)]
 struct Trace {
+    // Only immediate loads may influence branches other than start < end.
+    // Remember the first two, and decline to cache longer dependency lists.
+    guards: [Option<(usize, i32)>; 2],
+    reusable: bool,
+    limit_offset: usize,
+    after_ret: usize,
     regs: [V; 32],
     meta: usize,
     object: usize,
@@ -343,6 +352,11 @@ impl Trace {
                     let offset = self.field(k, 4)?;
                     // SAFETY: field checks alignment and page membership.
                     let word = unsafe { ((self.meta + offset) as *const i32).read() };
+                    if let Some(slot) = self.guards.iter_mut().find(|g| g.is_none()) {
+                        *slot = Some((offset, word));
+                    } else {
+                        self.reusable = false;
+                    }
                     self.regs[d as usize] = V::K(word as usize);
                 }
                 Op::Ld(d, a, k) if v[a as usize] == V::Object && self.end.is_none() => {
@@ -354,6 +368,7 @@ impl Trace {
                         if cursor == offset {
                             return None;
                         }
+                        self.limit_offset = offset;
                         self.end = Some(word);
                         V::Limit
                     } else {
@@ -429,6 +444,7 @@ impl Trace {
                         }
                         _ => return None,
                     }
+                    self.after_ret = next;
                     return Some(());
                 }
                 _ => return None,
@@ -445,6 +461,29 @@ fn sum(bytes: &[u8]) -> usize {
     // SAFETY: plain u64 values, no padding, no uninitialized data.
     let (pre, words, post) = unsafe { bytes.align_to::<u64>() };
     let mut total = pre.iter().chain(post).map(|b| *b as usize).sum::<usize>();
+    // Fold full groups of equal words by multiplicity. An exact
+    // comparison of every lane is cheaper than eight separate byte sums.
+    // Continue with the regular reduction at the first differing group.
+    let mut words = words;
+    if words.len() >= 8 && words[0] == words[1] {
+        let v = words[0];
+        let n = words.len();
+        while words.len() >= 8
+            && words[0] == v
+            && words[1] == v
+            && words[2] == v
+            && words[3] == v
+            && words[4] == v
+            && words[5] == v
+            && words[6] == v
+            && words[7] == v
+        {
+            words = &words[8..];
+        }
+        let mask = 0x00ff00ff00ff00ff;
+        let lanes = (v & mask) + ((v >> 8) & mask);
+        total += (n - words.len()) * (lanes.wrapping_mul(0x0001000100010001) >> 48) as usize;
+    }
     for chunk in words.chunks(32) {
         let mut lanes = 0u64;
         let mask = 0x00ff00ff00ff00ff;
@@ -495,13 +534,134 @@ fn finish_return<M: Pages>(
             }
             _ => return None,
         };
-        if dst == 0 { return None; }
+        if dst == 0 {
+            return None;
+        }
         r[dst as usize] = value;
         pc = next;
     }
     None
 }
 
+// Code is compared by value on every reuse, including both ends of
+// taken branches. A single immutable RX page must contain each region.
+fn image<'p>(code: &Block<'p>, start: usize, end: usize) -> Option<&'p [u8]> {
+    let lo = start.checked_sub(code.base)? & !7;
+    let hi = end.checked_sub(code.base)?.checked_add(7)? & !7;
+    code.code.get(lo..hi)
+}
+
+struct Template {
+    caller: Caller,
+    trace: Trace,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(crate) struct Plans(Vec<Template>);
+impl Plans {
+    fn put(&mut self, c: Caller, t: &Trace, outer: &Block<'_>, inner: &Block<'_>) -> Option<()> {
+        if !t.reusable || t.after_ret.checked_sub(c.entry)? > 768 {
+            return None;
+        }
+        let a = image(outer, c.head, c.exit)?;
+        let b = image(inner, c.entry, t.after_ret)?;
+        // Keep allocation fallible and bounded. Store no host/physical
+        // address and never refer to the guest's old buffer on a hit.
+        let mut trace = *t;
+        trace.meta = 0;
+        trace.start = 0;
+        trace.end = None;
+        if self.0.is_empty() {
+            self.0.try_reserve_exact(1).ok()?;
+            self.0.push(Template {
+                caller: c,
+                trace,
+                bytes: Vec::new(),
+            });
+        }
+        let slot = &mut self.0[0];
+        slot.bytes.clear();
+        slot.bytes.try_reserve_exact(a.len() + b.len()).ok()?;
+        slot.bytes.extend_from_slice(a);
+        slot.bytes.extend_from_slice(b);
+        slot.caller = c;
+        slot.trace = trace;
+        Some(())
+    }
+}
+impl Template {
+    fn blocks<'a, M: Pages>(
+        &self,
+        mem: &'a M,
+        here: &Block<'a>,
+        pc: usize,
+        ra: usize,
+    ) -> Option<(Caller, Block<'a>, Block<'a>, bool)> {
+        let c = self.caller;
+        let inside = if (c.head..c.exit).contains(&pc) {
+            false
+        } else if (c.entry..self.trace.after_ret).contains(&pc)
+            && ra == c.link
+            && pc - c.entry <= 512
+        {
+            true
+        } else {
+            return None;
+        };
+        let resolve = |base| -> Option<Block<'a>> {
+            Some(Block {
+                base,
+                decode: here.decode,
+                code: if base == here.base {
+                    here.code
+                } else {
+                    mem.text(base)?
+                },
+            })
+        };
+        let outer = resolve(page(c.head))?;
+        let inner = resolve(page(c.entry))?;
+        let a = image(&outer, c.head, c.exit)?;
+        let b = image(&inner, c.entry, self.trace.after_ret)?;
+        if self.bytes.get(..a.len()) != Some(a) || self.bytes.get(a.len()..) != Some(b) {
+            return None;
+        }
+        Some((c, outer, inner, inside))
+    }
+
+    fn bind(&self, meta: usize, object: usize, sp: usize) -> Option<Trace> {
+        let t = &self.trace;
+        if object != t.object
+            || t.frame
+                .is_some_and(|(base, n)| base.checked_add(n) != Some(sp))
+        {
+            return None;
+        }
+        // SAFETY: aligned offsets were established by Trace::field for
+        // this same object. The live metadata page was freshly checked.
+        unsafe {
+            for &(off, value) in t.guards.iter().flatten() {
+                if ((meta + off) as *const i32).read() != value {
+                    return None;
+                }
+            }
+            let start = ((meta + t.cursor?) as *const usize).read();
+            let end = ((meta + t.limit_offset) as *const usize).read();
+            if start >= end {
+                return None;
+            }
+            Some(Trace {
+                meta,
+                start,
+                end: Some(end),
+                ..*t
+            })
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn run<M: Pages>(
     mem: &M,
     code: &[u8; 4096],
@@ -510,12 +670,31 @@ pub(super) fn run<M: Pages>(
     decode: Decode,
     sp: u8,
 ) -> Option<usize> {
+    run_cached(mem, code, pc, regs, decode, sp, &mut Plans::default())
+}
+
+pub(super) fn run_cached<M: Pages>(
+    mem: &M,
+    code: &[u8; 4096],
+    pc: usize,
+    regs: &mut [usize; 32],
+    decode: Decode,
+    sp: u8,
+    plans: &mut Plans,
+) -> Option<usize> {
     let here = Block {
         base: page(pc),
         code,
         decode,
     };
-    let (caller, outer, inner, inside) = if let Some(head) = here.latch(pc) {
+    let cached = plans
+        .0
+        .first()
+        .and_then(|t| t.blocks(mem, &here, pc, regs[1]));
+    let reuse = cached.is_some();
+    let (caller, outer, inner, inside) = if let Some(saved) = cached {
+        saved
+    } else if let Some(head) = here.latch(pc) {
         let c = Caller::lift(&here, head, sp)?;
         let base = page(c.entry);
         let body = Block {
@@ -553,7 +732,9 @@ pub(super) fn run<M: Pages>(
         }
         (c, outer, here, true)
     };
-    let returned = inside.then(|| finish_return(mem, &inner, pc, caller.link, *regs)).flatten();
+    let returned = inside
+        .then(|| finish_return(mem, &inner, pc, caller.link, *regs))
+        .flatten();
     let resume = if returned.is_some() { caller.link } else { pc };
     let body = inside && returned.is_none();
     let mut r = returned.unwrap_or(*regs);
@@ -568,10 +749,7 @@ pub(super) fn run<M: Pages>(
     if !valid(meta) {
         return None;
     }
-    let mut v = core::array::from_fn(|d| V::Live(d as u8));
-    v[0] = V::K(0);
-    v[1] = V::K(caller.link);
-    v[caller.arg as usize] = V::Object;
+
     if !from_head && !body && r[caller.arg as usize] != object {
         return None;
     }
@@ -579,28 +757,51 @@ pub(super) fn run<M: Pages>(
         if !from_head && !body && at < pc && r[d as usize] != k {
             return None;
         }
-        v[d as usize] = V::K(k);
     }
-    let mut t = Trace {
-        regs: v,
-        meta,
-        object,
-        lo: 4096,
-        hi: 0,
-        cursor: None,
-        start: 0,
-        end: None,
-        guarded: false,
-        stored: false,
-        transfer: None,
-        frame: None,
-        slots: [None; 4],
+    let bound = if reuse && !body {
+        plans.0[0].bind(meta, object, r[sp as usize])
+    } else {
+        None
     };
-    // A partially executed body observes the post-decrement value at
-    // call entry. Do not validate its live registers against a reconstructed
-    // header in which the induction register has already been rewound.
-    let snapshot = if body { &*regs } else { &r };
-    t.inline(&inner, &caller, sp, snapshot, body.then_some(pc))?;
+    let t = if let Some(t) = bound {
+        t
+    } else {
+        let mut v = core::array::from_fn(|d| V::Live(d as u8));
+        v[0] = V::K(0);
+        v[1] = V::K(caller.link);
+        v[caller.arg as usize] = V::Object;
+        if let Some((d, k, _)) = caller.literal {
+            v[d as usize] = V::K(k);
+        }
+        let mut t = Trace {
+            guards: [None; 2],
+            reusable: true,
+            limit_offset: 0,
+            after_ret: 0,
+            regs: v,
+            meta,
+            object,
+            lo: 4096,
+            hi: 0,
+            cursor: None,
+            start: 0,
+            end: None,
+            guarded: false,
+            stored: false,
+            transfer: None,
+            frame: None,
+            slots: [None; 4],
+        };
+        // A partially executed body observes the post-decrement value at
+        // call entry. Do not validate its live registers against a reconstructed
+        // header in which the induction register has already been rewound.
+        let snapshot = if body { &*regs } else { &r };
+        t.inline(&inner, &caller, sp, snapshot, body.then_some(pc))?;
+        if !reuse || !body {
+            let _ = plans.put(caller, &t, &outer, &inner);
+        }
+        t
+    };
     let byte = t.transfer?;
     let pos = t.start & MASK;
     let n = count.min(t.end?.checked_sub(t.start)?).min(4096 - pos);
@@ -665,4 +866,29 @@ pub(super) fn run<M: Pages>(
     }
     *regs = r;
     Some(if count == n { caller.exit } else { caller.head })
+}
+
+#[cfg(test)]
+mod byte_sum_tests {
+    #[test]
+    fn repeated_words_keep_edges_and_first_mismatch() {
+        #[repr(align(8))]
+        struct Aligned([u8; 4096]);
+        for value in [0, 1, 127, 254, 255] {
+            let mut b = Aligned([value; 4096]);
+            for off in 0..8 {
+                for len in [0, 1, 7, 8, 48, 63, 64, 65, 127, 128, 256, 257, 4096 - off] {
+                    for j in [0, 8, 15, 16, 31, 47, 63, 64, 127, 188, 4095] {
+                        b.0[j] ^= 0xff;
+                        let data = &b.0[off..off + len];
+                        assert_eq!(
+                            super::sum(data),
+                            data.iter().map(|&v| v as usize).sum::<usize>()
+                        );
+                        b.0[j] ^= 0xff;
+                    }
+                }
+            }
+        }
+    }
 }

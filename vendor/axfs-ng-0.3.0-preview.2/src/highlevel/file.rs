@@ -3425,6 +3425,7 @@ impl ResidentFileBurst<'_> {
         &mut self,
         len: usize,
         ctx:&mut T,
+        current: impl Fn(&T,usize,u64)->bool,
         mut prepare: impl FnMut(&mut T, usize, u64, &[u8]) -> bool,
         commit: impl FnOnce(&mut T, usize) -> usize,
     ) -> Option<usize> {
@@ -3440,9 +3441,7 @@ impl ResidentFileBurst<'_> {
         let first = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
         let count = len / PAGE_SIZE;
         let mut unmapped = false;
-        for i in 0..count {
-            let idx = first.checked_add(i as u32)?;
-            let page = self.pages.get_mut(idx)?;
+        let mut visit = |ctx: &mut T, idx: usize, page: &mut PageCache| -> Option<()> {
             if page.sum_state == SumState::Aliased {
                 // Every shared VMA (including a child after fork) registers
                 // a file listener before exposing a PTE. A resident burst
@@ -3461,9 +3460,33 @@ impl ResidentFileBurst<'_> {
                 page.sum_state = SumState::Empty;
             }
             let id = *page.snapshot_id.get_or_insert_with(|| NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed));
-            if !prepare(ctx,idx as usize, id, page.bytes()) { return None; }
+            prepare(ctx, idx, id, page.bytes()).then_some(())
+        };
+        // Resolve the inline/spilled direct slice once per batch. Still
+        // check every slot, alias flag and version before publishing data.
+        let begin = first as usize;
+        if let Some(slots) = self.pages.direct.get_mut(begin..begin.checked_add(count)?) {
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let page = slot.as_mut()?;
+                let idx = begin + i;
+                // An existing token identifies an immutable copy of the
+                // current bytes. Mapped writable aliases always require
+                // the listener check, even if the token appears current.
+                if page.sum_state != SumState::Aliased
+                    && let Some(id) = page.snapshot_id
+                    && current(ctx,idx,id)
+                {
+                    continue;
+                }
+                visit(ctx, idx, page)?;
+            }
+        } else {
+            for i in 0..count {
+                let idx = first.checked_add(i as u32)?;
+                visit(ctx,idx as usize, self.pages.get_mut(idx)?)?;
+            }
         }
-        let n = commit(ctx,first as usize);
+        let n = commit(ctx,begin);
         if n == 0 { return None; }
         assert!(n <= count);
         let copied = n * PAGE_SIZE;
@@ -3486,6 +3509,16 @@ impl ResidentFileBurst<'_> {
         let count = (self.cached_len - offset).min(len as u64) as usize;
         let first_pn = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
         let last_pn = u32::try_from((offset + count as u64 - 1) / PAGE_SIZE as u64).ok()?;
+        // A one-page scatter read can validate and borrow the same page
+        // once. Do not publish the new cursor on a partial user fault.
+        if first_pn == last_pn {
+            let page = self.pages.get_mut(first_pn)?;
+            let start = offset as usize & (PAGE_SIZE - 1);
+            if !copy(0, &page.bytes()[start..start + count]) { return None; }
+            **self.pos.as_mut()? = offset + count as u64;
+            self.dirty_access |= 1;
+            return Some(count);
+        }
         // Pre-verify all pages are resident before copying any bytes.
         for pn in first_pn..=last_pn {
             if self.pages.get_mut(pn).is_none() {

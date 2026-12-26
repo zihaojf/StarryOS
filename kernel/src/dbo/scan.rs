@@ -71,8 +71,11 @@ impl Memory<'_> {
         {
             let Test::ZeroOr(byte) = test;
             self.walk(addr, len, |words| {
-                if duplicate(words) { words.len() * 8 }
-                else { super::la::scan(words, byte) }
+                if duplicate(words) {
+                    words.len() * 8
+                } else {
+                    super::la::scan(words, byte)
+                }
             })
         }
         #[cfg(target_arch = "riscv64")]
@@ -87,15 +90,17 @@ impl Memory<'_> {
                 |x: usize| x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 == 0;
             let carry = |x: usize| x.wrapping_add(0x7efe_fefe_fefe_feff) ^ x;
             self.walk(addr, len, |words| {
-                if duplicate(words) { return words.len() * 8; }
-                let pass = |&&x: &&usize| match test {
+                if duplicate(words) {
+                    return words.len() * 8;
+                }
+                let pass = |x: usize| match test {
                     Test::ZeroOr(0) => nonzero(x),
                     Test::ZeroOr(_) => nonzero(x) && nonzero(x ^ pattern),
                     Test::Carry(_) => {
                         ((carry(x) & carry(x ^ pattern)) | 0x7efe_fefe_fefe_feff) == usize::MAX
                     }
                 };
-                words.iter().take_while(pass).count() * 8
+                super::runs::accepted(words, pass) * 8
             })
         }
     }
@@ -131,7 +136,11 @@ impl Memory<'_> {
         // Scalar scans on RV64 hold IRQ exclusion longer per word.
         // Keep new work smaller than the discovery period on short loops
         // and leave enough time to establish a bounded COW proof.
-        let fresh = if cfg!(target_arch = "riscv64") { LIMIT / 2 } else { LIMIT };
+        let fresh = if cfg!(target_arch = "riscv64") {
+            LIMIT / 2
+        } else {
+            LIMIT
+        };
         if !self.exclusive {
             return self.scan_raw(addr, len.min(fresh), test);
         }

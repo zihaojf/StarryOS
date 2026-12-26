@@ -14,6 +14,40 @@
 .endm
 
 .section .text
+
+// Private trap.S ABI. Both ranges are aligned, confined to a page,
+// nonempty and a multiple of 256. t4 is the kernel address, a1 user.
+// Clobber only t2-t5, preserving t0 (context), t1 (kernel stack) and a0-a7.
+// t2 returns zero on success. Re-enter the regular syscall on any fault.
+.balign 4
+.global __ax_file_blocks
+.hidden __ax_file_blocks
+__ax_file_blocks:
+    mv      t5, a1
+    andi    t2, a7, 1
+    beqz    t2, 1f
+    mv      t5, t4
+    mv      t4, a1
+1:
+    add     t2, t4, a2
+2:
+    .irp n,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248
+.Lfb_ld\n:
+    ld      t3, \n(t5)
+.Lfb_st\n:
+    sd      t3, \n(t4)
+    _asm_extable .Lfb_ld\n, .Lfb_fault
+    _asm_extable .Lfb_st\n, .Lfb_fault
+    .endr
+    addi    t4, t4, 256
+    addi    t5, t5, 256
+    bne     t4, t2, 2b
+    li      t2, 0
+    ret
+.Lfb_fault:
+    li      t2, 1
+    ret
+
 .global user_copy
 user_copy:
     /*
@@ -213,15 +247,24 @@ user_copy:
 .Lword_copy64:
     sub     t1, t0, a0
     li      t2, 8*XLENB
-    bltu    t1, t2, .Laligned_tail
+    bltu    t1, t2, .Ltry_four_words
     addi    t1, t0, -(8*XLENB)
 2:
     copy_four 0, 1, 2, 3
     copy_four 4, 5, 6, 7
-    .purgem copy_four
     addi    a0, a0, 8*XLENB
     addi    a1, a1, 8*XLENB
     bleu    a0, t1, 2b
+    beq     a0, t0, .Lout_copy_user
+    sub     t1, t0, a0
+.Ltry_four_words:
+    // Fault replays must still enter the scalar path at .Laligned_tail.
+    li      t2, 4*XLENB
+    bltu    t1, t2, .Laligned_tail
+    copy_four 0, 1, 2, 3
+    .purgem copy_four
+    addi    a0, a0, 4*XLENB
+    addi    a1, a1, 4*XLENB
     j       .Laligned_tail
 
 .Lsmall_copy:
@@ -521,6 +564,44 @@ memcmp:
     or      t0, a0, a1
     andi    t0, t0, 7
     bnez    t0, .Lkmcmp_byte
+    sltiu   t0, a2, 8
+    bnez    t0, .Lkmcmp_byte
+    // Compare long equal prefixes a cache line at a time. Only touch
+    // complete groups. On a mismatch restart at the current group to
+    // preserve the unsigned first-differing-byte ordering of memcmp.
+    sltiu   t0, a2, 64
+    bnez    t0, .Lkmcmp_w8
+.Lkmcmp_w64:
+    ld      t0, 0(a0)
+    ld      t1, 0(a1)
+    bne     t0, t1, .Lkmcmp_w8
+    ld      t0, 8(a0)
+    ld      t1, 8(a1)
+    bne     t0, t1, .Lkmcmp_w8
+    ld      t0, 16(a0)
+    ld      t1, 16(a1)
+    bne     t0, t1, .Lkmcmp_w8
+    ld      t0, 24(a0)
+    ld      t1, 24(a1)
+    bne     t0, t1, .Lkmcmp_w8
+    ld      t0, 32(a0)
+    ld      t1, 32(a1)
+    bne     t0, t1, .Lkmcmp_w8
+    ld      t0, 40(a0)
+    ld      t1, 40(a1)
+    bne     t0, t1, .Lkmcmp_w8
+    ld      t0, 48(a0)
+    ld      t1, 48(a1)
+    bne     t0, t1, .Lkmcmp_w8
+    ld      t0, 56(a0)
+    ld      t1, 56(a1)
+    bne     t0, t1, .Lkmcmp_w8
+    addi    a0, a0, 64
+    addi    a1, a1, 64
+    addi    a2, a2, -64
+    sltiu   t0, a2, 64
+    beqz    t0, .Lkmcmp_w64
+    beqz    a2, .Lkmcmp_eq
     sltiu   t0, a2, 8
     bnez    t0, .Lkmcmp_byte
 .Lkmcmp_w8:

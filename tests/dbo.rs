@@ -130,18 +130,32 @@ fn decoded_cache_requires_unchanged_code_and_exact_pc() {
         ]);
         for pc in (head - 2..head + 128 * pair + 10).step_by(2) {
             assert_eq!(
-                decoded.lookup(pc, &mem).map(|(_, i)| i),
+                decoded
+                    .lookup(pc, &mem, mem.rx_page(pc & !(PAGE - 1)).unwrap())
+                    .map(|(_, i)| i),
                 pcs.iter().position(|&x| x == pc)
             );
         }
         for off in [0xfc2, 0xffe, 0x1000, 0x1002, 0xfc2 + 128 * pair + 7] {
             mem.bytes[off] ^= 1;
-            assert!(decoded.lookup(head, &mem).is_none());
+            assert!(
+                decoded
+                    .lookup(head, &mem, mem.rx_page(head & !(PAGE - 1)).unwrap())
+                    .is_none()
+            );
             mem.bytes[off] ^= 1;
         }
-        assert!(decoded.lookup(head, &mem).is_some());
+        assert!(
+            decoded
+                .lookup(head, &mem, mem.rx_page(head & !(PAGE - 1)).unwrap())
+                .is_some()
+        );
         let short = Memory::new(0x10000, &mut mem.bytes[..4096]);
-        assert!(decoded.lookup(head, &short).is_none());
+        assert!(
+            decoded
+                .lookup(head, &short, short.rx_page(head & !(PAGE - 1)).unwrap())
+                .is_none()
+        );
     }
 }
 
@@ -240,6 +254,74 @@ mod inline {
         r
     }
     #[test]
+    fn warm_plan_rechecks_code_data_access_cursor_and_limit() {
+        let mut m = Map::new(false, DATA, 400);
+        let mut plans = ir::Plans::default();
+        let run = |m: &Map, r: &mut [usize; 32], plans: &mut ir::Plans| {
+            ir::run_cached(m, &m.code, HEAD, r, decode, 2, plans)
+        };
+        let mut regs = inputs();
+        assert_eq!(run(&m, &mut regs, &mut plans), Some(HEAD));
+        assert_eq!(regs[14], 4096 - 400);
+        let mut verify_no_write = |m: &mut Map| {
+            let before = *m.ram.0.get_mut();
+            let mut r = inputs();
+            assert_eq!(run(m, &mut r, &mut plans), None);
+            assert_eq!(r, inputs());
+            assert_eq!(*m.ram.0.get_mut(), before);
+        };
+        verify_no_write(&mut m);
+        m.ram.0.get_mut()[96..104].copy_from_slice(&(DATA + 1400).to_ne_bytes());
+        m.writable = false;
+        verify_no_write(&mut m);
+        m.writable = true;
+        m.body[1] = 1;
+        verify_no_write(&mut m);
+        m.body[1] = 0;
+        m.code[0] = 1;
+        verify_no_write(&mut m);
+        m.code[0] = 0;
+        m.ram.0.get_mut()[64..72].copy_from_slice(&(DATA + 803).to_ne_bytes());
+        let mut r = inputs();
+        assert_eq!(run(&m, &mut r, &mut plans), Some(HEAD));
+        assert_eq!(r[14], 4096 - 597);
+        let b = m.ram.0.get_mut();
+        assert_eq!(b[4096 + 802], 0xff);
+        assert!(b[4096 + 803..4096 + 1400].iter().all(|&v| v == 0xab));
+        assert_eq!(b[4096 + 1400], 0xff);
+    }
+
+    #[test]
+    fn warm_plan_rechecks_data_dependent_branch() {
+        fn guarded(code: &[u8; 4096], pc: usize) -> Option<(Op, usize)> {
+            match pc {
+                BODY => Some((Op::Lw(11, 6, 0), pc + 4)),
+                0x2004 => Some((Op::Branch(Cond::Ne, 11, 0, 0x2200), pc + 4)),
+                0x2008..=0x2020 => Some((decode(code, pc - 8)?.0, pc + 4)),
+                _ => decode(code, pc),
+            }
+        }
+        let mut m = Map::new(true, DATA, 458);
+        m.ram.0.get_mut()[..4].fill(0);
+        let mut plans = ir::Plans::default();
+        let mut r = inputs();
+        assert_eq!(
+            ir::run_cached(&m, &m.code, HEAD, &mut r, guarded, 2, &mut plans),
+            Some(HEAD)
+        );
+        m.ram.0.get_mut()[96..104].copy_from_slice(&(DATA + 1600).to_ne_bytes());
+        m.ram.0.get_mut()[0] = 5;
+        let before = *m.ram.0.get_mut();
+        let mut r = inputs();
+        assert_eq!(
+            ir::run_cached(&m, &m.code, HEAD, &mut r, guarded, 2, &mut plans),
+            None
+        );
+        assert_eq!(r, inputs());
+        assert_eq!(before, *m.ram.0.get_mut());
+    }
+
+    #[test]
     fn resume_after_cursor_store_without_repeating_it() {
         let mut m = Map::new(true, DATA + 1, 4095);
         m.ram.0.get_mut()[4096] = 1;
@@ -315,3 +397,8 @@ mod inline {
         assert_eq!(m.run(BODY + 4, &mut rr), Some(0x1014));
     }
 }
+
+#[path = "../kernel/src/dbo/prefix.rs"]
+mod prefix;
+#[path = "../kernel/src/dbo/runs.rs"]
+mod runs;

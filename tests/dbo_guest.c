@@ -370,8 +370,59 @@ static void test_read_snapshots(void) {
 }
 
 
+// Exercise the snapshot ring with nonuniform page sums, replacements
+// exactly 128 pages apart, partial first/last pages and writes after COW.
+static void test_window_replacement(void) {
+    const char *name="/var/tmp/dbo-window-check";
+    enum { page=4096, words=page/8, pages=148, span=16*page };
+    const unsigned starts[]={0,16,128,0,122,1,7,126,64,128,0};
+    const unsigned sizes[]={16,16,16,16,12,15,4,16,8,16,16};
+    int wr=open(name,O_CREAT|O_TRUNC|O_RDWR,0600);
+    CHECK(wr>=0);
+    uint64_t *src=malloc(pages*page);
+    uint64_t *dst=mmap(NULL,span,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    CHECK(src && dst!=MAP_FAILED);
+    for (unsigned i=0;i<pages*words;i++)
+        src[i]=UINT64_C(0xc69d0f4e032aa289)*(i+3) + (i/words);
+    CHECK(write(wr,src,pages*page)==pages*page);
+    int rd=open(name,O_RDONLY);
+    CHECK(rd>=0);
+    memset(dst,0,span);
+    for (int k=0;k<8;k++) {
+        for (unsigned j=0;j<sizeof(starts)/sizeof(*starts);j++) {
+            size_t first=starts[j]*words, n=sizes[j]*words;
+            off_t off=starts[j]*page;
+            CHECK(lseek(rd,off,SEEK_SET)==off);
+            size_t done=0;
+            while(done<n*8) {
+                ssize_t got=read(rd,(char*)dst+done,n*8-done);
+                CHECK(got>0 && (size_t)got<=n*8-done);
+                done+=got;
+            }
+            uint64_t sum=0;
+            for (size_t i=0;i<n;i++) sum+=src[first+i];
+            CHECK(reduce(dst,dst+n)==sum);
+            CHECK(!memcmp(dst,src+first,n*8));
+            size_t edge=(k*107+j*1013)%n;
+            uint64_t old=dst[edge];
+            dst[edge]^=UINT64_C(0x93281efaa43a);
+            CHECK(reduce(dst,dst+n)==sum-old+dst[edge]);
+            if(j==2 || j==6){
+                size_t pos=first+edge;
+                src[pos]^=UINT64_C(0x41fb1582b1);
+                CHECK(pwrite(wr,src+pos,8,pos*8)==8);
+                CHECK(reduce(dst,dst+n)==sum-old+dst[edge]);
+            }
+        }
+    }
+    CHECK(munmap(dst,span)==0);
+    free(src);
+    CHECK(!close(rd) && !close(wr) && !unlink(name));
+}
+
 int main(void) {
     test_read_snapshots();
+    test_window_replacement();
     test_shared();
     test_repeat_fill();
     test_reuse();

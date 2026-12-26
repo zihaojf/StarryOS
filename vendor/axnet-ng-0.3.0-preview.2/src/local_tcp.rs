@@ -481,13 +481,6 @@ impl Endpoint {
         Some(())
     }
 
-    pub fn reserve_read(&self) -> bool {
-        let rx = self.rx();
-        rx.stream.try_lock().is_some_and(|s| {
-            !s.fin && !s.read_closed && s.bytes.is_empty() && s.staged_bytes == 0 && rx.short.reserve()
-        })
-    }
-
     pub fn finish_read(&self) {
         self.rx().short.finish();
     }
@@ -546,20 +539,37 @@ impl Endpoint {
         Some(LocalTcpTxBurst { channel, stream, ptr, room })
     }
 
+    /// Expose only the current occupied span. A socket with queued page
+    /// fragments or blocked writers uses the ordinary receive/wakeup path.
+    pub fn try_begin_rx_burst(&self) -> Option<LocalTcpRxBurst<'_>> {
+        let channel = self.rx();
+        let stream = channel.stream.try_lock()?;
+        if stream.read_closed || stream.staged_bytes != 0 || channel.writers.has_waiters() {
+            return None;
+        }
+        let len = stream.bytes.get_allocated(0, stream.bytes.len()).len();
+        if len < 512 { return None; }
+        Some(LocalTcpRxBurst { channel, stream, len })
+    }
+
     pub fn try_recv(
         &self,
         len: usize,
         peek: bool,
         nonblock: bool,
+        may_park: impl FnOnce() -> bool,
         copy: impl FnOnce(&[u8], core::net::SocketAddr) -> bool,
-    ) -> Option<AxResult<usize>> {
+    ) -> Option<crate::LoopbackRead> {
         let channel = self.rx();
         let mut stream = channel.stream.try_lock()?;
         if stream.staged_bytes != 0 {
             return None;
         }
         if stream.bytes.is_empty() && !(stream.fin || stream.read_closed) {
-            return nonblock.then_some(Err(AxError::WouldBlock));
+            if nonblock {
+                return Some(crate::LoopbackRead::Done(Err(AxError::WouldBlock)));
+            }
+            return (may_park() && channel.short.reserve()).then_some(crate::LoopbackRead::Park);
         }
         if !peek && channel.writers.has_waiters() {
             return None;
@@ -578,7 +588,7 @@ impl Endpoint {
             drop(stream);
             channel.writers.wake();
         }
-        Some(Ok(n))
+        Some(crate::LoopbackRead::Done(Ok(n)))
     }
 
     pub fn recv_short(&self, dst: &mut (impl Write + IoBufMut), peek: bool) -> AxResult<usize> {
@@ -902,6 +912,31 @@ impl Endpoint {
         }
         if how.has_read() {
             self.rx().close(true);
+        }
+    }
+}
+
+/// The guard pins the ring storage. The caller may only read the
+/// advertised prefix, then retire the successfully copied bytes once.
+pub struct LocalTcpRxBurst<'a> {
+    channel: &'a Channel,
+    stream: axsync::MutexGuard<'a, Stream>,
+    len: usize,
+}
+
+impl LocalTcpRxBurst<'_> {
+    #[inline(always)]
+    pub fn data(&self) -> (*const u8, usize) {
+        (self.stream.bytes.get_allocated(0, self.len).as_ptr(), self.len)
+    }
+
+    #[inline]
+    pub fn commit(mut self, consumed: usize) {
+        if consumed != 0 {
+            assert!(consumed <= self.len);
+            self.stream.bytes.dequeue_allocated(consumed);
+            drop(self.stream);
+            self.channel.writers.wake();
         }
     }
 }

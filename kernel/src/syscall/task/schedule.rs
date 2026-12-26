@@ -28,10 +28,30 @@ fn timer_deadline(end: TimeValue) -> TimeValue {
 fn sleep_interruptible_until(deadline: TimeValue) -> Result<(), axtask::future::Interrupted> {
     let task = current();
     let thr = task.as_thread();
+    // For latency-constrained real-time sleeps, reserve a small scheduling
+    // lead for timer delivery and dispatch. Only the wakeup moves; the
+    // caller's original wall-clock deadline remains the completion barrier.
+    const LEAD: TimeValue = TimeValue::from_micros(2);
+    let prepare = axtask::SINGLE_CPU && task.is_realtime()
+        && axtask::future::cpu_latency_us() <= 500
+        && axhal::asm::irqs_enabled()
+        && deadline.saturating_sub(axhal::time::wall_time()) >= TimeValue::from_micros(24);
+    let wake = if prepare { deadline.saturating_sub(LEAD) } else { deadline };
     account_timer_state(&task, thr, TimerState::None);
-    let result = axtask::future::sleep_interruptible_until(deadline);
+    let result = axtask::future::sleep_interruptible_until(wake);
+    // Charge the polling tail as kernel CPU time. No run queue or IRQ
+    // guard crosses it. Signals and higher priority tasks can still run.
     account_timer_state(&task, thr, TimerState::Kernel);
-    result
+    result?;
+    if prepare {
+        while axhal::time::wall_time() < deadline {
+            if task.take_interrupt() {
+                return Err(axtask::future::Interrupted);
+            }
+            core::hint::spin_loop();
+        }
+    }
+    Ok(())
 }
 
 /// Wait for a relative interval. Compute the deadline before registering the

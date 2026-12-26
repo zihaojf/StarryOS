@@ -99,6 +99,8 @@ pub struct AddrSpace {
     #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
     pub(crate) loop_cache: Option<crate::dbo::Cache>,
     #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) inline_plans: crate::dbo::Plans,
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
     pub(crate) probe_stream: u8,
     #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
     pub(crate) reads: crate::dbo::Reads,
@@ -130,6 +132,12 @@ impl AddrSpace {
     /// Returns a mutable reference to the inner page table.
     pub const fn page_table_mut(&mut self) -> &mut PageTable {
         &mut self.pt
+    }
+
+    /// Borrow immutable snapshot pins and the live PTE verifier together.
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) fn snapshot_parts(&mut self) -> (&crate::dbo::Reads, &mut PageTable) {
+        (&self.reads, &mut self.pt)
     }
 
     /// Returns the root physical address of the inner page table.
@@ -171,6 +179,8 @@ impl AddrSpace {
             scan_proof: None,
             #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
             loop_cache: None,
+            #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            inline_plans: Default::default(),
             #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
             probe_stream: 0,
             #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
@@ -928,7 +938,7 @@ impl AddrSpace {
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
         #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
-        { self.scan_proof = None; self.loop_cache = None; self.probe_stream = 0; self.reads = Default::default(); self.fill_window = None; }
+        { self.scan_proof = None; self.loop_cache = None; self.probe_stream = 0; self.inline_plans = Default::default(); self.reads = Default::default(); self.fill_window = None; }
         if !self.areas.is_empty() && axhal::cpu_num() == 1 {
             // COW unmap releases frames as it walks. Exclude user execution
             // on this CPU until the stale translations have been invalidated.

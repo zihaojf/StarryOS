@@ -231,11 +231,16 @@ struct LocalPeer {
     dest: IpEndpoint,
     handle: SocketHandle,
     blocked_size: Option<usize>,
+    // At most one immutable payload across bursts. Only populate after
+    // backpressure or two successive datagrams using the same COW suffix.
+    // This is never a packet and cannot make the socket readable.
+    burst_hint: Option<smol::LocalPayloadRef>,
 }
 
 impl LocalPeer {
+    #[inline(always)]
     fn matches(&self, generation: u64, src: IpEndpoint, dst: IpEndpoint) -> bool {
-        (self.generation, self.source, self.dest) == (generation, src, dst)
+        self.generation == generation && self.source == src && self.dest == dst
     }
 }
 
@@ -272,20 +277,21 @@ impl UdpSocket {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
     }
 
-    pub(crate) fn reserve_read(&self, len: usize) -> Option<crate::LoopbackRead> {
+    // Called with an open, empty queue. The guard remains held while a
+    // loopback-only waiter is installed. Wildcards can only retry once.
+    fn reserve_empty(
+        &self,
+        socket: &mut smol::Socket,
+        len: usize,
+        peer: Option<IpEndpoint>,
+    ) -> Option<crate::LoopbackRead> {
         if !self.general.can_handoff(len) {
             return None;
         }
         let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
-        let mut sockets = SOCKET_SET.inner.try_lock()?;
-        let socket = sockets.get_mut::<smol::Socket>(self.handle);
-        if !socket.is_open() || socket.can_recv() {
-            return None;
-        }
         let bound = socket.endpoint().addr;
         if bound != Some(lo) {
-            let peer = *self.peer_addr.try_read()?;
-            if peer.is_none_or(|(p, _)| p.addr != lo) {
+            if peer.is_none_or(|p| p.addr != lo) {
                 // The same one-turn hint used by recv(). Consume it before
                 // scheduling so a miss cannot repeat this yield. Never
                 // install a loopback-only waiter on a wildcard listener.
@@ -322,7 +328,7 @@ impl UdpSocket {
         let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
         let dst = match dest {
             Some(addr) => IpEndpoint::from(SocketAddr::V4(addr)),
-            None => self.remote_endpoint().ok()?.0,
+            None => self.peer_addr.try_read()?.as_ref()?.0,
         };
         if dst.addr != lo || dst.port == 0 {
             return None;
@@ -334,9 +340,14 @@ impl UdpSocket {
             return None;
         }
         let src = IpEndpoint::new(lo, sender.endpoint().port);
-        let handle = self.local_peer.try_lock()?.as_ref()
-            .filter(|peer| peer.matches(generation, src, dst) && peer.blocked_size.is_none())?
-            .handle;
+        let handle = {
+            let cached = self.local_peer.try_lock()?;
+            let peer = cached.as_ref()?;
+            if peer.blocked_size.is_some() || !peer.matches(generation, src, dst) {
+                return None;
+            }
+            peer.handle
+        };
         let receiver = sockets.get_mut::<smol::Socket>(handle);
         if !receiver.can_recv() && crate::device::LOOPBACK_POLL.has_waiters() {
             return None;
@@ -358,8 +369,9 @@ impl UdpSocket {
         &self,
         len: usize,
         flags: RecvFlags,
+        may_park: bool,
         copy: impl FnOnce(&[u8], SocketAddr) -> bool,
-    ) -> Option<AxResult<usize>> {
+    ) -> Option<crate::LoopbackRead> {
         let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
         let peer = *self.peer_addr.try_read()?;
         let mut sockets = SOCKET_SET.inner.try_lock()?;
@@ -368,9 +380,12 @@ impl UdpSocket {
             return None;
         }
         if !socket.can_recv() {
-            let local = socket.endpoint().addr == Some(lo) || peer.is_some_and(|(p, _)| p.addr == lo);
-            return (local && (self.general.nonblocking() || flags.contains(RecvFlags::DONTWAIT)))
-                .then_some(Err(AxError::WouldBlock));
+            if self.general.nonblocking() || flags.contains(RecvFlags::DONTWAIT) {
+                let local = socket.endpoint().addr == Some(lo) || peer.is_some_and(|(p, _)| p.addr == lo);
+                return local.then_some(crate::LoopbackRead::Done(Err(AxError::WouldBlock)));
+            }
+            if !may_park { return None; }
+            return self.reserve_empty(socket, len, peer.map(|(p, _)| p));
         }
         // Arbitrary wake callbacks must run outside the IRQ-off fast path.
         let peek = flags.contains(RecvFlags::PEEK);
@@ -385,7 +400,8 @@ impl UdpSocket {
             if !copy(&data[..n], meta.endpoint.into()) {
                 return None;
             }
-            Some(Ok(if flags.contains(RecvFlags::TRUNCATE) { data.len() } else { n }))
+            let copied = if flags.contains(RecvFlags::TRUNCATE) { data.len() } else { n };
+            Some(crate::LoopbackRead::Done(Ok(copied)))
         })
     }
 
@@ -436,9 +452,14 @@ impl UdpSocket {
             return None;
         }
         let src = IpEndpoint::new(lo, sender.endpoint().port);
-        let handle = self.local_peer.try_lock()?.as_ref()
-            .filter(|p| p.matches(generation, src, dst) && p.blocked_size.is_none())?
-            .handle;
+        let handle = {
+            let cached = self.local_peer.try_lock()?;
+            let peer = cached.as_ref()?;
+            if peer.blocked_size.is_some() || !peer.matches(generation, src, dst) {
+                return None;
+            }
+            peer.handle
+        };
         let receiver = sockets.get_mut::<smol::Socket>(handle);
         if !receiver.can_extend_local_parts() { return None; }
         let meta = UdpMetadata {
@@ -501,7 +522,7 @@ impl UdpSocket {
             let handle = receiver?;
             if generation != u64::MAX {
                 *self.local_peer.lock() = Some(LocalPeer {
-                    generation, source, dest, handle, blocked_size: None,
+                    generation, source, dest, handle, blocked_size: None, burst_hint: None,
                 });
             }
             handle
@@ -511,13 +532,27 @@ impl UdpSocket {
         let metadata = UdpMetadata {
             endpoint: source, local_address: Some(dest.addr), meta: PacketMeta::default(),
         };
+        let mut retired = None;
         let copied = match receiver.receive_local_parts(size, metadata, |buf, last| {
-            let parts = stage_suffix(src, last);
+            let eligible = size >= 5 * 4096 && cached.is_some();
+            if eligible && last.is_none() {
+                retired = self.local_peer.lock().as_mut().and_then(|p| p.burst_hint.take());
+            }
+            // Always check the complete current sender mapping, including
+            // its partial final page. Never cache a raw pointer or the head.
+            let parts = stage_suffix(src, last.or(retired.as_ref()));
             let head = parts.as_ref().map_or(size, |(head, _)| *head);
             if src.read(&mut buf[..head])? != head {
                 return Err(AxError::InvalidInput);
             }
             if head != size { src.advance_user(size - head); }
+            if eligible && let Some((_, payload)) = parts.as_ref()
+                && (matches!(cached, Some((_, true))) || Arc::strong_count(payload) > 1)
+                && let Some(peer) = self.local_peer.lock().as_mut()
+                && peer.burst_hint.is_none()
+            {
+                peer.burst_hint = Some(Arc::clone(payload));
+            }
             Ok(parts)
         }) {
             Some(res) => res,

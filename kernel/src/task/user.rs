@@ -407,9 +407,9 @@ struct SocketBurstCtx<'a> {
     sigaction_in: [u64; 3],
     sigaction_out: [u64; 3],
     burst_file_fd: usize,
-    sock_tx_ptr: *mut u8,
-    sock_tx_room: usize,
-    sock_tx_written: usize,
+    ring_ptr: *mut u8,
+    ring_room: usize,
+    ring_progress: usize,
     _pad15: usize,
     burst_flags: u64,
     curr: &'a axtask::CurrentTask,
@@ -418,6 +418,9 @@ struct SocketBurstCtx<'a> {
     uctx: *mut UserContext,
     pin: &'a Arc<crate::file::Socket>,
     fd: i32,
+    // Rust-only tail, outside the assembler's fixed prefix. A reservation
+    // is consumed on the very next return, while the UP guard is held.
+    deferred: core::cell::Cell<Option<FastCall>>,
 }
 
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
@@ -427,7 +430,7 @@ unsafe extern "C" fn socket_burst_dispatch(
     use syscalls::Sysno;
     let miss = axhal::uspace::FastSyscallRet { retval: 0, handled: 0 };
     let ctx = unsafe { &*(ctx_ptr as *const SocketBurstCtx<'_>) };
-    if ctx.burst_flags & 4 != 0
+    if ctx.burst_flags & (4 | 8) != 0
         || return_pending(ctx.curr, ctx.thr)
         || ctx.thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
     {
@@ -440,10 +443,16 @@ unsafe extern "C" fn socket_burst_dispatch(
         return miss;
     }
     let uctx = unsafe { &*ctx.uctx };
-    let Some(FastCall::Done(res)) = crate::syscall::socket_io(ctx.pin, uctx, ctx.guard, false) else {
-        return miss;
-    };
-    fast_result(res)
+    match crate::syscall::socket_io(ctx.pin, uctx, ctx.guard, true) {
+        Some(FastCall::Done(res)) => fast_result(res),
+        Some(action @ (FastCall::Wait(_) | FastCall::YieldSocket(_))) => {
+            // The unhandled return goes straight to run_socket_calls on
+            // both arches. No user return or second queue probe in between.
+            ctx.deferred.set(Some(action));
+            miss
+        }
+        _ => miss,
+    }
 }
 
 /// Keep one socket pin across consecutive trap returns on a single CPU.
@@ -501,12 +510,24 @@ fn run_socket_calls(
             } else {
                 None
             };
-            let (bfd, tx_ptr, tx_room, bflags) = match &tx_burst {
-                Some(b) => {
-                    let (p, r) = b.buf_and_room();
-                    (fd as usize, p, r, 4u64)
-                }
-                None => (usize::MAX, core::ptr::null_mut(), 0, 0u64),
+            let rx_burst = if uctx.sysno() == Sysno::recvfrom as usize
+                && uctx.arg2() >= 512 && uctx.arg4() == 0
+            {
+                pin.0.try_begin_rx_burst()
+            } else {
+                None
+            };
+            // Prefix words 12..14 hold pointer, remaining span and progress.
+            // The RX pointer is read-only. Both trap vectors check direction
+            // before dereferencing it, and fall back before crossing a wrap.
+            let (bfd, ring_ptr, ring_room, bflags) = if let Some(tx) = &tx_burst {
+                let (p, r) = tx.buf_and_room();
+                (fd as usize, p, r, 4u64)
+            } else if let Some(rx) = &rx_burst {
+                let (p, r) = rx.data();
+                (fd as usize, p.cast_mut(), r, 8u64)
+            } else {
+                (usize::MAX, core::ptr::null_mut(), 0, 0u64)
             };
             #[cfg(feature = "dbo")]
             axtask::note_user_batch();
@@ -519,9 +540,9 @@ fn run_socket_calls(
                 sigaction_in: [0; 3],
                 sigaction_out: [0; 3],
                 burst_file_fd: bfd,
-                sock_tx_ptr: tx_ptr,
-                sock_tx_room: tx_room,
-                sock_tx_written: 0,
+                ring_ptr,
+                ring_room,
+                ring_progress: 0,
                 _pad15: 0,
                 burst_flags: bflags,
                 curr,
@@ -530,11 +551,26 @@ fn run_socket_calls(
                 uctx: uctx as *mut UserContext,
                 pin: &pin,
                 fd,
+                deferred: core::cell::Cell::new(None),
             };
             // SAFETY: the UP guard still excludes kernel preemption.
             let r = unsafe { uctx.run_irq_off_fast(socket_burst_dispatch, (&raw mut burst_ctx) as usize) };
             if let Some(b) = tx_burst {
-                b.commit(burst_ctx.sock_tx_written);
+                b.commit(burst_ctx.ring_progress);
+            }
+            if let Some(b) = rx_burst {
+                b.commit(burst_ctx.ring_progress);
+            }
+            if let Some(action) = burst_ctx.deferred.take() {
+                debug_assert!(matches!(r, ReturnReason::Syscall));
+                set_timer_state(curr, thr, TimerState::Kernel);
+                let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
+                crate::profile::record_syscall_entry(true);
+                return Err(match action {
+                    FastCall::Wait(endpoint) => UserExit::Park(PendingRead::new(endpoint, accounting)),
+                    FastCall::YieldSocket(socket) => UserExit::YieldSocket(socket, accounting),
+                    _ => unreachable!(),
+                });
             }
             r
         } else {

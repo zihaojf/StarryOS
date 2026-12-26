@@ -150,6 +150,8 @@ pub struct TimeManager {
     last_wall_ns: usize,
 
     itimers: [ITimer; 3],
+    // One cancellable interrupt source per thread, not a delivery queue.
+    real_irq: Option<axtask::future::TimerFuture>,
 }
 
 impl Default for TimeManager {
@@ -165,6 +167,7 @@ impl TimeManager {
             stime_ns: 0,
             last_wall_ns: monotonic_time_nanos() as usize,
             itimers: Default::default(),
+            real_irq: None,
         }
     }
 
@@ -208,7 +211,25 @@ impl TimeManager {
             update(ITimerType::Prof);
         }
         update(ITimerType::Real);
+        if fired & (1 << ITimerType::Real as u8) != 0 {
+            self.refresh_real_irq();
+        }
         fired
+    }
+
+    /// On UP a long, uninterrupted burst may prevent the alarm worker
+    /// from running until the next scheduler tick. Queue the deadline in
+    /// the hardware timer wheel as well, so an earlier IRQ cannot erase
+    /// it. The existing IRQ callback charges the running thread and the
+    /// alarm worker handles sleepers. Neither delivery path is duplicated.
+    fn refresh_real_irq(&mut self) {
+        if !axtask::SINGLE_CPU { return; }
+        self.real_irq = None;
+        let ns = self.real_remaining();
+        if ns > 0 {
+            let deadline = wall_time() + Duration::from_nanos(ns as u64);
+            self.real_irq = axtask::future::arm_timer(deadline, core::task::Waker::noop());
+        }
     }
 
     pub(crate) fn real_remaining(&self) -> usize {
@@ -228,6 +249,9 @@ impl TimeManager {
             &mut self.itimers[ty as usize],
             ITimer { interval_ns, remained_ns },
         );
+        if ty == ITimerType::Real {
+            self.refresh_real_irq();
+        }
         let armed = self.any_armed();
         (
             (
