@@ -335,6 +335,15 @@ pub fn sys_mmap(
     aspace.map(start, length, map_flags_eff, populate, backend)?;
     if !populate && ro_cached {
         aspace.prefault_ro_file(start, length, map_flags_eff);
+        #[cfg(all(feature = "dbo", any(target_arch="riscv64",target_arch="loongarch64")))]
+        if length >= 16 * memory_addr::PAGE_SIZE_4K && aspace.loop_cache.is_some()
+            && !axtask::future::has_realtime_timer() && !curr.is_realtime()
+        {
+            // A previous reduction was confirmed in this address space.
+            // Sample near the start of a fresh mapping, without postponing
+            // an earlier timer. A mismatch always runs the original code.
+            axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 4_000);
+        }
     }
 
     Ok(start.as_usize() as _)

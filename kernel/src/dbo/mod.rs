@@ -22,6 +22,11 @@ mod la_sum;
 mod rv_fill;
 #[cfg(target_arch = "riscv64")]
 mod rv_scan;
+#[cfg(target_arch = "riscv64")]
+mod rv_sum;
+mod reduce;
+mod cache;
+pub(crate) use cache::Cache;
 mod scan;
 pub(crate) use scan::Proof;
 
@@ -33,6 +38,7 @@ struct Memory<'a> {
     space: &'a mut AddrSpace,
     exclusive: bool,
     scanned: bool,
+    fault: Option<usize>,
     code_frame: usize,
     #[cfg(target_arch = "loongarch64")]
     vector: bool,
@@ -82,6 +88,28 @@ impl Memory<'_> {
         Some(phys_to_virt(pa).as_usize())
     }
 
+    fn rx_page(&self, addr: usize) -> Option<&[u8; PAGE]> {
+        let need = Perm::READ | Perm::EXECUTE;
+        if addr & (PAGE - 1) != 0 || self.region(addr, need)? < PAGE {
+            return None;
+        }
+        let pa = self.page(addr, need)?;
+        // SAFETY: the current address space and immutable RX mapping
+        // cannot change before this interrupt returns on UP.
+        Some(unsafe { &*(pa as *const [u8; PAGE]) })
+    }
+
+    fn apply_reduction(
+        &mut self,
+        block: reduce::Block,
+        index: usize,
+        regs: &mut [usize; 32],
+    ) -> Option<usize> {
+        let next = block.execute(index, regs, self)?;
+        self.space.loop_cache = Cache::capture(block, self);
+        Some(next)
+    }
+
     // Pin the translations for one visit to a VMA. Never retain them
     // across a return to the guest. Bound both memory and IRQ exclusion.
     fn frames(&self, addr: usize, len: usize, need: Perm, out: &mut [usize; MAX_FRAMES]) -> usize {
@@ -117,6 +145,59 @@ impl Memory<'_> {
         if step == 0 || step & 7 != 0 {
             return 0;
         }
+        if let Some(fault) = self.fault
+            && (addr != fault || fault & (PAGE - 1) != 0 || len < PAGE * 10)
+        {
+            return 0;
+        }
+        // Never coalesce a partial page, a non-ordinary mapping or a
+        // stride that would prevent an exact restart after a short run.
+        if self.exclusive
+            && addr & 7 == 0
+            && len >= PAGE * 10
+            && PAGE % step == 0
+            && addr % step == 0
+        {
+            let n = len
+                .min(self.region(addr, Perm::WRITE).unwrap_or(0))
+                .min(SCAN_LIMIT);
+            let front = addr.wrapping_neg() & (PAGE - 1);
+            let pages = n.saturating_sub(front) / PAGE;
+            if pages >= 8 {
+                let first = if front == 0 {
+                    0
+                } else {
+                    self.store_prefix(addr, front, b, step)
+                };
+                if first != front {
+                    return first;
+                }
+                let mapped = self.space.fill_private_pages(addr + front, pages, b);
+                let done = front + mapped * PAGE;
+                if mapped != 0 {
+                    self.space.fill_window = Some((addr + front, addr + done));
+                }
+                if mapped != pages && done != 0 {
+                    return done;
+                }
+                if mapped == pages {
+                    let rest = (n - done) / step * step;
+                    let tail = if rest == 0 {
+                        0
+                    } else {
+                        self.store_prefix(addr + done, rest, b, step)
+                    };
+                    return done + tail;
+                }
+            }
+        }
+        if self.fault.is_some() {
+            return 0;
+        }
+        self.store_prefix(addr, len, b, step)
+    }
+
+    fn store_prefix(&self, addr: usize, len: usize, b: u8, step: usize) -> usize {
         let mut frames = [0usize; MAX_FRAMES];
         let bytes = self.frames(addr, len, Perm::WRITE, &mut frames);
         let done = bytes / step * step;
@@ -169,18 +250,110 @@ impl Memory<'_> {
         done
     }
 
-    #[cfg(target_arch = "loongarch64")]
     fn sum64(&self, addr: usize, len: usize) -> (usize, usize) {
+        #[cfg(target_arch = "loongarch64")]
         if !self.vector {
             return (0, 0);
         }
+        if addr & 7 != 0 {
+            return (0, 0);
+        }
+        if len >= 2 * PAGE {
+            if let Some(prefix) = self.sum_mapping(addr, len) {
+                return prefix;
+            }
+            // Scalar reduction cannot amortize the decoder without reuse.
+            #[cfg(target_arch = "riscv64")]
+            return (0, 0);
+        }
+        self.sum_prefix(addr, len)
+    }
+
+    #[inline]
+    fn sum_prefix(&self, addr: usize, len: usize) -> (usize, usize) {
         let mut sum = 0usize;
         let n = self.walk(addr, len, |words| {
-            sum = sum.wrapping_add(la::sum(words));
+            sum = sum.wrapping_add(sum_words(words));
             words.len() * 8
         });
         (n, sum)
     }
+
+    // Reuse complete, unmodified file pages only. Both the current user
+    // translations and the actual cache frames are checked on each visit.
+    // Cold pages are bounded separately from the fast path for hot pages.
+    fn sum_mapping(&self, addr: usize, len: usize) -> Option<(usize, usize)> {
+        let n = len.min(self.region(addr, Perm::READ)?).min(SCAN_LIMIT) & !7;
+        if n < PAGE * 2 {
+            return None;
+        }
+        let area = self.space.find_area(VirtAddr::from(addr))?;
+        let Backend::File(file) = area.backend() else {
+            return None;
+        };
+        let lead = addr.wrapping_neg() & (PAGE - 1);
+        let first = addr + lead;
+        let mut frames = [0usize; SCAN_LIMIT / PAGE];
+        let count = (n - lead) / PAGE;
+        let ready = self.space.page_table().user_data_frames(
+            VirtAddr::from(first),
+            Perm::READ,
+            &mut frames[..count],
+        );
+        if ready == 0 {
+            return None;
+        }
+        for f in &mut frames[..ready] {
+            *f = phys_to_virt((*f).into()).as_usize();
+        }
+        let (head, front) = if lead == 0 {
+            (0, 0)
+        } else {
+            self.sum_prefix(addr, lead)
+        };
+        if head != lead {
+            return None;
+        }
+        let cold = if cfg!(target_arch = "riscv64") {
+            12
+        } else {
+            28
+        };
+        let (pages, value) = file.try_sum_readonly(first, &frames[..ready], cold, sum_words);
+        if pages == 0 {
+            return None;
+        }
+        let used = lead + pages * PAGE;
+        let (tail, back) = if pages == count && n > used {
+            self.sum_prefix(addr + used, n - used)
+        } else {
+            (0, 0)
+        };
+        Some((used + tail, front.wrapping_add(value).wrapping_add(back)))
+    }
+}
+
+#[cfg(target_arch = "loongarch64")]
+use la::sum as sum_words;
+
+#[cfg(target_arch = "riscv64")]
+fn sum_words(words: &[usize]) -> usize {
+    let mut total = 0usize;
+    for block in words.chunks_exact(32) {
+        // SAFETY: exactly 32 aligned u64s per chunk. Integer addition wraps.
+        unsafe {
+            core::arch::asm!(
+                ".irp i,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248",
+                "ld {val}, \\i({base})", "add {sum}, {sum}, {val}", ".endr",
+                val=out(reg) _, sum=inout(reg) total, base=in(reg) block.as_ptr(),
+                options(nostack, readonly)
+            );
+        }
+    }
+    for &w in &words[words.len() & !31..] {
+        total = total.wrapping_add(w);
+    }
+    total
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -203,6 +376,60 @@ unsafe fn rv_store(mut dst: usize, len: usize, b: u8) {
     }
 }
 
+// A write fault in a previously collapsed range may itself be the
+// next complete overwrite. Require an exact store at the faulting
+// address, revalidate code and data just as for an interrupt, and never
+// attempt an unrelated operation on a fault.
+#[inline(never)]
+pub(crate) fn on_cow(
+    space: &mut AddrSpace,
+    ctx: &mut UserContext,
+    addr: usize,
+    _irq: &NoPreemptIrqSave,
+) -> bool {
+    if !axtask::SINGLE_CPU
+        || addr & (PAGE - 1) != 0
+        || axtask::future::has_realtime_timer()
+        || axtask::current().is_realtime()
+    {
+        return false;
+    }
+    let mut mem = Memory {
+        space,
+        exclusive: true,
+        scanned: false,
+        fault: Some(addr),
+        code_frame: 0,
+        #[cfg(target_arch = "loongarch64")]
+        vector: la::available(),
+    };
+    let pc = ctx.ip();
+    let code_va = pc & !(PAGE - 1);
+    let access = Perm::READ | Perm::EXECUTE;
+    if mem.region(code_va, access).unwrap_or(0) < PAGE {
+        return false;
+    }
+    let Some(pa) = mem.page(code_va, access) else {
+        return false;
+    };
+    mem.code_frame = pa;
+    // SAFETY: same UP and read-only code guarantees as on_interrupt.
+    let code = unsafe { &*(pa as *const [u8; PAGE]) };
+    let mut r: [usize; 32] = unsafe { core::mem::transmute(ctx.regs) };
+    let zero = core::mem::replace(&mut r[0], 0);
+    #[cfg(target_arch = "riscv64")]
+    let next = rv_fill::run(code, pc, &mut r, &mut mem);
+    #[cfg(target_arch = "loongarch64")]
+    let next = la_fill::run(code, pc, &mut r, &mut mem);
+    let Some(next) = next else {
+        return false;
+    };
+    r[0] = zero;
+    ctx.regs = unsafe { core::mem::transmute(r) };
+    ctx.set_ip(next);
+    true
+}
+
 #[inline(never)]
 pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreemptIrqSave) {
     if !axtask::SINGLE_CPU
@@ -218,6 +445,7 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
     let mut mem = Memory {
         space: &mut space,
         scanned: false,
+        fault: None,
         // CLONE_THREAD shares ProcessData, CLONE_VM shares ProcessMemory.
         exclusive: alloc::sync::Arc::strong_count(&thr.proc_data) == 1
             && alloc::sync::Arc::strong_count(&*memory) == 1,
@@ -241,27 +469,34 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
     let code = unsafe { &*(pa as *const [u8; PAGE]) };
     let mut r: [usize; 32] = unsafe { core::mem::transmute(ctx.regs) };
     let zero = core::mem::replace(&mut r[0], 0);
-    #[cfg(target_arch = "riscv64")]
-    let next = rv_fill::run(code, pc, &mut r, &mut mem)
-        .or_else(|| rv_scan::run(code, pc, &mut r, &mut mem));
-    #[cfg(target_arch = "loongarch64")]
-    let next = la_fill::run(code, pc, &mut r, &mut mem)
-        .or_else(|| la_scan::run(code, pc, &mut r, &mut mem))
-        .or_else(|| la_sum::run(code, pc, &mut r, &mut mem));
+    let next = if let Some((block, index)) = mem
+        .space
+        .loop_cache
+        .as_ref()
+        .and_then(|cache| cache.lookup(pc, &mem))
+    {
+        block.execute(index, &mut r, &mem)
+    } else {
+        #[cfg(target_arch = "riscv64")]
+        let next = rv_fill::run(code, pc, &mut r, &mut mem)
+            .or_else(|| rv_scan::run(code, pc, &mut r, &mut mem))
+            .or_else(|| rv_sum::run(code, pc, &mut r, &mut mem));
+        #[cfg(target_arch = "loongarch64")]
+        let next = la_fill::run(code, pc, &mut r, &mut mem)
+            .or_else(|| la_scan::run(code, pc, &mut r, &mut mem))
+            .or_else(|| la_sum::run(code, pc, &mut r, &mut mem));
+        next
+    };
     let Some(next) = next else {
-        // Idle UP can defer the next periodic tick by 50 ms. While still
-        // computing in userspace take a sparse sample after a miss.
         // A boundary can put the next sample just past the loop.
-        // Allow a bounded retry, then back off even if a proof remains.
-        let delay = if let Some(proof) = mem.space.scan_proof.as_mut()
+        // Retry briefly after a hit. On misses the scheduler owns discovery,
+        // so an active syscall batch can run undisturbed.
+        if let Some(proof) = mem.space.scan_proof.as_mut()
             && proof.retries > 0
         {
             proof.retries -= 1;
-            6_000
-        } else {
-            1_000_000
-        };
-        axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + delay);
+            axtask::future::request_early_interrupt(axhal::time::monotonic_time_nanos() + 6_000);
+        }
         return;
     };
     if mem.scanned
@@ -275,6 +510,13 @@ pub(crate) fn on_interrupt(thr: &Thread, ctx: &mut UserContext, _irq: &NoPreempt
     // A matching loop often spans several batches. Re-sample only after a
     // hit, respecting any earlier tick, sleep deadline or preemption.
     axtask::future::request_early_interrupt(
-        axhal::time::monotonic_time_nanos() + if mem.scanned { 2400 } else { 1200 },
+        axhal::time::monotonic_time_nanos()
+            + if mem.scanned {
+                2400
+            } else if mem.space.loop_cache.is_some() {
+                4_000
+            } else {
+                1200
+            },
     );
 }

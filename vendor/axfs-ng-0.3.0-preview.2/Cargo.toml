@@ -26,6 +26,7 @@ readme = false
 license = "GPL-3.0-or-later OR Apache-2.0 OR MulanPSL-2.0"
 
 [features]
+page-sum = []
 ext4 = ["dep:lwext4_rust"]
 fat = ["dep:fatfs"]
 profile = [

@@ -103,6 +103,18 @@ impl FileBackend {
                 let addr = first + mapped * PAGE_SIZE_4K;
                 let mut cold = false;
                 let result = pt.map_4k_run(addr, count - mapped, flags, || {
+                    #[cfg(feature = "dbo")]
+                    let frame = if self.0.flags.contains(FileFlags::READ)
+                        && !self.0.flags.contains(FileFlags::WRITE)
+                        && !flags.contains(MappingFlags::WRITE)
+                    {
+                        // SAFETY: the read-only descriptor caps the maximum
+                        // permissions in check_flags() even after fork.
+                        unsafe { frames.next_readonly_frame() }
+                    } else {
+                        frames.next_frame()
+                    };
+                    #[cfg(not(feature = "dbo"))]
                     let frame = frames.next_frame();
                     cold = frame.is_none();
                     frame
@@ -115,6 +127,21 @@ impl FileBackend {
             }
             mapped
         })
+    }
+
+    #[cfg(feature = "dbo")]
+    pub(crate) fn try_sum_readonly(
+        &self, start: usize, frames: &[usize], cold: usize, sum: impl FnMut(&[usize]) -> usize,
+    ) -> (usize, usize) {
+        if start & (PAGE_SIZE_4K - 1) != 0 || start < self.0.start.as_usize()
+            || !self.0.flags.contains(FileFlags::READ) || self.0.flags.contains(FileFlags::WRITE)
+        {
+            return (0, 0);
+        }
+        let offset = (start - self.0.start.as_usize()) / PAGE_SIZE_4K;
+        let Some(pn) = u32::try_from(offset).ok().and_then(|i| i.checked_add(self.0.offset_page))
+            else { return (0, 0) };
+        self.0.cache.try_sum_readonly(pn, frames, cold, sum)
     }
 
     fn check_flags(&self, flags: MappingFlags) -> AxResult {
@@ -227,7 +254,17 @@ impl BackendOps for FileBackend {
                         if let Some((pn, _)) = evicted {
                             to_be_evicted.push(pn);
                         }
-                        pt.map(addr, page.mapping_paddr(), PageSize::Size4K, map_flags)?;
+                        #[cfg(feature = "dbo")]
+                        let pa = if self.0.flags.contains(FileFlags::READ)
+                            && !self.0.flags.contains(FileFlags::WRITE)
+                            && !map_flags.contains(MappingFlags::WRITE)
+                        {
+                            // SAFETY: same FD and protection checks as the resident run.
+                            unsafe { page.readonly_paddr() }
+                        } else { page.mapping_paddr() };
+                        #[cfg(not(feature = "dbo"))]
+                        let pa = page.mapping_paddr();
+                        pt.map(addr, pa, PageSize::Size4K, map_flags)?;
                         crate::profile::inc_pf_file();
                         pages += 1;
                         Ok(())

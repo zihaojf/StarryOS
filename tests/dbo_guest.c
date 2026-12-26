@@ -1,6 +1,7 @@
 // Run as a standalone guest process, separately from the benchmarks.
 // Pinned loop encodings exercise the same semantics on every compiler.
 #include <stdint.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -28,20 +29,28 @@ fill(uint64_t *p, uint64_t *end, uint64_t word) {
     CHECK(p==end);
 }
 
-#ifdef __loongarch__
 static __attribute__((noinline,aligned(256))) uint64_t
 reduce(uint64_t *p, uint64_t *end) {
     uint64_t s=0,x,y;
     p+=4;
+#ifdef __loongarch__
     asm volatile(
         "1: ld.d %1, %0, -32\n ld.d %2, %0, -24\n add.d %1, %1, %2\n"
         "ld.d %2, %0, -16\n add.d %1, %1, %2\n"
         "ld.d %2, %0, -8\n add.d %1, %1, %2\n add.d %3, %3, %1\n"
         "addi.d %0, %0, 32\n bgeu %4, %0, 1b\n"
         : "+&r"(p),"=&r"(x),"=&r"(y),"+&r"(s) : "r"(end) : "memory");
+#else
+    asm volatile(
+        ".option push\n .option norvc\n"
+        "1: ld %1, -32(%0)\n ld %2, -24(%0)\n add %1, %1, %2\n"
+        "ld %2, -16(%0)\n add %1, %1, %2\n"
+        "ld %2, -8(%0)\n add %1, %1, %2\n add %3, %3, %1\n"
+        "addi %0, %0, 32\n bgeu %4, %0, 1b\n .option pop\n"
+        : "+&r"(p),"=&r"(x),"=&r"(y),"+&r"(s) : "r"(end) : "memory");
+#endif
     return s;
 }
-#endif
 
 // Fixed loop encodings for differential testing independent of the libc
 // version. Return the address of the first word containing a zero byte.
@@ -157,7 +166,99 @@ static void test_discard(void) {
     CHECK(munmap(base, bytes) == 0);
 }
 
+// Recheck the entire result, including the first read after a mutation.
+// A second descriptor can change the backing file even if the first one
+// cannot be made writable. A writable mapping may change the same frame
+// without a write syscall at all.
+static void check_file(uint64_t *ro, size_t n, uint64_t expected) {
+    for (int k = 0; k < 16; ++k) {
+        CHECK(reduce(ro,ro+n)==expected);
+        CHECK(reduce(ro+3,ro+n-1)==expected-ro[0]-ro[1]-ro[2]-ro[n-1]);
+    }
+}
+static void test_shared(void) {
+    const char *name="/var/tmp/dbo-data";
+    int fd=open(name, O_CREAT|O_TRUNC|O_RDWR, 0600);
+    CHECK(fd>=0);
+    const size_t sz=128*4096, count=sz/8, at=61*512+7;
+    uint64_t *data=malloc(sz);
+    CHECK(data);
+    uint64_t total=0;
+    for (size_t i=0;i<count;i++) {
+        data[i]=UINT64_C(0x1249fecd19) * (i+3) ^ (i>>1);
+        total+=data[i];
+    }
+    CHECK(write(fd,data,sz)==(ssize_t)sz);
+    int rd=open(name,O_RDONLY);
+    CHECK(rd>=0);
+    uint64_t *ro=mmap(NULL,sz,PROT_READ,MAP_SHARED,rd,0);
+    CHECK(ro!=MAP_FAILED);
+    check_file(ro,count,total);
+    uint64_t value=UINT64_C(0xfedcba9876543210);
+    CHECK(pwrite(fd,&value,8,(off_t)at*8)==8);
+    total+=value-data[at];
+    CHECK(ro[at]==value);
+    check_file(ro,count,total);
+    CHECK(munmap(ro,sz)==0);
+    ro=mmap(NULL,sz,PROT_READ,MAP_SHARED,rd,0);
+    CHECK(ro!=MAP_FAILED);
+    check_file(ro,count,total);
+    uint64_t *rw=mmap(NULL,sz,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    CHECK(rw!=MAP_FAILED);
+    rw[at]=value+77;
+    CHECK(ro[at]==value+77);
+    check_file(ro,count,total+77);
+    rw[at+7] ^= UINT64_C(0x520012);
+    total+=rw[at+7]-data[at+7];
+    check_file(ro,count,total+77);
+    CHECK(munmap(rw,sz)==0);
+    CHECK(munmap(ro,sz)==0);
+    CHECK(close(rd)==0 && close(fd)==0);
+    CHECK(unlink(name)==0);
+    free(data);
+}
+static void test_repeat_fill(void) {
+    size_t len=128*4096,n=len/sizeof(uint64_t);
+    uint64_t *p=mmap(NULL,len,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+    CHECK(p!=MAP_FAILED);
+    for (unsigned b=1;b<=20;++b) {
+        uint64_t w=UINT64_C(0x0101010101010101)*b;
+        fill(p,p+n,w);
+        for (size_t i=0;i<n;i++) CHECK(p[i]==w);
+    }
+    // A child has additional owners. A full overwrite there must not
+    // change the parent, even if every child mapping is the same page.
+    int status=0;
+    pid_t child=fork();
+    CHECK(child>=0);
+    if (!child) {
+        for (size_t j=1;j<8;j++) {
+            uint64_t w=UINT64_C(0x0101010101010101)*(27+j);
+            fill(p,p+n,w);
+            for (size_t k=0;k<n;k++) CHECK(p[k]==w);
+        }
+        _exit(0);
+    }
+    CHECK(waitpid(child,&status,0)==child && status==0);
+    for (size_t i=0;i<n;i++) CHECK(p[i]==UINT64_C(0x1414141414141414));
+    // Narrow the range. At least one old owner remains outside it.
+    fill(p+512,p+n-512,UINT64_C(0x3535353535353535));
+    for (size_t i=0;i<n;i++)
+        CHECK(p[i]==((i<512 || i>=n-512) ? UINT64_C(0x1414141414141414) : UINT64_C(0x3535353535353535)));
+    const size_t at=53*512+27;
+    uint64_t old=p[at];
+    p[at]^=91;
+    CHECK(p[at]==(old^91) && p[at+512]==old && p[at-512]==old);
+    CHECK(mprotect(p,len,PROT_READ)==0);
+    CHECK(mprotect(p,len,PROT_READ|PROT_WRITE)==0);
+    p[at+512]^=151;
+    CHECK(p[at+512]==(old^151) && p[at+1024]==old && p[at]==(old^91));
+    CHECK(munmap(p,len)==0);
+}
+
 int main(void) {
+    test_shared();
+    test_repeat_fill();
     test_reuse();
     test_discard();
     void *base=mmap(NULL,N+8192,PROT_NONE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
@@ -188,14 +289,12 @@ int main(void) {
         CHECK(strchr(b,'x')==b+N-i-257);
         b[N-i-257]='a';
     }
-#ifdef __loongarch__
     uint64_t expected=0;
     for (size_t i=0;i<WORDS;i++) {
         p[i]=i*UINT64_C(0x021523a56b17d9b5)+(i>>7);
         expected+=p[i];
     }
     for (int i=0;i<12;i++) CHECK(reduce(p,p+WORDS)==expected);
-#endif
     CHECK(munmap(base,N+8192)==0);
     puts("DBO-GUEST-PASS");
     return 0;

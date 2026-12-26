@@ -321,6 +321,19 @@ pub fn scheduler_tick() {
     current_run_queue::<NoOp>().scheduler_timer_tick();
 }
 
+// Sampling is a hint only. A burst inside a cached syscall path gets
+// one longer discovery interval. No existing wakeup or tick is moved.
+#[cfg(feature = "dbo-sample")]
+static BATCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Mark a batch of fast user/kernel transitions on UP. No task state or
+/// pointer is kept here; a switch can at worst dilute a sampling hint.
+#[cfg(feature = "dbo-sample")]
+#[inline]
+pub fn note_user_batch() {
+    BATCH.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Returns the next scheduling deadline, coalescing ticks on an uncontended CPU.
 #[cfg(feature = "irq")]
 pub fn scheduler_deadline(normal: u64, _now: u64) -> u64 {
@@ -333,7 +346,9 @@ pub fn scheduler_deadline(normal: u64, _now: u64) -> u64 {
         if !crate::future::has_realtime_timer() {
             if let Some(t) = current_may_uninit() {
                 if !t.is_idle() && !t.is_realtime() && t.task_ext().is_some() {
-                    return next.min(_now.saturating_add(384_000));
+                    let busy = BATCH.swap(false, core::sync::atomic::Ordering::Relaxed);
+                    let gap = if busy { 12_000_000 } else { 384_000 };
+                    return next.min(_now.saturating_add(gap));
                 }
             }
         }

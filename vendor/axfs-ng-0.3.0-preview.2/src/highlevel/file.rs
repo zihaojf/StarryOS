@@ -370,6 +370,13 @@ impl Default for OpenOptions {
 
 const PAGE_SIZE: usize = 4096;
 
+// A page may acquire a writable alias without holding the cache lock.
+// Once a potentially writable mapping has escaped, never memoize the page
+// again. A cache write through data() only invalidates the current value.
+#[cfg(feature = "page-sum")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SumState { Empty, Ready, Aliased }
+
 /// A single page-sized cache entry backed by a physical page.
 #[derive(Debug)]
 pub struct PageCache {
@@ -378,6 +385,10 @@ pub struct PageCache {
     // Assigned on the first ELF snapshot and invalidated before mutable access.
     snapshot_id: Option<u64>,
     mapped: bool,
+    #[cfg(feature = "page-sum")]
+    sum: usize,
+    #[cfg(feature = "page-sum")]
+    sum_state: SumState,
 }
 
 impl PageCache {
@@ -392,6 +403,10 @@ impl PageCache {
             dirty: false,
             snapshot_id: None,
             mapped: false,
+            #[cfg(feature = "page-sum")]
+            sum: 0,
+            #[cfg(feature = "page-sum")]
+            sum_state: SumState::Empty,
         })
     }
 
@@ -407,6 +422,10 @@ impl PageCache {
             dirty,
             snapshot_id: None,
             mapped: false,
+            #[cfg(feature = "page-sum")]
+            sum: 0,
+            #[cfg(feature = "page-sum")]
+            sum_state: SumState::Empty,
         }
     }
 
@@ -417,6 +436,19 @@ impl PageCache {
 
     /// Exposing a frame to a shared mapping allows writes outside the cache lock.
     pub fn mapping_paddr(&mut self) -> PhysAddr {
+        #[cfg(feature = "page-sum")]
+        { self.sum_state = SumState::Aliased; }
+        self.mapped = true;
+        self.paddr()
+    }
+
+    /// Expose a frame for a permanently read-only shared mapping.
+    ///
+    /// # Safety
+    /// All users of this mapping (including children) must be denied
+    /// write access, including future upgrades by mprotect.
+    #[cfg(feature = "page-sum")]
+    pub unsafe fn readonly_paddr(&mut self) -> PhysAddr {
         self.mapped = true;
         self.paddr()
     }
@@ -440,6 +472,10 @@ impl PageCache {
     /// Returns a mutable slice over the page data.
     pub fn data(&mut self) -> &mut [u8] {
         self.snapshot_id = None;
+        #[cfg(feature = "page-sum")]
+        if self.sum_state == SumState::Ready {
+            self.sum_state = SumState::Empty;
+        }
         unsafe { core::slice::from_raw_parts_mut(self.addr.as_mut_ptr(), PAGE_SIZE) }
     }
 }
@@ -623,6 +659,10 @@ mod staged_storage {
         match frame {
             Some(addr) => Ok(PageCache {
                 addr: addr.into(), dirty: false, mapped: false, snapshot_id: None,
+                #[cfg(feature = "page-sum")]
+                sum: 0,
+                #[cfg(feature = "page-sum")]
+                sum_state: SumState::Empty,
             }),
             None => PageCache::new(),
         }
@@ -1035,18 +1075,35 @@ impl ResidentFrames<'_> {
     /// at the first missing page.
     #[inline(always)]
     pub fn next_frame(&mut self) -> Option<PhysAddr> {
+        self.next_with(PageCache::mapping_paddr)
+    }
+
+    /// Like next_frame, for mappings that never permit writes.
+    ///
+    /// # Safety
+    /// The caller must forbid writes for the lifetime of the returned
+    /// mapping, including permission changes and inherited mappings.
+    #[cfg(feature = "page-sum")]
+    #[inline(always)]
+    pub unsafe fn next_readonly_frame(&mut self) -> Option<PhysAddr> {
+        // SAFETY: the caller upholds the read-only mapping contract.
+        self.next_with(|p| unsafe { p.readonly_paddr() })
+    }
+
+    #[inline(always)]
+    fn next_with(&mut self, expose: impl FnOnce(&mut PageCache) -> PhysAddr) -> Option<PhysAddr> {
         let paddr = if self.direct_idx < self.direct.len() {
             let slot = &mut self.direct[self.direct_idx];
             self.direct_idx += 1;
             self.next_pn = self.next_pn.wrapping_add(1);
-            slot.as_mut().map(PageCache::mapping_paddr)
+            slot.as_mut().map(expose)
         } else {
             let pn = self.next_pn;
             if (pn as usize) < DIRECT_PAGES {
                 return None;
             }
             self.next_pn = pn.checked_add(1)?;
-            self.overflow.get_mut(&pn).map(PageCache::mapping_paddr)
+            self.overflow.get_mut(&pn).map(expose)
         };
         #[cfg(feature = "profile")]
         if paddr.is_some() {
@@ -1357,6 +1414,10 @@ impl DirectMemFile {
             while run.pages != 0 && pn * PAGE_SIZE < self.len {
                 let mut page = PageCache {
                     addr: run.base.into(), dirty: false, snapshot_id: None, mapped: false,
+                    #[cfg(feature = "page-sum")]
+                    sum: 0,
+                    #[cfg(feature = "page-sum")]
+                    sum_state: SumState::Empty,
                 };
                 run.base += PAGE_SIZE;
                 run.pages -= 1;
@@ -2086,6 +2147,44 @@ impl CachedFile {
             let id = *page.snapshot_id.get_or_insert_with(|| NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed));
             if !visit(id, page.bytes()) { break; }
         }
+    }
+
+    /// Sum complete, aligned, read-only file pages with wrapping u64 addition.
+    /// Confirm the live direct-map address of every page under the cache
+    /// lock. Never wait, read from disk, fault in pages, or follow stale
+    /// frames. An interrupted operation may use only the returned prefix.
+    ///
+    /// The internal caller supplies the architecture's equivalent u64 fold.
+    #[cfg(feature = "page-sum")]
+    pub fn try_sum_readonly(
+        &self, first: u32, frames: &[usize], mut cold: usize,
+        mut sum_words: impl FnMut(&[usize]) -> usize,
+    ) -> (usize, usize) {
+        let Some(mut pages) = self.shared.page_cache.try_lock() else { return (0, 0) };
+        let mut n = 0;
+        let mut sum = 0usize;
+        for (off, &expected) in frames.iter().enumerate() {
+            let Some(pn) = first.checked_add(off as u32) else { break };
+            let Some(p) = pages.get_mut(pn) else { break };
+            if p.addr.as_usize() != expected || !p.mapped || p.sum_state == SumState::Aliased {
+                break;
+            }
+            if p.sum_state != SumState::Ready {
+                if cold == 0 { break; }
+                cold -= 1;
+                // SAFETY: full initialized, aligned ordinary page. No writable
+                // mapping has escaped. The cache guard serializes writes.
+                let words = unsafe {
+                    core::slice::from_raw_parts(p.addr.as_ptr() as *const usize,
+                        PAGE_SIZE / core::mem::size_of::<usize>())
+                };
+                p.sum = sum_words(words);
+                p.sum_state = SumState::Ready;
+            }
+            sum = sum.wrapping_add(p.sum);
+            n += 1;
+        }
+        (n, sum)
     }
 
     /// Visits a resident range in one file page without reading from disk.

@@ -9,7 +9,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-dbo = ["axtask/dbo-sample"]
+dbo = ["axtask/dbo-sample", "axfs/page-sum"]
 la-walk-cache = ["axhal/la-walk-cache"]
 dev-log = []
 input = ["dep:axinput", "axfeat/input"]

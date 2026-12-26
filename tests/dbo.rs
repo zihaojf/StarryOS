@@ -70,3 +70,77 @@ impl Memory<'_> {
             * 8
     }
 }
+
+#[path = "../kernel/src/dbo/reduce.rs"]
+mod reduce;
+#[path = "../kernel/src/dbo/rv_sum.rs"]
+mod rv_sum;
+impl Memory<'_> {
+    fn rx_page(&self, addr: usize) -> Option<&[u8; 4096]> {
+        let page = self.span(addr, PAGE);
+        if page.as_ptr().addr() & 7 != 0 {
+            return None;
+        }
+        page.try_into().ok()
+    }
+}
+
+extern crate alloc;
+const PAGE: usize = 4096;
+#[path = "../kernel/src/dbo/cache.rs"]
+mod cache;
+impl Memory<'_> {
+    fn apply_reduction(
+        &self,
+        block: reduce::Block,
+        index: usize,
+        regs: &mut [usize; 32],
+    ) -> Option<usize> {
+        block.execute(index, regs, self)
+    }
+}
+
+#[test]
+fn decoded_cache_requires_unchanged_code_and_exact_pc() {
+    #[repr(align(8))]
+    struct Pages([u8; PAGE * 2]);
+    let mut pages = Pages([0xc3; PAGE * 2]);
+    let mem = Memory::new(0x10000, &mut pages.0);
+    for pair in [6, 8] {
+        let head = 0x10fc2;
+        let block = reduce::Block {
+            head,
+            words: 128,
+            pair,
+            ptr: 5,
+            bound: 6,
+            acc: 7,
+            sum: 8,
+            tmp: 9,
+        };
+        let decoded = cache::Cache::capture(block, &mem).unwrap();
+        let mut pcs = vec![head];
+        for i in 0..127 {
+            pcs.extend([head + i * pair + 4, head + i * pair + 8]);
+        }
+        pcs.extend([
+            head + 127 * pair + 4,
+            head + 128 * pair,
+            head + 128 * pair + 4,
+        ]);
+        for pc in (head - 2..head + 128 * pair + 10).step_by(2) {
+            assert_eq!(
+                decoded.lookup(pc, &mem).map(|(_, i)| i),
+                pcs.iter().position(|&x| x == pc)
+            );
+        }
+        for off in [0xfc2, 0xffe, 0x1000, 0x1002, 0xfc2 + 128 * pair + 7] {
+            mem.bytes[off] ^= 1;
+            assert!(decoded.lookup(head, &mem).is_none());
+            mem.bytes[off] ^= 1;
+        }
+        assert!(decoded.lookup(head, &mem).is_some());
+        let short = Memory::new(0x10000, &mut mem.bytes[..4096]);
+        assert!(decoded.lookup(head, &short).is_none());
+    }
+}

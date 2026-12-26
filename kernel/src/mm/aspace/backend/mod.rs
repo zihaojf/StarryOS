@@ -125,6 +125,62 @@ fn alloc_frame(zeroed: bool, size: PageSize) -> AxResult<PhysAddr> {
 }
 
 impl AddrSpace {
+    /// Collapse complete, private anonymous destination pages to one
+    /// immutable value. Each installed PTE holds a separate COW reference.
+    /// The common RX remap primitive flushes translations before returning
+    /// retired frames and invalidates intersecting scan proofs.
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) fn fill_private_pages(&mut self, addr: usize, count: usize, byte: u8) -> usize {
+        let va = VirtAddr::from(addr);
+        if !axtask::SINGLE_CPU || addr & (PAGE_SIZE_4K - 1) != 0 || !(8..=128).contains(&count) {
+            return 0;
+        }
+        let Some(a) = self.find_area(va) else { return 0 };
+        if !matches!(a.backend(), Backend::Cow(c) if c.is_anonymous() && c.page_size() == PageSize::Size4K)
+            || !a.flags().contains(MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE)
+            || a.flags().intersects(MappingFlags::EXECUTE | MappingFlags::DEVICE | MappingFlags::UNCACHED)
+            || (a.end()-va) / PAGE_SIZE_4K < count
+        { return 0; }
+        // A repeated overwrite need not replace any mappings when ALL
+        // owners of this frame are precisely the PTEs being overwritten.
+        // A fork, scan proof, socket pin or shared zero page adds an owner.
+        if self.fill_window == Some((addr,addr + count*PAGE_SIZE_4K))
+            && let Ok((pa,_,PageSize::Size4K)) = self.pt.query(va)
+            && cow::owns_exactly(pa,count)
+        {
+            let expected = [pa.as_usize();32];
+            if (0..count).step_by(32).all(|i| {
+                self.pt.matches_readonly_4k(va + i*PAGE_SIZE_4K,&expected[..32.min(count-i)])
+            }) {
+                // SAFETY: on UP under the address-space lock and IRQ guard.
+                // Each writable VMA page aliases this frame and all owners
+                // are covered. There is no outstanding external reader.
+                unsafe { core::ptr::write_bytes(phys_to_virt(pa).as_mut_ptr(),byte,PAGE_SIZE_4K) };
+                return count;
+            }
+        }
+        let Ok(frame) = alloc_frame(false, PageSize::Size4K) else { return 0 };
+        let mut installed = 0;
+        {
+            let ptr = axhal::mem::phys_to_virt(frame).as_mut_ptr();
+            // SAFETY: fresh, exclusively owned page. Initialize it in full
+            // before publishing a read-only alias. No reference escapes.
+            unsafe { core::ptr::write_bytes(ptr, byte, PAGE_SIZE_4K) };
+            let page = unsafe { core::slice::from_raw_parts(ptr, PAGE_SIZE_4K) };
+            let repeat = [page; 32];
+            while installed < count {
+                let n = (count-installed).min(repeat.len());
+                // SAFETY: the initial allocation remains pinned until the
+                // cursor is flushed and all PTE references have been taken.
+                let done = unsafe { self.map_staged_rx(va + installed * PAGE_SIZE_4K, &repeat[..n]) };
+                installed += done;
+                if done != n { break; }
+            }
+        }
+        Self::release_tx_frame(frame);
+        installed
+    }
+
     /// Initialize each new stack frame before publishing its PTE. The data
     /// ends exactly at top, so only the unused prefix needs to be zeroed.
     pub(crate) fn map_initial_stack(

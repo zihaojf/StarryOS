@@ -96,6 +96,10 @@ pub struct AddrSpace {
     fresh_anon: Option<VirtAddrRange>,
     #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
     pub(crate) scan_proof: Option<crate::dbo::Proof>,
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) loop_cache: Option<crate::dbo::Cache>,
+    #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    pub(crate) fill_window: Option<(usize,usize)>,
 }
 
 impl AddrSpace {
@@ -161,6 +165,10 @@ impl AddrSpace {
             fresh_anon: None,
             #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
             scan_proof: None,
+            #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            loop_cache: None,
+            #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            fill_window: None,
         })
     }
 
@@ -912,7 +920,7 @@ impl AddrSpace {
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
         #[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
-        { self.scan_proof = None; }
+        { self.scan_proof = None; self.loop_cache = None; self.fill_window = None; }
         if !self.areas.is_empty() && axhal::cpu_num() == 1 {
             // COW unmap releases frames as it walks. Exclude user execution
             // on this CPU until the stale translations have been invalidated.

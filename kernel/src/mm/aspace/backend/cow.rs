@@ -95,6 +95,11 @@ fn frame_counter(frame: PhysAddr) -> &'static AtomicU32 {
     frame_counter_cached(frame, base, len, ptr)
 }
 
+#[cfg(all(feature = "dbo", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+pub(in crate::mm::aspace) fn owns_exactly(frame: PhysAddr, count: usize) -> bool {
+    count != 0 && frame_counter(frame).load(Ordering::Acquire) as usize == count-1
+}
+
 #[inline(always)]
 pub(in crate::mm::aspace) fn is_private_frame(frame: PhysAddr) -> bool {
     frame_counter(frame).load(Ordering::Acquire) == 0

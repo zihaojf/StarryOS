@@ -157,6 +157,17 @@ fn run_user_task(mut uctx: UserContext, set_child_tid: usize) {
                         && {
                             let memory = thr.proc_data.memory.read();
                             memory.aspace.try_lock().is_some_and(|mut space| {
+                                #[cfg(all(feature = "dbo", any(target_arch="riscv64", target_arch="loongarch64")))]
+                                if let Some((lo,hi)) = space.fill_window
+                                    && lo <= addr.as_usize() && addr.as_usize() < hi
+                                    && flags.contains(axhal::paging::MappingFlags::WRITE)
+                                    && !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+                                    && Arc::strong_count(&thr.proc_data)==1
+                                    && Arc::strong_count(&*memory)==1
+                                    && crate::dbo::on_cow(&mut space,&mut uctx,addr.as_usize(),guard)
+                                {
+                                    return true;
+                                }
                                 space.try_fault_irq_off(addr, flags, guard)
                             })
                         }
@@ -497,6 +508,8 @@ fn run_socket_calls(
                 }
                 None => (usize::MAX, core::ptr::null_mut(), 0, 0u64),
             };
+            #[cfg(feature = "dbo")]
+            axtask::note_user_batch();
             let mut burst_ctx = SocketBurstCtx {
                 fast_ppid: usize::MAX,
                 dev_null_fd: usize::MAX,
@@ -800,6 +813,8 @@ fn run_create_calls(
             Some(v) => (usize::MAX - 2, v),
             None => (usize::MAX, axfs::FlatCreateView::EMPTY),
         };
+        #[cfg(feature = "dbo")]
+        axtask::note_user_batch();
         let mut burst_ctx = CreateBurstCtx {
             fast_ppid: usize::MAX,
             dev_null_fd: usize::MAX,
@@ -1113,6 +1128,8 @@ fn run_unlink_calls(
                         Some(v) => (usize::MAX - 1, v),
                         None => (usize::MAX, axfs::FlatUnlinkView::EMPTY),
                     };
+                    #[cfg(feature = "dbo")]
+                    axtask::note_user_batch();
                     let mut burst_ctx = UnlinkBurstCtx {
                         fast_ppid: usize::MAX,
                         dev_null_fd: usize::MAX,
@@ -1239,6 +1256,8 @@ fn run_file_calls(
             uctx.set_retval(n);
             let mut page_ptrs = [0usize; 256];
             let (pos_ptr, file_len, pages_len, file_flags) = burst.asm_snapshot(&mut page_ptrs);
+            #[cfg(feature = "dbo")]
+            axtask::note_user_batch();
             let mut burst_ctx = FileBurstCtx {
                 fast_ppid: usize::MAX,
                 dev_null_fd: usize::MAX,
@@ -1433,6 +1452,17 @@ fn run_user(
                     let done = {
                         let memory = thr.proc_data.memory.read();
                         memory.aspace.try_lock().is_some_and(|mut space| {
+                                #[cfg(all(feature = "dbo", any(target_arch="riscv64", target_arch="loongarch64")))]
+                                if let Some((lo,hi)) = space.fill_window
+                                    && lo <= addr.as_usize() && addr.as_usize() < hi
+                                    && flags.contains(axhal::paging::MappingFlags::WRITE)
+                                    && !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+                                    && Arc::strong_count(&thr.proc_data)==1
+                                    && Arc::strong_count(&*memory)==1
+                                    && crate::dbo::on_cow(&mut space,uctx,addr.as_usize(),guard)
+                                {
+                                    return true;
+                                }
                             space.try_fault_irq_off(addr, flags, guard)
                         })
                     };
