@@ -1,4 +1,4 @@
-dfe6ec8b94a060db41ca90c1da6ff09d27e04253a93c5501388b6366cfaff224  vendor-sources.tar.xz
+474f0b0b62ecda90e9a6178f5d78375340b16b10a43b39f47eee573fadba6d32  vendor-sources.tar.xz
 034ea2de9604eec0d03bea88aa4a995782f9e850ef108cfc1b3c9371912cc135  third_party/axfs-ng-vfs/Cargo.lock
 b59b54c0d7b9557f2d8c53e529c5482800b7d4bb86d32b4ba6b8b77e97f340c1  third_party/axfs-ng-vfs/Cargo.toml
 57879bed5f507a029155fa0b1b2928ef68ff35f046ecef8cb0b3d96b50225d7d  third_party/axfs-ng-vfs/Cargo.toml.orig
@@ -1083,7 +1083,7 @@ f2e76e8e59ce537413fa19e7e0c908c8f7e51e8820ba73fb076dc18b85d50a04  vendor/axfs-ng
 d779a5796ef5b0826ad2718ce71890f351aee3fd7c283beb1f5f4e264d0620af  vendor/axfs-ng-0.3.0-preview.2/src/fs/fat/mod.rs
 fb07427d478eadfc54f1789fc634c2ad14cd410e5065b557ac7a71f7606cf203  vendor/axfs-ng-0.3.0-preview.2/src/fs/fat/util.rs
 8c4c3b665c855aded697ea40b92dfe85888244bec86319ed49198d772295f55e  vendor/axfs-ng-0.3.0-preview.2/src/fs/mod.rs
-eea94a4b52233709aa6483f0e073e0ca32af5e1de58428f874bba08ceadd794c  vendor/axfs-ng-0.3.0-preview.2/src/highlevel/file.rs
+1faa1db7f85c10a5732e3f81bdedc6ea9bcb2f927165e37fb0b3b53cca66ba2d  vendor/axfs-ng-0.3.0-preview.2/src/highlevel/file.rs
 43b967269a256677883269d7bf8bec19b1e6cf5466c03b85c0d78c7d8eba454b  vendor/axfs-ng-0.3.0-preview.2/src/highlevel/fs.rs
 a69f5a1272f52819ed68c0780ddd4f81b04491a884257153293c0d7abdbcd827  vendor/axfs-ng-0.3.0-preview.2/src/highlevel/mod.rs
 c4b0fc1f5554a082943867e673515a2995f5ca4cc20167fcc5e8074b90057d41  vendor/axfs-ng-0.3.0-preview.2/src/lib.rs
