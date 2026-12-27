@@ -39,7 +39,31 @@ impl PagingHandler for PagingHandlerImpl {
         } else {
             while dirty != 0 {
                 let block = dirty.trailing_zeros() as usize;
-                unsafe { page.add(block * 128).write_bytes(0, 128) };
+                // A dirty group is exactly sixteen aligned PTEs. Clear
+                // all sixteen directly without setting up a general memset
+                // (or touching the vector and interrupt state) per group.
+                const _: () = assert!(u32::BITS as usize * 128 == PAGE_SIZE_4K);
+                // SAFETY: 0 <= block <= 31 in this loop, and the caller
+                // owns the entire detached, page-aligned table frame.
+                unsafe {
+                    let dst = page.add(block * 128);
+                    #[cfg(target_arch = "riscv64")]
+                    core::arch::asm!(
+                        ".irp ofs,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120",
+                        "sd zero, \\ofs({dst})",
+                        ".endr",
+                        dst = in(reg) dst,
+                        options(nostack),
+                    );
+                    #[cfg(target_arch = "loongarch64")]
+                    core::arch::asm!(
+                        ".irp ofs,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120",
+                        "st.d $zero, {dst}, \\ofs",
+                        ".endr",
+                        dst = in(reg) dst,
+                        options(nostack),
+                    );
+                }
                 dirty &= dirty - 1;
             }
         }

@@ -5,7 +5,7 @@ use memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr};
 
 use crate::{
     GenericPTE, MappingFlags, PageSize, PagingError, PagingHandler, PagingMetaData, PagingResult,
-    TlbFlusher,
+    SMALL_FLUSH_THRESHOLD,
 };
 
 const ENTRY_COUNT: usize = 512;
@@ -70,7 +70,9 @@ pub struct PageTable64<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     verified_len: u8,
     verified_next: u8,
     verified_epoch: u64,
-    verified: [(usize, ArrayVec<usize, 33>); VERIFIED_RUNS],
+    // Allocate slots in place on first use. A new address space need not
+    // construct or move eight separate frame lists before its first I/O.
+    verified: ArrayVec<(usize, ArrayVec<usize, 33>), VERIFIED_RUNS>,
     #[cfg(feature = "copy-from")]
     borrowed_entries: bitmaps::Bitmap<ENTRY_COUNT>,
     #[cfg(feature = "copy-from")]
@@ -93,7 +95,7 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             verified_len: 0,
             verified_next: 0,
             verified_epoch: 1,
-            verified: core::array::from_fn(|_| (0, ArrayVec::new())),
+            verified: ArrayVec::new(),
             #[cfg(feature = "copy-from")]
             borrowed_entries: bitmaps::Bitmap::new(),
             #[cfg(feature = "copy-from")]
@@ -177,6 +179,11 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         let slot = if let Some(i) = self.verified[..used].iter().position(|(va, _)| *va == addr) {
             i
         } else if used < VERIFIED_RUNS {
+            // Cursor invalidation resets only the valid prefix. Reuse
+            // previously initialized storage, but never its old proof.
+            if used == self.verified.len() {
+                self.verified.push((0, ArrayVec::new()));
+            }
             self.verified_len += 1;
             used
         } else {
@@ -221,11 +228,28 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             }
             let first = p1_index(addr);
             let count = (expected_raw.len() - idx).min(ENTRY_COUNT - first);
-            for entry in &table[first..first + count] {
+            let mut matches = |entry: &PTE, i: usize| {
                 // SAFETY: supported PTEs are aligned, initialized 64-bit
                 // words. Both size and alignment were checked above.
                 let raw = unsafe { (entry as *const PTE).cast::<u64>().read() };
-                if raw != expected_raw[idx] || !check_idx(idx) {
+                raw == expected_raw[i] && check_idx(i)
+            };
+            // Amortize the loop overhead within one leaf table. Keep the
+            // per-page callback order and stop at the first mismatch.
+            let mut entries = &table[first..first + count];
+            while let Some((group, rest)) = entries.split_first_chunk::<4>() {
+                if !matches(&group[0], idx)
+                    || !matches(&group[1], idx + 1)
+                    || !matches(&group[2], idx + 2)
+                    || !matches(&group[3], idx + 3)
+                {
+                    return false;
+                }
+                entries = rest;
+                idx += 4;
+            }
+            for entry in entries {
+                if !matches(entry, idx) {
                     return false;
                 }
                 idx += 1;
@@ -986,10 +1010,17 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Drop for PageTable64<
     }
 }
 
+// The inline array remains in one place across the first insertion
+// and repeated flushes. Only the initialized prefix is ever read.
+struct PendingFlush<M: PagingMetaData> {
+    addrs: ArrayVec<M::VirtAddr, SMALL_FLUSH_THRESHOLD>,
+    full: bool,
+}
+
 /// A cursor created by [`PageTable64::cursor`] to modify the page table.
 pub struct PageTable64Cursor<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     inner: &'a mut PageTable64<M, PTE, H>,
-    flusher: TlbFlusher<M>,
+    flusher: PendingFlush<M>,
 }
 
 impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Deref
@@ -1007,7 +1038,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
     fn new(inner: &'a mut PageTable64<M, PTE, H>) -> Self {
         Self {
             inner,
-            flusher: TlbFlusher::None,
+            flusher: PendingFlush { addrs: ArrayVec::new(), full: false },
         }
     }
 
@@ -1016,15 +1047,9 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
     }
 
     #[inline]
-    fn queue_flush(flusher: &mut TlbFlusher<M>, vaddr: M::VirtAddr) {
-        // Insert the first address in place, just like subsequent ones.
-        if matches!(flusher, TlbFlusher::None) {
-            *flusher = TlbFlusher::Array(ArrayVec::new());
-        }
-        if let TlbFlusher::Array(arr) = flusher {
-            if arr.try_push(vaddr).is_err() {
-                *flusher = TlbFlusher::Full;
-            }
+    fn queue_flush(flusher: &mut PendingFlush<M>, vaddr: M::VirtAddr) {
+        if !flusher.full && flusher.addrs.try_push(vaddr).is_err() {
+            flusher.full = true;
         }
     }
 
@@ -1605,11 +1630,11 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                 // More present entries than the entire flush queue can hold.
                 // The original loop would inevitably select the same root
                 // flush. Do not decode frame addresses or stage individual VAs.
-                self.flusher = TlbFlusher::Full;
+                self.flusher.full = true;
+                // Empty slots already contain zero. With no frame callback
+                // and a full flush pending, clearing holes is idempotent.
                 for entry in entries.iter_mut() {
-                    if !entry.is_unused() {
-                        entry.clear();
-                    }
+                    entry.clear();
                 }
             } else {
                 Self::clear_leaf(&mut self.flusher, base, entries, &mut on_unmap);
@@ -1639,14 +1664,14 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
     }
 
     fn clear_leaf(
-        flusher: &mut TlbFlusher<M>,
+        flusher: &mut PendingFlush<M>,
         base: usize,
         entries: &mut [PTE],
         on_unmap: &mut impl FnMut(PhysAddr),
     ) {
         // Skip empty 8-PTE cache lines anywhere in the leaf table (stacks and
         // sparse ELF data segments have large untouched holes).
-        let mut need_push = !matches!(flusher, TlbFlusher::Full);
+        let mut need_push = !flusher.full;
         let mut i = 0usize;
         let len = entries.len();
         while i < len {
@@ -1668,7 +1693,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                 on_unmap(frame);
                 if need_push {
                     Self::queue_flush(flusher, (base + i * PAGE_SIZE_4K).into());
-                    need_push = !matches!(flusher, TlbFlusher::Full);
+                    need_push = !flusher.full;
                 }
             } else if !entry.is_unused() {
                 entry.clear();
@@ -1892,27 +1917,24 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                 }
             }
         }
-        self.flusher = TlbFlusher::Full;
+        self.flusher.full = true;
     }
 
     /// Coalesce subsequent edits into one root-scoped fence at cursor drop.
     pub fn request_root_flush(&mut self) {
-        self.flusher = TlbFlusher::Full;
+        self.flusher.full = true;
     }
 
     /// Flushes the TLB according to the recorded flush requests.
     pub fn flush(&mut self) {
         #[cfg(not(docsrs))]
-        match &self.flusher {
-            TlbFlusher::None => {}
-            TlbFlusher::Array(addrs) => {
-                M::flush_root_batch(self.inner.root_paddr, addrs);
-            }
-            TlbFlusher::Full => {
-                M::flush_root(self.inner.root_paddr, None);
-            }
+        if self.flusher.full {
+            M::flush_root(self.inner.root_paddr, None);
+        } else if !self.flusher.addrs.is_empty() {
+            M::flush_root_batch(self.inner.root_paddr, &self.flusher.addrs);
         }
-        self.flusher = TlbFlusher::None;
+        self.flusher.addrs.clear();
+        self.flusher.full = false;
     }
 }
 

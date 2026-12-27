@@ -766,8 +766,12 @@ pub(crate) fn direct_mem_burst_io_args(
     }
     if m <= size_of::<usize>() {
         if let Some((dst, end)) = burst.single_run(true, len) {
-            if !read_resident_top_level(first as *const u8, &mut dst[..n], guard)
-                || !read_resident_top_level(second as *const u8, &mut dst[n..n + m], guard)
+            // A single run covers exactly the checked n + m bytes. Split
+            // once, then let each user access retain its own fault fixup.
+            let (head, tail) = dst.split_at_mut_checked(n)?;
+            if tail.len() != m
+                || !read_resident_top_level(first as *const u8, head, guard)
+                || !read_resident_top_level(second as *const u8, tail, guard)
             {
                 return None;
             }
@@ -1387,16 +1391,15 @@ pub(crate) fn try_clock_gettime_irq_off(
     write_resident_guarded(ts_ptr as _, &bytes, guard).then_some(Ok(0))
 }
 
-/// Syscalls with one synchronous result, no wait registration and no
-/// scheduled signal delivery. A miss goes directly to the generic syscall.
+/// On success the handler or restored frame already owns the result
+/// register. A miss leaves the original arguments available for retry.
 #[inline(always)]
-pub(crate) fn try_complete_irq_off(
+pub(crate) fn try_signal_frame_irq_off(
     uctx: &mut UserContext,
     thr: &crate::task::Thread,
     guard: &NoPreemptIrqSave,
-) -> Option<axerrno::AxResult<isize>> {
-    let nr = uctx.sysno();
-    Some(match nr {
+) -> Option<()> {
+    match uctx.sysno() {
         n if n == Sysno::rt_sigreturn as usize => {
             // SAFETY: the fixup reports success only after every byte is copied.
             unsafe {
@@ -1412,7 +1415,7 @@ pub(crate) fn try_complete_irq_off(
                     crate::mm::read_resident_uninit(src, dst, guard)
                 })?;
             }
-            Ok(uctx.retval() as isize)
+            Some(())
         }
         n if n == Sysno::kill as usize => {
             let pid = uctx.arg0() as i32;
@@ -1432,8 +1435,22 @@ pub(crate) fn try_complete_irq_off(
                     crate::mm::write_resident_words(dst, src, guard)
                 })?;
             }
-            Ok(uctx.retval() as isize)
+            Some(())
         }
+        _ => None,
+    }
+}
+
+/// Syscalls with one synchronous result, no wait registration and no
+/// scheduled signal delivery. A miss goes directly to the generic syscall.
+#[inline(always)]
+pub(crate) fn try_complete_irq_off(
+    uctx: &mut UserContext,
+    thr: &crate::task::Thread,
+    guard: &NoPreemptIrqSave,
+) -> Option<axerrno::AxResult<isize>> {
+    let nr = uctx.sysno();
+    Some(match nr {
         n if n == Sysno::write as usize || n == Sysno::pwrite64 as usize => {
             let ptr = uctx.arg1() as *const u8;
             let len = uctx.arg2();

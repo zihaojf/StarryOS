@@ -8,6 +8,14 @@ use crate::config::plat::{
 
 struct MemIfImpl;
 
+// The direct-mapped boot alias is needed while setting up the initial
+// page tables. Keep it out of the normal allocator and page-cache path.
+#[cold]
+#[inline(never)]
+fn boot_virt_to_phys(vaddr: usize) -> PhysAddr {
+    pa!(vaddr - PHYS_BOOT_OFFSET)
+}
+
 #[impl_plat_interface]
 impl MemIf for MemIfImpl {
     /// Returns all physical memory (RAM) ranges on the platform.
@@ -52,7 +60,7 @@ impl MemIf for MemIfImpl {
     fn virt_to_phys(vaddr: VirtAddr) -> PhysAddr {
         let vaddr = vaddr.as_usize();
         if vaddr & 0xffff_0000_0000_0000 == PHYS_BOOT_OFFSET {
-            pa!(vaddr - PHYS_BOOT_OFFSET)
+            boot_virt_to_phys(vaddr)
         } else {
             pa!(vaddr - PHYS_VIRT_OFFSET)
         }

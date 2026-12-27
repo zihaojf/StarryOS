@@ -699,6 +699,11 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_bytes_count()
     }
 
+    /// Peer used by this socket's unicast filter, sampled with its receive queue.
+    pub fn connected_peer(&self) -> Option<IpEndpoint> {
+        self.connected_peer
+    }
+
     /// Restrict incoming unicast datagrams to a connected peer.
     pub fn set_connected_peer(&mut self, peer: IpEndpoint) {
         self.connected_peer = Some(peer);

@@ -349,7 +349,9 @@ fn try_finish_resident_join(thr: &Thread) -> bool {
     }
     // The joiner may reuse the user stack after this point. Only use
     // the saved address, with the same private wake as FUTEX_WAKE.
-    thr.proc_data.memory.read().futex_table.wake_irq_off(tid.addr(), 1, &guard);
+    // SAFETY: the UP guard spans this lookup and the nonblocking wake.
+    let memory = unsafe { thr.proc_data.memory.read_irq_off(&guard) };
+    memory.futex_table.wake_irq_off(tid.addr(), 1, &guard);
     true
 }
 

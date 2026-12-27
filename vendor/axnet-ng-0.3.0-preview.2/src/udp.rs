@@ -14,7 +14,7 @@ use smoltcp::{
     phy::PacketMeta,
     socket::udp::{self as smol, UdpMetadata},
     storage::PacketMetadata,
-    wire::{IpAddress, IpEndpoint, IpListenEndpoint},
+    wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol},
 };
 use spin::RwLock;
 
@@ -357,16 +357,16 @@ impl UdpSocket {
         copy: impl FnOnce(&mut [u8]) -> bool,
     ) -> Option<AxResult<usize>> {
         let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
-        let dst = match dest {
-            Some(addr) => IpEndpoint::from(SocketAddr::V4(addr)),
-            None => self.peer_addr.try_read()?.as_ref()?.0,
-        };
-        if dst.addr != lo || dst.port == 0 {
+        if dest.is_some_and(|addr| *addr.ip() != Ipv4Addr::LOCALHOST || addr.port() == 0) {
             return None;
         }
         let mut sockets = SOCKET_SET.inner.try_lock()?;
         let generation = SOCKET_SET.udp_generation();
         let sender = sockets.get::<smol::Socket>(self.handle);
+        let dst = match dest {
+            Some(addr) => IpEndpoint::from(SocketAddr::V4(addr)),
+            None => sender.connected_peer().filter(|peer| peer.addr == lo && peer.port != 0)?,
+        };
         if generation == u64::MAX || !sender.is_open() || sender.has_pending_send() {
             return None;
         }
@@ -404,19 +404,20 @@ impl UdpSocket {
         copy: impl FnOnce(&[u8], SocketAddr) -> bool,
     ) -> Option<crate::LoopbackRead> {
         let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
-        let peer = *self.peer_addr.try_read()?;
         let mut sockets = SOCKET_SET.inner.try_lock()?;
         let socket = sockets.get_mut::<smol::Socket>(self.handle);
         if !socket.is_open() {
             return None;
         }
+        // connect and close update the filter under this same socket-set lock.
+        let peer = socket.connected_peer();
         if !socket.can_recv() {
             if self.general.nonblocking() || flags.contains(RecvFlags::DONTWAIT) {
-                let local = socket.endpoint().addr == Some(lo) || peer.is_some_and(|(p, _)| p.addr == lo);
+                let local = socket.endpoint().addr == Some(lo) || peer.is_some_and(|p| p.addr == lo);
                 return local.then_some(crate::LoopbackRead::Done(Err(AxError::WouldBlock)));
             }
             if !may_park { return None; }
-            return self.reserve_empty(socket, len, peer.map(|(p, _)| p));
+            return self.reserve_empty(socket, len, peer);
         }
         // Arbitrary wake callbacks must run outside the IRQ-off fast path.
         let peek = flags.contains(RecvFlags::PEEK);
@@ -424,7 +425,7 @@ impl UdpSocket {
             return None;
         }
         socket.try_recv_contiguous(peek, |data, meta| {
-            if meta.endpoint.addr != lo || peer.is_some_and(|(p, _)| p != meta.endpoint) {
+            if meta.endpoint.addr != lo || peer.is_some_and(|p| p != meta.endpoint) {
                 return None;
             }
             let n = len.min(data.len());
@@ -701,7 +702,7 @@ impl SocketOps for UdpSocket {
 
         if !self.general.reuse_address() {
             // Check if the address is already in use
-            SOCKET_SET.bind_check(local_endpoint.addr, local_endpoint.port)?;
+            SOCKET_SET.bind_check(IpProtocol::Udp, local_endpoint.addr, local_endpoint.port)?;
         }
 
         self.with_smol_socket(|socket| {

@@ -496,6 +496,37 @@ pub(crate) fn read_resident_words(
     if src.addr() & 7 == 0 && dst.len() <= 32 && dst.len().is_multiple_of(8) {
         debug_assert!(!current().as_thread().is_accessing_user_memory());
         if check_access(src.addr(), dst.len()).is_err() { return false; }
+        // Common register-sized pairs (timespec, signal mask pointer
+        // and size, descriptor bitset). Both instructions have individual
+        // fault fixups. Commit the pair only after both loads succeeded.
+        if dst.len() == 16 {
+            let (lo, hi, ok): (u64, u64, usize);
+            macro_rules! load_pair {
+                ($first:literal, $second:literal, $success:literal, $jump:literal, $fault:literal) => {
+                    // SAFETY: both words fit the checked user range. The
+                    // IRQ guard remains live even across the second load.
+                    unsafe {
+                        core::arch::asm!(
+                            $first, $second, $success, $jump, $fault, "5:",
+                            ".pushsection __ex_table, \"a\"", ".balign 8",
+                            ".quad 2b, 4b", ".quad 3b, 4b", ".popsection",
+                            a = in(reg) src.addr(), lo = out(reg) lo, hi = out(reg) hi,
+                            ok = lateout(reg) ok, options(nostack),
+                        );
+                    }
+                }
+            }
+            #[cfg(target_arch = "riscv64")]
+            load_pair!("2: ld {lo}, 0({a})", "3: ld {hi}, 8({a})",
+                       "li {ok}, 1", "j 5f", "4: li {ok}, 0");
+            #[cfg(target_arch = "loongarch64")]
+            load_pair!("2: ld.d {lo}, {a}, 0", "3: ld.d {hi}, {a}, 8",
+                       "addi.d {ok}, $zero, 1", "b 5f", "4: addi.d {ok}, $zero, 0");
+            if unlikely(ok == 0) { return false; }
+            dst[..8].copy_from_slice(&lo.to_ne_bytes());
+            dst[8..].copy_from_slice(&hi.to_ne_bytes());
+            return true;
+        }
         for (i, chunk) in dst.chunks_exact_mut(8).enumerate() {
             // SAFETY: aligned word in the checked range. IRQs and nested
             // fault-enabled copies are excluded by the caller.
@@ -516,6 +547,33 @@ pub(crate) fn write_resident_words(
     if dst.addr() & 7 == 0 && src.len() <= 32 && src.len().is_multiple_of(8) {
         debug_assert!(!current().as_thread().is_accessing_user_memory());
         if check_access(dst.addr(), src.len()).is_err() { return false; }
+        if src.len() == 16 && (dst.addr() & 4095) <= 4096 - 16 {
+            let lo = u64::from_ne_bytes(src[..8].try_into().unwrap());
+            let hi = u64::from_ne_bytes(src[8..].try_into().unwrap());
+            let ok: usize;
+            macro_rules! store_pair {
+                ($first:literal, $second:literal, $success:literal, $jump:literal, $fault:literal) => {
+                    // SAFETY: both aligned stores are within one checked
+                    // user page. Each fault reports the same miss as before.
+                    unsafe {
+                        core::arch::asm!(
+                            $first, $second, $success, $jump, $fault, "5:",
+                            ".pushsection __ex_table, \"a\"", ".balign 8",
+                            ".quad 2b, 4b", ".quad 3b, 4b", ".popsection",
+                            a = in(reg) dst.addr(), lo = in(reg) lo, hi = in(reg) hi,
+                            ok = lateout(reg) ok, options(nostack),
+                        );
+                    }
+                }
+            }
+            #[cfg(target_arch = "riscv64")]
+            store_pair!("2: sd {lo}, 0({a})", "3: sd {hi}, 8({a})",
+                        "li {ok}, 1", "j 5f", "4: li {ok}, 0");
+            #[cfg(target_arch = "loongarch64")]
+            store_pair!("2: st.d {lo}, {a}, 0", "3: st.d {hi}, {a}, 8",
+                        "addi.d {ok}, $zero, 1", "b 5f", "4: addi.d {ok}, $zero, 0");
+            return ok != 0;
+        }
         for (i, chunk) in src.chunks_exact(8).enumerate() {
             let ok: usize;
             let word = u64::from_ne_bytes(chunk.try_into().unwrap());
@@ -696,24 +754,30 @@ unsafe fn load_user_word(addr: usize) -> AxResult<u64> {
     Ok(word)
 }
 
-/// Load a short, naturally aligned pathname a word at a time. A valid
-/// user range can still contain holes. Each load has its own exception
-/// fixup and cannot cross a page boundary. Stop before loading the next
-/// word if this one contains the terminator.
+/// Read a short path beginning at byte `leading` of the first checked
+/// word. Every aligned load has an exception fixup and stays in one page.
+/// Stop before loading the next word if this one contains the terminator.
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[inline(always)]
 fn copy_path_words<const SPLIT: bool, const N: usize, const RESIDENT: bool>(
     start: usize,
+    leading: usize,
     storage: &mut [MaybeUninit<u64>; N],
 ) -> AxResult<Option<(&str, Option<usize>)>> {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const ONES: u64 = 0x0101_0101_0101_0101;
 
+    debug_assert!(start & 7 == 0 && leading < 8);
     let mut load = move || {
         let mut high = 0;
+        // Replace bytes before the pathname with nonzero ASCII other than
+        // slash. They cannot terminate the scan or affect UTF-8 or splitting.
+        let mut prefix = (1u64 << (leading * 8)) - 1;
         for (i, slot) in storage.iter_mut().enumerate() {
             let offset = i * 8;
-            let word = unsafe { load_user_word(start + offset)? };
+            let raw = unsafe { load_user_word(start + offset)? };
+            let word = (raw & !prefix) | (ONES & prefix);
+            prefix = 0;
             slot.write(word);
 
             let nul = word.wrapping_sub(ONES) & !word & HIGH;
@@ -735,6 +799,7 @@ fn copy_path_words<const SPLIT: bool, const N: usize, const RESIDENT: bool>(
             // SAFETY: all words through the one containing NUL were
             // written to the kernel buffer. No user data is read again.
             let bytes = unsafe { slice::from_raw_parts(storage.as_ptr().cast::<u8>(), len) };
+            let bytes = &bytes[leading..];
             let path = if high & HIGH == 0 {
                 // SAFETY: every byte preceding NUL had its top bit clear.
                 unsafe { str::from_utf8_unchecked(bytes) }
@@ -765,7 +830,7 @@ fn copy_path_words<const SPLIT: bool, const N: usize, const RESIDENT: bool>(
                         };
                         #[cfg(target_arch = "loongarch64")]
                         let last = 7 - hits.leading_zeros() as usize / 8;
-                        separator = Some(index * 8 + last);
+                        separator = Some(index * 8 + last - leading);
                         break;
                     }
                     if index == 0 { break; }
@@ -842,7 +907,7 @@ pub(crate) fn with_resident_path_words<R>(
         return None;
     }
     let mut words = [MaybeUninit::uninit(); 8];
-    let (path, sep) = copy_path_words::<true, 8, true>(ptr.addr(), &mut words).ok()??;
+    let (path, sep) = copy_path_words::<true, 8, true>(ptr.addr(), 0, &mut words).ok()??;
     f(path, sep)
 }
 
@@ -853,9 +918,13 @@ pub(crate) fn with_vm_path_info<const SPLIT: bool, R>(
     f: impl FnOnce(&str, Option<usize>) -> AxResult<R>,
 ) -> AxResult<R> {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    if ptr.addr() & 7 == 0 && check_access(ptr.addr(), 128).is_ok() {
+    if check_access(ptr.addr() & !7, 128).is_ok() {
+        // The aligned-down word lies on the same page as the first byte.
+        // Validate the full load range including the masked prefix above.
         let mut words = [MaybeUninit::uninit(); 16];
-        if let Some((path, separator)) = copy_path_words::<SPLIT, 16, false>(ptr.addr(), &mut words)? {
+        if let Some((path, separator)) =
+            copy_path_words::<SPLIT, 16, false>(ptr.addr() & !7, ptr.addr() & 7, &mut words)?
+        {
             return f(path, separator);
         }
     }

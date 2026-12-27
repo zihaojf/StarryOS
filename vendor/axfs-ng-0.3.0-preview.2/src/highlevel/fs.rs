@@ -37,13 +37,37 @@ struct Published {
 }
 
 impl SharedFsContext {
-    fn new(ctx: FsContext) -> Self {
+    fn new(fs: Arc<FsContext>) -> Self {
         Self {
-            published: kspin::SpinNoPreempt::new(Published {
-                fs: Arc::new(ctx),
-                recent: None,
-            }),
+            published: kspin::SpinNoPreempt::new(Published { fs, recent: None }),
             writers: Mutex::new(()),
+        }
+    }
+
+    fn new_root() -> Self {
+        // Empty scopes all start at the same immutable root/cwd. Each scope
+        // still has its own writer lock, publication point and recent prefix.
+        static ROOT: Once<Arc<FsContext>> = Once::new();
+        let fs = ROOT.call_once(|| {
+            Arc::new(ROOT_FS_CONTEXT.get().expect("Root FS context not initialized").clone())
+        });
+        Self::new(fs.clone())
+    }
+
+    /// Initialize a private child filesystem context for fork. The parent
+    /// writer lock serializes with chdir just as it does for lock(). Future
+    /// changes detach the root/cwd snapshot in FsContextGuard::deref_mut.
+    pub fn fork_into(&self, target: &mut Arc<Self>) {
+        let fs = {
+            let _writer = self.writers.lock();
+            self.snapshot()
+        };
+        // A fresh scope already allocated an independent publication point.
+        // Never change a shared one if a different caller supplies it.
+        if let Some(child) = Arc::get_mut(target) {
+            *child.published.get_mut() = Published { fs, recent: None };
+        } else {
+            *target = Arc::new(Self::new(fs));
         }
     }
 
@@ -375,12 +399,7 @@ impl Drop for FsContextGuard<'_> {
 scope_local::scope_local! {
     /// Task-local filesystem context, defaulting to a clone of [`ROOT_FS_CONTEXT`].
     pub static FS_CONTEXT: Arc<SharedFsContext> =
-        Arc::new(SharedFsContext::new(
-            ROOT_FS_CONTEXT
-                .get()
-                .expect("Root FS context not initialized")
-                .clone(),
-        ));
+        Arc::new(SharedFsContext::new_root());
 }
 
 /// A single entry returned by [`FsContext::read_dir`].
@@ -1355,7 +1374,12 @@ impl FsContext {
             && !parent_prefix.is_empty()
             && !leaf.is_empty()
             && !matches!(leaf, "." | "..")
-            && let Some(parent) = self.prefixes.lock().find(base, parent_prefix, epoch)
+            && let Some(parent) = {
+                // Keep only the owned prefix across lookup. Inserting its
+                // child below takes the same cache lock again.
+                let mut cache = self.prefixes.lock();
+                cache.find(base, parent_prefix, epoch)
+            }
             && matches!(parent.dir.filesystem().name(), "ext4" | "tmpfs")
         {
             let dir = parent.dir.lookup_no_follow(leaf).ok()?;

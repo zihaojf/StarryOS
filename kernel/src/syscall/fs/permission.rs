@@ -102,6 +102,45 @@ impl<'a> AccessIdentity<'a> {
         })
     }
 
+    // `separator` is the last slash in this kernel-owned path. Existing
+    // files may reuse the same parent proof as create and unlink. Only
+    // root can omit the per-ancestor search callback in checked_parent.
+    #[inline]
+    pub(super) fn lookup_existing_at(
+        &self, dirfd: i32, path: &str, separator: Option<usize>, follow: bool,
+    ) -> AxResult<Location> {
+        use axfs_ng_vfs::path::{DOT, DOTDOT, MAX_NAME_LEN};
+        use linux_raw_sys::general::AT_FDCWD;
+
+        let base = if path.starts_with('/') { AT_FDCWD } else { dirfd };
+        if self.uid == 0 && base == AT_FDCWD
+            && let Some(sep) = separator
+            && path.as_bytes().get(sep) == Some(&b'/')
+            && let name = &path[sep + 1..]
+            && !name.is_empty() && name.len() <= MAX_NAME_LEN
+            && name != DOT && name != DOTDOT
+            && let epoch = axfs_ng_vfs::path_epoch()
+            && let Some(parent) = axfs::FS_CONTEXT.recent_parent_at(path, separator)
+            && epoch == axfs_ng_vfs::path_epoch()
+        {
+            self.check_location(&parent, X_OK)?;
+            // Consult the live directory cache on every call. Dynamic
+            // entries, mount crossings and symlinks that need following
+            // go through the ordinary resolver with its full fs snapshot.
+            if let Some(entry) = parent.entry().as_dir()?.lookup_cache(name)
+                && (!follow || entry.node_type() != NodeType::Symlink)
+            {
+                let loc = Location::new(parent.mountpoint().clone(), entry);
+                if !loc.may_be_mountpoint() {
+                    return Ok(loc);
+                }
+            }
+        }
+        crate::file::with_fs(base, |fs| {
+            self.lookup_split(fs, path, separator, follow, Location::lookup_no_follow)
+        })
+    }
+
     fn checked_prefix<'path>(
         &self, fs: &axfs::FsContext, path: &'path str, separator: Option<usize>,
     ) -> Option<(Location, &'path str)> {

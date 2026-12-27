@@ -6,7 +6,7 @@ use super::*;
 const FIRST: u32 = 1 << 31;
 
 // Independent compact run of short-named, unallocated, private zero files.
-// Owned behind a Box on DirectoryNames so swapping directories stays cheap.
+// Only the header moves with DirectoryNames. Both buffers stay heap-backed.
 // Entries do NOT occupy PendingNodes primary slots, eliminating the 8192 cap.
 const FLAT_CAP: usize = 128;
 const FLAT_INDEX_CAP: usize = 256;
@@ -208,10 +208,11 @@ struct DirectoryNames {
     // Optional parallel index. Zero means no short spelling, including
     // empty and deleted slots. Keep Bucket's layout and ownership intact.
     short: Vec<u64>,
-    // Optional boxed arena of short-named, unallocated, private zero files.
-    // Stored behind a Box so `Names::select` only swaps an 8-byte pointer.
+    // Keep the short-name arena header with its directory. Switching
+    // away from an empty directory needs no separate header free. The
+    // Vec allocations addressed by flat views never move with the header.
     // `len` counts both `buckets` entries and `arena.live` entries.
-    arena: Option<Box<FlatArena>>,
+    arena: Option<FlatArena>,
 }
 
 impl Drop for DirectoryNames {
@@ -233,7 +234,7 @@ impl DirectoryNames {
 
     #[inline(always)]
     fn arena_live(&self) -> usize {
-        self.arena.as_deref().map_or(0, |a| a.live)
+        self.arena.as_ref().map_or(0, |a| a.live)
     }
 
     #[inline(always)]
@@ -242,8 +243,8 @@ impl DirectoryNames {
     }
 
     fn prepare_arena(&mut self) {
-        if self.arena.is_none() && let Some(arena) = FlatArena::try_new() {
-            self.arena = Some(Box::new(arena));
+        if self.arena.is_none() {
+            self.arena = FlatArena::try_new();
         }
     }
 
@@ -311,7 +312,10 @@ impl DirectoryNames {
         buckets.try_reserve_exact(capacity).map_err(|_| Ext4Error::new(ENOMEM as _, None))?;
         buckets.resize_with(capacity, || Bucket::Empty);
         let mut short = Vec::new();
-        if short.try_reserve_exact(capacity).is_ok() {
+        // A four-bucket fallback holds at most two names alongside the flat
+        // arena. Avoid a separate allocation and free for its optional index.
+        // Growing the table rebuilds short spellings from the live buckets.
+        if capacity > 4 && short.try_reserve_exact(capacity).is_ok() {
             short.resize(capacity, 0);
         }
         let mask = capacity - 1;
@@ -387,7 +391,7 @@ impl DirectoryNames {
                 // and shrinking them again on the next directory switch.
                 // Mixed and larger directories grow at the usual load limit.
                 let compact = self.arena.is_some() && key.text().len() < 8;
-                self.resize(if compact { 16 } else { 512 })?;
+                self.resize(if compact { 4 } else { 512 })?;
                 continue;
             }
             let mut first = None;
@@ -941,8 +945,8 @@ impl<P: StagedPages> Delayed<P> {
                 if self.flat_total == 0 {
                     return None;
                 }
-                self.names.current.arena.as_deref().and_then(|a| a.oldest())
-                    .or_else(|| self.names.others.iter().find_map(|d| d.arena.as_deref().and_then(|a| a.oldest())))
+                self.names.current.arena.as_ref().and_then(|a| a.oldest())
+                    .or_else(|| self.names.others.iter().find_map(|d| d.arena.as_ref().and_then(|a| a.oldest())))
             })
     }
 
@@ -954,7 +958,7 @@ impl<P: StagedPages> Delayed<P> {
         dir: &mut DirectoryNames,
         slot: usize,
     ) -> Ext4Result<u32> {
-        let arena = dir.arena.as_deref_mut().expect("missing arena");
+        let arena = dir.arena.as_mut().expect("missing arena");
         let file = arena.files[slot];
         let id = arena.base + slot as u32;
         let gid = arena.gid;
@@ -1005,7 +1009,7 @@ impl<P: StagedPages> Delayed<P> {
             name: fname,
         });
         // `dir.len` already counted this file while it lived in `arena`.
-        let arena = dir.arena.as_deref_mut().unwrap();
+        let arena = dir.arena.as_mut().unwrap();
         arena.files[slot].word = 0;
         arena.live -= 1;
         *flat_total -= 1;
@@ -1016,7 +1020,7 @@ impl<P: StagedPages> Delayed<P> {
         if self.flat_total == 0 {
             return false;
         }
-        let Some(slot) = self.names.current.arena.as_deref().and_then(|a| a.find_id(id)) else {
+        let Some(slot) = self.names.current.arena.as_ref().and_then(|a| a.find_id(id)) else {
             return false;
         };
         Self::promote_flat_in_dir(&mut self.nodes, &mut self.flat_total, &mut self.names.current, slot).is_ok()
@@ -1030,7 +1034,7 @@ impl<P: StagedPages> Delayed<P> {
             return true;
         }
         for dir in self.names.others.iter_mut() {
-            if let Some(slot) = dir.arena.as_deref().and_then(|a| a.find_id(id)) {
+            if let Some(slot) = dir.arena.as_ref().and_then(|a| a.find_id(id)) {
                 return Self::promote_flat_in_dir(&mut self.nodes, &mut self.flat_total, dir, slot).is_ok();
             }
         }
@@ -1042,7 +1046,7 @@ impl<P: StagedPages> Delayed<P> {
             return Ok(());
         }
         let promote_dir = |nodes: &mut PendingNodes<P>, flat_total: &mut usize, dir: &mut DirectoryNames| -> Ext4Result<()> {
-            while let Some(arena) = dir.arena.as_deref() {
+            while let Some(arena) = dir.arena.as_ref() {
                 if arena.live == 0 {
                     break;
                 }
@@ -1103,7 +1107,7 @@ impl<P: StagedPages> Delayed<P> {
     ) -> Option<StagedUnlink<T>> {
         let warm = parent == self.names.current.parent;
         let dir = self.names.get_mut(parent)?;
-        if let Some(arena) = dir.arena.as_deref_mut()
+        if let Some(arena) = dir.arena.as_mut()
             && let Some(slot) = arena.find(key)
         {
             // A FlatFile has no open fd, no creator ticket, no writeback pin,
@@ -1391,7 +1395,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             let p = self.delayed.nodes.record(name.slot)?;
             return (p.attr.ino == name.id).then_some(name.id);
         }
-        let arena = dir.arena.as_deref()?;
+        let arena = dir.arena.as_ref()?;
         let slot = arena.find(key)?;
         Some(arena.base + slot as u32)
     }
@@ -1425,7 +1429,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         acc_dir_bytes: &mut u64,
         acc_removed: &mut usize,
     ) -> bool {
-        let Some(arena) = self.delayed.names.current.arena.as_deref_mut() else {
+        let Some(arena) = self.delayed.names.current.arena.as_mut() else {
             return false;
         };
         let cursor = arena.cursor;
@@ -1455,7 +1459,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         acc_dir_bytes: &mut u64,
         acc_removed: &mut usize,
     ) -> bool {
-        let Some(arena) = self.delayed.names.current.arena.as_deref_mut() else {
+        let Some(arena) = self.delayed.names.current.arena.as_mut() else {
             return false;
         };
         let Some(slot) = arena.find_short(word, hash) else {
@@ -1489,7 +1493,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             self.delayed.unallocated -= flat_removed as u32;
             let dir = &mut self.delayed.names.current;
             dir.len -= flat_removed;
-            if let Some(arena) = dir.arena.as_deref_mut() {
+            if let Some(arena) = dir.arena.as_mut() {
                 arena.live -= flat_removed;
             }
         }
@@ -1504,7 +1508,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     /// and length for in-assembly `unlinkat` bursts while `UnlinkBurst` holds `&mut self`.
     #[inline]
     pub fn flat_asm_view(&mut self) -> Option<(*mut u8, *const u8, usize, usize)> {
-        let arena = self.delayed.names.current.arena.as_deref_mut()?;
+        let arena = self.delayed.names.current.arena.as_mut()?;
         if arena.live == 0 || arena.cursor >= arena.files.len() || arena.index.len() != FLAT_INDEX_CAP {
             return None;
         }
@@ -1519,7 +1523,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     /// Write back the cursor advanced by the in-assembly `unlinkat` fast path.
     #[inline]
     pub fn set_flat_asm_cursor(&mut self, cursor: usize) {
-        if let Some(arena) = self.delayed.names.current.arena.as_deref_mut() {
+        if let Some(arena) = self.delayed.names.current.arena.as_mut() {
             arena.cursor = cursor;
         }
     }
@@ -1528,7 +1532,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     /// fast path in `[arena.cursor .. new_cursor)`.
     #[inline]
     pub fn commit_flat_asm_seq(&mut self, new_cursor: usize) -> (usize, u64, u64) {
-        let Some(arena) = self.delayed.names.current.arena.as_deref_mut() else {
+        let Some(arena) = self.delayed.names.current.arena.as_mut() else {
             return (0, 0, 0);
         };
         let start = arena.cursor;
@@ -1597,13 +1601,23 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let excl_word = if blen == 0 {
             0
         } else if blen == 1 {
-            // Find the single live short name in `names.short`.
-            let w = names.short.iter().copied().find(|&k| k != 0)?;
-            w
+            // The direct writer must reject the one non-flat spelling.
+            // With no side index, obtain the exact same validated key from
+            // its owner. Unrepresentable names always take the normal path.
+            if names.buckets.len() == 4 && names.short.is_empty() {
+                let word = names.buckets.iter().find_map(|bucket| match bucket {
+                    Bucket::Live(entry) => Some(entry.name.short_index_word()),
+                    _ => None,
+                })?;
+                if word == 0 { return None; }
+                word
+            } else {
+                names.short.iter().copied().find(|&k| k != 0)?
+            }
         } else {
             return None;
         };
-        let arena = names.arena.as_deref_mut()?;
+        let arena = names.arena.as_mut()?;
         if arena.index.len() != FLAT_INDEX_CAP {
             return None;
         }
@@ -1673,7 +1687,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         };
         let (id, word, size) = {
             let names = &mut self.delayed.names.current;
-            let arena = names.arena.as_deref_mut()?;
+            let arena = names.arena.as_mut()?;
             let old_len = arena.files.len();
             debug_assert!(new_files_len <= arena.files.capacity());
             debug_assert_eq!(new_files_len, old_len + created);
@@ -1753,7 +1767,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let d = &mut self.delayed;
         let dir = &mut d.names.current;
         if dir.parent != parent || dir.len <= 1 { return None; }
-        if let Some(arena) = dir.arena.as_deref_mut()
+        if let Some(arena) = dir.arena.as_mut()
             && let Some(slot) = arena.find(key)
         {
             // Direct retire from FlatArena — never promotes to Pending.
@@ -1852,8 +1866,8 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         if dir.find(key).is_some_and(|(_, e)| e.id == id) {
             return true;
         }
-        dir.arena.as_deref().and_then(|a| a.find(key)).is_some_and(|slot| {
-            dir.arena.as_deref().unwrap().base + slot as u32 == id
+        dir.arena.as_ref().and_then(|a| a.find(key)).is_some_and(|slot| {
+            dir.arena.as_ref().unwrap().base + slot as u32 == id
         })
     }
 
@@ -1861,7 +1875,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let names = &mut self.delayed.names;
         let warm = parent == names.current.parent;
         let Some(dir) = names.get_mut(parent) else { return };
-        if let Some(arena) = dir.arena.as_deref_mut()
+        if let Some(arena) = dir.arena.as_mut()
             && let Some(slot) = arena.find(key)
             && arena.base + slot as u32 == id
         {
@@ -1901,7 +1915,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
                 entries.push((e.id, e.name.as_str()));
             }
         }
-        if let Some(arena) = dir.arena.as_deref() {
+        if let Some(arena) = dir.arena.as_ref() {
             for (slot, file) in arena.files.iter().enumerate() {
                 if file.word == 0 {
                     continue;
@@ -1999,7 +2013,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         }
         let no_bucket_conflict = names.buckets_len() == 0
             || names.resident_vacancy_short(len, word, hash).is_some();
-        if no_bucket_conflict && let Some(arena) = names.arena.as_deref_mut() {
+        if no_bucket_conflict && let Some(arena) = names.arena.as_mut() {
             let id = FIRST + self.delayed.next;
             let file = FlatFile {
                 word,
@@ -2025,7 +2039,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         {
             return None;
         }
-        if names.arena.as_deref().and_then(|a| a.find_short(word, hash)).is_some() {
+        if names.arena.as_ref().and_then(|a| a.find_short(word, hash)).is_some() {
             return None;
         }
         let index = names.resident_vacancy_short(len, word, hash)?;
@@ -2101,7 +2115,7 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
             return false;
         }
         let delayed = &mut self.delayed;
-        if let Some(arena) = delayed.names.current.arena.as_deref_mut()
+        if let Some(arena) = delayed.names.current.arena.as_mut()
             && let Some(slot) = arena.find_id(id)
         {
             let file = &mut arena.files[slot];
@@ -2218,12 +2232,12 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let (names, index) = if RESIDENT {
             let names = &mut self.delayed.names.current;
             if names.parent != parent { return Ok(None); }
-            if names.arena.as_deref().and_then(|a| a.find(key)).is_some() { return Ok(None); }
+            if names.arena.as_ref().and_then(|a| a.find(key)).is_some() { return Ok(None); }
             let Some(index) = names.resident_vacancy(key) else { return Ok(None) };
             (names, index)
         } else {
             let names = self.delayed.names.for_create(parent)?;
-            if names.arena.as_deref().and_then(|a| a.find(key)).is_some() {
+            if names.arena.as_ref().and_then(|a| a.find(key)).is_some() {
                 return Err((EEXIST as i32).into());
             }
             let index = names.vacant(key)?;

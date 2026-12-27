@@ -496,6 +496,34 @@ const SHARED_RO_FILE_LIMIT: usize = 16;
 const RO_PREFAULT_PAGES: usize = 64;
 const ELF_PAGES_SLOTS: usize = 256;
 
+// The resident-snapshot walk may stop on any page, including the first.
+// Initialize only the frame addresses successfully acquired by this walk.
+struct CollectedFrames<const N: usize> {
+    slots: [core::mem::MaybeUninit<PhysAddr>; N],
+    len: usize,
+}
+
+impl<const N: usize> CollectedFrames<N> {
+    #[inline]
+    fn new() -> Self {
+        Self { slots: [core::mem::MaybeUninit::uninit(); N], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, frame: PhysAddr) {
+        self.slots[self.len].write(frame);
+        self.len += 1;
+    }
+
+    #[inline]
+    fn initialized(&self) -> &[PhysAddr] {
+        let prefix = &self.slots[..self.len];
+        // SAFETY: push advances len only after initializing the next slot.
+        // MaybeUninit<PhysAddr> has the size and alignment of PhysAddr.
+        unsafe { slice::from_raw_parts(prefix.as_ptr().cast::<PhysAddr>(), prefix.len()) }
+    }
+}
+
 static RO_FILE_PAGES: Mutex<BTreeMap<u64, ElfPages>> = Mutex::new(BTreeMap::new());
 
 pub(crate) fn shared_ro_file_pages(inode: u64) -> ElfPages {
@@ -598,13 +626,12 @@ pub(crate) fn install_elf_ro_ws(
     let full_count = left.min(avail_full).min(ELF_WS_RO_CAP);
 
     if full_count > 0 {
-        let mut frames = [PhysAddr::from(0); ELF_WS_RO_CAP];
-        let mut len = 0usize;
+        let mut frames = CollectedFrames::<ELF_WS_RO_CAP>::new();
         #[cfg(target_arch = "loongarch64")]
         let mut run = super::FrameRun::default();
         let mut snapshots = None;
         cache.visit_resident_snapshots::<false>(file_start, full_count, |id, bytes| {
-            let index = len;
+            let index = frames.len;
             let offset = file_start + index as u64 * PAGE_SIZE_4K as u64;
             if snapshots.is_none() {
                 snapshots = Some(pages.lock());
@@ -625,12 +652,12 @@ pub(crate) fn install_elf_ro_ws(
                 }
             };
             let Ok(frame) = result else { return false };
-            frames[len] = frame;
-            len += 1;
+            frames.push(frame);
             true
         });
         drop(snapshots);
-        let ready = len;
+        let frames = frames.initialized();
+        let ready = frames.len();
         let mut mapped = 0usize;
         while mapped < ready {
             let mut iter = frames[mapped..ready].iter().copied();
@@ -835,6 +862,11 @@ struct CowFile {
     file_end: Option<u64>,
 }
 
+/// Immutable file bounds and shared ELF caches for one PT_LOAD header.
+/// Only the loader, under its existing cache lock, initializes this slot.
+#[derive(Default)]
+pub(crate) struct ElfLoadSource(core::cell::OnceCell<Arc<CowFile>>);
+
 /// Copy-on-write mapping backend.
 ///
 /// This corresponds to the `MAP_PRIVATE` flag.
@@ -887,6 +919,12 @@ impl CowBackend {
             || !flags.contains(MappingFlags::USER | MappingFlags::WRITE)
         {
             return false;
+        }
+        // A writable buffer can also reach this path via populate_area.
+        // Removing an empty leaf shifts later TableFrame entries, invalidating
+        // the fast fault slots' dirty pointers even if THP allocation fails.
+        if axtask::SINGLE_CPU {
+            super::super::anon_fault_disarm();
         }
         let mapped = pt.try_map_2m(base, flags, || {
             let alloc = global_allocator();
@@ -1421,15 +1459,14 @@ impl CowBackend {
             count.min(pt.vacant_leaf_capacity(first))
         } else { count };
         if count == 0 { return 0; }
-        let mut frames = [PhysAddr::from(0); RO_PREFAULT_PAGES];
-        let mut len = 0;
+        let mut frames = CollectedFrames::<RO_PREFAULT_PAGES>::new();
         #[cfg(target_arch = "loongarch64")]
         let mut run = super::FrameRun::default();
         // Acquire the snapshot map once, inside the file-cache lock.
         // Release it before the page-table walk, including on short reads.
         let mut snapshots = None;
         cache.visit_resident_snapshots::<NOWAIT>(start, count, |id, bytes| {
-            let index = len;
+            let index = frames.len;
             let offset = start + index as u64 * 4096;
             let allocate = || {
                 #[cfg(target_arch = "loongarch64")]
@@ -1479,14 +1516,14 @@ impl CowBackend {
                 })
             };
             let Ok(frame) = result else { return false; };
-            frames[len] = frame;
-            len += 1;
+            frames.push(frame);
             true
         });
         drop(snapshots);
         // Every collected frame covers a complete initialized file page.
         // A PTE collision can still shorten the installed prefix.
-        let ready = len;
+        let frames = frames.initialized();
+        let ready = frames.len();
         let mut mapped = 0;
         while mapped < ready {
             let mut frames = frames[mapped..ready].iter().copied();
@@ -1495,7 +1532,7 @@ impl CowBackend {
                 _ => break,
             }
         }
-        for &frame in &frames[mapped..len] {
+        for &frame in &frames[mapped..ready] {
             release_frame(frame, PageSize::Size4K);
         }
         for _ in 0..mapped { crate::profile::inc_pf_file(); }
@@ -1587,7 +1624,7 @@ impl CowBackend {
         true
     }
 
-    fn handle_cow_fault(
+    pub(in crate::mm::aspace) fn handle_cow_fault(
         &self,
         vaddr: VirtAddr,
         paddr: PhysAddr,
@@ -1890,13 +1927,33 @@ impl Backend {
         self
     }
 
-    pub(crate) fn with_elf_ws(mut self, ws: SharedElfWorkingSet) -> Self {
-        if let Self::Cow(cow) = &mut self
-            && let Some(file) = cow.file.as_mut().and_then(Arc::get_mut)
-        {
-            file.elf_ws = Some(ws);
-        }
-        self
+    pub(crate) fn new_elf_cow(
+        start: VirtAddr,
+        slot: Option<&ElfLoadSource>,
+        cache: &axfs::CachedFile,
+        bounds: (u64, u64),
+        ws: &SharedElfWorkingSet,
+        pages: Option<&ElfPages>,
+    ) -> Self {
+        let source = || Arc::new(CowFile {
+            file: FileBackend::Cached(cache.clone()),
+            file_start: bounds.0,
+            file_end: Some(bounds.1),
+            elf_ws: Some(ws.clone()),
+            elf_pages: pages.cloned(),
+        });
+        let file = match slot {
+            Some(slot) => slot.0.get_or_init(source).clone(),
+            None => source(),
+        };
+        // The same ELF can be loaded at another base. Its address and
+        // mutable guard state belong to this particular mapping.
+        Self::Cow(CowBackend {
+            start,
+            size: PageSize::Size4K,
+            file: Some(file),
+            guard_end: core::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
     pub fn new_alloc(start: VirtAddr, size: PageSize) -> Self {

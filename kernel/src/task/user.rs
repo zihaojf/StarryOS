@@ -106,30 +106,33 @@ pub(crate) fn drain_worker_pool_for_proc(proc_data: &Arc<super::ProcessData>) {
     }
 }
 
-pub(crate) fn take_pooled_worker(
-    proc_data: &Arc<super::ProcessData>,
-    files: &crate::file::SharedFileTable,
-) -> Option<axtask::AxTaskRef> {
-    let mut pool = WORKER_POOL.lock();
-    let mut i = pool.len;
-    while i > 0 {
-        i -= 1;
-        let matches = pool.slots[i].as_ref().is_some_and(|t| {
-            let thr = t.as_thread();
-            Arc::ptr_eq(&thr.proc_data, proc_data)
-                && Arc::ptr_eq(&*thr.file_table.read(), files)
-        });
-        if matches {
+pub(crate) fn take_pooled_worker(parent: &super::Thread) -> Option<axtask::AxTaskRef> {
+    if !axtask::SINGLE_CPU {
+        return None;
+    }
+    let guard = NoPreemptIrqSave::new();
+    // SAFETY: the same UP guard protects the pool and both file-table
+    // handles. This lookup neither sleeps nor calls back into the pool.
+    // Only the owned task leaves the guard, never a borrowed table.
+    unsafe {
+        WORKER_POOL.with_irq_guard(&guard, |pool| {
+            let files = parent.file_table.read_irq_off(&guard);
+            let i = pool.slots[..pool.len].iter().rposition(|slot| {
+                slot.as_ref().is_some_and(|task| {
+                    let thr = task.as_thread();
+                    Arc::ptr_eq(&thr.proc_data, &parent.proc_data)
+                        && Arc::ptr_eq(thr.file_table.read_irq_off(&guard), files)
+                })
+            })?;
+            let task = pool.slots[i].take()?;
             pool.len -= 1;
             let last = pool.len;
-            let task = pool.slots[i].take()?;
             if i != last {
                 pool.slots[i] = pool.slots[last].take();
             }
-            return Some(task);
-        }
+            Some(task)
+        })
     }
-    None
 }
 
 fn try_park_worker(curr: &axtask::CurrentTask, thr: &super::Thread) -> bool {
@@ -461,29 +464,38 @@ fn finish_turn_fast(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn finish_turn(
     curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
     irq: &mut Option<NoPreemptIrqSave>,
 ) {
     // A wake or a signal may have arrived during a blocked call. The
     // result has already been committed, so never replay that syscall.
+    // Keep the common wake off the signal handler's stack frame.
+    let can_resume = irq.is_some() && !return_pending(curr, thr);
+    if can_resume && !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    finish_turn_slow(curr, thr, uctx, irq, can_resume);
+}
+
+#[inline(never)]
+fn finish_turn_slow(
+    curr: &axtask::CurrentTask, thr: &super::Thread, uctx: &mut UserContext,
+    irq: &mut Option<NoPreemptIrqSave>, charge_timer: bool,
+) {
     // The trap already charged the user interval before testing eligibility.
     // An armed timer alone does not forbid a bounded operation. Charge the
     // kernel interval here too and recheck for a signal raised by that charge.
-    if irq.is_some() && !return_pending(curr, thr) {
-        if thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
-            set_timer_state(curr, thr, TimerState::User);
-            if return_pending(curr, thr) {
-                set_timer_state(curr, thr, TimerState::Kernel);
-                drop(irq.take());
-                return_to_user(curr, thr, uctx);
-            }
+    if charge_timer {
+        set_timer_state(curr, thr, TimerState::User);
+        if !return_pending(curr, thr) {
+            return;
         }
-    } else {
-        drop(irq.take());
-        return_to_user(curr, thr, uctx);
+        set_timer_state(curr, thr, TimerState::Kernel);
     }
+    drop(irq.take());
+    return_to_user(curr, thr, uctx);
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -2204,6 +2216,16 @@ fn run_user(
             {
                 return UserExit::Trap(reason);
             }
+            if nr == Sysno::rt_sigreturn as usize || nr == Sysno::kill as usize {
+                let accounting = crate::profile::SyscallGuard::enter(nr);
+                if crate::syscall::try_signal_frame_irq_off(uctx, thr, guard).is_none() {
+                    return UserExit::Retry(accounting);
+                }
+                crate::profile::record_syscall_entry(true);
+                // Restoring a mask may have unblocked a pending signal.
+                if return_pending(curr, thr) { return UserExit::Pending; }
+                continue;
+            }
             if nr == Sysno::rt_sigprocmask as usize {
                 let accounting = crate::profile::SyscallGuard::enter(nr);
                 // One aligned output word cannot be partially stored across
@@ -2464,11 +2486,6 @@ fn run_user(
             #[cfg(not(feature = "profile"))]
             if nr == Sysno::pselect6 as usize {
                 *fast_trap = true;
-            }
-            if (nr == Sysno::kill as usize || nr == Sysno::rt_sigreturn as usize)
-                && return_pending(curr, thr)
-            {
-                return UserExit::Pending;
             }
         }
     }

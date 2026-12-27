@@ -196,9 +196,7 @@ impl CloneArgs {
             && !flags.contains(CloneFlags::PIDFD)
             && !flags.contains(CloneFlags::VFORK)
         {
-            let parent_files = parent_thread.file_table.read();
-            if let Some(task) = crate::task::take_pooled_worker(old_proc_data, &parent_files) {
-                drop(parent_files);
+            if let Some(task) = crate::task::take_pooled_worker(parent_thread) {
                 let tid = task.renew_id().as_u64() as Pid;
                 task.set_sched_param(curr.sched_policy(), curr.rt_priority());
                 task.set_sched_reset_on_fork(curr.sched_reset_on_fork());
@@ -244,7 +242,6 @@ impl CloneArgs {
                     lone_worker: workers == 1,
                 });
             }
-            drop(parent_files);
         }
 
         let mut prepared = PreparedTask::from(new_clone_task(curr.clone_name()));
@@ -317,13 +314,11 @@ impl CloneArgs {
 
             {
                 let scope = &mut Arc::get_mut(&mut proc_data).unwrap().scope;
+                let mut child_fs = FS_CONTEXT.scope_mut(scope);
                 if flags.contains(CloneFlags::FS) {
-                    FS_CONTEXT.scope_mut(scope).clone_from(&FS_CONTEXT);
+                    child_fs.clone_from(&FS_CONTEXT);
                 } else {
-                    FS_CONTEXT
-                        .scope_mut(scope)
-                        .lock()
-                        .clone_from(&FS_CONTEXT.lock());
+                    FS_CONTEXT.fork_into(&mut *child_fs);
                 }
             }
 

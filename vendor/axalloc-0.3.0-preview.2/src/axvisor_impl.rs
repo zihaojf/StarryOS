@@ -112,6 +112,8 @@ impl GlobalAllocator {
     pub fn try_take_file_page(&self) -> Option<usize> { None }
     /// No cached frames on this allocator.
     pub fn try_take_anon_page(&self, _: bool) -> Option<(usize, bool)> { None }
+    /// This allocator does not maintain a cached anonymous page stack.
+    pub fn try_take_cached_anon(&self, _: &mut [usize], _: usize) -> (usize, usize) { (0, 0) }
     /// Fall back to normal allocation with interrupts enabled.
     pub fn take_clean_anon(&self, _: &mut [usize], _: bool) -> usize { 0 }
     /// Fall back to single-page allocations with caller-side clearing.

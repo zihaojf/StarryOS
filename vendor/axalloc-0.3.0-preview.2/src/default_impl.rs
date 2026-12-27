@@ -513,6 +513,41 @@ impl GlobalAllocator {
         }
     }
 
+    /// Pull anonymous frames from the free stacks with a single nonblocking
+    /// guard. Return (count, clean prefix). Do not mix dirty frames into a
+    /// partial clean batch: bounded clearing is only needed on a clean miss.
+    pub fn try_take_cached_anon(&self, out: &mut [usize], dirty_limit: usize) -> (usize, usize) {
+        #[cfg(feature = "level-1")]
+        {
+            let _ = (out, dirty_limit);
+            (0, 0)
+        }
+        #[cfg(not(feature = "level-1"))]
+        {
+            let Some(mut cache) = self.page_cache_4k.try_lock() else { return (0, 0) };
+            let clean = out.len().min(cache.zero.len);
+            let mut count = clean;
+            if clean != 0 {
+                for slot in &mut out[..clean] {
+                    *slot = cache.zero.pop().unwrap();
+                }
+            } else {
+                for slot in out.iter_mut().take(dirty_limit) {
+                    let Some(addr) = cache.general.pop().or_else(|| cache.file.pop()) else { break };
+                    *slot = addr;
+                    count += 1;
+                }
+            }
+            drop(cache);
+            if count != 0 {
+                self.record_usage_alloc(UsageKind::VirtMem, count * PAGE_SIZE);
+                #[cfg(feature = "profile")]
+                crate::profile::record_alloc(UsageKind::VirtMem, count);
+            }
+            (count, clean)
+        }
+    }
+
     /// Consume only previously scrubbed pages. No allocator refill, clearing
     /// or bitmap walk while the caller is servicing an IRQ-off fault.
     pub fn take_clean_anon(&self, out: &mut [usize], block: bool) -> usize {

@@ -140,6 +140,24 @@ pub use imp::DefaultByteAllocator;
 // Re-export types and functions from the implementation
 pub use imp::{GlobalAllocator, global_add_memory, global_init};
 
+impl GlobalAllocator {
+    /// Allocate an independently releasable run and initialize every frame
+    /// before handing it to the caller, as for a single clean cache page.
+    #[inline]
+    pub fn alloc_zeroed_splittable_pages(&self, pages: usize, kind: UsageKind) -> Option<usize> {
+        let base = self.alloc_splittable_pages(pages, kind)?;
+        // SAFETY: the entire aligned run is still exclusively ours. Allocation
+        // has already checked pages * PAGE_SIZE for overflow.
+        #[cfg(all(target_os = "none", any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        for i in 0..pages {
+            unsafe { page_table_multiarch::zero_page_4k((base + i * PAGE_SIZE) as *mut u8) };
+        }
+        #[cfg(not(all(target_os = "none", any(target_arch = "riscv64", target_arch = "loongarch64"))))]
+        unsafe { core::ptr::write_bytes(base as *mut u8, 0, pages * PAGE_SIZE) };
+        Some(base)
+    }
+}
+
 /// Returns the reference to the global allocator.
 pub fn global_allocator() -> &'static GlobalAllocator {
     imp::global_allocator()

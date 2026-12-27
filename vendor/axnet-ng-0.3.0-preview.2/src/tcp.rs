@@ -13,7 +13,7 @@ use smoltcp::{
     iface::SocketHandle,
     socket::tcp as smol,
     time::Duration,
-    wire::{IpEndpoint, IpListenEndpoint},
+    wire::{IpEndpoint, IpListenEndpoint, IpProtocol},
 };
 
 use crate::{
@@ -431,7 +431,7 @@ impl SocketOps for TcpSocket {
                     local_addr.set_port(get_ephemeral_port()?);
                 }
                 if !self.general.reuse_address() {
-                    SOCKET_SET.bind_check(local_addr.ip().into(), local_addr.port())?;
+                    SOCKET_SET.bind_check(IpProtocol::Tcp, local_addr.ip().into(), local_addr.port())?;
                 }
 
                 self.with_smol_socket(|socket| {

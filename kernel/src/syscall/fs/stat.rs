@@ -306,11 +306,12 @@ fn stat_at(dirfd: i32, path: *const c_char, flags: u32) -> AxResult<Kstat> {
     if let Some(ptr) = path.nullable() {
         // Some ABIs use fstatat(fd, "", ..., AT_EMPTY_PATH) for fstat.
         if flags & AT_EMPTY_PATH == 0 || ptr.vm_read()? != 0 {
-            return with_vm_path(ptr, |path| {
+            return crate::mm::with_vm_path_info::<true, _>(ptr, |path, separator| {
                 let cred = current().as_thread().credentials.read().clone();
-                let loc = AccessIdentity::new(&cred, true).lookup_at(
+                let loc = AccessIdentity::new(&cred, true).lookup_existing_at(
                     dirfd,
                     path,
+                    separator,
                     flags & AT_SYMLINK_NOFOLLOW == 0,
                 )?;
                 Ok(metadata_to_kstat(&loc.metadata()?))

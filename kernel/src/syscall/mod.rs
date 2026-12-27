@@ -4,7 +4,7 @@ pub(crate) use fast::{
     complete_short_recv, direct_mem_burst_io, direct_mem_burst_io_args, direct_mem_file_io,
     pin_socket, short_socket_io, socket_io, try_clock_gettime_irq_off, try_complete_irq_off,
     is_untimed_futex_wait, try_futex_irq_off, try_irq_off, try_pselect6_cached_irq_off,
-    try_socket_nonblock_irq_off,
+    try_signal_frame_irq_off, try_socket_nonblock_irq_off,
 };
 mod fs;
 mod io_mpx;

@@ -173,11 +173,12 @@ pub(crate) fn try_anon_syscall(
     }
     let discard = nr == Sysno::madvise as usize && ctx.arg2() as i32 == MADV_DONTNEED as i32;
     if discard {
-        if length <= 64 * 4096 {
-            if let Some(res) = space.try_discard_compact_anon(start, length) {
-                return Some(res.map(|()| 0));
-            }
-        } else {
+        if length <= 256 * 4096
+            && let Some(res) = space.try_discard_compact_anon(start, length)
+        {
+            return Some(res.map(|()| 0));
+        }
+        if length > 64 * 4096 {
             return space.try_sparse_anon_discard(start, length).map(|r| r.map(|()| 0));
         }
     }

@@ -131,6 +131,9 @@ pub struct ThreadSignalManager {
     blocked: AtomicU64,
     /// The stack used by signal handlers
     stack: SpinNoIrq<SignalStack>,
+    // Only set_stack installs a non-default stack. A retired worker that
+    // never called it has no stack state to inspect when being reused.
+    stack_touched: AtomicBool,
 
     has_pending_local: AtomicBool,
     possibly_has_signal: AtomicBool,
@@ -186,6 +189,7 @@ impl ThreadSignalManager {
             pending: SpinNoIrq::new(PendingSignals::default()),
             blocked: AtomicU64::new(0),
             stack: SpinNoIrq::new(SignalStack::default()),
+            stack_touched: AtomicBool::new(false),
 
             has_pending_local: AtomicBool::new(false),
             possibly_has_signal: AtomicBool::new(false),
@@ -223,11 +227,12 @@ impl ThreadSignalManager {
             self.has_pending_local.store(false, Ordering::Relaxed);
         }
         self.blocked.store(0, Ordering::Relaxed);
-        {
+        if self.stack_touched.load(Ordering::Acquire) {
             let mut stack = self.stack.lock();
             if !stack.disabled() {
                 *stack = SignalStack::default();
             }
+            self.stack_touched.store(false, Ordering::Release);
         }
         self.possibly_has_signal.store(false, Ordering::Relaxed);
         let idx = self.child_idx.load(Ordering::Relaxed);
@@ -615,7 +620,9 @@ impl ThreadSignalManager {
 
     /// Sets the signal stack.
     pub fn set_stack(&self, stack: SignalStack) {
-        *self.stack.lock() = stack;
+        let mut current = self.stack.lock();
+        *current = stack;
+        self.stack_touched.store(true, Ordering::Release);
     }
 
     /// Gets current pending signals.

@@ -1387,11 +1387,10 @@ impl DirectMemFile {
             if index == self.runs.len() {
                 if !write || self.runs.try_reserve(1).is_err() { return false; }
                 let pages = size / PAGE_SIZE;
-                let Some(base) = global_allocator().alloc_splittable_pages(pages, UsageKind::PageCache)
-                    else { return false };
-                // SAFETY: exclusive, unpublished allocation. Even an incomplete
-                // user copy must never expose the previous frame contents.
-                unsafe { core::ptr::write_bytes(base as *mut u8, 0, size) };
+                // Zero even the unpublished tail before a fallible user copy.
+                let Some(base) = global_allocator()
+                    .alloc_zeroed_splittable_pages(pages, UsageKind::PageCache)
+                else { return false };
                 self.runs.push(MemRun { base, pages });
             }
             let n = (size - within).min(count - done);

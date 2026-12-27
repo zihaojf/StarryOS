@@ -63,16 +63,13 @@ struct CopyProof {
     rx_epoch: u64,
     tx_mem: alloc::sync::Weak<crate::task::ProcessMemory>,
     rx_mem: alloc::sync::Weak<crate::task::ProcessMemory>,
+    // The two starts and the verified byte count uniquely determine
+    // both page spans, including the partial first and last RX pages.
     tx_va: usize,
-    tx_len: usize,
-    tx_page_start: usize,
-    tx_pages: u8,
+    rx_va: usize,
+    len: usize,
     tx_raw: [u64; PROOF_MAX_TX_PAGES],
     tx_ctrs: [usize; PROOF_MAX_TX_PAGES],
-    rx_va: usize,
-    rx_len: usize,
-    rx_mid_va: usize,
-    rx_mid_pages: u8,
     rx_mid_raw: [u64; PROOF_MAX_MID_PAGES],
     rx_mid_ctrs: [usize; PROOF_MAX_MID_PAGES],
 }
@@ -872,7 +869,11 @@ impl Pipe {
     }
 
     fn try_direct_write(&self, src: &mut IoSrc) -> Option<(axtask::AxTaskRef, AxResult<usize>)> {
-        if !axtask::SINGLE_CPU || src.remaining() < PAGE_SIZE_4K {
+        if !axtask::SINGLE_CPU {
+            return None;
+        }
+        let remaining = src.remaining();
+        if remaining < PAGE_SIZE_4K {
             return None;
         }
         let (reader, rx) = {
@@ -895,7 +896,7 @@ impl Pipe {
             // check. Writable mappings still have to be checked below.
             && let Some(mut aspace) = rx.memory.aspace.try_lock()
         {
-            let total = rx.len.min(src.remaining());
+            let total = rx.len.min(remaining);
             if let Some((tx_va, _)) = src.user_slice()
                 && crate::mm::check_access(tx_va, total).is_ok()
             {
@@ -926,13 +927,8 @@ impl Pipe {
                         let slot = self.shared.copy_proof.lock();
                         slot.as_ref().is_some_and(|p| {
                             p.tx_va == tx_va
-                                && p.tx_len == total
                                 && p.rx_va == rx.va
-                                && p.rx_len == total
-                                && p.rx_mid_va == mid_va
-                                && p.rx_mid_pages as usize == mid_pages
-                                && p.tx_page_start == tx_page_start
-                                && p.tx_pages as usize == tx_pages
+                                && p.len == total
                                 // Both Arcs are live and the Weak handles
                                 // keep their allocation identities reserved.
                                 && p.tx_mem.as_ptr() == Arc::as_ptr(&curr_mem)
@@ -940,12 +936,12 @@ impl Pipe {
                                 && p.tx_epoch == tx_aspace.page_table().verified_epoch()
                                 && p.rx_epoch == aspace.page_table().verified_epoch()
                                 && tx_aspace.verify_readonly_private_4k(
-                                    memory_addr::VirtAddr::from(p.tx_page_start),
+                                    memory_addr::VirtAddr::from(tx_page_start),
                                     &p.tx_raw[..tx_pages],
                                     &p.tx_ctrs[..tx_pages],
                                 )
                                 && aspace.verify_readonly_private_4k(
-                                    memory_addr::VirtAddr::from(p.rx_mid_va),
+                                    memory_addr::VirtAddr::from(mid_va),
                                     &p.rx_mid_raw[..mid_pages],
                                     &p.rx_mid_ctrs[..mid_pages],
                                 )
@@ -1012,6 +1008,23 @@ impl Pipe {
                     // reader can resolve COW in its own address space.
                     *self.shared.copy_proof.lock() = None;
                 } else if !proven_copied {
+                    // The copy below can fault or be preempted. On UP only a
+                    // sole user of each address space can exclude writes by a
+                    // sibling before we publish both read-only mappings. Count
+                    // CLONE_VM owners as well as members of each thread group.
+                    // TX owns the process and local references. RX also has a
+                    // reference in the parked read and one in DirectRx. Any
+                    // extra reference conservatively disables reuse.
+                    let may_record = total >= 16384
+                        && (1..=PROOF_MAX_MID_PAGES).contains(&mid_pages)
+                        && tx_pages <= PROOF_MAX_TX_PAGES
+                        && {
+                            let _guard = kernel_guard::NoPreemptIrqSave::new();
+                            Arc::strong_count(&curr_mem) == 2
+                                && Arc::strong_count(&rx.memory) == 3
+                                && current().as_thread().proc_data.proc.thread_count() == 1
+                                && reader.as_thread().proc_data.proc.thread_count() == 1
+                        };
                     let mut src_ptr = tx_va as *const u8;
                     let mut fault_dst: Option<(memory_addr::PhysAddr, usize)> = None;
                     let ok = crate::mm::access_user_memory(|| {
@@ -1092,11 +1105,7 @@ impl Pipe {
                     }
 
                     // Arm a new proof after a complete verified copy.
-                    if copied == total
-                        && err.is_none()
-                        && (1..=PROOF_MAX_MID_PAGES).contains(&mid_pages)
-                        && tx_pages <= PROOF_MAX_TX_PAGES
-                        && total >= 16384
+                    if may_record && copied == total && err.is_none()
                         && let Some(mut tx_aspace) = curr_mem.aspace.try_lock()
                     {
                         let mut tx_raw = [0u64; PROOF_MAX_TX_PAGES];
@@ -1121,15 +1130,10 @@ impl Pipe {
                                 tx_mem: Arc::downgrade(&curr_mem),
                                 rx_mem: Arc::downgrade(&rx.memory),
                                 tx_va,
-                                tx_len: total,
-                                tx_page_start,
-                                tx_pages: tx_pages as u8,
+                                rx_va: rx.va,
+                                len: total,
                                 tx_raw,
                                 tx_ctrs,
-                                rx_va: rx.va,
-                                rx_len: total,
-                                rx_mid_va: mid_va,
-                                rx_mid_pages: mid_pages as u8,
                                 rx_mid_raw,
                                 rx_mid_ctrs,
                             })

@@ -41,20 +41,18 @@ struct AnonFaultFast {
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
 #[inline(never)]
-unsafe fn refill_anon_ring_dirty(ring_ptr: *mut usize, cap: usize) -> usize {
-    let mut len = 0;
-    while len < cap {
-        let Some((addr, clean)) = axalloc::global_allocator().try_take_anon_page(true) else {
-            break;
-        };
-        let va = VirtAddr::from(addr);
-        if !clean {
-            unsafe { axhal::paging::zero_page_4k(va.as_mut_ptr()) };
-        }
-        unsafe { *ring_ptr.add(len) = axhal::mem::virt_to_phys(va).as_usize() };
-        len += 1;
+fn refill_anon_ring(ring: &mut [usize]) -> usize {
+    // The pool returns direct-map addresses. Never expose a dirty page or
+    // publish the length until every slot has been converted for the fault path.
+    let (count, clean) = axalloc::global_allocator().try_take_cached_anon(ring, 32);
+    for addr in &mut ring[clean..count] {
+        // SAFETY: cache removal transfers exclusive ownership of the full page.
+        unsafe { axhal::paging::zero_page_4k(*addr as *mut u8) };
     }
-    len
+    for addr in &mut ring[..count] {
+        *addr = axhal::mem::virt_to_phys(VirtAddr::from(*addr)).as_usize();
+    }
+    count
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -234,7 +232,7 @@ impl HeapWrites {
     }
 }
 
-/// Authoritative compact descriptor for a small (<= 64 page) private anonymous
+/// Authoritative compact descriptor for a small (up to 1 MiB) private anonymous
 /// 4K mapping. Entries stored in `CompactAnonTable` do NOT exist in
 /// `AddrSpace.areas`; they are materialized into `MemoryArea<Backend::Cow>`
 /// only on complex operations (fork, partial edit, non-fast lookup).
@@ -325,7 +323,7 @@ pub struct AddrSpace {
     guard_vma_count: usize,
     /// Direct-mapped cache mapping immutable `CowFrames` batch IDs to validated
     /// runs within the current `pt.verified_epoch()`.
-    staged_id_cache: [(usize, u64, usize, bool, u64); 16],
+    staged_id_cache: [(usize, u64, usize, u64); 16],
 }
 
 impl AddrSpace {
@@ -391,7 +389,7 @@ impl AddrSpace {
             file_window: 4,
             fresh_anon: None,
             guard_vma_count: 0,
-            staged_id_cache: [(0, 0, 0, false, 0); 16],
+            staged_id_cache: [(0, 0, 0, 0); 16],
         })
     }
 
@@ -551,7 +549,7 @@ impl AddrSpace {
         self.materialize_compact_range_slow(0, usize::MAX)
     }
 
-    /// Authoritative fast-path `mmap` for small (<= 64 page) unhinted private
+    /// Authoritative fast-path `mmap` for small (up to 1 MiB) unhinted private
     /// anonymous 4K mappings. Inserts directly into `self.compact` without
     /// creating a `CowBackend`, `MemoryArea`, or touching `self.areas`.
     #[inline]
@@ -560,7 +558,7 @@ impl AddrSpace {
         size: usize,
         flags: MappingFlags,
     ) -> Option<AxResult<VirtAddr>> {
-        if size == 0 || size > 64 * PAGE_SIZE_4K {
+        if size == 0 || size > 256 * PAGE_SIZE_4K {
             return None;
         }
         let align = if cfg!(target_arch = "loongarch64") && size >= 16384 {
@@ -620,7 +618,8 @@ impl AddrSpace {
         let end = s.checked_add(size)?;
         let idx = self.compact.find_idx(s)?;
         let e = &mut self.compact.entries[idx];
-        if size == 0 || !start.is_aligned_4k() {
+        // A resident mapping must go through normal PTE permission updates.
+        if e.dirty || size == 0 || !start.is_aligned_4k() {
             return None;
         }
         if s > e.start
@@ -644,6 +643,59 @@ impl AddrSpace {
         None
     }
 
+    // Never reclaim more than 64 pages in one IRQ-off syscall. Check
+    // sparsity while holding the address space lock. If more than one
+    // window is required, fall back before editing the first PTE.
+    #[inline]
+    fn try_discard_compact_irq(
+        &mut self,
+        start: VirtAddr,
+        end: VirtAddr,
+        dirty: bool,
+    ) -> Option<AxResult> {
+        const WINDOW: usize = 64 * PAGE_SIZE_4K;
+        let mut range = VirtAddrRange::new(start, end);
+        if dirty && range.size() > WINDOW {
+            if let Some((first, run_end)) = self.pt.next_occupied_run(start, end) {
+                range.start = first;
+                if end - first > WINDOW {
+                    range.end = first + WINDOW;
+                    if run_end > range.end || self.pt.next_occupied_run(range.end, end).is_some() {
+                        return None;
+                    }
+                }
+            } else {
+                range.start = end;
+            }
+        }
+        anon_fault_disarm();
+        if !dirty || range.is_empty() {
+            return Some(Ok(()));
+        }
+        Some(backend::cow::CowBackend::discard_small_anon_range(
+            range,
+            &mut self.pt.cursor(),
+        ))
+    }
+
+    // Teardown only. Compact mappings have 4 KiB pages. Limit scratch space and
+    // complete each shootdown before returning those frames to the allocator.
+    fn discard_compact_pages(
+        mut range: VirtAddrRange,
+        cursor: &mut axhal::paging::PageTableCursor,
+    ) -> AxResult {
+        const WINDOW: usize = 64 * PAGE_SIZE_4K;
+        while range.size() > WINDOW {
+            let next = range.start + WINDOW;
+            backend::cow::CowBackend::discard_small_anon_range(
+                VirtAddrRange::new(range.start, next),
+                cursor,
+            )?;
+            range = VirtAddrRange::new(next, range.end);
+        }
+        backend::cow::CowBackend::discard_small_anon_range(range, cursor)
+    }
+
     /// Authoritative `madvise(MADV_DONTNEED)` for a `CompactAnon` entry.
     /// Reclaims any resident pages without materializing into `self.areas`.
     #[inline]
@@ -659,16 +711,11 @@ impl AddrSpace {
         if end > e.end {
             return None;
         }
-        anon_fault_disarm();
-        let res = if e.dirty {
-            backend::cow::CowBackend::discard_small_anon_range(
-                VirtAddrRange::new(VirtAddr::from(s), VirtAddr::from(end)),
-                &mut self.pt.cursor(),
-            )
-        } else {
-            Ok(())
-        };
-        if s == e.start && end == e.end {
+        if !start.is_aligned_4k() {
+            return None;
+        }
+        let res = self.try_discard_compact_irq(start, VirtAddr::from(end), e.dirty)?;
+        if res.is_ok() && s == e.start && end == e.end {
             self.compact.entries[idx].dirty = false;
         }
         self.compact.last = idx;
@@ -689,21 +736,16 @@ impl AddrSpace {
         if e.start != s || e.end != end {
             return None;
         }
-        anon_fault_disarm();
-        let res = if e.dirty {
-            backend::cow::CowBackend::discard_small_anon_range(
-                VirtAddrRange::new(VirtAddr::from(s), VirtAddr::from(end)),
-                &mut self.pt.cursor(),
-            )
-        } else {
-            Ok(())
-        };
+        let res = self.try_discard_compact_irq(start, VirtAddr::from(end), e.dirty)?;
+        if res.is_err() {
+            return Some(res);
+        }
         self.compact.entries.remove(idx);
         self.compact.last = idx.saturating_sub(1);
         // An exact removal adjoining the reserved free tail leaves one
         // contiguous gap. Never extend across padding, a failed unmap,
         // a newly installed mapping or a still-live compact neighbour.
-        if res.is_ok() && end == self.compact.gap_start && end <= self.compact.gap_end {
+        if end == self.compact.gap_start && end <= self.compact.gap_end {
             self.compact.gap_start = s;
         }
         self.mmap_hint = self.mmap_hint.min(start);
@@ -1060,10 +1102,13 @@ impl AddrSpace {
         let addr = start.as_usize();
         let count = frames.len();
         let epoch = self.pt.verified_epoch();
+        // The length of a slice of machine words always fits in one fewer
+        // bit. Keep the direction in the low bit, with no padding per slot.
+        let count_dir = (count << 1) | usize::from(rx);
         let idx = ((addr >> 12) ^ (batch_id as usize) ^ (rx as usize)) & 15;
         if batch_id != 0 {
-            let (va, id, n, r, ep) = self.staged_id_cache[idx];
-            if ep == epoch && id == batch_id && va == addr && n == count && r == rx {
+            let (va, id, key, ep) = self.staged_id_cache[idx];
+            if ep == epoch && id == batch_id && va == addr && key == count_dir {
                 return true;
             }
         }
@@ -1071,7 +1116,7 @@ impl AddrSpace {
             return false;
         }
         if batch_id != 0 && self.pt.is_private_leaf_4k(start, count) {
-            self.staged_id_cache[idx] = (addr, batch_id, count, rx, epoch);
+            self.staged_id_cache[idx] = (addr, batch_id, count_dir, epoch);
         }
         true
     }
@@ -1716,7 +1761,7 @@ impl AddrSpace {
             let mut cursor = self.pt.cursor();
             for e in entries {
                 if e.dirty {
-                    let _ = backend::cow::CowBackend::discard_small_anon_range(
+                    let _ = Self::discard_compact_pages(
                         VirtAddrRange::new(VirtAddr::from(e.start), VirtAddr::from(e.end)),
                         &mut cursor,
                     );
@@ -1910,15 +1955,9 @@ impl AddrSpace {
             }
             let mut len = core::ptr::read_volatile(&raw const (*fast).ring_len);
             if len == 0 {
-                let mut tmp = [0usize; RING_CAP];
-                let got = axalloc::global_allocator().take_clean_anon(&mut tmp, false);
-                for &va in &tmp[..got] {
-                    *ring_ptr.add(len) = axhal::mem::virt_to_phys(VirtAddr::from(va)).as_usize();
-                    len += 1;
-                }
-                if len == 0 {
-                    len = refill_anon_ring_dirty(ring_ptr, 32);
-                }
+                // This is a UP, IRQ-off refill of an empty ring. No consumer
+                // can read a slot during the temporary direct-map view.
+                len = refill_anon_ring(&mut *core::ptr::addr_of_mut!(ANON_RING));
                 core::ptr::write_volatile(&raw mut (*fast).ring_ptr, ring_ptr as usize);
                 core::ptr::write_volatile(&raw mut (*fast).ring_len, len);
             }
@@ -2130,7 +2169,24 @@ impl AddrSpace {
 
                         // A ragged edge cannot form a large translation. Never
                         // allocate a whole physical block to fill just its tail.
-                        let mapped = full && self.pt.query(fault_page).is_ok();
+                        let existing = if full { self.pt.query(fault_page).ok() } else { None };
+                        // A protection fault on a shared leaf proves only this
+                        // page is being written. Leave its neighbours shared.
+                        // Reuse the translation already fetched by the planner.
+                        if let Some((pa, perm, PageSize::Size4K)) = existing
+                            && !perm.contains(MappingFlags::WRITE)
+                        {
+                            if let Err(err) = cow.handle_cow_fault(
+                                fault_page, pa, PageSize::Size4K, flags, &mut self.pt.cursor(),
+                            ) {
+                                warn!("Failed to resolve COW for {vaddr:?} ({flags:?}): {err}");
+                                return false;
+                            }
+                            crate::profile::inc_pf_cow();
+                            self.note_anon_run(fault_page, 1, sequential, true);
+                            return true;
+                        }
+                        let mapped = existing.is_some();
                         let initial_heap = area.start().as_usize() == crate::config::USER_HEAP_BASE;
                         // A brk extension can enlarge the initial VMA before its first
                         // write. Keep the initial heap's grouping policy in that prefix.

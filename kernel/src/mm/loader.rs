@@ -4,7 +4,7 @@ use alloc::{borrow::ToOwned, string::String, vec, vec::Vec};
 use core::{cell::RefCell, ffi::CStr, iter};
 
 use axerrno::{AxError, AxResult};
-use axfs::{CachedFile, FS_CONTEXT, FileBackend};
+use axfs::{CachedFile, FS_CONTEXT};
 use axfs_ng_vfs::Location;
 use axhal::{
     mem::virt_to_phys,
@@ -22,8 +22,8 @@ use uluru::LRUCache;
 use crate::{
     config::{USER_SPACE_BASE, USER_SPACE_SIZE},
     mm::aspace::{
-        AddrSpace, Backend, ELF_WS_RO_CAP, ELF_WS_RW_CAP, ElfEntryPage, ElfPages, ElfWsPage,
-        SharedElfWorkingSet, install_elf_ro_ws, install_elf_rw_ws,
+        AddrSpace, Backend, ELF_WS_RO_CAP, ELF_WS_RW_CAP, ElfEntryPage, ElfLoadSource, ElfPages,
+        ElfWsPage, SharedElfWorkingSet, install_elf_ro_ws, install_elf_rw_ws,
     },
 };
 
@@ -137,21 +137,16 @@ fn map_elf<'a>(
         let seg_flags = mapping_flags(ph.flags);
         let ro_shared = !ph.flags.is_write() && seg_pad == 0;
 
-        // Note that `offset` might not be aligned to 4K here, and it's
-        // backend's responsibility to properly handle it.
-        let backend = Backend::new_cow(
+        // Each slot is indexed by PT_LOAD order in the immutable headers.
+        // The alignment check above ties ro_shared to the file offset.
+        let backend = Backend::new_elf_cow(
             seg_start,
-            PageSize::Size4K,
-            FileBackend::Cached(cache.clone()),
-            ph.offset,
-            Some(ph.offset + ph.file_size),
-        )
-        .with_elf_ws(ws.clone());
-        let backend = if ro_shared {
-            backend.with_elf_pages(entry.borrow_pages().clone())
-        } else {
-            backend
-        };
+            entry.borrow_sources().get(segs.len()),
+            cache,
+            (ph.offset, ph.offset + ph.file_size),
+            ws,
+            ro_shared.then(|| entry.borrow_pages()),
+        );
         uspace.map(
             seg_start.align_down_4k(),
             seg_align_size,
@@ -295,6 +290,9 @@ fn map_elf_error(err: &'static str) -> AxError {
 
 #[self_referencing]
 struct ElfCacheEntry {
+    // Bound retained sources independent of a file's program header count.
+    // Later segments use the same constructor without retaining a slot.
+    sources: [ElfLoadSource; 4],
     pages: ElfPages,
     ws: SharedElfWorkingSet,
     entry_page: RefCell<[Option<ElfEntryPage>; 4]>,
@@ -314,6 +312,7 @@ impl ElfCacheEntry {
         let read = cache.read_at(&mut data[..], 0)?;
         data.truncate(read);
         let mut entry = match ElfCacheEntry::try_new_or_recover::<AxError>(
+            Default::default(),
             Default::default(),
             Default::default(),
             RefCell::new(Default::default()),
