@@ -71,6 +71,14 @@ pub fn sys_futex(
         // WAIT_BITSET is the only implemented operation with a clock selector.
         return Err(AxError::from(LinuxError::ENOSYS));
     }
+    // Atomic futex words must be naturally aligned before reading the
+    // value or deriving a key, including on a fast-path fallback.
+    if matches!(command, FUTEX_WAIT | FUTEX_WAIT_BITSET | FUTEX_WAKE | FUTEX_WAKE_BITSET
+        | FUTEX_REQUEUE | FUTEX_CMP_REQUEUE) && !uaddr.is_aligned()
+        || matches!(command, FUTEX_REQUEUE | FUTEX_CMP_REQUEUE) && !uaddr2.is_aligned()
+    {
+        return Err(AxError::InvalidInput);
+    }
     let bitset = match command {
         FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET if value3 == 0 => return Err(AxError::InvalidInput),
         FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET => value3,

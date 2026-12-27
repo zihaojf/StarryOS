@@ -80,10 +80,15 @@ impl UserContext {
     pub unsafe fn run_irq_off(&mut self) -> ReturnReason {
         debug_assert!(!crate::asm::irqs_enabled());
         extern "C" {
-            fn enter_user(uctx: &mut UserContext);
+            fn enter_user(uctx: &mut UserContext) -> usize;
         }
 
-        unsafe { enter_user(self) };
+        // A fault while probing a syscall argument can replace ESTAT.
+        // The entry path returns a nonzero marker for the saved syscall.
+        if unsafe { enter_user(self) } != 0 {
+            self.era += 4;
+            return ReturnReason::Syscall;
+        }
 
         let estat = estat::read();
 

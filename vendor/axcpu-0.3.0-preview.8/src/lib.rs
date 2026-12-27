@@ -15,7 +15,7 @@ pub mod trap;
 #[cfg(feature = "uspace")]
 mod uspace_common;
 
-/// One 64-byte slot for the 4-way direct-mapped (`region & 3`) anonymous
+/// One 64-byte slot for the 8-way direct-mapped (`region & 7`) anonymous
 /// store page-fault fast cache.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -32,8 +32,10 @@ pub struct AnonLeafSlot {
     pub dirty_ptr: usize,
     /// Precomputed hardware leaf PTE attribute bits for `pa = 0`.
     pub pte_flags: usize,
-    /// Padding to 64 bytes for shift-only indexing in `trap.S`.
-    pub _pad: [usize; 2],
+    /// LoongArch only: another checked interval sharing this leaf and flags.
+    pub alt_start: usize,
+    /// Exclusive end, or zero when the second interval is empty.
+    pub alt_end: usize,
 }
 
 impl AnonLeafSlot {
@@ -44,7 +46,8 @@ impl AnonLeafSlot {
         leaf_ptr: 0,
         dirty_ptr: 0,
         pte_flags: 0,
-        _pad: [0; 2],
+        alt_start: 0,
+        alt_end: 0,
     };
 }
 
@@ -82,6 +85,8 @@ pub struct SigmaskFast {
     pub blocked_ptr: usize,
     /// Pointer to `ThreadSignalManager::has_pending_local: AtomicBool`.
     pub pending_ptr: usize,
+    /// Pointer to the process-wide pending signal hint, kept alive by the thread.
+    pub process_pending_ptr: usize,
 }
 
 /// Global single-CPU state read by `trap.S` on `rt_sigprocmask` (135).
@@ -90,6 +95,7 @@ pub static mut AXCPU_SIGMASK_FAST: SigmaskFast = SigmaskFast {
     valid: 0,
     blocked_ptr: 0,
     pending_ptr: 0,
+    process_pending_ptr: 0,
 };
 
 /// Disarm the in-assembly anonymous store page-fault fast path.

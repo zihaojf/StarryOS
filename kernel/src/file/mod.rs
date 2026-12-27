@@ -296,10 +296,22 @@ pub type SharedFileTable = Arc<RwLock<FileTable>>;
 pub(crate) unsafe fn local_descriptor<T>(
     fd: i32, op: impl FnOnce(&DescriptorFile) -> T,
 ) -> Option<T> {
+    // SAFETY: forward the same local, nonblocking descriptor borrow.
+    unsafe { local_thread_descriptor(current().as_thread(), fd, op) }
+}
+
+/// Reuse the user loop's thread handle. The table itself is looked up
+/// anew because a task may unshare it or a sibling may reuse the fd.
+///
+/// # Safety
+/// As for local_descriptor, on the current thread only.
+#[inline]
+pub(crate) unsafe fn local_thread_descriptor<T>(
+    thread: &crate::task::Thread, fd: i32, op: impl FnOnce(&DescriptorFile) -> T,
+) -> Option<T> {
     debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
     use core::sync::atomic::Ordering;
-    let curr = current();
-    let outer = &curr.as_thread().file_table;
+    let outer = &thread.file_table;
     if outer.writer_count() != 0 { return None; }
     core::sync::atomic::compiler_fence(Ordering::Acquire);
     let inner = unsafe { &*outer.as_mut_ptr() };
@@ -308,12 +320,18 @@ pub(crate) unsafe fn local_descriptor<T>(
     unsafe { &*inner.as_mut_ptr() }.get(fd as usize).map(|entry| op(&entry.inner))
 }
 
+/// # Safety
+/// Use the running thread at a UP syscall boundary with IRQs and preemption
+/// disabled. As in local_thread_descriptor, the callback must not block,
+/// re-enter the descriptor table or retain references beyond this borrow.
 #[inline]
-pub(crate) unsafe fn with_local_files<T>(op: impl FnOnce(&FileTable) -> T) -> Option<T> {
+pub(crate) unsafe fn with_local_files<T>(
+    thread: &crate::task::Thread,
+    op: impl FnOnce(&FileTable) -> T,
+) -> Option<T> {
     debug_assert!(axtask::SINGLE_CPU && !axhal::asm::irqs_enabled());
     use core::sync::atomic::Ordering;
-    let curr = current();
-    let outer = &curr.as_thread().file_table;
+    let outer = &thread.file_table;
     if outer.writer_count() != 0 { return None; }
     core::sync::atomic::compiler_fence(Ordering::Acquire);
     let inner = unsafe { &*outer.as_mut_ptr() };
@@ -344,8 +362,9 @@ pub(crate) unsafe fn with_local_files_mut<T>(
 /// # Safety
 /// Call at syscall entry on the current thread with no active table borrows.
 #[inline]
-pub(crate) unsafe fn try_close_ephemeral_irq_off(
+pub(crate) unsafe fn try_close_irq_off(
     thread: &crate::task::Thread, fd: i32, guard: &kernel_guard::NoPreemptIrqSave,
+    release: Option<&mut Option<FileDescriptor>>,
 ) -> Option<AxResult<isize>> {
     if !axtask::SINGLE_CPU { return None; }
     // SAFETY: synchronous close at syscall entry. Only inspect the entry
@@ -353,8 +372,13 @@ pub(crate) unsafe fn try_close_ephemeral_irq_off(
     let removed = unsafe {
         with_local_files_mut(thread, guard, |inner| {
             let Some(entry) = inner.get(fd as usize) else { return Some(None) };
-            if !matches!(&entry.inner, DescriptorFile::Ephemeral(file) if file.can_close_local()) {
-                return None;
+            match &entry.inner {
+                DescriptorFile::Ephemeral(file) if file.can_close_local() => {}
+                // A low slot never shrinks the vector or scans trailing holes.
+                // Only the outer syscall loop can release a full file with
+                // IRQs enabled, after this exclusive borrow ends.
+                DescriptorFile::Fs(_) if fd < 16 && release.as_ref().is_some_and(|s| s.is_none()) => {}
+                _ => return None,
             }
             Some(inner.remove(fd as usize))
         })
@@ -362,8 +386,10 @@ pub(crate) unsafe fn try_close_ephemeral_irq_off(
     if removed.is_none() { return Some(Err(AxError::BadFileDescriptor)); }
     if let Some(FileDescriptor { inner: DescriptorFile::Ephemeral(file), .. }) = removed {
         file.drop_irq_off();
+    } else if let Some(out) = release {
+        *out = removed;
     } else {
-        drop(removed);
+        unreachable!("only ephemeral closes can complete without a release slot");
     }
     Some(Ok(0))
 }

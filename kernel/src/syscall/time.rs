@@ -161,7 +161,7 @@ pub fn sys_setitimer(
     thr.real_timer_armed
         .store(real_armed, core::sync::atomic::Ordering::Relaxed);
     if ty == ITimerType::Real {
-        crate::task::arm_real_timer(&curr, remained);
+        crate::task::arm_real_timer(&curr, remained, true);
     }
 
     if let Some(old_value) = old_value.nullable() {

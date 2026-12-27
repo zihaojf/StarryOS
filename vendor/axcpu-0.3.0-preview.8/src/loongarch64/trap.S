@@ -78,10 +78,14 @@ exception_entry_base:
     lu12i.w $t1, 0x40
     ori     $t1, $t1, 0x100
     andn    $t3, $t3, $t1
-    // If unblocking a bit while has_pending_local != 0, let Rust handle it.
+    // A newly unblocked signal may be on either queue. Retry in Rust
+    // before committing the mask or writing the old mask to user memory.
     andn    $t1, $t5, $t3
     beqz    $t1, 22f
     ld.d    $t1, $t0, 16       // pending_ptr
+    ld.bu   $t1, $t1, 0
+    bnez    $t1, .Lbase_sigmask_fault
+    ld.d    $t1, $t0, 24       // process_pending_ptr
     ld.bu   $t1, $t1, 0
     bnez    $t1, .Lbase_sigmask_fault
 22:
@@ -109,14 +113,20 @@ exception_entry_base:
     csrwr   $sp, KSAVE_KSP
     ertn
 .Lbase_sigmask_fault:
+    // A nested user-copy fault overwrites ESTAT. The original user SP,
+    // PRMD and ERA are already in the frame and KSAVE_KSP is zero.
+    // Complete that frame and use the same syscall marker as enter_user_fast.
     move    $sp, $t2
-    LDD     $t0, $sp, 32
-    csrwr   $t0, LA_CSR_PRMD
-    LDD     $t0, $sp, 33
-    csrwr   $t0, LA_CSR_ERA
-    LDD     $t0, $sp, 3
-    csrwr   $t0, KSAVE_KSP
-    b       .Lbase_anon_miss
+    LDD     $t2, $sp, 14
+    LDD     $t3, $sp, 15
+    LDD     $t4, $sp, 16
+    LDD     $t5, $sp, 17
+    PUSH_GENERAL_REGS_NO_T0_T1
+    move    $t0, $sp
+    LDD     $sp, $t0, 0
+    STD     $r0, $t0, 0
+    addi.d  $a0, $zero, 1
+    b       .Lpop_kernel_regs
 .pushsection __ex_table, "a"
 .balign 8
 .quad 201b, .Lbase_sigmask_fault
@@ -150,9 +160,10 @@ exception_entry_base:
     bne     $t2, $t4, .Lbase_anon_miss
     // Check slot.vma_start <= badv < slot.vma_end.
     ld.d    $t2, $t5, 0
-    bltu    $t1, $t2, .Lbase_anon_miss
+    bltu    $t1, $t2, .Lbase_anon_alt
     ld.d    $t2, $t5, 8
-    bgeu    $t1, $t2, .Lbase_anon_miss
+    bgeu    $t1, $t2, .Lbase_anon_alt
+.Lbase_anon_in_range:
     // Check leaf_ptr[idx] == 0.
     srli.d  $t2, $t1, 12
     andi    $t2, $t2, 511
@@ -196,6 +207,13 @@ exception_entry_base:
     LDD     $t5, $sp, 17
     csrwr   $sp, KSAVE_KSP
     ertn
+.Lbase_anon_alt:
+    // A second disjoint VMA may share this leaf and its permissions.
+    // An empty alternate has end == 0 and can never match.
+    ld.d    $t2, $t5, 56
+    bgeu    $t1, $t2, .Lbase_anon_miss
+    ld.d    $t2, $t5, 48
+    bgeu    $t1, $t2, .Lbase_anon_in_range
 .Lbase_anon_miss:
     LDD     $t2, $sp, 14
     LDD     $t3, $sp, 15
@@ -246,12 +264,11 @@ exception_entry_unlink:
     srli.d  $t2, $t2, 38
     bnez    $t2, .Lfast_call
     // From here a0 == -100 and a2 == 0 are guaranteed; reuse a0/a2 as scratch.
-    STD     $t3, $sp, 15
-    STD     $t4, $sp, 16
-    STD     $t5, $sp, 17
-    LDD     $t3, $t0, 13
-    LDD     $t4, $t0, 14
-    bgeu    $t3, $t4, .Lfast_unlink_bail
+    // The next slot lies in the live, pinned arena. Check the limit
+    // before any user load. A retired view has next_slot == end_slot.
+    LDD     $a0, $t0, 13
+    LDD     $a2, $t0, 14
+    bgeu    $a0, $a2, .Lfast_unlink_bail
     // Switch to kernel stack without touching ERA/PRMD until hit commit.
     csrrd   $t2, KSAVE_KSP
     csrwr   $r0, KSAVE_KSP
@@ -276,63 +293,73 @@ exception_entry_unlink:
     bnez    $a0, .Lfast_unlink_fault
     b       .Lfast_unl_last
 .Lfast_unl_p6:
-116: ld.d   $t4, $a1, 40
-    LDD     $t5, $t0, 27
-    bne     $t4, $t5, .Lfast_unlink_fault
+116: ld.d   $t1, $a1, 40
+    LDD     $a2, $t0, 27
+    bne     $t1, $a2, .Lfast_unlink_fault
 .Lfast_unl_p5:
-115: ld.d   $t4, $a1, 32
-    LDD     $t5, $t0, 26
-    bne     $t4, $t5, .Lfast_unlink_fault
+115: ld.d   $t1, $a1, 32
+    LDD     $a2, $t0, 26
+    bne     $t1, $a2, .Lfast_unlink_fault
 .Lfast_unl_p4:
-114: ld.d   $t4, $a1, 24
-    LDD     $t5, $t0, 25
-    bne     $t4, $t5, .Lfast_unlink_fault
+114: ld.d   $t1, $a1, 24
+    LDD     $a2, $t0, 25
+    bne     $t1, $a2, .Lfast_unlink_fault
 .Lfast_unl_p3:
-113: ld.d   $t4, $a1, 16
-    LDD     $t5, $t0, 24
-    bne     $t4, $t5, .Lfast_unlink_fault
+113: ld.d   $t1, $a1, 16
+    LDD     $a2, $t0, 24
+    bne     $t1, $a2, .Lfast_unlink_fault
 .Lfast_unl_p2:
-112: ld.d   $t4, $a1, 8
-    LDD     $t5, $t0, 23
-    bne     $t4, $t5, .Lfast_unlink_fault
+112: ld.d   $t1, $a1, 8
+    LDD     $a2, $t0, 23
+    bne     $t1, $a2, .Lfast_unlink_fault
 .Lfast_unl_p1:
-111: ld.d   $t4, $a1, 0
-    LDD     $t5, $t0, 22
-    bne     $t4, $t5, .Lfast_unlink_fault
+111: ld.d   $t1, $a1, 0
+    LDD     $a2, $t0, 22
+    bne     $t1, $a2, .Lfast_unlink_fault
 .Lfast_unl_last:
     add.d   $t1, $a1, $a0
 .Lfast_unl_last_ptr:
-12: ld.d    $t4, $t1, 0
-    LDD     $a0, $t0, 20
-    beqz    $a0, .Lfast_unl_cmp
-    // Check partial prefix bytes in word t4 against precomputed tail_word (slot 16).
-    // Keep t1 = a1 + tail_off intact for optional cross-word load 8(t1), and keep a0 = shift.
-    LDD     $t5, $t0, 21
-    and     $t5, $t4, $t5
-    LDD     $a2, $t0, 16
-    bne     $t5, $a2, .Lfast_unlink_fault
-    srl.d   $t4, $t4, $a0
-    // Precomputed rshift = (shift > 40) ? (64 - shift) : 0 (slot 17).
-    LDD     $a0, $t0, 17
-    beqz    $a0, .Lfast_unl_cmp
-13: ld.d    $t5, $t1, 8
-    sll.d   $t5, $t5, $a0
-    or      $t4, $t4, $t5
+12: ld.d    $a0, $t1, 0
+    LDD     $a2, $t0, 20
+    beqz    $a2, .Lfast_unl_cmp
+    // XOR cancels the expected prefix without changing the leaf bits.
+    LDD     $t1, $t0, 16
+    xor     $a0, $a0, $t1
+    LDD     $t1, $t0, 21
+    and     $t1, $a0, $t1
+    bnez    $t1, .Lfast_unlink_fault
+    srl.d   $a0, $a0, $a2
+    LDD     $a2, $t0, 17
+    beqz    $a2, .Lfast_unl_cmp
+    // Do not cross the page if a one-byte leaf and its NUL
+    // already fit in the final two bytes of the first word.
+    andi    $t1, $a0, 255
+    beqz    $t1, .Lfast_unlink_fault
+    addi.d  $t1, $a2, -16
+    bnez    $t1, .Lfast_unl_cross
+    srli.d  $t1, $a0, 8
+    beqz    $t1, .Lfast_unl_cmp
+.Lfast_unl_cross:
+    LDD     $t1, $t0, 15
+    add.d   $t1, $a1, $t1
+13: ld.d    $t1, $t1, 8
+    sll.d   $t1, $t1, $a2
+    or      $a0, $a0, $t1
 .Lfast_unl_cmp:
-    // t3 still holds cursor from header check; slot_ptr = files_ptr + (cursor << 4).
-    LDD     $t1, $t0, 12
-    slli.d  $a0, $t3, 4
-    add.d   $t1, $t1, $a0
-    ld.d    $a0, $t1, 0
-    beqz    $a0, .Lfast_unlink_fault
-    bne     $a0, $t4, .Lfast_unl_norm
+    LDD     $t1, $t0, 13
+    ld.d    $a2, $t1, 0
+    beqz    $a2, .Lfast_unlink_fault
+    // Never accept a NUL introduced by shifting a partial word.
+    LDD     $t1, $t0, 18
+    bgeu    $a2, $t1, .Lfast_unlink_fault
+    bne     $a2, $a0, .Lfast_unl_norm
 .Lfast_unl_seq_hit:
+    LDD     $t1, $t0, 13
     st.d    $zero, $t1, 0
-    addi.d  $t3, $t3, 1
-    STD     $t3, $t0, 13
+    addi.d  $t1, $t1, 16
+    STD     $t1, $t0, 13
     move    $sp, $t2
-    move    $t0, $sp
-    csrwr   $t0, KSAVE_KSP
+    csrwr   $t2, KSAVE_KSP
     csrrd   $t0, LA_CSR_ERA
     addi.d  $t0, $t0, 4
     csrwr   $t0, LA_CSR_ERA
@@ -341,23 +368,20 @@ exception_entry_unlink:
     LDD     $t0, $sp, 12
     LDD     $t1, $sp, 13
     LDD     $t2, $sp, 14
-    LDD     $t3, $sp, 15
-    LDD     $t4, $sp, 16
-    LDD     $t5, $sp, 17
     LDD     $sp, $sp, 3
     ertn
 .Lfast_unl_norm:
-    // Fast NUL-terminated match for 1-2 byte short names (ignores garbage after NUL).
-    srli.d  $t5, $a0, 8
-    beqz    $t5, .Lfast_unl_norm1
-    srli.d  $t5, $a0, 16
-    bnez    $t5, .Lfast_unlink_fault
-    bstrpick.d $t5, $t4, 23, 0
-    beq     $a0, $t5, .Lfast_unl_seq_hit
-    b       .Lfast_unlink_fault
+    // Ignore bytes *after* the checked NUL only.
+    srli.d  $t1, $a2, 8
+    beqz    $t1, .Lfast_unl_norm1
+    srli.d  $t1, $a2, 16
+    bnez    $t1, .Lfast_unlink_fault
+    bstrpick.d $a0, $a0, 23, 0
+    b       .Lfast_unl_norm_done
 .Lfast_unl_norm1:
-    bstrpick.d $t5, $t4, 15, 0
-    beq     $a0, $t5, .Lfast_unl_seq_hit
+    bstrpick.d $a0, $a0, 15, 0
+.Lfast_unl_norm_done:
+    beq     $a2, $a0, .Lfast_unl_seq_hit
 .Lfast_unlink_fault:
     move    $sp, $t2
     LDD     $t0, $sp, 3
@@ -365,9 +389,6 @@ exception_entry_unlink:
 .Lfast_unlink_bail:
     addi.d  $a0, $zero, -100
     move    $a2, $zero
-    LDD     $t3, $sp, 15
-    LDD     $t4, $sp, 16
-    LDD     $t5, $sp, 17
     LDD     $t1, $sp, 0
     b       .Lfast_call
 .pushsection __ex_table, "a"
@@ -383,7 +404,7 @@ exception_entry_unlink:
 .popsection
 
 .macro DEFINE_UNLINK_TAIL_VECTOR name, tail_off
-.balign 64
+.balign 4096
 \name:
     csrwr   $sp, KSAVE_KSP
     bnez    $sp, 91f
@@ -412,51 +433,50 @@ exception_entry_unlink:
     bltu    $t2, $a1, .Lfast_call
     srli.d  $t2, $t2, 38
     bnez    $t2, .Lfast_call
-    STD     $t3, $sp, 15
-    STD     $t4, $sp, 16
-    STD     $t5, $sp, 17
-    LDD     $t3, $t0, 13
-    LDD     $t4, $t0, 14
-    bgeu    $t3, $t4, .Lfast_unlink_bail
+    // The next slot lies in the live, pinned arena. Check the limit
+    // before any user load. A retired view has next_slot == end_slot.
+    LDD     $a0, $t0, 13
+    LDD     $a2, $t0, 14
+    bgeu    $a0, $a2, .Lfast_unlink_bail
     csrrd   $t2, KSAVE_KSP
     csrwr   $r0, KSAVE_KSP
     STD     $t2, $sp, 3
     move    $t2, $sp
     move    $sp, $t1
-    addi.d  $t1, $a1, \tail_off
     .if \tail_off == 40
-92: ld.d    $t4, $a1, 32
-    LDD     $t5, $t0, 26
-    bne     $t4, $t5, .Lfast_unlink_fault
+92: ld.d    $a0, $a1, 32
+    LDD     $a2, $t0, 26
+    bne     $a0, $a2, .Lfast_unlink_fault
     .pushsection __ex_table, "a"
     .balign 8
     .quad 92b, .Lfast_unlink_fault
     .popsection
     .endif
     .if \tail_off >= 32
-93: ld.d    $t4, $a1, 24
-    LDD     $t5, $t0, 25
-    bne     $t4, $t5, .Lfast_unlink_fault
+93: ld.d    $a0, $a1, 24
+    LDD     $a2, $t0, 25
+    bne     $a0, $a2, .Lfast_unlink_fault
     .pushsection __ex_table, "a"
     .balign 8
     .quad 93b, .Lfast_unlink_fault
     .popsection
     .endif
-94: ld.d    $t4, $a1, 16
-    LDD     $t5, $t0, 24
-    bne     $t4, $t5, .Lfast_unlink_fault
-95: ld.d    $t4, $a1, 8
-    LDD     $t5, $t0, 23
-    bne     $t4, $t5, .Lfast_unlink_fault
-96: ld.d    $t4, $a1, 0
-    LDD     $t5, $t0, 22
-    bne     $t4, $t5, .Lfast_unlink_fault
+94: ld.d    $a0, $a1, 16
+    LDD     $a2, $t0, 24
+    bne     $a0, $a2, .Lfast_unlink_fault
+95: ld.d    $a0, $a1, 8
+    LDD     $a2, $t0, 23
+    bne     $a0, $a2, .Lfast_unlink_fault
+96: ld.d    $a0, $a1, 0
+    LDD     $a2, $t0, 22
+    bne     $a0, $a2, .Lfast_unlink_fault
     .pushsection __ex_table, "a"
     .balign 8
     .quad 94b, .Lfast_unlink_fault
     .quad 95b, .Lfast_unlink_fault
     .quad 96b, .Lfast_unlink_fault
     .popsection
+    addi.d  $t1, $a1, \tail_off
     b       .Lfast_unl_last_ptr
 .endm
 
@@ -464,7 +484,7 @@ DEFINE_UNLINK_TAIL_VECTOR exception_entry_unlink_p3, 24
 DEFINE_UNLINK_TAIL_VECTOR exception_entry_unlink_p4, 32
 DEFINE_UNLINK_TAIL_VECTOR exception_entry_unlink_p5, 40
 
-.balign 64
+.balign 4096
 exception_entry_create:
     csrwr   $sp, KSAVE_KSP
     bnez    $sp, .Lexit_create_check
@@ -491,10 +511,11 @@ exception_entry_create:
     beqz    $t2, .Lfast_close_body
     b       .Lfast_call
 
-.balign 64
+.balign 4096
 exception_entry_fast:
     csrwr   $sp, KSAVE_KSP
     bnez    $sp, .Lexit_user_check
+.Lfast_kernel_trap:
 
     csrrd   $sp, KSAVE_KSP
     addi.d  $sp, $sp, -{trapframe_size}
@@ -502,34 +523,46 @@ exception_entry_fast:
 
 .Lexit_user_check:
     STD     $t0, $sp, 12
-    STD     $t1, $sp, 13
-    STD     $t2, $sp, 14
+    // Keep t1 and t2 live until a path that needs them. The cached
+    // getppid probe reads only resident kernel data and uses t0 alone.
     csrrd   $t0, 0x5
-    bstrpick.d $t1, $t0, 21, 16
-    addi.d  $t1, $t1, -11
-    bnez    $t1, .Lexit_user_slow
-    LDD     $t1, $sp, 0
+    bstrpick.d $t0, $t0, 21, 16
+    addi.d  $t0, $t0, -11
+    bnez    $t0, .Lfast_save_slow
 
     // Ultra-fast in-assembly __NR_getppid (173) when ctx[0] >= 0.
     addi.d  $t0, $a7, -173
     bnez    $t0, .Lfast_check_write
-    LDD     $t0, $t1, 14
+    LDD     $t0, $sp, 0
+    LDD     $t0, $t0, 14
     LDD     $t0, $t0, 0
-    blt     $t0, $zero, .Lfast_call
+    blt     $t0, $zero, .Lfast_miss_ppid
     move    $a0, $t0
     csrrd   $t0, LA_CSR_ERA
     addi.d  $t0, $t0, 4
     csrwr   $t0, LA_CSR_ERA
     LDD     $t0, $sp, 12
-    LDD     $t1, $sp, 13
-    LDD     $t2, $sp, 14
     csrwr   $sp, KSAVE_KSP
     ertn
 
+.Lfast_save_slow:
+    STD     $t1, $sp, 13
+    STD     $t2, $sp, 14
+    b       .Lexit_user_slow
+.Lfast_miss_ppid:
+    STD     $t1, $sp, 13
+    STD     $t2, $sp, 14
+    LDD     $t1, $sp, 0
+    b       .Lfast_call
 .Lfast_check_write:
+    STD     $t1, $sp, 13
+    STD     $t2, $sp, 14
+    LDD     $t1, $sp, 0
     // Ultra-fast in-assembly __NR_write (64) to /dev/null or /dev/zero (len <= 64).
     addi.d  $t0, $a7, -64
     bnez    $t0, .Lfast_check_read
+    // An unarmed device slot is -1, never a valid descriptor.
+    blt     $a0, $zero, .Lfast_call
     LDD     $t0, $t1, 14
     LDD     $t0, $t0, 1
     bne     $a0, $t0, .Lfast_check_create_write
@@ -544,7 +577,7 @@ exception_entry_fast:
     csrwr   $t0, LA_CSR_ERA
     LDD     $t0, $sp, 12
     LDD     $t1, $sp, 13
-    LDD     $t2, $sp, 14
+    // The discard-device hit never changed t2.
     csrwr   $sp, KSAVE_KSP
     ertn
 
@@ -552,6 +585,8 @@ exception_entry_fast:
     // Ultra-fast in-assembly __NR_read (63) from /dev/zero (len == 1).
     addi.d  $t0, $a7, -63
     bnez    $t0, .Lfast_check_close
+    // An unarmed device slot is -1, never a valid descriptor.
+    blt     $a0, $zero, .Lfast_call
     LDD     $t0, $t1, 14
     LDD     $t2, $t0, 2
     bne     $a0, $t2, .Lfast_read_burst
@@ -559,23 +594,21 @@ exception_entry_fast:
     bnez    $t0, .Lfast_call
     srli.d  $t0, $a1, 38
     bnez    $t0, .Lfast_call
-    csrrd   $t0, KSAVE_KSP
-    csrwr   $r0, KSAVE_KSP
+    // t0 is zero after the range check. Swap it for the user stack.
+    csrwr   $t0, KSAVE_KSP
     STD     $t0, $sp, 3
-    csrrd   $t0, LA_CSR_PRMD
-    STD     $t0, $sp, 32
+    // The single store calls no code. The exception fixup changes only
+    // the nested PC, so keep the outer ERA/PRMD in t0/t1 until a fault.
     csrrd   $t0, LA_CSR_ERA
-    STD     $t0, $sp, 33
     move    $t2, $sp
     move    $sp, $t1
+    csrrd   $t1, LA_CSR_PRMD
 2:
     st.b    $zero, $a1, 0
     addi.d  $a0, $zero, 1
 .Lfast_short_return:
     move    $sp, $t2
-    move    $t0, $sp
-    csrwr   $t0, KSAVE_KSP
-    LDD     $t0, $sp, 33
+    csrwr   $t2, KSAVE_KSP
     addi.d  $t0, $t0, 4
     csrwr   $t0, LA_CSR_ERA
     LDD     $t0, $sp, 12
@@ -583,6 +616,9 @@ exception_entry_fast:
     LDD     $t2, $sp, 14
     LDD     $sp, $sp, 3
     ertn
+.Lfast_zero_fault:
+    STD     $t1, $t2, 32
+    STD     $t0, $t2, 33
 .Lfast_read_fault:
     move    $sp, $t2
     LDD     $t0, $sp, 32
@@ -595,7 +631,7 @@ exception_entry_fast:
     b       .Lfast_call
 .pushsection __ex_table, "a"
 .balign 8
-.quad 2b, .Lfast_read_fault
+.quad 2b, .Lfast_zero_fault
 .popsection
 
 .Lfast_check_close:
@@ -607,6 +643,8 @@ exception_entry_fast:
     blt     $t0, $zero, .Lfast_check_unlink
     LDD     $t0, $t1, 14
 .Lfast_close_body:
+    // The inactive slot uses -1, which must never match close(-1).
+    bltz    $a0, .Lfast_call
     LDD     $t2, $t0, 3
     bne     $a0, $t2, .Lfast_call
     addi.d  $t2, $zero, -1
@@ -714,29 +752,25 @@ exception_entry_fast:
 19: ld.d    $t4, $t1, 0
     LDD     $t6, $t0, 24
     beqz    $t6, .Lfast_crt_leaf
-    addi.d  $t3, $t0, 26 * 8
-    add.d   $t3, $t3, $t1
-    sub.d   $t3, $t3, $a1
-    ld.d    $t5, $t3, 0
+    // A short leaf occupies at most three bytes including NUL. Only
+    // shifts of 48/56 can require a second load. At 48, a one-byte
+    // name may end exactly at a page boundary.
+    LDD     $t5, $t0, 16
     LDD     $t3, $t0, 25
     and     $t3, $t4, $t3
     bne     $t3, $t5, .Lfast_create_fault
-    lu12i.w $t3, 0x01010
-    ori     $t3, $t3, 0x101
-    bstrins.d $t3, $t3, 63, 32
-    sub.d   $t5, $t4, $t3
-    slli.d  $t3, $t3, 7
-    nor     $t4, $t4, $zero
-    and     $t5, $t5, $t4
-    nor     $t4, $t4, $zero
-    and     $t5, $t5, $t3
     srl.d   $t4, $t4, $t6
-    bnez    $t5, .Lfast_crt_leaf
-20: ld.d    $t5, $t1, 8
-    addi.d  $t1, $zero, 64
-    sub.d   $t1, $t1, $t6
-    sll.d   $t5, $t5, $t1
-    or      $t4, $t4, $t5
+    LDD     $t5, $t0, 18
+    beqz    $t5, .Lfast_crt_leaf
+    andi    $t3, $t4, 255
+    beqz    $t3, .Lfast_create_fault
+    addi.d  $t3, $t5, -16
+    bnez    $t3, 20f
+    srli.d  $t3, $t4, 8
+    beqz    $t3, .Lfast_crt_leaf
+20: ld.d    $t3, $t1, 8
+    sll.d   $t3, $t3, $t5
+    or      $t4, $t4, $t3
 .Lfast_crt_leaf:
     andi    $t3, $t4, 0xff
     beqz    $t3, .Lfast_create_fault
@@ -794,25 +828,18 @@ exception_entry_fast:
     st.d    $t4, $t1, 0
     st.w    $zero, $t1, 8
     LDD     $t3, $t0, 21
-    nor     $t3, $t3, $zero
     and     $t3, $a3, $t3
-    bstrpick.d $t3, $t3, 11, 0
     st.h    $t3, $t1, 12
     st.b    $zero, $t1, 14
     addi.d  $t3, $zero, 12
     st.b    $t3, $t1, 15
+    // Settle the inode and directory counts once on commit.
     LDD     $t3, $t0, 15
     addi.d  $t3, $t3, -1
     STD     $t3, $t0, 15
-    LDD     $t3, $t0, 16
-    addi.d  $t3, $t3, 1
-    STD     $t3, $t0, 16
     LDD     $t3, $t0, 17
     addi.d  $t3, $t3, 1
     STD     $t3, $t0, 17
-    LDD     $t3, $t0, 18
-    addi.d  $t3, $t3, 12
-    STD     $t3, $t0, 18
     LDD     $a0, $t0, 19
     STD     $a0, $t0, 3
     move    $sp, $t2
@@ -860,6 +887,8 @@ exception_entry_fast:
     bnez    $t0, .Lfast_call
     LDD     $t0, $t1, 14
     LDD     $t2, $t0, 4
+    // Zero denotes an inactive snapshot, never a valid signal number.
+    beqz    $t2, .Lfast_call
     bne     $a0, $t2, .Lfast_call
     beqz    $a1, .Lfast_sig_chk_a2
     andi    $t2, $a1, 7
@@ -879,8 +908,6 @@ exception_entry_fast:
     sltui   $t2, $t2, 510
     beqz    $t2, .Lfast_call
 .Lfast_sig_run:
-    STD     $t3, $sp, 15
-    STD     $t4, $sp, 16
     csrrd   $t2, KSAVE_KSP
     csrwr   $r0, KSAVE_KSP
     STD     $t2, $sp, 3
@@ -890,28 +917,30 @@ exception_entry_fast:
     STD     $t2, $sp, 33
     move    $t2, $sp
     move    $sp, $t1
+    // t1 is already spilled and sp now holds the kernel stack.
+    // a0 matched the complete snapshot signal word. It becomes the
+    // return value on success, and is reconstructed on every miss.
     beqz    $a1, .Lfast_sig_write
-3:  ld.d    $t3, $a1, 0
-    LDD     $t4, $t0, 5
-    bne     $t3, $t4, .Lfast_sig_fault
-4:  ld.d    $t3, $a1, 8
-    LDD     $t4, $t0, 6
-    bne     $t3, $t4, .Lfast_sig_fault
-5:  ld.d    $t3, $a1, 16
-    LDD     $t4, $t0, 7
-    bne     $t3, $t4, .Lfast_sig_fault
+3:  ld.d    $t1, $a1, 0
+    LDD     $a0, $t0, 5
+    bne     $t1, $a0, .Lfast_sig_fault
+4:  ld.d    $t1, $a1, 8
+    LDD     $a0, $t0, 6
+    bne     $t1, $a0, .Lfast_sig_fault
+5:  ld.d    $t1, $a1, 16
+    LDD     $a0, $t0, 7
+    bne     $t1, $a0, .Lfast_sig_fault
 .Lfast_sig_write:
     beqz    $a2, .Lfast_sig_done
-    LDD     $t3, $t0, 8
-6:  st.d    $t3, $a2, 0
-    LDD     $t3, $t0, 9
-7:  st.d    $t3, $a2, 8
-    LDD     $t3, $t0, 10
-8:  st.d    $t3, $a2, 16
+    LDD     $t1, $t0, 8
+6:  st.d    $t1, $a2, 0
+    LDD     $t1, $t0, 9
+7:  st.d    $t1, $a2, 8
+    LDD     $t1, $t0, 10
+8:  st.d    $t1, $a2, 16
 .Lfast_sig_done:
     move    $sp, $t2
-    move    $t0, $sp
-    csrwr   $t0, KSAVE_KSP
+    csrwr   $t2, KSAVE_KSP
     LDD     $t0, $sp, 33
     addi.d  $t0, $t0, 4
     csrwr   $t0, LA_CSR_ERA
@@ -919,11 +948,10 @@ exception_entry_fast:
     LDD     $t0, $sp, 12
     LDD     $t1, $sp, 13
     LDD     $t2, $sp, 14
-    LDD     $t3, $sp, 15
-    LDD     $t4, $sp, 16
     LDD     $sp, $sp, 3
     ertn
 .Lfast_sig_fault:
+    LDD     $a0, $t0, 4
     move    $sp, $t2
     LDD     $t0, $sp, 32
     csrwr   $t0, LA_CSR_PRMD
@@ -931,8 +959,6 @@ exception_entry_fast:
     csrwr   $t0, LA_CSR_ERA
     LDD     $t0, $sp, 3
     csrwr   $t0, KSAVE_KSP
-    LDD     $t3, $sp, 15
-    LDD     $t4, $sp, 16
     LDD     $t1, $sp, 0
     b       .Lfast_call
 .pushsection __ex_table, "a"
@@ -1065,15 +1091,10 @@ exception_entry_fast:
     bnez    $t4, .Lfast_cw_bail
     ld.bu   $t4, $t3, 14
     bnez    $t4, .Lfast_cw_bail
-    // Compute new_sectors and extra_blocks; verify budget before scanning.
-    LDD     $t4, $t0, 35
-    add.d   $t5, $a2, $t4
-    nor     $t4, $t4, $zero
-    and     $t5, $t5, $t4
-    srli.d  $t4, $t5, 9
-    addi.d  $t5, $zero, 255
-    bltu    $t5, $t4, .Lfast_cw_bail
-    srl.d   $t6, $t4, $t2
+    // Slot 40 is valid only for this exact length and an empty file.
+    // Recheck the live block budget before touching any user bytes.
+    andi    $t4, $t2, 255
+    srli.d  $t6, $t2, 8
     LDD     $t5, $t0, 34
     bltu    $t5, $t6, .Lfast_cw_bail
     // Check zero_scan_len (multiple of 128 bytes; 0 = proven RO zero frame).
@@ -1131,12 +1152,8 @@ exception_entry_fast:
     move    $t1, $sp
     csrwr   $t1, KSAVE_KSP
     LDD     $t2, $t0, 40
-    LDD     $t4, $t0, 35
-    add.d   $t5, $a2, $t4
-    nor     $t4, $t4, $zero
-    and     $t5, $t5, $t4
-    srli.d  $t4, $t5, 9
-    srl.d   $t6, $t4, $t2
+    andi    $t4, $t2, 255
+    srli.d  $t6, $t2, 8
     st.w    $a2, $t3, 8
     st.b    $t4, $t3, 14
     LDD     $t5, $t0, 41
@@ -1217,6 +1234,32 @@ exception_entry_fast:
 .quad 34b, .Lfast_cw_xv_fault
 .popsection
 
+// A pinned file burst has no active device or signal slots. Share the
+// normal file handlers for permission, buffer, range and fault checks.
+// EENTRY[11:0] is read-only zero; a separate vector needs a page boundary.
+.balign 4096
+exception_entry_file:
+    csrwr   $sp, KSAVE_KSP
+    beqz    $sp, .Lfast_kernel_trap
+    STD     $t0, $sp, 12
+    STD     $t1, $sp, 13
+    STD     $t2, $sp, 14
+    csrrd   $t0, 0x5
+    bstrpick.d $t1, $t0, 21, 16
+    addi.d  $t1, $t1, -11
+    bnez    $t1, .Lexit_user_slow
+    LDD     $t1, $sp, 0
+    LDD     $t0, $t1, 14
+    LDD     $t2, $t0, 11
+    bne     $a0, $t2, .Lfast_call
+    addi.d  $t2, $a7, -63
+    beqz    $t2, .Lfast_file_is_read
+    addi.d  $t2, $a7, -64
+    beqz    $t2, .Lfast_file_is_write
+    addi.d  $t2, $a7, -62
+    beqz    $t2, .Lfast_file_seek
+    b       .Lfast_file_rw
+
 .Lfast_check_file_burst:
     // Ultra-fast in-assembly lseek(62)/pread64(67)/pwrite64(68)
     // and LocalTcp sendto/recvfrom (206/207) for an active burst (ctx[11] == fd).
@@ -1226,6 +1269,7 @@ exception_entry_fast:
     bne     $a0, $t2, .Lfast_call
     addi.d  $t2, $a7, -62
     bnez    $t2, .Lfast_file_chk_sendto
+.Lfast_file_seek:
     // lseek(fd, offset, SEEK_SET=0 or SEEK_CUR=1) on file burst
     LDD     $t2, $t0, 16
     andi    $t2, $t2, 3
@@ -1368,13 +1412,13 @@ exception_entry_fast:
     // read/write already tested the device slot. Reuse the context
     // and checked syscall number; permissions are still checked below.
 .Lfast_read_burst:
+    // The device dispatch rejected negative descriptors before this branch.
     LDD     $t2, $t0, 11
-    blt     $a0, $zero, .Lfast_call
-    bne     $a0, $t2, .Lfast_call
-    b       .Lfast_file_is_read
+    beq     $a0, $t2, .Lfast_file_is_read
+    b       .Lfast_call
 .Lfast_write_burst:
-    bne     $a0, $t2, .Lfast_call
-    b       .Lfast_file_is_write
+    beq     $a0, $t2, .Lfast_file_is_write
+    b       .Lfast_call
 
 .Lfast_file_rw:
     // Only positioned I/O still needs dispatch here.
@@ -1437,11 +1481,9 @@ exception_entry_fast:
     LDD     $t5, $t0, 15
     bltu    $t4, $t5, .Lfast_file_page_ok
     // Private EOF write window: strictly contiguous `write(64)` or `pwrite64(68)` at local EOF.
-    li.d    $t2, 64
-    beq     $a7, $t2, .Lfast_file_eof_ok
-    li.d    $t2, 68
-    bne     $a7, $t2, .Lfast_blocks_fault_tf
-.Lfast_file_eof_ok:
+    // Only the two admitted writes (64 and 68) may extend the file.
+    andi    $t2, $a7, 1
+    bnez    $t2, .Lfast_blocks_fault_tf
     LDD     $t2, $t0, 13
     bne     $t3, $t2, .Lfast_blocks_fault_tf
     LDD     $t5, $t0, 17
@@ -1503,32 +1545,30 @@ exception_entry_fast:
     LDD     $a7, $t2, 11
     move    $t1, $zero
 .Lfast_file_commit:
+    // Only non-positioned calls advance the shared file cursor. Dispatch
+    // once to the matching access update, with one common write EOF check.
     addi.d  $t3, $a7, -67
-    bge     $t3, $zero, .Lfast_file_pwrite_eof
+    bge     $t3, $zero, .Lfast_file_positioned
     LDD     $t3, $t0, 12
     ld.d    $t4, $t3, 0
     add.d   $t4, $t4, $a2
     st.d    $t4, $t3, 0
-    li.d    $t3, 64
-    bne     $a7, $t3, .Lfast_file_mark_dirty
-    LDD     $t5, $t0, 13
-    bgeu    $t5, $t4, .Lfast_file_mark_dirty
-    STD     $t4, $t0, 13
-    b       .Lfast_file_mark_dirty
-.Lfast_file_pwrite_eof:
-    li.d    $t3, 68
-    bne     $a7, $t3, .Lfast_file_mark_dirty
+    andi    $t3, $a7, 1
+    bnez    $t3, .Lfast_file_dirty_rd
+    b       .Lfast_file_write_eof
+.Lfast_file_positioned:
+    beqz    $t3, .Lfast_file_dirty_rd
     add.d   $t4, $a3, $a2
+.Lfast_file_write_eof:
     LDD     $t5, $t0, 13
-    bgeu    $t5, $t4, .Lfast_file_mark_dirty
+    bgeu    $t5, $t4, .Lfast_file_dirty_wr
     STD     $t4, $t0, 13
-.Lfast_file_mark_dirty:
+.Lfast_file_dirty_wr:
     LDD     $t3, $t0, 16
-    andi    $t4, $a7, 1
-    bnez    $t4, .Lfast_file_dirty_rd
     ori     $t3, $t3, 0x300
     b       .Lfast_file_store_dirty
 .Lfast_file_dirty_rd:
+    LDD     $t3, $t0, 16
     ori     $t3, $t3, 0x100
 .Lfast_file_store_dirty:
     STD     $t3, $t0, 16
@@ -1579,6 +1619,7 @@ exception_entry_fast:
     LDD     $t4, $t2, 16
     LDD     $t5, $t2, 17
     move    $a0, $a2
+    LDD     $t0, $t2, 33
     b       .Lfast_short_return
 
 .Lfast_file_fault:
@@ -1821,6 +1862,7 @@ enter_user_fast:
     la.abs  $t0, exception_entry_fast
     beqz    $a2, 2f
     LDD     $t1, $a2, 11
+    bge     $t1, $zero, .Lpick_file_vector
     addi.d  $t1, $t1, 2
     bnez    $t1, 3f
     la.abs  $t0, exception_entry_unlink
@@ -1843,6 +1885,13 @@ enter_user_fast:
     addi.d  $t1, $t1, 1
     bnez    $t1, 2f
     la.abs  $t0, exception_entry_create
+    b       2f
+.Lpick_file_vector:
+    // A nonnegative fd has flags at slot 16. Socket bursts use bits 2..3.
+    LDD     $t1, $a2, 16
+    andi    $t1, $t1, 3
+    beqz    $t1, 2f
+    la.abs  $t0, exception_entry_file
 2:
     csrwr   $t0, 0xc
     move    $sp, $a0
@@ -1909,8 +1958,8 @@ handle_tlb_refill:
     csrwr   $zero, LA_CSR_TLBRELO1
     b       .Ltlb_refill
 
-// t0 points into one 4 KiB leaf table. Preserve t1 (BADV) throughout
-// validation. Only candidates passing the first PTE check need to spill t4.
+// t0 points into one 4 KiB leaf table. Both checks preserve t1 (pair
+// slot). Only candidates passing the first PTE check need to spill t4.
 .macro half16_head fail
     ld.d    $t2, $t0, 0
     li.d    $t3, 0x304d
@@ -2045,8 +2094,11 @@ mtlb16_attempt:
     ld.d    $t2, $t3, 0
     bltz    $t2, .Lbase_hint
     bstrpick.d $t2, $t1, 20, 14
-    slli.d  $t2, $t2, 5
-    or      $t0, $t0, $t2
+    bstrins.d $t0, $t2, 11, 5
+    // Reuse the slot address, never the translation. The 32 KiB region
+    // and ASID are stable throughout this non-nested direct-mode refill.
+    // LDPTE uses TLBRBADV, so only a successful promotion needs BADV back.
+    move    $t1, $t3
     half16_head .Lreject_head
     csrwr   $t4, 0x35
     half16_tail .Lreject_tail
@@ -2073,10 +2125,11 @@ mtlb16_attempt:
 .Lpromote16:
     // Search the other base-page pairs before invalidating. An invtlb on
     // a missing entry also flushes QEMU's SoftMMU translation cache.
+    move    $t3, $t1
+    csrrd   $t1, LA_CSR_TLBRBADV
     bstrins.d $t1, $zero, 14, 0
     csrrd   $t2, 0x18
     andi    $t2, $t2, 1023
-    pair_slot
     srli.d  $t4, $t1, 5
     or      $t4, $t4, $t2
     ld.d    $t0, $t3, 0
@@ -2201,13 +2254,19 @@ mtlb16_fill:
     .endif
     // Discard the offset for either half before the hardware PTE loads.
     bstrins.d $t0, $zero, 11, 0
+    ldpte   $t0, 0
+    ldpte   $t0, 1
+    move    $t3, $t1
+    b       .Lmark_small
 .Llarge_small:
+    // Decorated descriptors bypassed the slot lookup. Preserve BADV here.
     ldpte   $t0, 0
     ldpte   $t0, 1
 .Lrevoke_pair:
     csrrd   $t2, 0x18
     andi    $t2, $t2, 1023
     pair_slot
+.Lmark_small:
     // A negative slot can never match a positive promotion proof.
     addi.d  $t2, $zero, -7
 .Lrecord_small:

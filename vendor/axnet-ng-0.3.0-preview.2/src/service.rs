@@ -43,11 +43,26 @@ impl Service {
         self.router.dispatch(timestamp)
     }
 
+    fn source_route(&self, dst_addr: &IpAddress) -> &crate::router::Rule {
+        self.router.table.lookup(dst_addr)
+            .unwrap_or_else(|| panic!("no route to destination: {dst_addr}"))
+    }
+
     pub fn get_source_address(&self, dst_addr: &IpAddress) -> IpAddress {
-        let Some(rule) = self.router.table.lookup(dst_addr) else {
-            panic!("no route to destination: {dst_addr}");
-        };
-        rule.src
+        self.source_route(dst_addr).src
+    }
+
+    // Select a source and its device while the caller holds one service lock.
+    // Only identical lookup keys can safely reuse a route with overlapping rules.
+    pub(crate) fn connect_device(&self, bound: &mut IpListenEndpoint, dst: &IpAddress) -> u32 {
+        if bound.addr.is_none() {
+            let route = self.source_route(dst);
+            bound.addr = Some(route.src);
+            if route.src == *dst {
+                return 1u32 << route.dev;
+            }
+        }
+        self.device_mask_for(bound)
     }
 
     pub fn device_mask_for(&self, endpoint: &IpListenEndpoint) -> u32 {

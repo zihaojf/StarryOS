@@ -26,7 +26,8 @@ struct AnonLeafSlot {
     leaf_ptr: usize,
     dirty_ptr: usize,
     pte_flags: usize,
-    _pad: [usize; 2],
+    alt_start: usize,
+    alt_end: usize,
 }
 
 #[repr(C)]
@@ -118,7 +119,7 @@ fn extend_anon_fault_fast(start: VirtAddr, size: usize) {
 /// RV64 leaf slot without walking the page table or locking the allocator.
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
-fn try_install_from_fast_slot_rv(page: VirtAddr) -> bool {
+fn try_install_from_fast_slot_rv(page: VirtAddr, probe_previous: bool) -> bool {
     if !axtask::SINGLE_CPU || axtask::future::has_realtime_timer() {
         return false;
     }
@@ -152,6 +153,15 @@ fn try_install_from_fast_slot_rv(page: VirtAddr) -> bool {
         let pte_ptr = leaf.add(idx);
         if *pte_ptr != 0 {
             return false;
+        }
+        if probe_previous {
+            // Sample only the preceding PTE in this same leaf. Sv39 V/R/W/U
+            // excludes absent, shared-zero, COW and PROT_NONE mappings. A/D
+            // are preset by new_page, so they cannot show actual access.
+            const USER_RW: usize = 0b1_0111;
+            if idx == 0 || core::ptr::read_volatile(pte_ptr.sub(1)) & USER_RW != USER_RW {
+                return false;
+            }
         }
         let ring = core::ptr::read_volatile(&raw const (*fast).ring_ptr) as *const usize;
         let new_len = len - 1;
@@ -278,6 +288,11 @@ impl CompactAnonTable {
         let e = unsafe { self.entries.get_unchecked(hint) };
         if addr >= e.start && addr < e.end {
             return Some(hint);
+        }
+        // Compact VMAs are sorted and disjoint. A fault in the regular
+        // heap or stack often lies entirely outside their address span.
+        if addr >= self.entries[len - 1].end || addr < self.entries[0].start {
+            return None;
         }
         let idx = self.entries.partition_point(|x| x.end <= addr);
         let cand = self.entries.get(idx)?;
@@ -685,6 +700,12 @@ impl AddrSpace {
         };
         self.compact.entries.remove(idx);
         self.compact.last = idx.saturating_sub(1);
+        // An exact removal adjoining the reserved free tail leaves one
+        // contiguous gap. Never extend across padding, a failed unmap,
+        // a newly installed mapping or a still-live compact neighbour.
+        if res.is_ok() && end == self.compact.gap_start && end <= self.compact.gap_end {
+            self.compact.gap_start = s;
+        }
         self.mmap_hint = self.mmap_hint.min(start);
         if self.last_anon_fault >= start && self.last_anon_fault < VirtAddr::from(end) {
             self.last_anon_fault = VirtAddr::from(0);
@@ -717,7 +738,7 @@ impl AddrSpace {
         }
         let page = vaddr.align_down_4k();
         #[cfg(target_arch = "riscv64")]
-        let ok = try_install_from_fast_slot_rv(page)
+        let ok = try_install_from_fast_slot_rv(page, false)
             || backend::cow::CowBackend::try_single_write(page, e.flags, &mut self.pt);
         #[cfg(not(target_arch = "riscv64"))]
         let ok = backend::cow::CowBackend::try_single_write(page, e.flags, &mut self.pt);
@@ -1177,23 +1198,24 @@ impl AddrSpace {
             self.brk_prefetch_left = 0;
             return;
         }
-        // Baozi-style: for contiguous 1-page heap growth inside the same
-        // 32-page (128 KiB) group, keep prefaulting the new tail page directly
-        // without taking a re-arming page fault every 16 pages.
-        let same_group = size == PAGE_SIZE_4K && ((start.as_usize() >> 12) & 31 != 0);
-        if self.brk_prefetch_left == 0 && !same_group {
-            return;
-        }
-        if self.brk_prefetch_left > 0 {
+        // Leave the final tail of each window demand-paged. A real store
+        // may be handled entirely by trap.S without calling note_anon_run.
+        // For single-page growth the preceding tail is then a cheap probe:
+        // it must be writable before we admit another bounded window.
+        let probe = self.brk_prefetch_left == 0;
+        if probe {
+            if size != PAGE_SIZE_4K { return; }
+        } else {
             self.brk_prefetch_left -= 1;
+            if self.brk_prefetch_left == 0 { return; }
         }
 
-        // The extension has committed under this same address-space lock.
-        // First try the already-armed leaf slot + pre-zeroed ring (no PT walk,
-        // no allocator lock, no PTE composition). Fall back to try_single_write.
-        if try_install_from_fast_slot_rv(page)
-            || backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt)
+        // Never refill on a probe miss. An unavailable hint or empty ring
+        // just leaves the new page for the normal demand-fault path.
+        if try_install_from_fast_slot_rv(page, probe)
+            || (!probe && backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt))
         {
+            if probe { self.brk_prefetch_left = 16; }
             crate::profile::inc_pf_anon();
             self.last_anon_fault = page;
             self.anon_fault_streak = 0;
@@ -1206,15 +1228,14 @@ impl AddrSpace {
         if !NOWAIT {
             self.validate_region(start, size)?;
         }
-        if !self.compact.is_empty() {
-            let s = start.as_usize();
-            let e = s + size;
-            if s < self.compact.gap_end && e > self.compact.gap_start {
-                self.compact.invalidate_gap();
-            }
-            if !self.compact.gap_disjoint(s, e) {
-                self.materialize_compact_in_range(start, start + size)?;
-            }
+        // The last compact VMA may be gone while its free gap is still cached.
+        let s = start.as_usize();
+        let e = s + size;
+        if s < self.compact.gap_end && e > self.compact.gap_start {
+            self.compact.invalidate_gap();
+        }
+        if !self.compact.gap_disjoint(s, e) {
+            self.materialize_compact_in_range(start, start + size)?;
         }
 
         if self.areas.try_extend_prev(start, size, |prev| {
@@ -1244,7 +1265,7 @@ impl AddrSpace {
                     while mask != 0 {
                         let page = start + mask.trailing_zeros() as usize * PAGE_SIZE_4K;
                         #[cfg(target_arch = "riscv64")]
-                        let ok = try_install_from_fast_slot_rv(page)
+                        let ok = try_install_from_fast_slot_rv(page, false)
                             || backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt);
                         #[cfg(not(target_arch = "riscv64"))]
                         let ok = backend::cow::CowBackend::try_single_write(page, flags, &mut self.pt);
@@ -1596,7 +1617,7 @@ impl AddrSpace {
     /// contiguous private writable 4 KiB COW VMAs and every page matches its
     /// exact armed raw PTE word and unshared `'static` frame counter.
     pub fn verify_readonly_private_4k(
-        &mut self,
+        &self,
         start: VirtAddr,
         expected_raw: &[u64],
         expected_ctrs: &[usize],
@@ -1612,7 +1633,6 @@ impl AddrSpace {
             return false;
         }
         self.pt
-            .cursor()
             .matches_exact_raw_ro_4k(start, expected_raw, |idx| unsafe {
                 // SAFETY: `expected_ctrs[idx]` came from `arm_readonly_private_4k`.
                 backend::cow::is_private_counter_addr(expected_ctrs[idx])
@@ -1907,6 +1927,28 @@ impl AddrSpace {
                 return;
             }
             let slot = &raw mut (*fast).slots[region & 7];
+            // Interleaved stores in two VMAs can share one leaf. Keep
+            // separate bounds: the gap may be unmapped or a stack guard.
+            // Reuse only previously armed ranges under the very same root,
+            // leaf and permissions. A disarm clears pt_root, causing all
+            // slot regions to be invalidated above before any rearm.
+            #[cfg(target_arch = "loongarch64")]
+            {
+                let same_leaf = (*slot).region == region
+                    && (*slot).leaf_ptr == leaf_ptr
+                    && (*slot).dirty_ptr == dirty_ptr
+                    && (*slot).pte_flags == pte_flags;
+                if !same_leaf {
+                    (*slot).alt_start = 0;
+                    (*slot).alt_end = 0;
+                } else if (*slot).vma_start != vma_start.as_usize()
+                    && ((*slot).vma_end <= vma_start.as_usize()
+                        || vma_end.as_usize() <= (*slot).vma_start)
+                {
+                    (*slot).alt_start = (*slot).vma_start;
+                    (*slot).alt_end = (*slot).vma_end;
+                }
+            }
             core::ptr::write_volatile(&raw mut (*slot).vma_start, vma_start.as_usize());
             core::ptr::write_volatile(&raw mut (*slot).vma_end, vma_end.as_usize());
             core::ptr::write_volatile(&raw mut (*slot).leaf_ptr, leaf_ptr);

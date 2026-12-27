@@ -6,10 +6,11 @@ use alloc::{
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use axerrno::{AxError, AxResult};
-use axfs::{CachedFile, FileFlags};
+use axfs::{CachedFile, FileFlags, MappingEviction};
 use axhal::paging::{MappingFlags, PageSize, PageTableCursor, PagingError};
 use axsync::Mutex;
 use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
+use spin::Once;
 
 use super::{AddrSpace, Backend, BackendOps, PopulateCallback, pages_in};
 
@@ -20,7 +21,8 @@ pub struct FileBackendInner {
     flags: FileFlags,
     offset_page: u32,
     handle: AtomicUsize,
-    futex_handle: Arc<()>,
+    aspace: Weak<Mutex<AddrSpace>>,
+    futex_handle: Once<Arc<()>>,
 }
 impl Drop for FileBackendInner {
     fn drop(&mut self) {
@@ -32,33 +34,31 @@ impl Drop for FileBackendInner {
         }
     }
 }
+impl MappingEviction for FileBackendInner {
+    fn evict(self: Arc<Self>, pn: u32) {
+        let Some(aspace) = self.aspace.upgrade() else { return };
+        // Population may already hold this lock. Its deferred callback
+        // handles evictions in that case, just as for a cold page fault.
+        let Some(mut aspace) = aspace.try_lock() else { return };
+        self.on_evict(pn, &mut aspace);
+    }
+}
+
 impl FileBackendInner {
-    pub fn register_listener(self: &Arc<Self>, aspace: &Arc<Mutex<AddrSpace>>) {
+    fn register_listener(self: &Arc<Self>) {
         if self.handle.load(Ordering::Acquire) != 0 {
             panic!("Listener already registered");
         }
         self.cache.prepare_shared_mapping(self.flags);
-        let aspace = Arc::downgrade(aspace);
-        let handle = self.cache.add_evict_listener({
-            let this = Arc::downgrade(self);
-            move |pn, _page| {
-                let Some(this) = this.upgrade() else {
-                    return;
-                };
-                let Some(aspace) = aspace.upgrade() else {
-                    // The address space has been dropped, nothing to do.
-                    return;
-                };
-                let Some(mut aspace) = aspace.try_lock() else {
-                    // This can happen during the populate process, when new pages
-                    // are being populated and old pages are being evicted. In this
-                    // case, we delegate the unmapping to the populate process.
-                    return;
-                };
-                this.on_evict(pn, &mut aspace);
-            }
-        });
+        let target = Arc::downgrade(self);
+        let handle = self.cache.add_mapping_listener(target);
         self.handle.store(handle, Ordering::Release);
+    }
+
+    // A split VMA still shares this object. Before creating an independent
+    // object for a fork, materialize the identity even if no futex was used.
+    fn futex_identity(&self) -> &Arc<()> {
+        self.futex_handle.call_once(|| Arc::new(()))
     }
 
     fn on_evict(self: &Arc<Self>, pn: u32, aspace: &mut AddrSpace) {
@@ -133,7 +133,7 @@ impl FileBackend {
     }
 
     pub fn futex_handle(&self) -> Weak<()> {
-        Arc::downgrade(&self.0.futex_handle)
+        Arc::downgrade(self.0.futex_identity())
     }
 }
 
@@ -153,7 +153,7 @@ impl BackendOps for FileBackend {
 
     fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
         // The file cache retains ownership of mapped frames.
-        pt.unmap_4k_range(range.start, range.end, |_| {})?;
+        pt.unmap_borrowed_4k_range(range.start, range.end)?;
         Ok(())
     }
 
@@ -266,9 +266,10 @@ impl BackendOps for FileBackend {
             flags: self.0.flags,
             offset_page: self.0.offset_page,
             handle: AtomicUsize::new(0),
-            futex_handle: self.0.futex_handle.clone(),
+            aspace: Arc::downgrade(new_aspace),
+            futex_handle: Once::initialized(self.0.futex_identity().clone()),
         });
-        inner.register_listener(new_aspace);
+        inner.register_listener();
         Ok(Backend::File(FileBackend(inner)))
     }
 }
@@ -315,9 +316,10 @@ impl Backend {
             flags,
             offset_page,
             handle: AtomicUsize::new(0),
-            futex_handle: Arc::new(()),
+            aspace: Arc::downgrade(aspace),
+            futex_handle: Once::new(),
         });
-        inner.register_listener(aspace);
+        inner.register_listener();
         Self::File(FileBackend(inner))
     }
 }

@@ -66,6 +66,12 @@ impl<'a, H> PacketBuffer<'a, H> {
         self.metadata_ring.is_empty()
     }
 
+    /// Only one metadata slot is occupied. A zero-byte datagram still counts.
+    #[cfg(all(feature = "alloc", feature = "socket-udp"))]
+    pub(crate) fn last_slot(&self) -> bool {
+        self.metadata_ring.len() == 1
+    }
+
     /// Query whether the buffer is full.
     pub fn is_full(&self) -> bool {
         self.metadata_ring.is_full()

@@ -88,6 +88,8 @@ bitflags! {
 pub struct CloneOutcome {
     pub(crate) tid: isize,
     pub(crate) give_turn: bool,
+    /// A lone new worker can run before its creator starts an untimed wait.
+    pub(crate) lone_worker: bool,
 }
 
 impl CloneOutcome {
@@ -182,7 +184,9 @@ impl CloneArgs {
         };
 
         let curr = current();
-        let old_proc_data = &curr.as_thread().proc_data;
+        let parent_thread = curr.as_thread();
+        let old_proc_data = &parent_thread.proc_data;
+        let child_tls = flags.contains(CloneFlags::SETTLS).then_some(tls);
 
         // Fast path on UP: reuse a parked CLONE_THREAD worker from the same
         // process & file table without destroying/recreating TaskInner, kstack,
@@ -192,27 +196,17 @@ impl CloneArgs {
             && !flags.contains(CloneFlags::PIDFD)
             && !flags.contains(CloneFlags::VFORK)
         {
-            let parent_files = curr.as_thread().file_table.read();
+            let parent_files = parent_thread.file_table.read();
             if let Some(task) = crate::task::take_pooled_worker(old_proc_data, &parent_files) {
                 drop(parent_files);
                 let tid = task.renew_id().as_u64() as Pid;
                 task.set_sched_param(curr.sched_policy(), curr.rt_priority());
                 task.set_sched_reset_on_fork(curr.sched_reset_on_fork());
                 if flags.contains(CloneFlags::PARENT_SETTID) && parent_tid != 0 {
-                    (parent_tid as *mut Pid).vm_write(tid).ok();
+                    crate::task::store_clone_tid(parent_tid as *mut Pid, tid);
                 }
                 let thr = task.as_thread();
-                // Single copy of UserContext directly into initial slot.
-                let slot = unsafe { &mut *thr.initial.0.get() };
-                *slot = Some((*uctx, set_child_tid));
-                let dst_uctx = &mut slot.as_mut().unwrap().0;
-                if stack != 0 {
-                    dst_uctx.set_sp(stack);
-                }
-                if flags.contains(CloneFlags::SETTLS) {
-                    dst_uctx.set_tls(tls);
-                }
-                dst_uctx.set_retval(0);
+                thr.prepare_start(uctx, set_child_tid, stack, child_tls);
 
                 // Reset per-thread state in place.
                 thr.clear_exit_for_reuse();
@@ -228,7 +222,7 @@ impl CloneArgs {
                 thr.time.borrow_mut().reset_fast();
                 // Keep credentials in sync without cloning Arc<[u32]> when unchanged.
                 {
-                    let src = curr.as_thread().credentials.read();
+                    let src = parent_thread.credentials.read();
                     let mut dst = thr.credentials.write();
                     dst.uid = src.uid;
                     dst.gid = src.gid;
@@ -244,19 +238,14 @@ impl CloneArgs {
                 let give_turn = axtask::SINGLE_CPU
                     && workers.is_multiple_of(32) && workers != 0
                     && curr.sched_policy() == axtask::SCHED_OTHER;
-                return Ok(CloneOutcome { tid: tid as _, give_turn });
+                return Ok(CloneOutcome {
+                    tid: tid as _,
+                    give_turn,
+                    lone_worker: workers == 1,
+                });
             }
             drop(parent_files);
         }
-
-        let mut new_uctx = *uctx;
-        if stack != 0 {
-            new_uctx.set_sp(stack);
-        }
-        if flags.contains(CloneFlags::SETTLS) {
-            new_uctx.set_tls(tls);
-        }
-        new_uctx.set_retval(0);
 
         let mut prepared = PreparedTask::from(new_clone_task(curr.clone_name()));
         let new_task = prepared.task_mut();
@@ -275,7 +264,7 @@ impl CloneArgs {
 
         let tid = new_task.id().as_u64() as Pid;
         if flags.contains(CloneFlags::PARENT_SETTID) && parent_tid != 0 {
-            (parent_tid as *mut Pid).vm_write(tid).ok();
+            crate::task::store_clone_tid(parent_tid as *mut Pid, tid);
         }
 
         let new_proc_data = if flags.contains(CloneFlags::THREAD) {
@@ -285,23 +274,28 @@ impl CloneArgs {
             old_proc_data.clone()
         } else {
             let proc = if flags.contains(CloneFlags::PARENT) {
-                old_proc_data.proc.parent().ok_or(AxError::InvalidInput)?
+                old_proc_data.proc.parent().ok_or(AxError::InvalidInput)?.fork(tid)
             } else {
-                old_proc_data.proc.clone()
-            }
-            .fork(tid);
+                // Process::fork takes its own owning reference to the parent.
+                old_proc_data.proc.fork(tid)
+            };
 
-            let memory = if flags.contains(CloneFlags::VM) {
-                old_proc_data.memory()
+            let (memory, root) = if flags.contains(CloneFlags::VM) {
+                let memory = old_proc_data.memory();
+                let root = memory.aspace.lock().page_table_root();
+                (memory, root)
             } else {
                 let parent = old_proc_data.memory();
                 let aspace = parent.aspace.lock().try_clone()?;
-                copy_from_kernel(&mut aspace.lock())?;
-                ProcessMemory::new(aspace, parent.get_heap_top())
+                // Read the newly created root under the existing child lock.
+                let root = {
+                    let mut child = aspace.lock();
+                    copy_from_kernel(&mut child)?;
+                    child.page_table_root()
+                };
+                (ProcessMemory::new(aspace, parent.get_heap_top()), root)
             };
-            new_task
-                .ctx_mut()
-                .set_page_table_root(memory.aspace.lock().page_table_root());
+            new_task.ctx_mut().set_page_table_root(root);
 
             let signal_actions = if flags.contains(CloneFlags::SIGHAND) {
                 old_proc_data.signal.actions()
@@ -338,7 +332,7 @@ impl CloneArgs {
 
         let workers = new_proc_data.proc.add_thread_counted(tid);
 
-        let parent_files = curr.as_thread().file_table.read();
+        let parent_files = parent_thread.file_table.read();
         let files = if flags.contains(CloneFlags::FILES) {
             parent_files.clone()
         } else {
@@ -350,10 +344,10 @@ impl CloneArgs {
             tid,
             new_proc_data,
             files,
-            curr.as_thread().credentials.read().clone(),
+            parent_thread.credentials.read().clone(),
             vfork.clone(),
         );
-        thr.prepare_start(new_uctx, set_child_tid);
+        thr.prepare_start(uctx, set_child_tid, stack, child_tls);
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }
@@ -389,7 +383,11 @@ impl CloneArgs {
                 && workers.is_multiple_of(32) && workers != 0
                 && curr.sched_policy() == axtask::SCHED_OTHER
         };
-        Ok(CloneOutcome { tid: tid as _, give_turn })
+        Ok(CloneOutcome {
+            tid: tid as _,
+            give_turn,
+            lone_worker: flags.contains(CloneFlags::THREAD) && workers == 1,
+        })
     }
 }
 

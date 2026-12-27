@@ -147,6 +147,9 @@ pub struct Socket<'a> {
     // A nonempty reservation has a unique, stable address until dequeue.
     #[cfg(feature = "alloc")]
     loans: alloc::collections::VecDeque<Loan>,
+    // Defer any optional ring replacement until no datagram or loan is live.
+    #[cfg(feature = "alloc")]
+    local_rx_pressure: Option<(usize, usize)>,
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
@@ -165,6 +168,8 @@ impl<'a> Socket<'a> {
             rx_buffer,
             #[cfg(feature = "alloc")]
             loans: alloc::collections::VecDeque::new(),
+            #[cfg(feature = "alloc")]
+            local_rx_pressure: None,
             tx_buffer,
             hop_limit: None,
             #[cfg(feature = "async")]
@@ -278,7 +283,10 @@ impl<'a> Socket<'a> {
         self.connected_peer = None;
         self.rx_buffer.reset();
         #[cfg(feature = "alloc")]
-        self.loans.clear();
+        {
+            self.loans.clear();
+            self.local_rx_pressure = None;
+        }
 
         #[cfg(feature = "async")]
         {
@@ -303,6 +311,42 @@ impl<'a> Socket<'a> {
     #[inline]
     pub fn can_recv(&self) -> bool {
         !self.rx_buffer.is_empty()
+    }
+
+    /// Record a failed local enqueue without moving the current packet ring.
+    /// Only grow the exhausted resource, up to the caller's per-socket limits.
+    #[cfg(feature = "alloc")]
+    pub fn note_local_rx_pressure(&mut self, max_slots: usize, max_bytes: usize) {
+        let slots = self.packet_recv_capacity();
+        let bytes = self.payload_recv_capacity();
+        if self.rx_buffer.is_full() && slots < max_slots {
+            self.local_rx_pressure = Some((max_slots, bytes));
+        } else if bytes < max_bytes && self.recv_queue() >= bytes - bytes / 4 {
+            self.local_rx_pressure = Some((slots, max_bytes));
+        }
+    }
+
+    /// Take a growth request only once the FIFO, including empty packets, is drained.
+    #[cfg(feature = "alloc")]
+    pub fn take_local_rx_growth(&mut self) -> Option<(usize, usize)> {
+        if self.local_rx_pressure.is_none() || self.can_recv() || !self.loans.is_empty() {
+            return None;
+        }
+        self.local_rx_pressure.take()
+    }
+
+    /// No pointers into the old receive ring may survive a replacement.
+    /// Reject a new arrival or a competing resize while allocation was in progress.
+    #[cfg(feature = "alloc")]
+    pub fn swap_empty_local_rx(&mut self, next: &mut PacketBuffer<'a>) {
+        // The socket may have been shut down while the replacement was allocated.
+        if self.is_open() && !self.can_recv() && self.loans.is_empty() && next.is_empty()
+            && next.payload_capacity() >= self.payload_recv_capacity()
+            && next.packet_capacity() >= self.packet_recv_capacity()
+        {
+            core::mem::swap(&mut self.rx_buffer, next);
+            self.local_rx_pressure = None;
+        }
     }
 
     /// Return the maximum number packets the socket can receive.
@@ -453,6 +497,15 @@ impl<'a> Socket<'a> {
         !self.loans.is_empty() && self.loans.len() < self.loans.capacity()
     }
 
+    // Fast reads run under the IRQ guard and cannot resize a queue. Let
+    // the ordinary receive finish a pressured burst even when a producer
+    // still pins the last payload through its cache.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn finish_rx_in_slow_path(&self) -> bool {
+        self.local_rx_pressure.is_some() && self.rx_buffer.last_slot()
+    }
+
     /// Commit both queues only after a successful transfer. Leave ordinary
     /// packets, zero-length packets, and the last pin to the normal receiver.
     #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -460,6 +513,9 @@ impl<'a> Socket<'a> {
         &mut self, len: usize,
         transfer: impl FnOnce(&mut [u8], &UdpMetadata, &LocalPayloadRef) -> Option<()>,
     ) -> Option<()> {
+        if self.finish_rx_in_slow_path() {
+            return None;
+        }
         let loan = self.loans.front()?;
         if alloc::sync::Arc::strong_count(&loan.payload) < 2 { return None; }
         self.rx_buffer.dequeue_with(|meta, buf| {
@@ -495,7 +551,7 @@ impl<'a> Socket<'a> {
         peek: bool,
         copy: impl FnOnce(&[u8], &UdpMetadata) -> Option<T>,
     ) -> Option<T> {
-        if self.has_local_parts() {
+        if self.has_local_parts() || (!peek && self.finish_rx_in_slow_path()) {
             return None;
         }
         if peek {
@@ -514,12 +570,17 @@ impl<'a> Socket<'a> {
     pub fn take_local_parts(&mut self, capacity: usize) -> Option<(
         &[u8], usize, UdpMetadata, LocalPayloadRef,
     )> {
-        if !self.front_has_parts() || self.rx_buffer.peek().ok()?.1.len() > capacity {
-            return None;
-        }
-        let (meta, buf) = self.rx_buffer.dequeue().ok()?;
+        let loan = self.loans.front()?;
+        // Validate the front slot while it is reserved. A short destination
+        // or an ordinary datagram leaves both the packet and loan queued.
+        let (head, size, meta) = self.rx_buffer.dequeue_with(|meta, buf| {
+            if buf.is_empty() || buf.len() > capacity || buf.as_ptr() as usize != loan.slot {
+                return Err(());
+            }
+            Ok((&buf[..loan.head], buf.len(), *meta))
+        }).ok()?.ok()?;
         let loan = self.loans.pop_front().unwrap();
-        Some((&buf[..loan.head], buf.len(), meta, loan.payload))
+        Some((head, size, meta, loan.payload))
     }
 
     // Materialize in the original reservation for generic receivers. The

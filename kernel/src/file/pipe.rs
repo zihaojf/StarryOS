@@ -38,6 +38,15 @@ struct TinyPipe {
     reader_capacity: usize,
 }
 
+// Never a valid transfer length: DirectRx is only offered for a bounded
+// user range. Zero means no bytes were transferred (or not yet claimed).
+const DIRECT_RX_BUSY: usize = usize::MAX;
+
+struct BufferedReader {
+    task: axtask::AxTaskRef,
+    direct: Option<DirectRx>,
+}
+
 struct DirectRx {
     memory: Arc<crate::task::ProcessMemory>,
     va: usize,
@@ -48,6 +57,10 @@ const PROOF_MAX_TX_PAGES: usize = 17;
 const PROOF_MAX_MID_PAGES: usize = 16;
 
 struct CopyProof {
+    // A write fault followed by fork can restore exactly the original
+    // read-only PTE and frame count after the contents have changed.
+    tx_epoch: u64,
+    rx_epoch: u64,
     tx_mem: alloc::sync::Weak<crate::task::ProcessMemory>,
     rx_mem: alloc::sync::Weak<crate::task::ProcessMemory>,
     tx_va: usize,
@@ -79,10 +92,8 @@ struct Shared {
     read_generation: AtomicUsize,
     write_generation: AtomicUsize,
     sleeping_writer: kspin::SpinNoIrq<Option<axtask::AxTaskRef>>,
-    sleeping_reader: kspin::SpinNoIrq<Option<axtask::AxTaskRef>>,
-    direct_rx: kspin::SpinNoIrq<Option<DirectRx>>,
-    direct_rx_filled: AtomicUsize,
-    direct_rx_busy: AtomicBool,
+    // Publish, claim and cancel the reader and its destination together.
+    sleeping_reader: kspin::SpinNoIrq<Option<BufferedReader>>,
     copy_proof: kspin::SpinNoIrq<Option<CopyProof>>,
 }
 
@@ -146,12 +157,12 @@ impl Shared {
         if enrolled {
             let reader = {
                 let mut slot = self.sleeping_reader.lock();
-                self.direct_rx.lock().take();
                 self.read_generation.fetch_and(!1, Ordering::Relaxed);
                 slot.take()
             };
-            if let Some(task) = reader {
-                axtask::unblock_owned_task(task);
+            if let Some(reader) = reader {
+                drop(reader.direct);
+                axtask::unblock_owned_task(reader.task);
             }
         }
         if self.poll_rx_waiters.load(Ordering::Acquire)
@@ -205,7 +216,9 @@ pub(crate) struct PipeDescriptor {
 
 impl PipeDescriptor {
     #[inline]
-    fn park_empty(&self, tiny: &mut TinyPipe, len: usize) -> Option<Arc<Pipe>> {
+    fn park_empty(
+        &self, tiny: &mut TinyPipe, len: usize, reader: impl FnOnce() -> axtask::AxTaskRef,
+    ) -> Option<Arc<Pipe>> {
         if tiny.bulk_active || tiny.len != 0 || tiny.reader.is_some()
             || self.closed() || self.nonblocking()
         {
@@ -213,7 +226,7 @@ impl PipeDescriptor {
         }
         let pin = self.endpoint.clone();
         tiny.reader_capacity = len;
-        tiny.reader = Some(current().clone());
+        tiny.reader = Some(reader());
         Some(pin)
     }
 
@@ -221,13 +234,15 @@ impl PipeDescriptor {
     /// occurs here. A miss leaves the descriptor and buffer untouched.
     #[inline]
     pub(crate) fn try_park_empty_irq_off(
-        &self, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
+        &self, curr: &axtask::CurrentTask, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
     ) -> Option<Arc<Pipe>> {
         debug_assert!(axtask::USER_WAIT_SUPPORTED && (1..=8).contains(&len));
         if !self.is_read() { return None; }
         // SAFETY: the UP caller holds the same IRQ guard from this lookup
         // until it passes the pinned endpoint to the scheduler.
-        unsafe { self.shared.tiny.with_irq_guard(guard, |tiny| self.park_empty(tiny, len)) }
+        unsafe { self.shared.tiny.with_irq_guard(guard, |tiny| {
+            self.park_empty(tiny, len, || curr.clone())
+        }) }
     }
 
     #[inline]
@@ -252,7 +267,7 @@ impl PipeDescriptor {
                 tiny.len = (old_len - n) as u8;
                 return Ok(LocalRead::Copied(n));
             }
-            Ok(match self.park_empty(tiny, len) {
+            Ok(match self.park_empty(tiny, len, || current().clone()) {
                 Some(pin) => LocalRead::Wait(pin),
                 None => LocalRead::SlowPipe(self.endpoint.clone()),
             })
@@ -277,8 +292,7 @@ impl PipeDescriptor {
                 return None;
             }
             let thread = tiny.reader.as_ref()?.try_as_thread()?;
-            let mut bytes = [0u8; 8];
-            if !crate::mm::read_resident_top_level(buf, &mut bytes[..len], guard) { return None; }
+            let bytes = crate::mm::read_resident_token(buf, len, guard)?;
             thread.deliver_pipe_bytes(bytes, len as u8);
             tiny.reader.take()
         }) }
@@ -292,8 +306,7 @@ impl PipeDescriptor {
     ) -> Option<Option<axtask::AxTaskRef>> {
         debug_assert!(axtask::USER_WAIT_SUPPORTED && (1..=8).contains(&len));
         if !self.is_write() || self.closed() { return None; }
-        let mut bytes = [0u8; 8];
-        if !crate::mm::read_resident_top_level(buf, &mut bytes[..len], guard) { return None; }
+        let bytes = crate::mm::read_resident_token(buf, len, guard)?;
         // SAFETY: UP, no other access to tiny until this borrow ends.
         unsafe { self.shared.tiny.with_irq_guard(guard, |tiny| {
             if self.shared.read_generation.load(Ordering::Relaxed) & 1 != 0
@@ -598,9 +611,6 @@ impl Pipe {
             write_generation: AtomicUsize::new(0),
             sleeping_writer: kspin::SpinNoIrq::new(None),
             sleeping_reader: kspin::SpinNoIrq::new(None),
-            direct_rx: kspin::SpinNoIrq::new(None),
-            direct_rx_filled: AtomicUsize::new(0),
-            direct_rx_busy: AtomicBool::new(false),
             copy_proof: kspin::SpinNoIrq::new(None),
         });
         let read_end = Pipe {
@@ -793,8 +803,10 @@ impl Pipe {
             return self.read(&mut dst);
         }
         let curr = current();
-        let memory = curr.as_thread().proc_data.memory();
+        let thread = curr.as_thread();
+        let memory = thread.proc_data.memory();
         let va = buf as usize;
+        debug_assert_eq!(thread.pipe_transfer.load(Ordering::Relaxed), 0);
         loop {
             axtask::future::poll_rt_preempt();
             if curr.take_interrupt() {
@@ -809,9 +821,6 @@ impl Pipe {
             let mut occupied = false;
             let mut enrolled = false;
             let allow_direct = crate::mm::check_access(va, len).is_ok();
-            if allow_direct {
-                self.shared.direct_rx_filled.store(0, Ordering::Release);
-            }
             axtask::park_with(&self.shared.sleeping_reader, |task, slot| {
                 if self.closed() {
                     return false;
@@ -825,14 +834,10 @@ impl Pipe {
                 ).is_err() {
                     return false;
                 }
-                if allow_direct {
-                    *self.shared.direct_rx.lock() = Some(DirectRx {
-                        memory: memory.clone(),
-                        va,
-                        len,
-                    });
-                }
-                *slot = Some(task.clone());
+                *slot = Some(BufferedReader {
+                    task: task.clone(),
+                    direct: allow_direct.then(|| DirectRx { memory: memory.clone(), va, len }),
+                });
                 enrolled = true;
                 true
             });
@@ -840,20 +845,26 @@ impl Pipe {
                 return self.blocking_io(IoEvents::IN, |w| self.try_read(&mut dst, w));
             }
             if enrolled {
-                let mut slot = self.shared.sleeping_reader.lock();
-                if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
-                    self.shared.direct_rx.lock().take();
-                    self.shared.read_generation.fetch_and(!1, Ordering::Relaxed);
-                    slot.take();
+                // A nonzero completion also proves the writer removed our
+                // slot. Never consume a different reader's result or slot.
+                let mut filled = thread.pipe_transfer.load(Ordering::Acquire);
+                if filled == 0 {
+                    let mut slot = self.shared.sleeping_reader.lock();
+                    if slot.as_ref().is_some_and(|r| Arc::ptr_eq(&r.task, &curr)) {
+                        self.shared.read_generation.fetch_and(!1, Ordering::Relaxed);
+                        slot.take();
+                    } else {
+                        // A writer may have claimed the slot since the load.
+                        filled = thread.pipe_transfer.load(Ordering::Acquire);
+                    }
                 }
-                drop(slot);
-                // If a writer claimed our DirectRx before a signal woke us, wait
-                // until the in-flight copy into our pinned writable pages ends.
-                while self.shared.direct_rx_busy.load(Ordering::Acquire) {
+                // A signal may have woken us before the copy completed.
+                while filled == DIRECT_RX_BUSY {
                     axtask::yield_now();
+                    filled = thread.pipe_transfer.load(Ordering::Acquire);
                 }
-                let filled = self.shared.direct_rx_filled.swap(0, Ordering::AcqRel);
                 if filled > 0 {
+                    thread.pipe_transfer.store(0, Ordering::Relaxed);
                     return Ok(filled);
                 }
             }
@@ -866,19 +877,22 @@ impl Pipe {
         }
         let (reader, rx) = {
             let mut slot = self.shared.sleeping_reader.try_lock()?;
-            let mut drx = self.shared.direct_rx.lock();
-            let rx = drx.take()?;
-            let reader = slot.take()?;
-            self.shared.read_generation.fetch_add(2, Ordering::AcqRel);
-            self.shared.read_generation.fetch_and(!1, Ordering::Relaxed);
-            self.shared.direct_rx_busy.store(true, Ordering::Release);
-            (reader, rx)
+            slot.as_ref()?.direct.as_ref()?;
+            let BufferedReader { task, direct } = slot.take()?;
+            let rx = direct?;
+            // An enrolled reader always holds the low bit. Move to the
+            // next even generation with the same lock as cancel and park.
+            let old = self.shared.read_generation.fetch_add(1, Ordering::AcqRel);
+            debug_assert_eq!(old & 1, 1);
+            task.as_thread().pipe_transfer.store(DIRECT_RX_BUSY, Ordering::Release);
+            (task, rx)
         };
         let curr_mem = current().as_thread().proc_data.memory();
         let mut copied = 0usize;
         let mut err = None;
         if !Arc::ptr_eq(&rx.memory, &curr_mem)
-            && crate::mm::check_access(rx.va, rx.len).is_ok()
+            // DirectRx already passed the immutable user-range bounds
+            // check. Writable mappings still have to be checked below.
             && let Some(mut aspace) = rx.memory.aspace.try_lock()
         {
             let total = rx.len.min(src.remaining());
@@ -906,7 +920,7 @@ impl Pipe {
                 if (1..=PROOF_MAX_MID_PAGES).contains(&mid_pages)
                     && tx_pages <= PROOF_MAX_TX_PAGES
                     && total >= 16384
-                    && let Some(mut tx_aspace) = curr_mem.aspace.try_lock()
+                    && let Some(tx_aspace) = curr_mem.aspace.try_lock()
                 {
                     let proof_hit = {
                         let slot = self.shared.copy_proof.lock();
@@ -919,8 +933,12 @@ impl Pipe {
                                 && p.rx_mid_pages as usize == mid_pages
                                 && p.tx_page_start == tx_page_start
                                 && p.tx_pages as usize == tx_pages
-                                && p.tx_mem.upgrade().is_some_and(|m| Arc::ptr_eq(&m, &curr_mem))
-                                && p.rx_mem.upgrade().is_some_and(|m| Arc::ptr_eq(&m, &rx.memory))
+                                // Both Arcs are live and the Weak handles
+                                // keep their allocation identities reserved.
+                                && p.tx_mem.as_ptr() == Arc::as_ptr(&curr_mem)
+                                && p.rx_mem.as_ptr() == Arc::as_ptr(&rx.memory)
+                                && p.tx_epoch == tx_aspace.page_table().verified_epoch()
+                                && p.rx_epoch == aspace.page_table().verified_epoch()
                                 && tx_aspace.verify_readonly_private_4k(
                                     memory_addr::VirtAddr::from(p.tx_page_start),
                                     &p.tx_raw[..tx_pages],
@@ -985,7 +1003,15 @@ impl Pipe {
                     }
                 }
 
-                if !proven_copied {
+                if !proven_copied
+                    && head_len != 0 && mid_len != 0
+                    && aspace.query_user_writable(memory_addr::VirtAddr::from(mid_va)).is_none()
+                {
+                    // Don't consume a writable prefix followed by a protected
+                    // page. Leave this transfer intact for the ring so the
+                    // reader can resolve COW in its own address space.
+                    *self.shared.copy_proof.lock() = None;
+                } else if !proven_copied {
                     let mut src_ptr = tx_va as *const u8;
                     let mut fault_dst: Option<(memory_addr::PhysAddr, usize)> = None;
                     let ok = crate::mm::access_user_memory(|| {
@@ -1090,6 +1116,8 @@ impl Pipe {
                         );
                         *self.shared.copy_proof.lock() = if armed {
                             Some(CopyProof {
+                                tx_epoch: tx_aspace.page_table().verified_epoch(),
+                                rx_epoch: aspace.page_table().verified_epoch(),
                                 tx_mem: Arc::downgrade(&curr_mem),
                                 rx_mem: Arc::downgrade(&rx.memory),
                                 tx_va,
@@ -1157,8 +1185,7 @@ impl Pipe {
                 }
             }
         }
-        self.shared.direct_rx_filled.store(copied, Ordering::Release);
-        self.shared.direct_rx_busy.store(false, Ordering::Release);
+        reader.as_thread().pipe_transfer.store(copied, Ordering::Release);
         let res = match err {
             Some(e) => Err(e),
             None => Ok(copied),
@@ -1202,7 +1229,7 @@ impl FileLike for Pipe {
                 ).is_err() {
                     return false;
                 }
-                *slot = Some(task.clone());
+                *slot = Some(BufferedReader { task: task.clone(), direct: None });
                 enrolled = true;
                 true
             });
@@ -1213,7 +1240,7 @@ impl FileLike for Pipe {
             if enrolled && self.shared.read_generation.load(Ordering::Acquire) == (observed | 1) {
                 // A signal can resume the task without consuming its slot.
                 let mut slot = self.shared.sleeping_reader.lock();
-                if slot.as_ref().is_some_and(|t| Arc::ptr_eq(t, &curr)) {
+                if slot.as_ref().is_some_and(|r| Arc::ptr_eq(&r.task, &curr)) {
                     self.shared.read_generation.fetch_and(!1, Ordering::Relaxed);
                     slot.take();
                 }
@@ -1315,6 +1342,25 @@ impl FileLike for Pipe {
 }
 
 impl Pipe {
+    // Both slices are unpublished until advance_write_index. On a fault
+    // keep PIPE_BUF-sized requests atomic. A larger write can commit a
+    // complete first slice and return that short count without retrying.
+    fn copy_to_ring(
+        src: &mut IoSrc, size: usize, left: &mut [u8], right: &mut [u8],
+    ) -> AxResult<(usize, bool)> {
+        let first = src.read(left)?;
+        if first != left.len() || right.is_empty() || src.remaining() == 0 {
+            return Ok((first, false));
+        }
+        match src.read(right) {
+            Ok(extra) => Ok((first + extra, false)),
+            Err(AxError::BadAddress) if first > 0 && size > linux_raw_sys::general::PIPE_BUF as usize => {
+                Ok((first, true))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn write_remaining(&self, src: &mut IoSrc, size: usize, already_written: usize) -> AxResult<usize> {
         let total_written = core::cell::Cell::new(already_written);
 
@@ -1325,7 +1371,7 @@ impl Pipe {
                 return if total_written.get() == 0 { Err(AxError::BrokenPipe) } else { Ok(total_written.get()) };
             }
 
-            let (written, was_empty, retry) = {
+            let (written, was_empty, retry, short) = {
                 let mut prod = self.shared.buffer.lock();
                 self.shared.flush_tiny_into(&mut prod);
                 let target_cap = self.shared.logical_capacity.load(Ordering::Acquire);
@@ -1353,7 +1399,9 @@ impl Pipe {
                     match res {
                         Ok(n) if n > 0 => {
                             drop(prod);
-                            axtask::unblock_owned_task(reader);
+                            // Preserve FIFO order. A successful direct wake
+                            // can reserve an empty local RR queue.
+                            axtask::unblock_pipe_reader(reader);
                             if self.shared.poll_rx_waiters.load(Ordering::Acquire)
                                 && self.shared.poll_rx_waiters.swap(false, Ordering::AcqRel)
                             {
@@ -1383,23 +1431,29 @@ impl Pipe {
                             let right = unsafe {
                                 core::slice::from_raw_parts_mut(right.as_mut_ptr().cast::<u8>(), right.len())
                             };
-                            let mut count = src.read(left)?;
-                            if count == left.len() && !right.is_empty() && src.remaining() != 0 {
-                                count += src.read(right)?;
-                            }
+                            let (count, short) = match Self::copy_to_ring(src, size, left, right) {
+                                Ok(done) => done,
+                                Err(err) => {
+                                    // Keep the ring unpublished on either
+                                    // fault and release the claimed reader.
+                                    drop(prod);
+                                    axtask::unblock_owned_task(reader);
+                                    return Err(err);
+                                }
+                            };
                             unsafe { prod.advance_write_index(count) };
                             if count > 0 {
                                 self.shared.tiny.lock().bulk_active = true;
                             }
                             drop(prod);
                             axtask::unblock_owned_task(reader);
-                            if self.shared.poll_rx_waiters.load(Ordering::Acquire)
-                                && self.shared.poll_rx_waiters.swap(false, Ordering::AcqRel)
-                            {
-                                self.shared.poll_rx.wake();
+                            // The ring is shared with other readers, including
+                            // the one-byte slot. A large read need not drain it.
+                            if count != 0 {
+                                self.shared.notify_readers();
                             }
                             total_written.set(total_written.get() + count);
-                            if total_written.get() == size || self.nonblocking() {
+                            if short || total_written.get() == size || self.nonblocking() {
                                 return Ok(total_written.get());
                             }
                             return Err(AxError::WouldBlock);
@@ -1416,16 +1470,13 @@ impl Pipe {
                 let right = unsafe {
                     core::slice::from_raw_parts_mut(right.as_mut_ptr().cast::<u8>(), right.len())
                 };
-                let mut count = src.read(left)?;
-                if count == left.len() && !right.is_empty() && src.remaining() != 0 {
-                    count += src.read(right)?;
-                }
+                let (count, short) = Self::copy_to_ring(src, size, left, right)?;
                 unsafe { prod.advance_write_index(count) };
                 if count > 0 {
                     self.shared.tiny.lock().bulk_active = true;
                 }
                 let mut retry = false;
-                if total_written.get() + count < size && !self.nonblocking()
+                if !short && total_written.get() + count < size && !self.nonblocking()
                     && let Some(w) = waiter
                 {
                     if prod.vacant_len() == 0 {
@@ -1435,7 +1486,7 @@ impl Pipe {
                         retry = count != 0;
                     }
                 }
-                (count, was_empty, retry)
+                (count, was_empty, retry, short)
             };
             if retry && let Some(w) = waiter {
                 w.wake_by_ref();
@@ -1445,7 +1496,7 @@ impl Pipe {
                     self.shared.notify_readers();
                 }
                 total_written.set(total_written.get() + written);
-                if total_written.get() == size || self.nonblocking() {
+                if short || total_written.get() == size || self.nonblocking() {
                     return Ok(total_written.get());
                 }
             }
@@ -1460,6 +1511,8 @@ impl Pipe {
             let before = total_written.get();
             let generation = self.shared.write_generation.load(Ordering::Acquire);
             match attempt(None) {
+                // Earlier iterations may already have reached a reader.
+                Err(AxError::BadAddress) if before != 0 => return Ok(before),
                 Err(AxError::WouldBlock) if !self.nonblocking() => {}
                 result => return result,
             }
@@ -1476,7 +1529,8 @@ impl Pipe {
             });
             if occupied {
                 return match self.blocking_io(IoEvents::OUT, attempt) {
-                    Err(AxError::Interrupted | AxError::BrokenPipe) if total_written.get() != 0 => Ok(total_written.get()),
+                    Err(AxError::Interrupted | AxError::BrokenPipe | AxError::BadAddress)
+                        if total_written.get() != 0 => Ok(total_written.get()),
                     result => result,
                 };
             }

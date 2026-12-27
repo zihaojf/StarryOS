@@ -27,7 +27,7 @@ impl PidFd {
     pub fn new_process(proc_data: &Arc<ProcessData>) -> Self {
         Self {
             proc_data: Arc::downgrade(proc_data),
-            exit_event: proc_data.exit_event.clone(),
+            exit_event: proc_data.watch_exit(),
             thread_exit: None,
             target_tid: proc_data.proc.pid(),
 

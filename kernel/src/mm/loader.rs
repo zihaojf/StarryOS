@@ -23,7 +23,7 @@ use crate::{
     config::{USER_SPACE_BASE, USER_SPACE_SIZE},
     mm::aspace::{
         AddrSpace, Backend, ELF_WS_RO_CAP, ELF_WS_RW_CAP, ElfEntryPage, ElfPages, ElfWsPage,
-        SharedElfWorkingSet, install_elf_ro_ws, install_elf_rw_page,
+        SharedElfWorkingSet, install_elf_ro_ws, install_elf_rw_ws,
     },
 };
 
@@ -99,8 +99,8 @@ fn map_elf<'a>(
         let mut guard = ws.lock();
         let warm = guard.exec_count >= 1;
         guard.exec_count = guard.exec_count.saturating_add(1);
-        let ro: SmallVec<[ElfWsPage; ELF_WS_RO_CAP]> = guard.ro_pages.iter().copied().collect();
-        let rw: SmallVec<[ElfWsPage; ELF_WS_RW_CAP]> = guard.rw_pages.iter().copied().collect();
+        let ro: SmallVec<[ElfWsPage; ELF_WS_RO_CAP]> = SmallVec::from_slice(&guard.ro_pages);
+        let rw: SmallVec<[ElfWsPage; ELF_WS_RW_CAP]> = SmallVec::from_slice(&guard.rw_pages);
         (warm, ro, rw)
     };
 
@@ -255,21 +255,33 @@ fn map_elf<'a>(
                 i += 1;
             }
         }
-        for p in &rw_ws {
-            if let Some(seg) = segs
-                .iter()
-                .find(|s| s.flags.contains(MappingFlags::WRITE) && p.vaddr >= s.page_start && p.vaddr < s.page_end)
-            {
-                let _ = install_elf_rw_page(
-                    cache,
-                    seg.seg_start,
-                    seg.file_offset,
-                    seg.file_end,
-                    VirtAddr::from_usize(p.vaddr),
-                    seg.flags,
-                    &mut pt,
-                );
+        let mut i = 0;
+        while i < rw_ws.len() {
+            let start = rw_ws[i].vaddr;
+            let Some(seg) = segs.iter().find(|s| {
+                s.flags.contains(MappingFlags::WRITE) && start >= s.page_start && start < s.page_end
+            }) else {
+                i += 1;
+                continue;
+            };
+            // A run may never cross the segment's permission or file bounds.
+            let mut count = 1;
+            while i + count < rw_ws.len() {
+                let next = rw_ws[i + count].vaddr;
+                if next >= seg.page_end || next != start + count * PAGE_SIZE_4K {
+                    break;
+                }
+                count += 1;
             }
+            install_elf_rw_ws(
+                cache,
+                (seg.seg_start, seg.file_offset, seg.file_end),
+                VirtAddr::from_usize(start),
+                count,
+                seg.flags,
+                &mut pt,
+            );
+            i += count;
         }
     }
 
@@ -382,22 +394,17 @@ impl ElfLoader {
         map_trampoline(uspace)?;
 
         let entry = self.0.front().unwrap();
-        let ldso = entry.borrow_ldso().clone();
-
-        let (elf, ldso) = if let Some(ldso) = ldso {
+        let (elf, ldso) = if let Some(ldso) = entry.borrow_ldso().as_ref() {
             let epoch = axfs_ng_vfs::path_epoch();
-            let loc = if let Some((cached_path, cached_epoch, cached_loc)) = &self.1
-                && *cached_epoch == epoch
-                && cached_path == &ldso
-            {
-                cached_loc.clone()
-            } else {
-                let resolved = FS_CONTEXT.lock().resolve(&ldso)?;
-                self.1 = Some((ldso, epoch, resolved.clone()));
-                resolved
-            };
-            if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
-                let e = ElfCacheEntry::load(loc)?.map_err(|_| AxError::InvalidInput)?;
+            // Borrow the interpreter name until the lookup is complete.
+            // Only a changed path or epoch needs a new owned cache entry.
+            if self.1.as_ref().is_none_or(|(path, stamp, _)| *stamp != epoch || path != ldso) {
+                let resolved = FS_CONTEXT.lock().resolve(ldso)?;
+                self.1 = Some((ldso.clone(), epoch, resolved));
+            }
+            let loc = &self.1.as_ref().unwrap().2;
+            if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(loc)) {
+                let e = ElfCacheEntry::load(loc.clone())?.map_err(|_| AxError::InvalidInput)?;
                 self.0.insert(e);
             }
 

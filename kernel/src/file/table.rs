@@ -169,11 +169,33 @@ impl FileTable {
         Ok(())
     }
 
-    /// The last reference to this table has been detached. Large tables
-    /// may release many pipes and sockets, each with its own wait queues.
-    pub(crate) fn close_on_exit(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        for file in self.slots.drain(..).flatten() {
+    /// The exiting task has detached its handle. With exclusive ownership,
+    /// move only the slot vector, leaving both bitmaps in the allocation.
+    /// Release that allocation before any descriptor can wake a waiter.
+    pub(crate) fn close_on_exit(mut files: super::SharedFileTable) {
+        use alloc::sync::Arc;
+
+        #[cold]
+        #[inline(never)]
+        fn take_last(files: super::SharedFileTable) -> Option<Vec<Option<FileDescriptor>>> {
+            // A weak observer blocks get_mut and might have upgraded since
+            // the strong-count hint. Preserve the last-owner check.
+            let mut table = Arc::into_inner(files)?;
+            Some(core::mem::take(&mut table.get_mut().slots))
+        }
+
+        let slots = if let Some(table) = Arc::get_mut(&mut files) {
+            let slots = core::mem::take(&mut table.get_mut().slots);
+            drop(files);
+            slots
+        } else if let Some(slots) = take_last(files) {
+            slots
+        } else {
+            return;
+        };
+        // No table or generation remains visible. Close in ascending fd
+        // order and retain the preemption point after every live entry.
+        for file in slots.into_iter().flatten() {
             drop(file);
             axtask::future::poll_rt_preempt();
         }

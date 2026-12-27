@@ -10,7 +10,7 @@ use starry_vm::VmPtr;
 use crate::{
     config::USER_HEAP_BASE,
     file::current_files,
-    mm::{copy_from_kernel, load_user_app_at, new_user_aspace_empty, vm_load_string},
+    mm::{copy_from_kernel, load_user_app_at, new_user_aspace_empty, vm_load_string, with_vm_path},
     task::{AsThread, ProcessMemory},
 };
 
@@ -36,7 +36,17 @@ pub fn sys_execve(
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> AxResult<isize> {
-    let path = vm_load_string(path)?;
+    // Finish copying the path before loading argv or replacing the address
+    // space. Short paths stay in the existing kernel-side pathname buffer.
+    with_vm_path(path, |path| execve_at_path(uctx, path, argv, envp))
+}
+
+fn execve_at_path(
+    uctx: &mut UserContext,
+    path: &str,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> AxResult<isize> {
     let args = load_cstr_array(argv)?;
     let envs = load_cstr_array(envp)?;
 
@@ -45,13 +55,13 @@ pub fn sys_execve(
     let curr = current();
     let proc_data = &curr.as_thread().proc_data;
 
-    if proc_data.proc.threads().len() > 1 {
+    if proc_data.proc.thread_count() > 1 {
         // TODO: handle multi-thread case
         error!("sys_execve: multi-thread not supported");
         return Err(AxError::WouldBlock);
     }
 
-    let loc = FS_CONTEXT.lock().resolve(&path)?;
+    let loc = FS_CONTEXT.lock().resolve(path)?;
     let exe_path = loc.absolute_path()?.to_string();
     // A vfork child must be able to return from a failed exec into the
     // shared image. Never clear a page table that another process uses.
@@ -59,7 +69,7 @@ pub fn sys_execve(
     let (entry_point, user_stack_base) = if shared {
         let mut space = new_user_aspace_empty()?;
         copy_from_kernel(&mut space)?;
-        let entry = load_user_app_at(&mut space, &path, &loc, &args, &envs)?;
+        let entry = load_user_app_at(&mut space, path, &loc, &args, &envs)?;
         let root = space.page_table_root();
         let fresh = ProcessMemory::new(Arc::new(axsync::Mutex::new(space)), USER_HEAP_BASE);
         let old = {
@@ -85,7 +95,7 @@ pub fn sys_execve(
         entry
     } else {
         let memory = proc_data.memory();
-        let entry = load_user_app_at(&mut memory.aspace.lock(), &path, &loc, &args, &envs)?;
+        let entry = load_user_app_at(&mut memory.aspace.lock(), path, &loc, &args, &envs)?;
         memory.set_heap_top(USER_HEAP_BASE);
         entry
     };

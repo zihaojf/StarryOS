@@ -687,6 +687,11 @@ impl RetiredData {
     const BUFFERS: usize = 16;
     const FRAMES: usize = 32;
 
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bytes.is_empty() && self.frames.is_empty()
+    }
+
     #[cold]
     fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), ()> {
         v.try_reserve_exact(n).map_err(|_| ())
@@ -760,7 +765,7 @@ impl Release {
         // A zero run has nothing to donate. The last name must still
         // drain real owners accumulated from earlier files.
         if matches!(data, InitialData::Zero(_)) {
-            if last && (!batch.bytes.is_empty() || !batch.frames.is_empty()) {
+            if last && !batch.is_empty() {
                 self.finish(batch);
             }
             return;
@@ -1009,10 +1014,32 @@ fn copy_pages(mut src: impl Read + IoBuf, size: usize) -> VfsResult<InitialData>
     Ok(InitialData::Pages { owner, len })
 }
 
-type EvictListenerFn = Box<dyn Fn(u32, &PageCache) + Send + Sync>;
+/// A shared mapping that can revoke a cached page on eviction.
+pub trait MappingEviction: Send + Sync {
+    /// Remove the translation if this mapping still owns it.
+    fn evict(self: Arc<Self>, pn: u32);
+}
+
+enum EvictTarget {
+    Callback(Box<dyn Fn(u32, &PageCache) + Send + Sync>),
+    Mapping(Weak<dyn MappingEviction>),
+}
+
+impl EvictTarget {
+    fn notify(&self, pn: u32, page: &PageCache) {
+        match self {
+            Self::Callback(callback) => callback(pn, page),
+            Self::Mapping(weak) => {
+                if let Some(mapping) = weak.upgrade() {
+                    mapping.evict(pn);
+                }
+            }
+        }
+    }
+}
 
 struct EvictListener {
-    listener: EvictListenerFn,
+    listener: EvictTarget,
     link: LinkedListAtomicLink,
 }
 
@@ -1024,10 +1051,9 @@ const LEN_UNKNOWN: u64 = u64::MAX;
 
 /// Sequential resident-frame cursor over a locked [`PageMap`].
 pub struct ResidentFrames<'a> {
-    direct: &'a mut [Option<PageCache>],
+    direct: core::slice::IterMut<'a, Option<PageCache>>,
     overflow: &'a mut BTreeMap<u32, PageCache>,
-    next_pn: u32,
-    direct_idx: usize,
+    overflow_pn: u32,
 }
 
 impl ResidentFrames<'_> {
@@ -1035,17 +1061,14 @@ impl ResidentFrames<'_> {
     /// at the first missing page.
     #[inline(always)]
     pub fn next_frame(&mut self) -> Option<PhysAddr> {
-        let paddr = if self.direct_idx < self.direct.len() {
-            let slot = &mut self.direct[self.direct_idx];
-            self.direct_idx += 1;
-            self.next_pn = self.next_pn.wrapping_add(1);
+        let paddr = if let Some(slot) = self.direct.next() {
             slot.as_mut().map(PageCache::mapping_paddr)
         } else {
-            let pn = self.next_pn;
+            let pn = self.overflow_pn;
             if (pn as usize) < DIRECT_PAGES {
                 return None;
             }
-            self.next_pn = pn.checked_add(1)?;
+            self.overflow_pn = pn.checked_add(1)?;
             self.overflow.get_mut(&pn).map(PageCache::mapping_paddr)
         };
         #[cfg(feature = "profile")]
@@ -1284,6 +1307,11 @@ enum MappingReuse {
     ReadOnly(Weak<ClosedMapping>),
     Disabled,
 }
+
+// A shared mapping may become writable later through mprotect. Keep this
+// state for the cache lifetime, just like MappingReuse::Disabled.
+#[cfg(feature = "ext4")]
+const MAPPING_MAY_WRITE: u8 = 2;
 
 pub(crate) struct CachedFileShared {
     // Only MemoryFs inodes own this state. None inside the mutex means that
@@ -1603,7 +1631,7 @@ impl CachedFileShared {
             if let Some(page) = guard.get_mut(pn) {
                 if has_listeners {
                     for listener in listeners.iter() {
-                        (listener.listener)(pn, page);
+                        listener.listener.notify(pn, page);
                     }
                 }
                 page.dirty = false;
@@ -1804,6 +1832,8 @@ impl CachedFile {
             let mut pages = self.shared.page_cache.lock();
             let mut reuse = self.shared.mapping_reuse.lock();
             if _file_flags.contains(FileFlags::WRITE) {
+                // Stores through an exposed frame bypass descriptor writes.
+                pages.repeat_proof = None;
                 *reuse = MappingReuse::Disabled;
             } else if matches!(*reuse, MappingReuse::Unused) && pages.is_empty() {
                 if let Ok(inode) = self.inner.entry().downcast::<crate::fs::ext4::Inode>() {
@@ -1815,7 +1845,8 @@ impl CachedFile {
                 }
             }
             if !matches!(*reuse, MappingReuse::Unused) {
-                self.shared.mapping_prepared.store(1, Ordering::Release);
+                let state = if matches!(*reuse, MappingReuse::Disabled) { MAPPING_MAY_WRITE } else { 1 };
+                self.shared.mapping_prepared.store(state, Ordering::Release);
             }
         }
     }
@@ -1828,8 +1859,18 @@ impl CachedFile {
     where
         F: Fn(u32, &PageCache) + Send + Sync + 'static,
     {
+        self.register_evict_target(EvictTarget::Callback(Box::new(listener)))
+    }
+
+    /// Keep a weak mapping directly in the listener node. This needs no
+    /// separately allocated closure and cannot keep a dead mapping alive.
+    pub fn add_mapping_listener(&self, mapping: Weak<dyn MappingEviction>) -> usize {
+        self.register_evict_target(EvictTarget::Mapping(mapping))
+    }
+
+    fn register_evict_target(&self, listener: EvictTarget) -> usize {
         let pointer = Box::new(EvictListener {
-            listener: Box::new(listener),
+            listener,
             link: LinkedListAtomicLink::new(),
         });
         let handle = pointer.as_ref() as *const EvictListener as usize;
@@ -1839,7 +1880,7 @@ impl CachedFile {
 
     /// # Safety
     /// The handle must be valid, that means:
-    /// - It must be returned by a previous call to `add_evict_listener` on the same `CachedFile`.
+    /// - It must be returned by either listener registration method on this cache.
     /// - It must not be removed by a previous call to `remove_evict_listener`.
     pub unsafe fn remove_evict_listener(&self, handle: usize) {
         let mut guard = self.shared.evict_listeners.lock();
@@ -1874,7 +1915,7 @@ impl CachedFile {
 
     fn evict_cache(&self, file: &FileNode, pn: u32, page: &mut PageCache) -> VfsResult<()> {
         for listener in self.shared.evict_listeners.lock().iter() {
-            (listener.listener)(pn, page);
+            listener.listener.notify(pn, page);
         }
         if page.dirty {
             let page_start = pn as u64 * PAGE_SIZE as u64;
@@ -2161,12 +2202,15 @@ impl CachedFile {
         let idx = first as usize;
         let guard_ref = &mut *guard;
         let direct = guard_ref.direct.as_mut_slice();
+        // The guard fixes the direct slice for this walk. Compute the page
+        // after it once, instead of updating two indices on every PTE.
+        // A short slice still ends in a hole before the overflow tree.
+        let overflow_pn = first.max(direct.len() as u32);
         let direct_rem = if idx < direct.len() { &mut direct[idx..] } else { &mut [] };
         let mut frames = ResidentFrames {
-            direct: direct_rem,
+            direct: direct_rem.iter_mut(),
             overflow: &mut guard_ref.overflow,
-            next_pn: first,
-            direct_idx: 0,
+            overflow_pn,
         };
         map(&mut frames)
     }
@@ -3483,6 +3527,16 @@ impl ResidentFileBurst<'_> {
     pub fn try_read(
         &mut self, len: usize, at: Option<u64>, copy: impl FnOnce(&[u8]) -> bool,
     ) -> Option<usize> {
+        self.try_read_parts(len, at, |head, tail| tail.is_empty() && copy(head))
+    }
+
+    /// Read up to one page into a single destination. A non-aligned file
+    /// offset can span two resident cache slots. Borrow both before copying
+    /// and publish a new cursor only after the complete copy succeeds.
+    #[inline(always)]
+    pub fn try_read_parts(
+        &mut self, len: usize, at: Option<u64>, copy: impl FnOnce(&[u8], &[u8]) -> bool,
+    ) -> Option<usize> {
         if len == 0 || len > PAGE_SIZE || !self.file.flags.contains(FileFlags::READ) {
             return None;
         }
@@ -3496,13 +3550,21 @@ impl ResidentFileBurst<'_> {
         let count = (self.cached_len - offset).min(len as u64) as usize;
         let start = offset as usize & (PAGE_SIZE - 1);
         let end = start + count;
-        if end > PAGE_SIZE {
-            return None;
-        }
         let pn = u32::try_from(offset / PAGE_SIZE as u64).ok()?;
-        let page = self.pages.get_mut(pn)?;
-        if !copy(&page.bytes()[start..end]) {
-            return None;
+        if end <= PAGE_SIZE {
+            let page = self.pages.get_mut(pn)?;
+            if !copy(&page.bytes()[start..end], &[]) {
+                return None;
+            }
+        } else {
+            let i = pn as usize;
+            let pair = self.pages.direct.get(i..i.checked_add(2)?)?;
+            let head = pair[0].as_ref()?;
+            let tail = pair[1].as_ref()?;
+            if !copy(&head.bytes()[start..], &tail.bytes()[..end - PAGE_SIZE]) {
+                return None;
+            }
+            self.dirty_access |= 1;
         }
         if let Some(p) = self.pos.as_mut()
             && at.is_none()
@@ -3533,6 +3595,22 @@ impl ResidentFileBurst<'_> {
             let page = self.pages.get_mut(first_pn)?;
             let start = offset as usize & (PAGE_SIZE - 1);
             if !copy(0, &page.bytes()[start..start + count]) { return None; }
+            **self.pos.as_mut()? = offset + count as u64;
+            self.dirty_access |= 1;
+            return Some(count);
+        }
+        // Under the same cache guard, borrow both direct slots before the
+        // first copy. An absent slot leaves the destination untouched. Keep
+        // the cursor unchanged if either user copy cannot complete.
+        if last_pn - first_pn == 1 && (last_pn as usize) < DIRECT_PAGES {
+            let pair = self.pages.direct.get(first_pn as usize..=last_pn as usize)?;
+            let head = pair[0].as_ref()?;
+            let tail = pair[1].as_ref()?;
+            let start = offset as usize & (PAGE_SIZE - 1);
+            let n = PAGE_SIZE - start;
+            if !copy(0, &head.bytes()[start..]) || !copy(n, &tail.bytes()[..count - n]) {
+                return None;
+            }
             **self.pos.as_mut()? = offset + count as u64;
             self.dirty_access |= 1;
             return Some(count);
@@ -3711,6 +3789,10 @@ impl ResidentFileBurst<'_> {
 
     #[inline(always)]
     pub fn record_repeat_proof(&mut self, valid_start: u64, valid_end: u64, head: u64, period: [u64; 4]) {
+        // An existing shared alias can change the bytes after this burst.
+        if self.cache.shared.mapping_prepared.load(Ordering::Acquire) == MAPPING_MAY_WRITE {
+            return;
+        }
         if let Some(prev) = self.pages.repeat_proof
             && prev.valid_end == valid_start
             && prev.head == head

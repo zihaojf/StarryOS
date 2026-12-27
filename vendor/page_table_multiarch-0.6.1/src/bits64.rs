@@ -193,6 +193,48 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         true
     }
 
+    /// Recheck the exact armed leaf words and private ownership. A read-only
+    /// walk must not bump the version used to detect intervening PTE edits.
+    #[inline]
+    pub fn matches_exact_raw_ro_4k(
+        &self,
+        start: M::VirtAddr,
+        expected_raw: &[u64],
+        mut check_idx: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let mut addr = start.into();
+        if expected_raw.is_empty()
+            || core::mem::size_of::<PTE>() != 8
+            || core::mem::align_of::<PTE>() < core::mem::align_of::<u64>()
+            || !PageSize::Size4K.is_aligned(addr)
+            || expected_raw.len() > (usize::MAX - addr) / PAGE_SIZE_4K
+        {
+            return false;
+        }
+        let mut idx = 0;
+        while idx < expected_raw.len() {
+            let mut table = self.table_of(self.root_paddr);
+            for level in (1..M::LEVELS).rev() {
+                let i = (addr >> (12 + 9 * level)) & (ENTRY_COUNT - 1);
+                let Ok(next) = self.next_table(&table[i]) else { return false };
+                table = next;
+            }
+            let first = p1_index(addr);
+            let count = (expected_raw.len() - idx).min(ENTRY_COUNT - first);
+            for entry in &table[first..first + count] {
+                // SAFETY: supported PTEs are aligned, initialized 64-bit
+                // words. Both size and alignment were checked above.
+                let raw = unsafe { (entry as *const PTE).cast::<u64>().read() };
+                if raw != expected_raw[idx] || !check_idx(idx) {
+                    return false;
+                }
+                idx += 1;
+            }
+            addr += count * PAGE_SIZE_4K;
+        }
+        true
+    }
+
     fn walk_readonly_4k(&self, start: M::VirtAddr, mut frames: &[usize]) -> bool {
         let mut addr = start.into();
         if !PageSize::Size4K.is_aligned(addr)
@@ -1429,42 +1471,15 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         idx
     }
 
-    /// Fast raw-PTE verification for `[start, start + expected_raw.len() * 4K)`.
-    /// Compares each 64-bit PTE word directly without decoding flags or paddr.
+    /// Check a previous read-only mapping without changing its contents.
     #[inline]
     pub fn matches_exact_raw_ro_4k(
-        &mut self,
+        &self,
         start: M::VirtAddr,
         expected_raw: &[u64],
-        mut check_idx: impl FnMut(usize) -> bool,
+        check_idx: impl FnMut(usize) -> bool,
     ) -> bool {
-        if expected_raw.is_empty() || core::mem::size_of::<PTE>() != 8 {
-            return false;
-        }
-        let mut addr = start.into();
-        if !PageSize::Size4K.is_aligned(addr) {
-            return false;
-        }
-        let limit = addr + expected_raw.len() * PAGE_SIZE_4K;
-        let mut idx = 0usize;
-        while let Ok(Some((base, entries, PageSize::Size4K))) = self.inner.next_leaf_mut(addr, limit) {
-            if base != addr {
-                return false;
-            }
-            for entry in entries {
-                if idx >= expected_raw.len() {
-                    return true;
-                }
-                // SAFETY: `size_of::<PTE>() == 8` checked above.
-                let raw = unsafe { (entry as *const PTE).cast::<u64>().read() };
-                if raw != expected_raw[idx] || !check_idx(idx) {
-                    return false;
-                }
-                idx += 1;
-                addr += PAGE_SIZE_4K;
-            }
-        }
-        idx == expected_raw.len()
+        self.inner.matches_exact_raw_ro_4k(start, expected_raw, check_idx)
     }
 
     /// Remaps the mapping starting at `vaddr`, updates both the physical
@@ -1542,9 +1557,29 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         self.unmap_mixed_range(start, end, on_unmap, None)
     }
 
+    /// Unmap base pages whose frames remain owned by an external object.
+    /// No frame release callback is needed, even for a fully populated leaf.
+    pub fn unmap_borrowed_4k_range(
+        &mut self,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
+    ) -> PagingResult {
+        self.unmap_mixed_inner::<true>(start, end, |_| {}, None)
+    }
+
     /// As for unmap_4k_range, with an optional callback for each complete
     /// 2 MiB leaf. Reject partial huge leaves before clearing their PTE.
     pub fn unmap_mixed_range(
+        &mut self,
+        start: M::VirtAddr,
+        end: M::VirtAddr,
+        on_unmap: impl FnMut(PhysAddr),
+        on_huge: Option<&mut dyn FnMut(PhysAddr)>,
+    ) -> PagingResult {
+        self.unmap_mixed_inner::<false>(start, end, on_unmap, on_huge)
+    }
+
+    fn unmap_mixed_inner<const BORROWED: bool>(
         &mut self,
         start: M::VirtAddr,
         end: M::VirtAddr,
@@ -1563,6 +1598,19 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                 entries[0].clear();
                 Self::queue_flush(&mut self.flusher, base.into());
                 release(frame);
+            } else if BORROWED
+                && entries.get(..=crate::SMALL_FLUSH_THRESHOLD)
+                    .is_some_and(|head| head.iter().all(|pte| pte.is_present()))
+            {
+                // More present entries than the entire flush queue can hold.
+                // The original loop would inevitably select the same root
+                // flush. Do not decode frame addresses or stage individual VAs.
+                self.flusher = TlbFlusher::Full;
+                for entry in entries.iter_mut() {
+                    if !entry.is_unused() {
+                        entry.clear();
+                    }
+                }
             } else {
                 Self::clear_leaf(&mut self.flusher, base, entries, &mut on_unmap);
             }

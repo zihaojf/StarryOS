@@ -153,11 +153,20 @@ impl GeneralOptions {
         }
     }
 
+    #[inline]
+    fn short_handoff(capacity: usize) -> bool {
+        axtask::SINGLE_CPU && (1..=SHORT_MESSAGE).contains(&capacity)
+    }
+
     pub fn can_handoff(&self, capacity: usize) -> bool {
-        axtask::SINGLE_CPU
-            && (1..=SHORT_MESSAGE).contains(&capacity)
-            && !self.nonblocking()
-            && self.recv_timeout().is_none()
+        Self::short_handoff(capacity) && !self.nonblocking() && self.recv_timeout().is_none()
+    }
+
+    /// Only after checking both DONTWAIT and socket mode on this same
+    /// IRQ-off empty-queue path, without dropping the queue lock.
+    #[inline]
+    pub(crate) fn can_park_blocking(&self, capacity: usize) -> bool {
+        Self::short_handoff(capacity) && self.recv_timeout().is_none()
     }
 
     pub fn nonblocking(&self) -> bool {

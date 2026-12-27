@@ -85,12 +85,6 @@ impl ProcessSignalManager {
         self.actions.lock().clone()
     }
 
-    pub(super) fn try_action(&self, signo: Signo) -> Option<SignalAction> {
-        let table = self.actions.try_lock()?;
-        let actions = table.try_lock()?;
-        Some(actions[signo].clone())
-    }
-
     #[inline]
     pub fn with_actions<R>(&self, f: impl FnOnce(&SignalActions) -> R) -> R {
         let table = self.actions.lock();

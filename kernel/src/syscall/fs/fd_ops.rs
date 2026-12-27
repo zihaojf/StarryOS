@@ -256,7 +256,14 @@ pub fn sys_openat(
         } else {
             dirfd
         };
-        let target = if create
+        let target = if !create && separator.is_some() {
+            // No creation callback or single-component shortcut is needed.
+            // Keep the original ancestor, final access and symlink checks.
+            with_fs(base, |fs| {
+                who.lookup_split(fs, path, separator, flags & O_NOFOLLOW == 0, Location::lookup_no_follow)
+                    .map(OpenTarget::Location)
+            })
+        } else if create
             && uid == 0
             && base == AT_FDCWD
             && let Some(sep) = separator

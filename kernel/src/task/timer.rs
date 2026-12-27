@@ -1,12 +1,12 @@
 //! Time management module.
 
 use alloc::{borrow::ToOwned, collections::binary_heap::BinaryHeap};
-use core::{mem, time::Duration};
+use core::{mem, task::Waker, time::Duration};
 
 use axhal::time::{NANOS_PER_SEC, TimeValue, monotonic_time_nanos, wall_time};
 use axtask::{
     TaskInner, WeakAxTaskRef,
-    future::{block_on, timeout_at},
+    future::{TimerFuture, arm_timer, block_on, timeout_at},
 };
 use event_listener::{Event, listener};
 use lazy_static::lazy_static;
@@ -25,6 +25,8 @@ fn time_value_from_nanos(nanos: usize) -> TimeValue {
 struct Entry {
     deadline: Duration,
     task: WeakAxTaskRef,
+    // Keep the IRQ deadline registered until this alarm leaves the heap.
+    _irq: Option<TimerFuture>,
 }
 impl PartialEq for Entry {
     fn eq(&self, other: &Self) -> bool {
@@ -100,16 +102,22 @@ impl ITimer {
 }
 
 /// CPU timers advance at execution boundaries and must not wake a sleeping task.
-pub(crate) fn arm_real_timer(task: &TaskInner, remaining: usize) {
+pub(crate) fn arm_real_timer(task: &TaskInner, remaining: usize, initial: bool) {
     if remaining == 0 {
         return;
     }
     let deadline = wall_time() + Duration::from_nanos(remaining as u64);
     let mut guard = ALARM_LIST.lock();
     let should_wake = guard.peek().is_none_or(|it| it.deadline > deadline);
+    // On registration the alarm worker may not run before the next tick.
+    // Request a first interrupt here so a CPU-bound owner is checked on
+    // time. Periodic reloads can run inside the IRQ: leave them to the
+    // existing alarm queue instead of allocating a timer wheel node there.
+    // Only poll_timer decides whether to deliver a signal.
     guard.push(Entry {
         deadline,
         task: task.weak_ref(),
+        _irq: if initial { arm_timer(deadline, Waker::noop()) } else { None },
     });
     drop(guard);
     if should_wake {

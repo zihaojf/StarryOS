@@ -167,7 +167,7 @@ impl ListenTable {
         })
     }
 
-    pub fn accept(&self, port: u16) -> AxResult<Pending> {
+    pub fn accept(&self, port: u16, listener: SocketHandle) -> AxResult<(Pending, bool)> {
         let sockets = SOCKET_SET.inner.lock();
         let mut table = self.tcp[port as usize].lock();
         let entry = table.as_mut().ok_or(AxError::InvalidInput)?;
@@ -179,14 +179,19 @@ impl ListenTable {
         let pending = queue.remove(idx).unwrap();
         entry.last_local = matches!(&pending, Pending::Local(_));
         drop(table);
-        if let Pending::Remote(handle) = &pending {
+        let no_delay = if let Pending::Remote(handle) = &pending {
             if sockets.get::<tcp::Socket>(*handle).state() == State::Closed {
                 drop(sockets);
                 remove_tcp_socket(*handle);
                 return Err(AxError::ConnectionReset);
             }
-        }
-        Ok(pending)
+            false
+        } else {
+            // Direct endpoints have no smoltcp option storage. Snapshot the
+            // current listener option before releasing this socket-set lock.
+            !sockets.get::<tcp::Socket>(listener).nagle_enabled()
+        };
+        Ok((pending, no_delay))
     }
 
     pub fn incoming_tcp_packet(

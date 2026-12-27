@@ -29,13 +29,20 @@ __ax_file_blocks:
     mv      t5, t4
     mv      t4, a1
 1:
-    // Larger aligned multiples use a wider loop. This copies the
-    // exact requested length. Give every load and store its own fixup;
-    // the original 256-byte loop still handles all other lengths.
+    // File bursts already determined the direction for write-proof
+    // invalidation. The ring entry above still sets up its own pointers.
+    // t5 = source, t4 = destination. Same length, ABI and fixups.
+.global __ax_file_blocks_ready
+.hidden __ax_file_blocks_ready
+__ax_file_blocks_ready:
+    // Each pair copies one word. Non-KiB counts start at the exact
+    // suffix of this same block, retaining a fixup on every load/store.
     andi    t2, a2, 1023
-    bnez    t2, .Lfb_block256
+    bnez    t2, .Lfb_partial
     srli    t2, a2, 10
     beqz    t2, .Lfb_ret
+    .option push
+    .option norvc             // A load/store pair must occupy eight bytes.
 .Lfb_kib_loop:
     .set .Lfb_off, 0
     .rept 128
@@ -45,53 +52,24 @@ __ax_file_blocks:
     _asm_extable 8b, .Lfb_fault
     .set .Lfb_off, .Lfb_off + 8
     .endr
+    .option pop
     addi    t4, t4, 1024
     addi    t5, t5, 1024
     addi    t2, t2, -1
     bnez    t2, .Lfb_kib_loop
     ret
-.Lfb_block256:
-    add     t2, t4, a2
-    addi    t2, t2, -256    // Last permissible full-block start.
-2:
-    .irp n,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248
-.Lfb_ld\n:
-    ld      t3, \n(t5)
-.Lfb_st\n:
-    sd      t3, \n(t4)
-    _asm_extable .Lfb_ld\n, .Lfb_fault
-    _asm_extable .Lfb_st\n, .Lfb_fault
-    .endr
-    addi    t4, t4, 256
-    addi    t5, t5, 256
-    bgeu    t2, t4, 2b
-    andi    t2, a2, 255
-    beqz    t2, .Lfb_ret
-    // Complete the suffix without writing any byte twice or reading
-    // beyond the ring reservation. The saved argument registers are live.
-    .macro fb_word off
-.Lfb_word_ld\@:
-    ld      t3, \off(t5)
-.Lfb_word_st\@:
-    sd      t3, \off(t4)
-    _asm_extable .Lfb_word_ld\@, .Lfb_fault
-    _asm_extable .Lfb_word_st\@, .Lfb_fault
-    .endm
-    .irp count,128,64,32,16,8
-    andi    t2, a2, \count
-    beqz    t2, .Lfb_skip\count
-    .irp off,0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120
-    .if \off < \count
-    fb_word \off
-    .endif
-    .endr
-    .if \count > 8
-    addi    t4, t4, \count
-    addi    t5, t5, \count
-    .endif
-.Lfb_skip\count:
-    .endr
-    .purgem fb_word
+.Lfb_partial:
+    // a2 is word-aligned. Bias both bases backwards by the skipped span
+    // so the first executed pair lands on byte zero of each range.
+    neg     t2, t2
+    addi    t2, t2, 1024
+    sub     t4, t4, t2
+    sub     t5, t5, t2
+    lla     t3, .Lfb_kib_loop
+    add     t3, t3, t2
+    srli    t2, a2, 10
+    addi    t2, t2, 1
+    jr      t3
 .Lfb_ret:
     li      t2, 0
     ret

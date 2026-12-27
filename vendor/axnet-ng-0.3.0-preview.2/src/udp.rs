@@ -27,10 +27,12 @@ use crate::{
     poll_interfaces,
 };
 
+const UDP_RX_SLOTS: usize = 256;
+
 pub(crate) fn new_udp_socket() -> smol::Socket<'static> {
-    // TODO(mivik): buffer size
+    // Start with the default buffers. Grow only a saturated receive queue.
     smol::Socket::new(
-        smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_RX_BUF_LEN]),
+        smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; UDP_RX_SLOTS], vec![0; UDP_RX_BUF_LEN]),
         smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_TX_BUF_LEN]),
     )
 }
@@ -277,6 +279,34 @@ impl UdpSocket {
         SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
     }
 
+    // Keep the ordinary receive path allocation-free. On a drained, previously
+    // saturated socket allocate outside SOCKET_SET, then recheck before swapping.
+    fn with_rx_queue<R>(&self, read: impl FnOnce(&mut smol::Socket) -> R) -> R {
+        let (result, grow) = self.with_smol_socket(|socket| {
+            let result = read(socket);
+            (result, socket.take_local_rx_growth())
+        });
+        if let Some((slots, bytes)) = grow {
+            self.expand_empty_rx(slots, bytes);
+        }
+        result
+    }
+
+    #[cold]
+    fn expand_empty_rx(&self, slots: usize, bytes: usize) {
+        let mut metadata = Vec::new();
+        let mut payload = Vec::new();
+        if metadata.try_reserve_exact(slots).is_err() || payload.try_reserve_exact(bytes).is_err() {
+            return;
+        }
+        metadata.resize(slots, PacketMetadata::EMPTY);
+        payload.resize(bytes, 0);
+        let mut buffer = smol::PacketBuffer::new(metadata, payload);
+        SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, |socket| {
+            socket.swap_empty_local_rx(&mut buffer);
+        });
+    }
+
     // Called with an open, empty queue. The guard remains held while a
     // loopback-only waiter is installed. Wildcards can only retry once.
     fn reserve_empty(
@@ -285,7 +315,8 @@ impl UdpSocket {
         len: usize,
         peer: Option<IpEndpoint>,
     ) -> Option<crate::LoopbackRead> {
-        if !self.general.can_handoff(len) {
+        // try_recv_local already rejected nonblocking calls under this lock.
+        if !self.general.can_park_blocking(len) {
             return None;
         }
         let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
@@ -410,9 +441,7 @@ impl UdpSocket {
     pub(crate) fn try_udp_pages(
         &self, va: usize, len: usize, write: bool, copy_head: impl FnOnce(&mut [u8]) -> bool,
     ) -> Option<()> {
-        if !(5 * 4096..=LOOPBACK_MTU - 28).contains(&len)
-            || self.local_addr.try_read()?.is_none()
-        {
+        if !(5 * 4096..=LOOPBACK_MTU - 28).contains(&len) {
             return None;
         }
         let head = 4096 - (va & 4095);
@@ -421,13 +450,18 @@ impl UdpSocket {
         let count = tail.div_ceil(4096);
         let lo = IpAddress::Ipv4(Ipv4Addr::LOCALHOST);
         let peer = *self.peer_addr.try_read()?;
+        // connect() only publishes a peer after a successful bind. The
+        // local binding is write-once, but shutdown can close the socket,
+        // so still check the live endpoint under the socket-set lock.
+        if peer.is_none() && (write || self.local_addr.try_read()?.is_none()) {
+            return None;
+        }
         let mut sockets = SOCKET_SET.inner.try_lock()?;
-        let sender = sockets.get::<smol::Socket>(self.handle);
-        if !sender.is_open() { return None; }
+        let socket = sockets.get_mut::<smol::Socket>(self.handle);
+        if !socket.is_open() { return None; }
         if !write {
             if LOCAL_SPACE.has_waiters() { return None; }
-            let rx = sockets.get_mut::<smol::Socket>(self.handle);
-            return rx.try_read_local_parts(len, |buf, meta, payload| {
+            return socket.try_read_local_parts(len, |buf, meta, payload| {
                 if buf.len() != head || meta.endpoint.addr != lo
                     || peer.is_some_and(|(p, _)| p != meta.endpoint)
                 {
@@ -447,11 +481,11 @@ impl UdpSocket {
         let (dst, addr) = peer?;
         let generation = SOCKET_SET.udp_generation();
         if dst.addr != lo || addr != lo || dst.port == 0 || generation == u64::MAX
-            || sender.has_pending_send() || crate::device::LOOPBACK_POLL.has_waiters()
+            || socket.has_pending_send() || crate::device::LOOPBACK_POLL.has_waiters()
         {
             return None;
         }
-        let src = IpEndpoint::new(lo, sender.endpoint().port);
+        let src = IpEndpoint::new(lo, socket.endpoint().port);
         let handle = {
             let cached = self.local_peer.try_lock()?;
             let peer = cached.as_ref()?;
@@ -557,6 +591,7 @@ impl UdpSocket {
         }) {
             Some(res) => res,
             None => {
+                receiver.note_local_rx_pressure(2 * UDP_RX_SLOTS, 2 * UDP_RX_BUF_LEN);
                 // No bytes have been consumed. Do not route a later datagram
                 // around this queue through the separate smoltcp TX ring.
                 if let Some(peer) = self.local_peer.lock().as_mut() {
@@ -622,7 +657,7 @@ impl Configurable for UdpSocket {
                 **size = UDP_TX_BUF_LEN;
             }
             O::ReceiveBuffer(size) => {
-                **size = UDP_RX_BUF_LEN;
+                **size = self.with_smol_socket(|socket| socket.payload_recv_capacity());
             }
             _ => return Ok(false),
         }
@@ -812,7 +847,7 @@ impl SocketOps for UdpSocket {
         let capacity = dst.remaining_mut();
         let mut read = || {
             let mut dequeued = false;
-            let result = self.with_smol_socket(|socket| {
+            let result = self.with_rx_queue(|socket| {
                 if !socket.is_open() {
                     // not bound
                     Err(ax_err_type!(NotConnected))

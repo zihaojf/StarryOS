@@ -55,6 +55,8 @@ impl msqid_ds {
                 mode,
                 seq: 0,
                 pad: 0,
+                #[cfg(target_pointer_width = "64")]
+                pad_align: 0,
                 unused0: 0,
                 unused1: 0,
             },
@@ -729,6 +731,8 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> AxResult<isize> {
             cgid: current_gid,
             mode: 0o600,
             pad: 0,
+            #[cfg(target_pointer_width = "64")]
+            pad_align: 0,
             seq: 0,
             unused0: 0,
             unused1: 0,

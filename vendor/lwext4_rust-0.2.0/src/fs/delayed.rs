@@ -328,7 +328,9 @@ impl DirectoryNames {
         }
         self.buckets = buckets;
         self.short = short;
-        self.used = self.len;
+        // Rehashing discarded tombstones. Flat files have an independent
+        // index, so only live hash buckets contribute to the new load.
+        self.used = self.buckets_len();
         Ok(())
     }
 
@@ -380,7 +382,12 @@ impl DirectoryNames {
         loop {
             let cap = self.buckets.len();
             if cap == 0 {
-                self.resize(512)?;
+                // Short names can use the separate flat arena. Start their
+                // fallback table small rather than initializing 512 buckets
+                // and shrinking them again on the next directory switch.
+                // Mixed and larger directories grow at the usual load limit.
+                let compact = self.arena.is_some() && key.text().len() < 8;
+                self.resize(if compact { 16 } else { 512 })?;
                 continue;
             }
             let mut first = None;
@@ -1395,6 +1402,17 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
     pub fn can_unlink_burst(&self, parent: u32) -> bool {
         let dir = &self.delayed.names.current;
         dir.parent == parent && dir.len > 1
+    }
+
+    /// Only an all-flat directory can lose its last name here. Such entries
+    /// cannot donate any storage while the burst holds the mount exclusively.
+    /// Other directories keep a final name for the normal retirement callback.
+    #[inline]
+    pub fn can_finish_flat_unlink(
+        &self, backend_only: usize, retired_empty: impl FnOnce(&H::Retired) -> bool,
+    ) -> bool {
+        let dir = &self.delayed.names.current;
+        dir.len == backend_only && dir.arena_live() == dir.len && retired_empty(&self.retired)
     }
 
     /// Zero-hash sequential cursor fast-path for `FlatArena` burst unlink.

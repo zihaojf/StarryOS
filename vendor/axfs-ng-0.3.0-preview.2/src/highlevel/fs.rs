@@ -441,15 +441,19 @@ pub struct UnlinkBurst<'a> {
 #[derive(Clone, Copy)]
 pub struct FlatUnlinkView {
     pub files_ptr: *mut u8,
-    pub cursor: usize,
-    pub files_len: usize,
+    /// Direct byte cursors into the same pinned FlatFile array. The vector
+    /// advances next_slot by one 16-byte slot, never past end_slot.
+    pub next_slot: *mut u8,
+    pub end_slot: *mut u8,
     /// Byte offset `prefix_idx * 8` into user path.
     pub tail_off: usize,
     /// Expected masked partial prefix word at `words[prefix_idx]` (0 when `prefix_shift == 0`).
     pub tail_word: u64,
     /// `64 - prefix_shift` when `prefix_shift > 40` (cross-word tail load needed), else `0`.
     pub rshift: usize,
-    pub dir_bytes: usize,
+    /// Exclusive bound on slot words for which the terminating NUL is
+    /// visible after extracting the leaf, before any implicit zero padding.
+    pub word_limit: u64,
     pub prefix_idx: usize,
     pub prefix_shift: usize,
     pub prefix_mask: u64,
@@ -462,12 +466,12 @@ pub struct FlatUnlinkView {
 impl FlatUnlinkView {
     pub const EMPTY: Self = Self {
         files_ptr: core::ptr::null_mut(),
-        cursor: 0,
-        files_len: 0,
+        next_slot: core::ptr::null_mut(),
+        end_slot: core::ptr::null_mut(),
         tail_off: 0,
         tail_word: 0,
         rshift: 0,
-        dir_bytes: 0,
+        word_limit: 0,
         prefix_idx: usize::MAX,
         prefix_shift: 0,
         prefix_mask: 0,
@@ -492,16 +496,18 @@ impl UnlinkBurst<'_> {
         let files_len = files_len.min(cursor.saturating_add(self.remaining));
         let w = &self.parent.words;
         let tail_off = self.prefix_idx * 8;
-        let tail_word = if self.prefix_shift != 0 { w[self.prefix_idx] } else { 0 };
+        let tail_word = if self.prefix_shift != 0 { w[self.prefix_idx] & self.prefix_mask } else { 0 };
         let rshift = if self.prefix_shift > 40 { 64 - self.prefix_shift } else { 0 };
         Some(FlatUnlinkView {
             files_ptr,
-            cursor,
-            files_len,
+            next_slot: files_ptr.wrapping_add(cursor * 16),
+            end_slot: files_ptr.wrapping_add(files_len * 16),
             tail_off,
             tail_word,
             rshift,
-            dir_bytes: 0,
+            // Cross-word reads recover a full word. Otherwise at least one
+            // of the unshifted bytes must be the actual trailing NUL.
+            word_limit: 1u64 << if rshift != 0 { 56 } else { 56 - self.prefix_shift },
             prefix_idx: self.prefix_idx,
             prefix_shift: self.prefix_shift,
             prefix_mask: self.prefix_mask,
@@ -515,7 +521,9 @@ impl UnlinkBurst<'_> {
     /// into this `UnlinkBurst`. Must be called at most once per snapshot.
     #[inline]
     pub fn commit_flat_asm_view(&mut self, view: &FlatUnlinkView) {
-        let (seq_removed, seq_sectors, seq_dir_bytes) = self.fs.commit_flat_asm_seq(view.cursor);
+        // Convert back to a slot number once, after the final unlink.
+        let cursor = view.next_slot.addr().saturating_sub(view.files_ptr.addr()) / 16;
+        let (seq_removed, seq_sectors, seq_dir_bytes) = self.fs.commit_flat_asm_seq(cursor);
         self.remaining = self.remaining.saturating_sub(seq_removed);
         self.flat_removed += seq_removed;
         self.removed_sectors += seq_sectors;
@@ -626,12 +634,14 @@ pub struct FlatCreateView {
     pub index_ptr: *mut u8,
     pub files_len: usize,
     pub quota: usize,
-    pub next_id: usize,
+    /// Masked prefix suffix, shared by all lookups in this burst.
+    pub tail_word: u64,
     pub created: usize,
-    pub dir_bytes: usize,
+    /// Left shift of the second word when a short leaf can straddle a word.
+    pub rshift: usize,
     pub free_fd: usize,
     pub expected_flags: usize,
-    pub umask: usize,
+    pub mode_mask: usize,
     pub hash_mul: u64,
     pub prefix_idx: usize,
     pub prefix_shift: usize,
@@ -647,7 +657,9 @@ pub struct FlatCreateView {
     pub zero_buf_start: usize,
     pub zero_buf_len: usize,
     pub zero_scan_len: usize,
-    pub zero_sectors_shift: usize,
+    /// Allocation for one fresh, empty file. Slot 40 stores sectors in
+    /// the low byte and filesystem blocks in the remaining bits.
+    pub zero_charge: usize,
     // B2 uniform-sectors tracker (slot 41): -1 unset, >=0 uniform, -2 mixed.
     pub uniform_sectors: isize,
 }
@@ -659,12 +671,12 @@ impl FlatCreateView {
         index_ptr: core::ptr::null_mut(),
         files_len: 0,
         quota: 0,
-        next_id: 0,
+        tail_word: 0,
         created: 0,
-        dir_bytes: 0,
+        rshift: 0,
         free_fd: usize::MAX,
         expected_flags: 0,
-        umask: 0,
+        mode_mask: 0,
         hash_mul: 0x9e37_79b9_7f4a_7c15,
         prefix_idx: usize::MAX,
         prefix_shift: 0,
@@ -678,7 +690,7 @@ impl FlatCreateView {
         zero_buf_start: 0,
         zero_buf_len: 0,
         zero_scan_len: 0,
-        zero_sectors_shift: 0,
+        zero_charge: 0,
         uniform_sectors: -1,
     };
 
@@ -694,10 +706,21 @@ impl FlatCreateView {
             && scan_len <= len
             && (512..=16 * 1024).contains(&len)
         {
+            // A write at offset zero with this exact length always incurs
+            // the same charge. Only the remaining budget changes per file.
+            let Some(end) = len.checked_add(self.block_mask) else { return };
+            let sectors = (end & !self.block_mask) >> 9;
+            if sectors == 0 || sectors > u8::MAX as usize {
+                return;
+            }
+            let blocks = sectors >> self.sectors_per_block.trailing_zeros();
+            if blocks == 0 {
+                return;
+            }
             self.zero_buf_start = start;
             self.zero_buf_len = len;
             self.zero_scan_len = scan_len;
-            self.zero_sectors_shift = self.sectors_per_block.trailing_zeros() as usize;
+            self.zero_charge = (blocks << 8) | sectors;
         }
     }
 
@@ -708,36 +731,10 @@ impl FlatCreateView {
     /// `CreateBurst` holds exclusive UP access to the backing `FlatArena`.
     #[inline(always)]
     pub unsafe fn try_write_last_zeroes(&mut self, len: usize) -> Option<usize> {
-        if self.created == 0 || self.files_len == 0 {
-            return None;
-        }
-        // FlatFile layout: word@0 (u64), size@8 (u32), mode@12 (u16), sectors@14 (u8), dir_bytes@15 (u8).
-        let slot_ptr = unsafe { self.files_ptr.add((self.files_len - 1) * 16) };
-        let cur_size = unsafe { slot_ptr.add(8).cast::<u32>().read() } as usize;
-        if len > (16 * 1024usize).saturating_sub(cur_size) {
-            return None;
-        }
-        let end = cur_size + len;
-        let cur_sectors = unsafe { slot_ptr.add(14).read() } as usize;
-        let new_sectors = ((end + self.block_mask) & !self.block_mask) >> 9;
-        if new_sectors > u8::MAX as usize {
-            return None;
-        }
-        let extra_sectors = new_sectors.saturating_sub(cur_sectors);
-        let extra_blocks = if extra_sectors == 0 {
-            0
-        } else {
-            extra_sectors / self.sectors_per_block
-        };
-        if extra_blocks > self.block_budget {
-            return None;
-        }
-        unsafe {
-            slot_ptr.add(8).cast::<u32>().write(end as u32);
-            slot_ptr.add(14).write(new_sectors as u8);
-        }
-        self.sectors += extra_sectors;
-        self.block_budget -= extra_blocks;
+        // SAFETY: the caller holds the uncommitted slot exclusively through
+        // both operations. Use the same accounting as the scan-then-commit path.
+        let plan = unsafe { self.prepare_last_zeroes(len)? };
+        unsafe { self.commit_last_zeroes(plan) };
         Some(len)
     }
 
@@ -780,6 +777,13 @@ impl FlatCreateView {
         unsafe {
             slot_ptr.add(8).cast::<u32>().write(end);
             slot_ptr.add(14).write(new_sectors);
+        }
+        // Match the assembly writer's -1 (unknown) / -2 (mixed) states.
+        // Without this, different Rust and assembly writes can average out
+        // to an apparently uniform run and mischarge a partial unlink.
+        let sectors = isize::from(new_sectors);
+        if self.uniform_sectors != sectors {
+            self.uniform_sectors = if self.uniform_sectors == -1 { sectors } else { -2 };
         }
         self.sectors += extra_sectors;
         self.block_budget -= extra_blocks;
@@ -830,7 +834,7 @@ impl CreateBurst<'_> {
             return None;
         }
         let prefix_mask = if prefix_shift != 0 { (1u64 << prefix_shift) - 1 } else { 0 };
-        let (files_ptr, index_ptr, files_len, quota, next_id, excl_word, block_budget, block_size) =
+        let (files_ptr, index_ptr, files_len, quota, _next_id, excl_word, block_budget, block_size) =
             self.fs.flat_create_view(self.parent_ino, gid, self.now)?;
         let w = &self.parent.words;
         Some(FlatCreateView {
@@ -838,12 +842,12 @@ impl CreateBurst<'_> {
             index_ptr,
             files_len,
             quota,
-            next_id: next_id as usize,
+            tail_word: if prefix_shift == 0 { 0 } else { w[prefix_idx] & prefix_mask },
             created: 0,
-            dir_bytes: 0,
+            rshift: if prefix_shift > 40 { 64 - prefix_shift } else { 0 },
             free_fd,
             expected_flags: expected_flags as usize,
-            umask: umask as usize,
+            mode_mask: (!umask & 0o7777) as usize,
             hash_mul: 0x9e37_79b9_7f4a_7c15,
             prefix_idx,
             prefix_shift,
@@ -857,7 +861,7 @@ impl CreateBurst<'_> {
             zero_buf_start: 0,
             zero_buf_len: 0,
             zero_scan_len: 0,
-            zero_sectors_shift: 0,
+            zero_charge: 0,
             uniform_sectors: -1,
         })
     }
@@ -870,11 +874,12 @@ impl CreateBurst<'_> {
             return None;
         }
         let created = view.created;
-        let dir_bytes = view.dir_bytes;
+        // Only one- and two-byte leaves enter this view. Both have a
+        // 12-byte aligned dirent. The backend advances the inode IDs.
+        let dir_bytes = created * 12;
         let sectors = view.sectors;
         let uniform_sectors = view.uniform_sectors;
         view.created = 0;
-        view.dir_bytes = 0;
         view.sectors = 0;
         view.uniform_sectors = -1;
         self.created += created;
@@ -967,7 +972,13 @@ impl ResidentUnlink<'_> {
             return None;
         }
         let (backend_only, complete_at) = unsafe { self.dir.try_borrow_burst_children(epoch)? };
-        let remaining = (*backend_only).saturating_sub(1);
+        // The final unlink normally flushes the mount's retirement batch.
+        // No other operation can add owners before this IRQ-off burst ends.
+        let remaining = if fs.can_finish_flat_unlink(*backend_only, super::RetiredData::is_empty) {
+            *backend_only
+        } else {
+            (*backend_only).saturating_sub(1)
+        };
         let n = self.parent.path.len() + 1;
         let prefix_idx = n / 8;
         let prefix_shift = (n & 7) * 8;
@@ -1183,6 +1194,11 @@ impl PrefixCache {
 
     #[inline]
     fn find_bytes(&mut self, base: &Location, path: &[u8], epoch: usize) -> Option<Arc<Prefix>> {
+        self.find_ref(base, path, epoch).cloned()
+    }
+
+    #[inline]
+    fn find_ref(&mut self, base: &Location, path: &[u8], epoch: usize) -> Option<&Arc<Prefix>> {
         let set = &mut self.sets[Self::index_bytes(path)];
         for i in 0..PREFIX_WAYS {
             let hit = set[i].as_ref().is_some_and(|e| {
@@ -1192,7 +1208,7 @@ impl PrefixCache {
                 if i != 0 {
                     set[..=i].rotate_right(1);
                 }
-                return set[0].clone();
+                return set[0].as_ref();
             }
         }
         None
@@ -1293,7 +1309,16 @@ impl FsContext {
         if prefix.is_empty() || leaf.is_empty() || matches!(leaf, "." | "..") { return None; }
         let base = self.prefix_base(prefix);
         let epoch = axfs_ng_vfs::path_epoch();
-        let hit = self.prefixes.lock().find(base, prefix, epoch);
+        let hit = {
+            let mut cache = self.prefixes.lock();
+            let parent = cache.find_ref(base, prefix.as_bytes(), epoch);
+            // Only clone the returned Location when the caller needs no
+            // ancestor callback. Never run a permission probe under this lock.
+            if check.is_none() && let Some(p) = parent {
+                return (axfs_ng_vfs::path_epoch() == epoch).then(|| (p.dir.clone(), leaf));
+            }
+            parent.cloned()
+        };
         if let Some(parent) = hit {
             if check.is_some_and(|f| !parent.ancestors.iter().all(f))
                 || axfs_ng_vfs::path_epoch() != epoch

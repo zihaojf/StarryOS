@@ -102,13 +102,17 @@ impl<'a> AccessIdentity<'a> {
         })
     }
 
-    pub(super) fn checked_prefix<'path>(
-        &self, fs: &axfs::FsContext, path: &'path str,
+    fn checked_prefix<'path>(
+        &self, fs: &axfs::FsContext, path: &'path str, separator: Option<usize>,
     ) -> Option<(Location, &'path str)> {
+        let sep = separator?;
+        if path.as_bytes().get(sep) != Some(&b'/') {
+            return None;
+        }
         let searchable = |dir: &Location| self.check_location(dir, X_OK).is_ok();
         let check: Option<&dyn Fn(&Location) -> bool> =
             if self.uid == 0 { None } else { Some(&searchable) };
-        fs.checked_prefix(path, check)
+        fs.checked_parent(&path[..sep], &path[sep + 1..], check)
     }
 
     // Check search permission before traversing each directory, including those
@@ -118,12 +122,26 @@ impl<'a> AccessIdentity<'a> {
         fs: &axfs::FsContext,
         path: &str,
         follow: bool,
+        lookup_leaf: impl FnMut(&Location, &str) -> AxResult<Location>,
+    ) -> AxResult<Location> {
+        let separator = path.as_bytes().iter().rposition(|&c| c == b'/');
+        self.lookup_split(fs, path, separator, follow, lookup_leaf)
+    }
+
+    // The last slash is from the same owned kernel pathname snapshot.
+    // A symlink or a stale prefix still takes the full walk below.
+    pub(super) fn lookup_split(
+        &self,
+        fs: &axfs::FsContext,
+        path: &str,
+        separator: Option<usize>,
+        follow: bool,
         mut lookup_leaf: impl FnMut(&Location, &str) -> AxResult<Location>,
     ) -> AxResult<Location> {
         if path.is_empty() {
             return Err(AxError::NotFound);
         }
-        if let Some((parent, name)) = self.checked_prefix(fs, path) {
+        if let Some((parent, name)) = self.checked_prefix(fs, path, separator) {
             self.check_location(&parent,X_OK)?;
             let leaf = lookup_leaf(&parent, name)?;
             if !follow || leaf.node_type() != NodeType::Symlink { return Ok(leaf); }

@@ -115,13 +115,19 @@ fn place_mapping(
 pub(crate) fn try_anon_syscall(
     ctx: &axhal::uspace::UserContext,
     proc: &crate::task::ProcessData,
-    _irq: &kernel_guard::NoPreemptIrqSave,
+    irq: &kernel_guard::NoPreemptIrqSave,
 ) -> Option<AxResult<isize>> {
     use syscalls::Sysno;
+    if !axtask::SINGLE_CPU {
+        return None;
+    }
     let nr = ctx.sysno();
-    let memory = proc.memory.read();
+    // SAFETY: The UP trap guard already excludes preemption and IRQs.
+    // This path never sleeps, takes only a try_lock on the address space,
+    // and drops all references before the caller can release its guard.
+    let memory = unsafe { proc.memory.read_irq_off(irq) };
     if nr == Sysno::brk as usize {
-        return super::adjust_brk::<true>(&memory, ctx.arg0()).map(Ok);
+        return super::adjust_brk::<true>(memory, ctx.arg0()).map(Ok);
     }
     let length = ctx.arg1().checked_add(4095)? & !4095;
     if length == 0 { return None; }
@@ -277,13 +283,15 @@ pub fn sys_mmap(
         MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE => {
             if let Some(file) = file {
                 let file = file.inner();
-                let backend = file.backend()?.clone();
-                match file.backend()?.clone() {
+                // Keep the validated backend borrowed until a mapping
+                // actually needs to retain a file handle.
+                let backend = file.backend()?;
+                match backend {
                     FileBackend::Cached(cache) => {
                         // TODO(mivik): file mmap page size
                         Backend::new_file(
                             start,
-                            cache,
+                            cache.clone(),
                             file.flags(),
                             offset,
                             &memory.aspace,
@@ -300,7 +308,7 @@ pub fn sys_mmap(
                                 return Err(AxError::NoSuchDevice);
                             }
                             DeviceMmap::ReadOnly => {
-                                Backend::new_cow(start, page_size, backend, offset as u64, None)
+                                Backend::new_cow(start, page_size, backend.clone(), offset as u64, None)
                             }
                             DeviceMmap::Physical(mut range) => {
                                 range.start += offset;

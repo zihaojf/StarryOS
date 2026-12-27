@@ -335,7 +335,7 @@ fn acquire_zero_frame() -> AxResult<PhysAddr> {
 #[inline]
 unsafe fn copy_private_bytes(src: *const u8, dst: *mut u8, len: usize) {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    if len == PAGE_SIZE_4K && (src.addr() | dst.addr()) & 7 == 0 {
+    if (256..=PAGE_SIZE_4K).contains(&len) && (src.addr() | dst.addr()) & 7 == 0 {
         // The architecture memcpy accepts kernel addresses on both sides.
         // Only mask IRQs for one page while LoongArch borrows vector registers.
         #[cfg(target_arch = "loongarch64")]
@@ -366,7 +366,12 @@ impl ElfEntryPage {
         pt: &mut PageTableCursor,
     ) -> AxResult {
         debug_assert!(!flags.contains(MappingFlags::WRITE));
-        let frame = Self::acquire(slot, source, bytes, within_page, || alloc_frame(true, PageSize::Size4K))?;
+        // A complete snapshot overwrites every byte before publication.
+        // Partial snapshots still need both surrounding gaps initialized.
+        let full = within_page == 0 && bytes.len() == PAGE_SIZE_4K;
+        let frame = Self::acquire(slot, source, bytes, within_page, || {
+            alloc_frame(!full, PageSize::Size4K)
+        })?;
         if let Err(err) = pt.map(addr, frame, PageSize::Size4K, flags) {
             release_frame(frame, PageSize::Size4K);
             return Err(err.into());
@@ -542,14 +547,14 @@ impl ElfWorkingSet {
         if self.rw_overflow {
             return;
         }
-        if self.rw_pages.iter().any(|p| p.vaddr == vaddr) {
+        let Err(idx) = self.rw_pages.binary_search_by_key(&vaddr, |p| p.vaddr) else {
             return;
-        }
+        };
         if self.rw_pages.len() >= ELF_WS_RW_CAP {
             self.rw_overflow = true;
             return;
         }
-        self.rw_pages.push(ElfWsPage { vaddr });
+        self.rw_pages.insert(idx, ElfWsPage { vaddr });
     }
 }
 
@@ -739,38 +744,63 @@ pub(crate) fn install_elf_ro_page(
     }
 }
 
-/// Allocate and initialize one private writable ELF page in `pt`.
-/// Always reads current file contents (never caches modified writable bytes).
-pub(crate) fn install_elf_rw_page(
+/// Prefault private ELF pages in one leaf walk per contiguous group. The
+/// cursor checks vacancy before requesting a frame and publishes it only
+/// after initialization. A failed prefault remains eligible for demand paging.
+pub(crate) fn install_elf_rw_ws(
     cache: &axfs::CachedFile,
-    seg_start: usize,
-    seg_file_offset: u64,
-    seg_file_end: u64,
-    vaddr: VirtAddr,
+    seg: (usize, u64, u64),
+    first: VirtAddr,
+    count: usize,
     flags: MappingFlags,
     pt: &mut PageTableCursor,
-) -> bool {
-    if pt.query(vaddr).is_ok() {
-        return false;
+) {
+    debug_assert!(flags.contains(MappingFlags::WRITE));
+    let mut index = 0;
+    while index < count {
+        let before = index;
+        let start = first + index * PAGE_SIZE_4K;
+        let _ = pt.map_4k_run(start, count - index, flags, || {
+            let page = first + index * PAGE_SIZE_4K;
+            index += 1;
+            let frame = private_elf_frame(cache, seg, page)?;
+            crate::profile::inc_pf_file();
+            Some(frame)
+        });
+        // The cursor did not request any frame if the first slot was
+        // occupied or no leaf could be allocated. Skip only that page.
+        if index == before {
+            index += 1;
+        }
     }
+}
+
+/// Use the current file contents, never a previous process's writable frame.
+fn private_elf_frame(
+    cache: &axfs::CachedFile,
+    (seg_start, seg_file_offset, seg_file_end): (usize, u64, u64),
+    vaddr: VirtAddr,
+) -> Option<PhysAddr> {
     let page_start = vaddr.as_usize();
     let pad = seg_start.saturating_sub(page_start);
     if pad >= PAGE_SIZE_4K {
-        return false;
+        return None;
     }
     let file_start = seg_file_offset + page_start.saturating_sub(seg_start) as u64;
     let max_read = seg_file_end
         .saturating_sub(file_start)
         .min((PAGE_SIZE_4K - pad) as u64) as usize;
-    let Ok(frame) = alloc_frame(max_read == 0, PageSize::Size4K) else {
-        return false;
-    };
+    // A large BSS tail is cheaper to clear with the architecture's page
+    // zeroer. The copy below still covers only bytes inside the segment.
+    let zeroed = PAGE_SIZE_4K - pad - max_read >= 512;
+    let frame = alloc_frame(zeroed || max_read == 0, PageSize::Size4K).ok()?;
     if max_read > 0 {
         let buf = unsafe {
             slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr(), PAGE_SIZE_4K)
         };
-        if pad > 0 {
-            buf[..pad].fill(0);
+        if pad > 0 && !zeroed {
+            // SAFETY: the unpublished frame is private, aligned and 4 KiB.
+            unsafe { super::zero_page_prefix(buf.as_mut_ptr(), pad) };
         }
         let mut copied = false;
         cache.with_resident_snapshot(file_start, max_read, |_id, bytes| {
@@ -786,20 +816,15 @@ pub(crate) fn install_elf_rw_page(
                 Ok(n) => n,
                 Err(_) => {
                     dealloc_frame(frame, PageSize::Size4K);
-                    return false;
+                    return None;
                 }
             }
         };
-        if pad + read < PAGE_SIZE_4K {
+        if (!zeroed || read < max_read) && pad + read < PAGE_SIZE_4K {
             buf[pad + read..].fill(0);
         }
     }
-    if pt.map(vaddr, frame, PageSize::Size4K, flags).is_err() {
-        dealloc_frame(frame, PageSize::Size4K);
-        return false;
-    }
-    crate::profile::inc_pf_file();
-    true
+    Some(frame)
 }
 
 struct CowFile {

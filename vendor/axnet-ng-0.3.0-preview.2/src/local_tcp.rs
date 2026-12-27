@@ -686,7 +686,7 @@ impl Endpoint {
         &self,
         len: usize,
         peek: bool,
-        nonblock: bool,
+        nonblock: impl FnOnce() -> bool,
         may_park: impl FnOnce() -> bool,
         copy: impl FnOnce(&[u8], core::net::SocketAddr) -> bool,
     ) -> Option<crate::LoopbackRead> {
@@ -696,7 +696,8 @@ impl Endpoint {
             return None;
         }
         if stream.bytes.is_empty() && !(stream.fin || stream.read_closed) {
-            if nonblock {
+            // A ready stream or EOF needs no socket-mode load.
+            if nonblock() {
                 return Some(crate::LoopbackRead::Done(Err(AxError::WouldBlock)));
             }
             return (may_park() && channel.short.reserve()).then_some(crate::LoopbackRead::Park);

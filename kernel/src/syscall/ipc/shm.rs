@@ -1,4 +1,5 @@
 use alloc::{collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use axerrno::{AxError, AxResult};
 use axhal::{
@@ -7,7 +8,7 @@ use axhal::{
 };
 use axsync::Mutex;
 use axtask::current;
-use linux_raw_sys::{ctypes::c_ushort, general::*};
+use linux_raw_sys::general::*;
 use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use starry_process::Pid;
 
@@ -49,8 +50,16 @@ pub struct ShmidDs {
     /// pid of last shmop
     shm_lpid: __kernel_pid_t,
     /// number of current attaches
-    shm_nattch: c_ushort,
+    shm_nattch: __kernel_ulong_t,
+    /// Linux shmid64_ds reserves these two words at the end of IPC_STAT.
+    reserved: [__kernel_ulong_t; 2],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::offset_of!(ShmidDs, shm_nattch) == 88);
+    assert!(core::mem::size_of::<ShmidDs>() == 112);
+};
 
 impl ShmidDs {
     fn new(key: i32, size: usize, mode: __kernel_mode_t, pid: __kernel_pid_t) -> Self {
@@ -64,6 +73,8 @@ impl ShmidDs {
                 mode,
                 seq: 0,
                 pad: 0,
+                #[cfg(target_pointer_width = "64")]
+                pad_align: 0,
                 unused0: 0,
                 unused1: 0,
             },
@@ -74,6 +85,7 @@ impl ShmidDs {
             shm_cpid: pid,
             shm_lpid: pid,
             shm_nattch: 0,
+            reserved: [0; 2],
         }
     }
 }
@@ -318,7 +330,9 @@ impl ShmManager {
     /// Inserts a mapping from a process and shared memory ID to a virtual
     /// address.
     pub fn insert_shmid_vaddr(&mut self, pid: Pid, shmid: i32, vaddr: VirtAddr) {
-        // maintain the map 'shmid_vaddr'
+        // Publish before insertion, including an attachment whose later
+        // address-space setup can fail and leave a PID record to clean up.
+        HAS_ATTACHMENTS.store(true, Ordering::Release);
         self.pid_shmid_vaddr
             .entry(pid)
             .or_default()
@@ -333,13 +347,15 @@ impl ShmManager {
             empty = map.forward.is_empty();
         }
         if empty {
-            self.pid_shmid_vaddr.remove(&pid);
+            self.remove_pid(pid);
         }
     }
 
-    // called when a process exit
     fn remove_pid(&mut self, pid: Pid) {
         self.pid_shmid_vaddr.remove(&pid);
+        if self.pid_shmid_vaddr.is_empty() {
+            HAS_ATTACHMENTS.store(false, Ordering::Release);
+        }
     }
 
     /// Removes the shared memory segment.
@@ -370,6 +386,19 @@ impl ShmManager {
 
 /// Global shared memory manager.
 pub static SHM_MANAGER: Mutex<ShmManager> = Mutex::new(ShmManager::new());
+
+/// Writers hold SHM_MANAGER. A false value means there is no PID entry
+/// to detach, irrespective of how many unattached segments exist.
+static HAS_ATTACHMENTS: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn detach_process_shm(pid: Pid) {
+    // Only the last thread calls this. On UP no thread of this process
+    // can start a new attachment between the check and exit.
+    if !axtask::SINGLE_CPU || HAS_ATTACHMENTS.load(Ordering::Acquire) {
+        SHM_MANAGER.lock().clear_proc_shm(pid);
+    }
+}
 
 pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> AxResult<isize> {
     let page_num = memory_addr::align_up_4k(size) / PAGE_SIZE_4K;
@@ -503,7 +532,13 @@ pub fn sys_shmctl(shmid: i32, cmd: u32, buf: UserPtr<ShmidDs>) -> AxResult<isize
 
     let cmd = cmd as i32;
     if cmd == IPC_SET {
-        shm_inner.shmid_ds = *buf.get_as_mut()?;
+        // IPC_SET accepts only owner, group and permission bits. In
+        // particular the attachment count belongs to shmat/shmdt.
+        let input = &buf.get_as_mut()?.shm_perm;
+        let perm = &mut shm_inner.shmid_ds.shm_perm;
+        perm.uid = input.uid;
+        perm.gid = input.gid;
+        perm.mode = (perm.mode & !0o777) | (input.mode & 0o777);
     } else if cmd == IPC_STAT {
         if let Some(shmid_ds) = nullable!(buf.get_as_mut())? {
             *shmid_ds = shm_inner.shmid_ds;

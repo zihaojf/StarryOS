@@ -164,8 +164,8 @@ impl TcpSocket {
         self.local.get()?.try_recv(
             len,
             flags.contains(RecvFlags::PEEK),
-            flags.contains(RecvFlags::DONTWAIT) || self.general.nonblocking(),
-            || may_park && self.general.can_handoff(len),
+            || flags.contains(RecvFlags::DONTWAIT) || self.general.nonblocking(),
+            || may_park && self.general.can_park_blocking(len),
             copy,
         )
     }
@@ -474,10 +474,10 @@ impl SocketOps for TcpSocket {
                 let remote_endpoint = IpEndpoint::from(remote_addr);
                 let mut bound_endpoint =
                     self.with_smol_socket(|socket| socket.get_bound_endpoint());
-                if bound_endpoint.addr.is_none() {
-                    bound_endpoint.addr =
-                        Some(get_service().get_source_address(&remote_endpoint.addr));
-                }
+                // Device selection uses only the address. Release the service
+                // before taking the port allocator or socket-set locks.
+                let device_mask =
+                    get_service().connect_device(&mut bound_endpoint, &remote_endpoint.addr);
                 if bound_endpoint.port == 0 {
                     bound_endpoint.port = get_ephemeral_port()?;
                 }
@@ -486,8 +486,7 @@ impl SocketOps for TcpSocket {
                     bound_endpoint, remote_endpoint
                 );
 
-                self.general
-                    .set_device_mask(get_service().device_mask_for(&bound_endpoint));
+                self.general.set_device_mask(device_mask);
                 if self.connect_local(bound_endpoint, remote_endpoint) {
                     return Ok(());
                 }
@@ -561,14 +560,13 @@ impl SocketOps for TcpSocket {
         {
             axtask::yield_now();
         }
-        let pending = self.general.recv_poller(self, || {
-            crate::try_io(|| LISTEN_TABLE.accept(bound_port))
+        let listener = self.handle.expect("listening TCP socket has no handle");
+        let (pending, no_delay) = self.general.recv_poller(self, || {
+            crate::try_io(|| LISTEN_TABLE.accept(bound_port, listener))
         })?;
         let socket = match pending {
             Pending::Remote(handle) => TcpSocket::new_connected(handle),
-            Pending::Local(local) => TcpSocket::new_local(
-                local, self.with_smol_socket(|socket| !socket.nagle_enabled()),
-            ),
+            Pending::Local(local) => TcpSocket::new_local(local, no_delay),
         };
         Ok(Socket::Tcp(socket))
     }

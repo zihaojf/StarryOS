@@ -20,7 +20,7 @@ mod shared;
 
 pub(crate) use self::cow::{
     ELF_WS_RO_CAP, ELF_WS_RW_CAP, ElfEntryPage, ElfPages, ElfWsPage,
-    SharedElfWorkingSet, install_elf_ro_page, install_elf_ro_ws, install_elf_rw_page,
+    SharedElfWorkingSet, install_elf_ro_page, install_elf_ro_ws, install_elf_rw_ws,
     shared_ro_file_pages,
 };
 pub use self::shared::SharedPages;
@@ -62,35 +62,43 @@ fn alloc_frame_block() -> Option<PhysAddr> {
 
 #[cfg(target_arch = "loongarch64")]
 impl FrameRun {
+    // Keep the entire group owned by the run until a vacant PTE asks for
+    // its frame. A failed leaf allocation then drops even the first frame.
+    fn refill(&mut self, va: VirtAddr, available: usize) -> Option<()> {
+        debug_assert_eq!(self.left, 0);
+        if available < 4 || va.as_usize() % (4 * PAGE_SIZE_4K) != 0 {
+            return None;
+        }
+        // Prefer an already-zeroed 16 KiB aligned group from cache.zero
+        // before hitting the bitmap allocator and zeroing on demand.
+        let mut block = [0usize; 4];
+        if global_allocator().take_clean_anon(&mut block, true) == 4 {
+            self.next_pa = virt_to_phys(VirtAddr::from(block[0])).as_usize();
+            self.next_va = va.as_usize();
+            self.left = 4;
+            self.clean = true;
+        } else {
+            // A larger allocation still consists of independently owned
+            // base pages. Fragmentation falls back to a single TLB group.
+            let mut pages = 1 << available.min(32).ilog2();
+            self.next_pa = loop {
+                if pages == 4 { break alloc_frame_block()?.as_usize(); }
+                if let Some(addr) = global_allocator().alloc_splittable_pages(pages, UsageKind::VirtMem) {
+                    break virt_to_phys(VirtAddr::from(addr)).as_usize();
+                }
+                pages /= 2;
+            };
+            self.next_va = va.as_usize();
+            self.left = pages;
+            self.clean = false;
+        }
+        Some(())
+    }
+
     fn take(&mut self, va: VirtAddr, available: usize) -> Option<(PhysAddr, bool)> {
         if self.left != 0 && self.next_va != va.as_usize() { *self = Self::default(); }
         if self.left == 0 {
-            if available < 4 || va.as_usize() % (4 * PAGE_SIZE_4K) != 0 {
-                return None;
-            }
-            // Prefer an already-zeroed 16 KiB aligned group from cache.zero
-            // before hitting the bitmap allocator and zeroing on demand.
-            let mut block = [0usize; 4];
-            if global_allocator().take_clean_anon(&mut block, true) == 4 {
-                self.next_pa = virt_to_phys(VirtAddr::from(block[0])).as_usize();
-                self.next_va = va.as_usize();
-                self.left = 4;
-                self.clean = true;
-            } else {
-                // A larger allocation still consists of independently owned
-                // base pages. Fragmentation falls back to a single TLB group.
-                let mut pages = 1 << available.min(32).ilog2();
-                self.next_pa = loop {
-                    if pages == 4 { break alloc_frame_block()?.as_usize(); }
-                    if let Some(addr) = global_allocator().alloc_splittable_pages(pages, UsageKind::VirtMem) {
-                        break virt_to_phys(VirtAddr::from(addr)).as_usize();
-                    }
-                    pages /= 2;
-                };
-                self.next_va = va.as_usize();
-                self.left = pages;
-                self.clean = false;
-            }
+            self.refill(va, available)?;
         }
         let frame = PhysAddr::from(self.next_pa);
         self.left -= 1;
@@ -109,12 +117,25 @@ impl Drop for FrameRun {
     }
 }
 
+// Only a detached, explicitly scrubbed cache entry can skip initialization.
+// The ordinary allocator makes no guarantee about the contents of a frame.
+#[inline]
+fn alloc_for_fill(prefer_clean: bool, size: PageSize) -> AxResult<(VirtAddr, bool)> {
+    let alloc = global_allocator();
+    if prefer_clean && size == PageSize::Size4K
+        && let Some((addr, clean)) = alloc.try_take_anon_page(true)
+    {
+        return Ok((VirtAddr::from(addr), clean));
+    }
+    let bytes = size as usize;
+    let addr = alloc.alloc_pages(bytes / PAGE_SIZE_4K, bytes, UsageKind::VirtMem)?;
+    Ok((VirtAddr::from(addr), false))
+}
+
 fn alloc_frame(zeroed: bool, size: PageSize) -> AxResult<PhysAddr> {
-    let page_size = size as usize;
-    let num_pages = page_size / PAGE_SIZE_4K;
-    let vaddr =
-        VirtAddr::from(global_allocator().alloc_pages(num_pages, page_size, UsageKind::VirtMem)?);
-    if zeroed {
+    let (vaddr, clean) = alloc_for_fill(zeroed, size)?;
+    if zeroed && !clean {
+        let page_size = size as usize;
         for off in (0..page_size).step_by(PAGE_SIZE_4K) {
             unsafe { zero_page_4k((vaddr + off).as_mut_ptr()) };
         }
@@ -145,16 +166,10 @@ impl AddrSpace {
         let mut run = FrameRun::default();
         #[cfg(target_arch = "loongarch64")]
         let pages = if pages < 4 && size >= 16384 && top.as_usize() % 16384 == 0
-            && let Some(pa) = alloc_frame_block()
+            && run.refill(top - 16384, 4).is_some()
         {
-            // A full translation is optional. Fall back to the actual stack
-            // footprint when the allocator cannot supply an aligned block.
-            run = FrameRun {
-                next_va: top.as_usize() - 16384,
-                next_pa: pa.as_usize(),
-                left: 4,
-                clean: false,
-            };
+            // Preserve the same optional group and fallback as before, but
+            // retain the scrubbed bit for all four pages of a small stack.
             4
         } else {
             pages
@@ -165,17 +180,24 @@ impl AddrSpace {
             let remaining = (top - addr) / PAGE_SIZE_4K;
             let first = addr;
             pt.map_4k_run(first, remaining, flags, || {
-                #[cfg(target_arch = "loongarch64")]
-                let frame = run.take(addr, (top - addr) / PAGE_SIZE_4K).map(|(pa, _)| pa);
-                #[cfg(not(target_arch = "loongarch64"))]
-                let frame: Option<PhysAddr> = None;
-                let frame = frame.or_else(|| alloc_frame(false, PageSize::Size4K).ok())?;
-                let dst = phys_to_virt(frame).as_mut_ptr();
                 let pad = sp.as_usize().saturating_sub(addr.as_usize()).min(PAGE_SIZE_4K);
+                #[cfg(target_arch = "loongarch64")]
+                let frame = run.take(addr, (top - addr) / PAGE_SIZE_4K)
+                    .map(|(pa, clean)| (phys_to_virt(pa), clean));
+                #[cfg(not(target_arch = "loongarch64"))]
+                let frame: Option<(VirtAddr, bool)> = None;
+                let (va, clean) = frame.or_else(|| alloc_for_fill(pad != 0, PageSize::Size4K).ok())?;
+                let dst = va.as_mut_ptr();
                 // SAFETY: this unpublished frame is exclusively owned. A page
                 // either lies wholly below sp or ends within [sp, top].
                 unsafe {
-                    zero_page_prefix(dst, pad);
+                    if !clean && pad != 0 {
+                        if pad == PAGE_SIZE_4K {
+                            zero_page_4k(dst);
+                        } else {
+                            zero_page_prefix(dst, pad);
+                        }
+                    }
                     if pad < PAGE_SIZE_4K {
                         let offset = addr + pad - sp;
                         let src = &data[offset..offset + (PAGE_SIZE_4K - pad)];
@@ -184,7 +206,7 @@ impl AddrSpace {
                 }
                 addr += PAGE_SIZE_4K;
                 crate::profile::inc_pf_anon();
-                Some(frame)
+                Some(virt_to_phys(va))
             })?;
         }
         Ok(sp)

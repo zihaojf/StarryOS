@@ -64,7 +64,6 @@ pub(crate) fn try_write_cached_fstat(
     a3: usize,
     a4: usize,
     cached_fd: i32,
-    cached_extended: bool,
     cached_bytes: &[u8],
     guard: &kernel_guard::NoPreemptIrqSave,
 ) -> Option<AxResult<isize>> {
@@ -76,7 +75,11 @@ pub(crate) fn try_write_cached_fstat(
         return None;
     }
     let extended = nr == Sysno::statx as usize;
-    if extended != cached_extended {
+    // On RV64 and LA64 the two ABIs have distinct lengths. A format
+    // change must retry with a fresh snapshot, even for the same fd.
+    const { assert!(core::mem::size_of::<stat>() != core::mem::size_of::<statx>()) };
+    let len = if extended { core::mem::size_of::<statx>() } else { core::mem::size_of::<stat>() };
+    if cached_bytes.len() != len {
         return None;
     }
     let dst = if nr == Sysno::fstat as usize {
@@ -136,11 +139,51 @@ pub(crate) fn try_write_cached_fstat(
         }
         dst
     };
-    let len = cached_bytes.len();
     if dst & 7 != 0 || (dst & (PAGE_SIZE_4K - 1)) > PAGE_SIZE_4K - len {
         return None;
     }
-    crate::mm::write_resident_top_level(dst as *mut u8, cached_bytes, guard).then_some(Ok(0))
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        crate::mm::write_resident_top_level(dst as *mut u8, cached_bytes, guard).then_some(Ok(0))
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // The snapshot is normally eight-byte aligned. Retain the generic
+        // copier for a caller that supplies a differently aligned kernel slice.
+        let src = cached_bytes.as_ptr().addr();
+        if src & 7 != 0 {
+            return crate::mm::write_resident_top_level(dst as *mut u8, cached_bytes, guard)
+                .then_some(Ok(0));
+        }
+        crate::mm::check_access(dst, len).ok()?;
+        const {
+            assert!(core::mem::size_of::<stat>() == 128);
+            assert!(core::mem::size_of::<statx>() == 256);
+        }
+        // Copy one or two aligned blocks without entering the general-purpose
+        // copier or touching vector state. Every user store has a fault fixup.
+        let failed: usize;
+        // SAFETY: src covers the immutable snapshot and dst is a checked,
+        // aligned single-page range. Each store can return to the slow path.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                ".irp off, 0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120",
+                "ld {word}, \\off({src})",
+                "3: sd {word}, \\off({dst})",
+                ".pushsection __ex_table, \"a\"", ".balign 8",
+                ".quad 3b, 4f", ".popsection", ".endr",
+                "addi {src}, {src}, 128", "addi {dst}, {dst}, 128",
+                "bne {src}, {end}, 2b",
+                "j 5f", "4: li {failed}, 1", "5:",
+                src = inout(reg) src => _, dst = inout(reg) dst => _,
+                end = in(reg) src + len, word = out(reg) _,
+                failed = inout(reg) 0usize => failed,
+                options(nostack),
+            );
+        }
+        (failed == 0).then_some(Ok(0))
+    }
 }
 
 /// Complete only descriptor queries with an immediately available snapshot.

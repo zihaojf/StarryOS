@@ -55,6 +55,9 @@ pub struct IpcPerm {
     pub seq: c_ushort,
     /// Padding
     pub pad: c_ushort,
+    /// Explicitly initialize the alignment hole before the LP64 reserved words.
+    #[cfg(target_pointer_width = "64")]
+    pub pad_align: u32,
     /// Unused field
     pub unused0: c_long,
     /// Unused field

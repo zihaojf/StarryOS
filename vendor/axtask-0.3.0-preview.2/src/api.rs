@@ -184,7 +184,6 @@ pub const USER_WAIT_SUPPORTED: bool = SINGLE_CPU
 #[must_use]
 pub struct UserWait<T> {
     value: T,
-    pin: AxTaskRef,
     guard: NoPreemptIrqSave,
     resume_irq_off: bool,
     local: core::marker::PhantomData<*mut ()>,
@@ -195,7 +194,7 @@ impl<T> UserWait<T> {
     #[inline]
     pub fn new(value: T, guard: NoPreemptIrqSave) -> Self {
         assert!(USER_WAIT_SUPPORTED);
-        Self { value, pin: current().clone(), guard, resume_irq_off: false, local: core::marker::PhantomData }
+        Self { value, guard, resume_irq_off: false, local: core::marker::PhantomData }
     }
 
     /// Enroll directly from the UP user loop. The guard already covers
@@ -208,15 +207,14 @@ impl<T> UserWait<T> {
     /// Attach syscall accounting without releasing the enrollment guard.
     #[inline]
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> UserWait<U> {
-        UserWait { value: f(self.value), pin: self.pin, guard: self.guard, resume_irq_off: self.resume_irq_off, local: self.local }
+        UserWait { value: f(self.value), guard: self.guard, resume_irq_off: self.resume_irq_off, local: self.local }
     }
 
     #[cfg(all(not(feature = "smp"), any(target_arch = "riscv64", target_arch = "loongarch64")))]
     #[inline]
-    fn finish(self) -> (T, Option<NoPreemptIrqSave>) {
-        debug_assert!(current().ptr_eq(&self.pin));
-        self.pin.end_local_wait();
-        drop(self.pin);
+    fn finish(self, owner: &CurrentTask) -> (T, Option<NoPreemptIrqSave>) {
+        debug_assert!(current().ptr_eq(owner));
+        owner.end_local_wait();
         if self.resume_irq_off && !crate::run_queue::has_exited_tasks() {
             return (self.value, Some(self.guard));
         }
@@ -254,18 +252,27 @@ pub fn run_user_loop<T>(
             unsafe { TaskContext::drive_user((&raw mut f).cast(), turn::<F>) }
         }
 
+        // The driver always resumes on this task's own stack. Until its first
+        // park, the running task is held by the CPU. Keep one independent
+        // owner across subsequent parks, even if a wake removes the waiter.
+        // The driver drops it on return, before task exit or worker reuse.
+        let owner = current();
+        let mut driver_pin = None;
         let mut pending: Option<UserWait<T>> = None;
         drive(move |sp, resume| loop {
-            let completed = pending.take().map(UserWait::finish);
+            let completed = pending.take().map(|wait| wait.finish(&owner));
             let Some(wait) = enter(completed) else {
                 return core::ptr::null();
             };
             // The handler has returned. Publish all owned state in the
             // persistent frame *before* committing the transition to Blocked.
             pending = Some(wait);
-            // SAFETY: the live ticket pins current and holds IRQ exclusion.
-            // sp/resume were supplied by drive_user on this very stack.
-            if let Some(next) = unsafe { crate::run_queue::park_user(sp, resume) } {
+            if driver_pin.is_none() {
+                driver_pin = Some(owner.clone());
+            }
+            // SAFETY: driver_pin owns the task, the live ticket excludes IRQs,
+            // and drive_user supplied sp/resume on this very stack.
+            if let Some(next) = unsafe { crate::run_queue::park_user(&owner, sp, resume) } {
                 return next;
             }
             // Interrupt won enrollment. Complete/cancel under the same rules

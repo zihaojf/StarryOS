@@ -258,6 +258,9 @@ pub struct Thread {
     /// Per-thread profiling state (zero-sized when `profile` feature is disabled).
     #[allow(dead_code)]
     pub(crate) profile: crate::profile::ThreadProfileState,
+    // One read can be in flight per thread. A second reader may already
+    // be queued on the same pipe before this thread gets its next turn.
+    pub(crate) pipe_transfer: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -355,6 +358,7 @@ impl Thread {
             park_state: AtomicU8::new(0),
             initial: AssumeSync(core::cell::UnsafeCell::new(None)),
             profile: crate::profile::ThreadProfileState::new(),
+            pipe_transfer: AtomicUsize::new(0),
         });
         ThreadSlot(Some(slot))
     }
@@ -497,6 +501,7 @@ struct SigmaskFast {
     valid: usize,
     blocked_ptr: usize,
     pending_ptr: usize,
+    process_pending_ptr: usize,
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -508,11 +513,14 @@ unsafe extern "C" {
 fn arm_sigmask_fast(thr: &Thread) {
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     if axtask::SINGLE_CPU {
-        let (blocked_ptr, pending_ptr) = thr.signal.blocked_and_pending_ptrs();
+        let (blocked_ptr, pending_ptr, process_pending_ptr) = thr.signal.blocked_and_pending_ptrs();
         unsafe {
             let sm = &raw mut AXCPU_SIGMASK_FAST;
             core::ptr::write_volatile(&raw mut (*sm).blocked_ptr, blocked_ptr as usize);
             core::ptr::write_volatile(&raw mut (*sm).pending_ptr, pending_ptr as usize);
+            core::ptr::write_volatile(
+                &raw mut (*sm).process_pending_ptr, process_pending_ptr as usize,
+            );
             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
             core::ptr::write_volatile(&raw mut (*sm).valid, 1);
         }
@@ -623,8 +631,8 @@ pub struct ProcessData {
     pipe_word: AtomicU64,
     pipe_len: AtomicU8,
 
-    /// Self exit event
-    pub exit_event: Arc<PollSet>,
+    /// Shared by process pidfds, which can outlive ProcessData.
+    exit_event: SpinNoIrq<Option<Arc<PollSet>>>,
     /// The exit signal of the thread
     pub exit_signal: Option<Signo>,
 
@@ -657,7 +665,7 @@ impl ProcessData {
             child_exit_event: PollSet::new(),
             pipe_word: AtomicU64::new(0),
             pipe_len: AtomicU8::new(0),
-            exit_event: Arc::default(),
+            exit_event: SpinNoIrq::new(None),
             exit_signal,
 
             signal: Arc::new(ProcessSignalManager::new(
@@ -667,6 +675,24 @@ impl ProcessData {
 
             umask: AtomicU32::new(0o022),
         })
+    }
+
+    /// Ordinary fork/exit never needs a separately allocated pidfd event.
+    pub(crate) fn watch_exit(&self) -> Arc<PollSet> {
+        self.exit_event
+            .lock()
+            .get_or_insert_with(Arc::default)
+            .clone()
+    }
+
+    fn notify_pidfds(&self) {
+        // Process::exit has already published the zombie flag. A pidfd
+        // opened after this snapshot observes that flag in poll(). Do not
+        // run a waker while holding the event-slot lock.
+        let event = self.exit_event.lock().clone();
+        if let Some(event) = event {
+            event.wake();
+        }
     }
 
     #[inline]

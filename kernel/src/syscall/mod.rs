@@ -1,9 +1,10 @@
 mod fast;
 pub(crate) use fast::{
-    FastCall, SelectCache, ShortIoResult, ShortRecvReq, cached_file_burst_io, cached_file_io,
+    FastCall, SelectCache, ShortIoResult, cached_file_burst_io, cached_file_io,
     complete_short_recv, direct_mem_burst_io, direct_mem_burst_io_args, direct_mem_file_io,
     pin_socket, short_socket_io, socket_io, try_clock_gettime_irq_off, try_complete_irq_off,
-    try_irq_off, try_pselect6_cached_irq_off, try_socket_nonblock_irq_off,
+    is_untimed_futex_wait, try_futex_irq_off, try_irq_off, try_pselect6_cached_irq_off,
+    try_socket_nonblock_irq_off,
 };
 mod fs;
 mod io_mpx;
@@ -30,8 +31,8 @@ use crate::task::AsThread;
 pub(crate) enum ReadEndpoint {
     Pipe(alloc::sync::Arc<crate::file::Pipe>),
     Socket(alloc::sync::Arc<crate::file::Socket>),
-    /// Boxed so `ReadEndpoint` stays 16 bytes (zero cost on Pipe park/wake).
-    SocketReq(alloc::boxed::Box<(alloc::sync::Arc<crate::file::Socket>, ShortRecvReq)>),
+    /// Every variant carries a single pin. The trap frame retains the request.
+    SocketReq(alloc::sync::Arc<crate::file::Socket>),
 }
 
 /// The trap frame already owns the read arguments. It cannot be modified
@@ -50,13 +51,34 @@ impl PendingRead {
     #[inline]
     pub(crate) fn new_socket(
         socket: alloc::sync::Arc<crate::file::Socket>,
-        req: ShortRecvReq,
         accounting: crate::profile::SyscallGuard,
     ) -> Self {
         Self {
-            endpoint: ReadEndpoint::SocketReq(alloc::boxed::Box::new((socket, req))),
+            endpoint: ReadEndpoint::SocketReq(socket),
             _accounting: accounting,
         }
+    }
+
+    // The waiting task has not returned to user mode or delivered a signal.
+    // read has no flag argument; never interpret its unused registers.
+    #[inline]
+    fn parked_recv_flags(uctx: &UserContext) -> Option<axnet::RecvFlags> {
+        use linux_raw_sys::net::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC};
+        let mut opts = axnet::RecvFlags::empty();
+        if uctx.sysno() == Sysno::read as usize {
+            return Some(opts);
+        }
+        if uctx.sysno() != Sysno::recvfrom as usize {
+            return None;
+        }
+        let flags = uctx.arg3() as u32;
+        if flags & !(MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) != 0 {
+            return None;
+        }
+        opts.set(axnet::RecvFlags::PEEK, flags & MSG_PEEK != 0);
+        opts.set(axnet::RecvFlags::TRUNCATE, flags & MSG_TRUNC != 0);
+        opts.set(axnet::RecvFlags::DONTWAIT, flags & MSG_DONTWAIT != 0);
+        Some(opts)
     }
 
     #[inline(always)]
@@ -70,14 +92,14 @@ impl PendingRead {
     #[inline]
     pub(crate) fn finish_short_yield(
         socket: &alloc::sync::Arc<crate::file::Socket>,
-        req: &ShortRecvReq,
+        flags: axnet::RecvFlags,
         uctx: &mut UserContext,
         irq: &mut Option<kernel_guard::NoPreemptIrqSave>,
     ) -> bool {
         if let Some(guard) = irq.as_ref()
             && alloc::sync::Arc::strong_count(socket) > 1
             && !axtask::current().user_return_pending()
-            && let Some(n) = fast::complete_short_recv(socket, req, guard)
+            && let Some(n) = fast::complete_short_recv(socket, uctx, flags, guard)
         {
             uctx.set_retval(n);
             return true;
@@ -162,7 +184,7 @@ impl PendingRead {
             debug_assert!(n <= len);
             // This resumes the outer user loop directly, never a nested
             // copy. Commit a resident mailbox delivery before the next trap.
-            if crate::mm::write_resident_top_level(buf, &bytes[..n], guard) {
+            if crate::mm::write_resident_token(buf, bytes, n, guard) {
                 uctx.set_retval(n);
                 return;
             }
@@ -192,16 +214,18 @@ impl PendingRead {
                 Self::finish_socket(socket, uctx, irq);
                 None
             }
-            ReadEndpoint::SocketReq(boxed) => {
-                let (socket, req) = *boxed;
+            ReadEndpoint::SocketReq(socket) => {
                 socket.0.finish_loopback_read();
                 if let Some(guard) = irq.as_ref()
                     && alloc::sync::Arc::strong_count(&socket) > 1
                     && !axtask::current().user_return_pending()
-                    && let Some(n) = fast::complete_short_recv(&socket, &req, guard)
+                    && let Some(flags) = Self::parked_recv_flags(uctx)
+                    && let Some(n) = fast::complete_short_recv(&socket, uctx, flags, guard)
                 {
+                    // set_retval overwrites the fd argument on both ABIs.
+                    let fd = uctx.arg0() as i32;
                     uctx.set_retval(n);
-                    return Some((socket, req.fd));
+                    return Some((socket, fd));
                 }
                 Self::finish_socket(socket, uctx, irq);
                 None

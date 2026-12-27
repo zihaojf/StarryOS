@@ -94,16 +94,21 @@ pub fn send_signal_to_process(pid: Pid, sig: Option<SignalInfo>) -> AxResult<()>
     let proc_data = get_process_data(pid)?;
 
     if let Some(sig) = sig {
-        let signo = sig.signo();
-        info!("Send signal {signo:?} to process {pid}");
-        if let Some(tid) = proc_data.signal.send_signal(sig)
-            && let Ok(task) = get_task(tid)
-        {
-            task.interrupt();
-        }
+        send_signal_process_inner(&proc_data, sig);
     }
 
     Ok(())
+}
+
+pub(super) fn send_signal_process_inner(proc_data: &super::ProcessData, sig: SignalInfo) {
+    let pid = proc_data.proc.pid();
+    let signo = sig.signo();
+    info!("Send signal {signo:?} to process {pid}");
+    if let Some(tid) = proc_data.signal.send_signal(sig)
+        && let Ok(task) = get_task(tid)
+    {
+        task.interrupt();
+    }
 }
 
 /// Sends a signal to a process group.

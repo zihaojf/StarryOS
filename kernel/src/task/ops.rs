@@ -18,8 +18,8 @@ use weak_map::WeakMap;
 
 use super::{
     AsThread, FutexKey, ITimerType, ProcessData, Thread, TimerState, arm_real_timer, futex_table_for,
-    has_shared_futex_tables, send_signal_thread_inner,
-    send_signal_to_process, send_signal_to_thread,
+    has_shared_futex_tables, send_signal_process_inner, send_signal_thread_inner,
+    send_signal_to_thread,
 };
 
 // New TIDs are allocated sequentially. Avoid hashing and tombstone
@@ -214,7 +214,7 @@ fn charge_elapsed(task: &TaskInner, thr: &Thread) {
     thr.real_timer_armed.store(time.real_armed(), Ordering::Relaxed);
     drop(time);
     if fired & (1 << ITimerType::Real as u8) != 0 {
-        arm_real_timer(task, remaining);
+        arm_real_timer(task, remaining, false);
     }
     for ty in [ITimerType::Virtual, ITimerType::Prof, ITimerType::Real] {
         if fired & (1 << ty as u8) != 0 {
@@ -310,12 +310,51 @@ pub fn exit_robust_list(head: *const RobustListHead) -> AxResult<()> {
     Ok(())
 }
 
-pub fn do_exit(exit_code: i32, group_exit: bool) {
-    let curr = current();
-    let thr = curr.as_thread();
+/// Store a clone TID in one aligned user word. On a COW or missing
+/// page the fault-capable copy retains the original best-effort semantics.
+#[inline]
+pub(crate) fn store_clone_tid(ptr: *mut Pid, tid: Pid) {
+    if !ptr.is_aligned() || !crate::mm::try_write_resident(ptr.cast(), &tid.to_ne_bytes()) {
+        ptr.vm_write(tid).ok();
+    }
+}
 
-    info!("{} exit with code: {}", curr.id_name(), exit_code);
+/// A worker with no owned robust locks can publish its exit and notify
+/// the joiner under one short guard. Never retry after publishing zero.
+#[inline]
+fn try_finish_resident_join(thr: &Thread) -> bool {
+    let tid = thr.clear_child_tid() as *mut u32;
+    if !axtask::SINGLE_CPU || tid.is_null() || !tid.is_aligned() || thr.is_accessing_user_memory() {
+        return false;
+    }
+    let guard = kernel_guard::NoPreemptIrqSave::new();
+    if has_shared_futex_tables() {
+        return false;
+    }
+    let head = thr.robust_list_head() as *const RobustListHead;
+    if !head.is_null() {
+        let mut raw = [0u8; size_of::<RobustListHead>()];
+        if !head.is_aligned() || !crate::mm::read_resident_words(head.cast(), &mut raw, &guard) {
+            return false;
+        }
+        // Compare user addresses only. A pending operation, a nonempty
+        // list or a malformed header must keep the regular traversal.
+        let snapshot: RobustListHead = bytemuck::pod_read_unaligned(&raw);
+        if snapshot.list.next.addr() != head.addr() || !snapshot.list_op_pending.is_null() {
+            return false;
+        }
+    }
+    if !crate::mm::write_resident_top_level(tid.cast(), &0u32.to_ne_bytes(), &guard) {
+        return false;
+    }
+    // The joiner may reuse the user stack after this point. Only use
+    // the saved address, with the same private wake as FUTEX_WAKE.
+    thr.proc_data.memory.read().futex_table.wake_irq_off(tid.addr(), 1, &guard);
+    true
+}
 
+#[inline(never)]
+fn finish_thread_user_state(thr: &Thread) {
     let head = thr.robust_list_head() as *const RobustListHead;
     if !head.is_null()
         && let Err(err) = exit_robust_list(head)
@@ -340,21 +379,31 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             }
         }
     }
+}
+
+pub fn do_exit(exit_code: i32, group_exit: bool) {
+    let curr = current();
+    let thr = curr.as_thread();
+
+    info!("{} exit with code: {}", curr.id_name(), exit_code);
+
+    if !try_finish_resident_join(thr) {
+        finish_thread_user_state(thr);
+    }
 
     // Announcing exit lets waiters close the last descriptor or expect
     // pipe EOF immediately. Drop our file-table reference before notifying
     // them, even if task/stack reclamation is deferred for RT sleepers.
     // CLONE_FILES peers retain their own references. Destructors must run
     // outside the handle guard (they may wake another task).
-    if Arc::strong_count(&*thr.file_table.read()) == 1 {
+    let detached = {
         static EMPTY_FILES: Lazy<crate::file::SharedFileTable> = Lazy::new(Default::default);
-        let files = {
-            let mut handle = thr.file_table.write();
-            core::mem::replace(&mut *handle, EMPTY_FILES.clone())
-        };
-        if let Some(mut table) = Arc::into_inner(files) {
-            table.get_mut().close_on_exit();
-        }
+        let mut handle = thr.file_table.write();
+        (Arc::strong_count(&*handle) == 1)
+            .then(|| core::mem::replace(&mut *handle, EMPTY_FILES.clone()))
+    };
+    if let Some(files) = detached {
+        crate::file::FileTable::close_on_exit(files);
     }
 
     let process = &thr.proc_data.proc;
@@ -362,22 +411,25 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     if was_last_thread {
         super::drain_worker_pool_for_proc(&thr.proc_data);
         process.exit();
-        if let Some(parent) = process.parent() {
+        // Deliver the signal and wake waiters on the same parent snapshot.
+        if let Some(parent) = process.parent()
+            && let Ok(data) = get_process_data(parent.pid())
+        {
             if let Some(signo) = thr.proc_data.exit_signal {
-                let _ = send_signal_to_process(parent.pid(), Some(SignalInfo::new_kernel(signo)));
+                send_signal_process_inner(&data, SignalInfo::new_kernel(signo));
             }
-            if let Ok(data) = get_process_data(parent.pid()) {
-                data.child_exit_event.wake();
-            }
+            data.child_exit_event.wake();
         }
-        thr.proc_data.exit_event.wake();
+        thr.proc_data.notify_pidfds();
 
-        crate::syscall::SHM_MANAGER
-            .lock()
-            .clear_proc_shm(process.pid());
+        crate::syscall::detach_process_shm(process.pid());
     }
 
-    if group_exit && !process.is_group_exited() {
+    if group_exit && was_last_thread {
+        // exit_thread already checked membership under the group lock.
+        // Publish group exit without a second snapshot of the empty set.
+        process.group_exit();
+    } else if group_exit && !process.is_group_exited() {
         process.group_exit();
         let sig = SignalInfo::new_kernel(Signo::SIGKILL);
         for tid in process.threads() {

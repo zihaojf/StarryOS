@@ -95,11 +95,15 @@ trap_vector_base:
     li      t1, 0x40100
     not     t1, t1
     and     t3, t3, t1
-    // If unblocking a bit while has_pending_local != 0, let Rust handle it.
+    // A newly unblocked signal may be on either queue. Retry in Rust
+    // before committing the mask or writing the old mask to user memory.
     not     t1, t3
     and     t1, t5, t1
     beqz    t1, 22f
     ld      t1, 16(t0)         // pending_ptr
+    lbu     t1, 0(t1)
+    bnez    t1, .Lbase_sigmask_fault
+    ld      t1, 24(t0)         // process_pending_ptr
     lbu     t1, 0(t1)
     bnez    t1, .Lbase_sigmask_fault
 22:
@@ -130,14 +134,18 @@ trap_vector_base:
     csrrw   sp, sscratch, sp
     sret
 .Lbase_sigmask_fault:
+    // A nested user-copy fault overwrites scause. The original user SP,
+    // sepc and sstatus are already in the frame and sscratch is zero.
+    // Complete that frame and return the original U-mode ecall to Rust.
     mv      sp, t2
-    LDR     t0, sp, 32
-    csrw    sepc, t0
-    LDR     t0, sp, 33
-    csrw    sstatus, t0
-    LDR     t0, sp, 2
-    csrw    sscratch, t0
-    j       .Lbase_anon_miss
+    LDR     t2, sp, 7
+    LDR     t3, sp, 28
+    LDR     t4, sp, 29
+    LDR     t5, sp, 30
+    PUSH_GENERAL_REGS_NO_T0_T1
+    li      a0, 8
+    LDR     sp, sp, 0
+    j       .Lpop_kernel_regs
 .pushsection __ex_table, "a"
 .balign 8
 .quad 201b, .Lbase_sigmask_fault
@@ -263,12 +271,11 @@ trap_vector_unlink:
     srli    t2, t2, 38
     bnez    t2, .Lfast_call
     // From here a0 == -100 and a2 == 0 are guaranteed; reuse a0/a2 as scratch.
-    STR     t3, sp, 28
-    STR     t4, sp, 29
-    STR     t5, sp, 30
-    LDR     t3, t0, 13
-    LDR     t4, t0, 14
-    bgeu    t3, t4, .Lfast_unlink_bail
+    // The next slot lies in the live, pinned arena. Check the limit
+    // before any user load. A retired view has next_slot == end_slot.
+    LDR     a0, t0, 13
+    LDR     a2, t0, 14
+    bgeu    a0, a2, .Lfast_unlink_bail
     // Switch to kernel stack without touching sepc/sstatus until hit commit.
     csrrw   t2, sscratch, zero
     STR     t2, sp, 2
@@ -292,62 +299,71 @@ trap_vector_unlink:
     bnez    a0, .Lfast_unlink_fault
     j       .Lfast_unl_last
 .Lfast_unl_p6:
-116: ld     t4, 40(a1)
-    LDR     t5, t0, 27
-    bne     t4, t5, .Lfast_unlink_fault
+116: ld     t1, 40(a1)
+    LDR     a2, t0, 27
+    bne     t1, a2, .Lfast_unlink_fault
 .Lfast_unl_p5:
-115: ld     t4, 32(a1)
-    LDR     t5, t0, 26
-    bne     t4, t5, .Lfast_unlink_fault
+115: ld     t1, 32(a1)
+    LDR     a2, t0, 26
+    bne     t1, a2, .Lfast_unlink_fault
 .Lfast_unl_p4:
-114: ld     t4, 24(a1)
-    LDR     t5, t0, 25
-    bne     t4, t5, .Lfast_unlink_fault
+114: ld     t1, 24(a1)
+    LDR     a2, t0, 25
+    bne     t1, a2, .Lfast_unlink_fault
 .Lfast_unl_p3:
-113: ld     t4, 16(a1)
-    LDR     t5, t0, 24
-    bne     t4, t5, .Lfast_unlink_fault
+113: ld     t1, 16(a1)
+    LDR     a2, t0, 24
+    bne     t1, a2, .Lfast_unlink_fault
 .Lfast_unl_p2:
-112: ld     t4, 8(a1)
-    LDR     t5, t0, 23
-    bne     t4, t5, .Lfast_unlink_fault
+112: ld     t1, 8(a1)
+    LDR     a2, t0, 23
+    bne     t1, a2, .Lfast_unlink_fault
 .Lfast_unl_p1:
-111: ld     t4, 0(a1)
-    LDR     t5, t0, 22
-    bne     t4, t5, .Lfast_unlink_fault
+111: ld     t1, 0(a1)
+    LDR     a2, t0, 22
+    bne     t1, a2, .Lfast_unlink_fault
 .Lfast_unl_last:
     add     t1, a1, a0
 .Lfast_unl_last_ptr:
-12: ld      t4, 0(t1)
-    LDR     a0, t0, 20
-    beqz    a0, .Lfast_unl_cmp
-    // Check partial prefix bytes in word t4 against precomputed tail_word (slot 16).
-    // Keep t1 = a1 + tail_off intact for optional cross-word load 8(t1), and keep a0 = shift.
-    LDR     t5, t0, 21
-    and     t5, t4, t5
-    LDR     a2, t0, 16
-    bne     t5, a2, .Lfast_unlink_fault
-    srl     t4, t4, a0
-    // Precomputed rshift = (shift > 40) ? (64 - shift) : 0 (slot 17).
-    LDR     a0, t0, 17
-    beqz    a0, .Lfast_unl_cmp
-13: ld      t5, 8(t1)
-    sll     t5, t5, a0
-    or      t4, t4, t5
+12: ld      a0, 0(t1)
+    LDR     a2, t0, 20
+    beqz    a2, .Lfast_unl_cmp
+    // XOR cancels the expected prefix without changing the leaf bits.
+    LDR     t1, t0, 16
+    xor     a0, a0, t1
+    LDR     t1, t0, 21
+    and     t1, a0, t1
+    bnez    t1, .Lfast_unlink_fault
+    srl     a0, a0, a2
+    LDR     a2, t0, 17
+    beqz    a2, .Lfast_unl_cmp
+    // Do not cross the page if a one-byte leaf and its NUL
+    // already fit in the final two bytes of the first word.
+    andi    t1, a0, 255
+    beqz    t1, .Lfast_unlink_fault
+    addi    t1, a2, -16
+    bnez    t1, .Lfast_unl_cross
+    srli    t1, a0, 8
+    beqz    t1, .Lfast_unl_cmp
+.Lfast_unl_cross:
+    LDR     t1, t0, 15
+    add     t1, a1, t1
+13: ld      t1, 8(t1)
+    sll     t1, t1, a2
+    or      a0, a0, t1
 .Lfast_unl_cmp:
-    // t3 still holds cursor from header check; slot_ptr = files_ptr + (cursor << 4).
-    LDR     t1, t0, 12
-    slli    a0, t3, 4
-    add     t1, t1, a0
-    ld      a0, 0(t1)
-    beqz    a0, .Lfast_unlink_fault
-    bne     a0, t4, .Lfast_unl_norm
+    LDR     t1, t0, 13
+    ld      a2, 0(t1)
+    beqz    a2, .Lfast_unlink_fault
+    // Never accept a NUL introduced by shifting a partial word.
+    LDR     t1, t0, 18
+    bgeu    a2, t1, .Lfast_unlink_fault
+    bne     a2, a0, .Lfast_unl_norm
 .Lfast_unl_seq_hit:
-    // Sequential HIT: clear slot.word (keep sectors/dir_bytes for commit),
-    // advance cursor, return 0 directly without per-file accounting.
+    LDR     t1, t0, 13
     sd      zero, 0(t1)
-    addi    t3, t3, 1
-    STR     t3, t0, 13
+    addi    t1, t1, 16
+    STR     t1, t0, 13
     mv      sp, t2
     csrw    sscratch, sp
     csrr    t0, sepc
@@ -358,26 +374,22 @@ trap_vector_unlink:
     LDR     t0, sp, 5
     LDR     t1, sp, 6
     LDR     t2, sp, 7
-    LDR     t3, sp, 28
-    LDR     t4, sp, 29
-    LDR     t5, sp, 30
     LDR     sp, sp, 2
     sret
 .Lfast_unl_norm:
-    // Fast NUL-terminated match for 1-2 byte short names (ignores garbage after NUL).
-    // Safe because a0 != 0 and FlatArena short_word is zero-padded with no interior NULs.
-    srli    t5, a0, 8
-    beqz    t5, .Lfast_unl_norm1
-    srli    t5, a0, 16
-    bnez    t5, .Lfast_unlink_fault
-    slli    t5, t4, 40
-    srli    t5, t5, 40
-    beq     a0, t5, .Lfast_unl_seq_hit
-    j       .Lfast_unlink_fault
+    // Ignore bytes *after* the checked NUL only.
+    srli    t1, a2, 8
+    beqz    t1, .Lfast_unl_norm1
+    srli    t1, a2, 16
+    bnez    t1, .Lfast_unlink_fault
+    slli    a0, a0, 40
+    srli    a0, a0, 40
+    j       .Lfast_unl_norm_done
 .Lfast_unl_norm1:
-    slli    t5, t4, 48
-    srli    t5, t5, 48
-    beq     a0, t5, .Lfast_unl_seq_hit
+    slli    a0, a0, 48
+    srli    a0, a0, 48
+.Lfast_unl_norm_done:
+    beq     a2, a0, .Lfast_unl_seq_hit
 .Lfast_unlink_fault:
     mv      sp, t2
     LDR     t0, sp, 2
@@ -385,9 +397,6 @@ trap_vector_unlink:
 .Lfast_unlink_bail:
     li      a0, -100
     li      a2, 0
-    LDR     t3, sp, 28
-    LDR     t4, sp, 29
-    LDR     t5, sp, 30
     LDR     t1, sp, 0
     j       .Lfast_call
 .pushsection __ex_table, "a"
@@ -434,50 +443,49 @@ trap_vector_unlink:
     bltu    t2, a1, .Lfast_call
     srli    t2, t2, 38
     bnez    t2, .Lfast_call
-    STR     t3, sp, 28
-    STR     t4, sp, 29
-    STR     t5, sp, 30
-    LDR     t3, t0, 13
-    LDR     t4, t0, 14
-    bgeu    t3, t4, .Lfast_unlink_bail
+    // The next slot lies in the live, pinned arena. Check the limit
+    // before any user load. A retired view has next_slot == end_slot.
+    LDR     a0, t0, 13
+    LDR     a2, t0, 14
+    bgeu    a0, a2, .Lfast_unlink_bail
     csrrw   t2, sscratch, zero
     STR     t2, sp, 2
     mv      t2, sp
     mv      sp, t1
-    addi    t1, a1, \tail_off
     .if \tail_off == 40
-92: ld      t4, 32(a1)
-    LDR     t5, t0, 26
-    bne     t4, t5, .Lfast_unlink_fault
+92: ld      a0, 32(a1)
+    LDR     a2, t0, 26
+    bne     a0, a2, .Lfast_unlink_fault
     .pushsection __ex_table, "a"
     .balign 8
     .quad 92b, .Lfast_unlink_fault
     .popsection
     .endif
     .if \tail_off >= 32
-93: ld      t4, 24(a1)
-    LDR     t5, t0, 25
-    bne     t4, t5, .Lfast_unlink_fault
+93: ld      a0, 24(a1)
+    LDR     a2, t0, 25
+    bne     a0, a2, .Lfast_unlink_fault
     .pushsection __ex_table, "a"
     .balign 8
     .quad 93b, .Lfast_unlink_fault
     .popsection
     .endif
-94: ld      t4, 16(a1)
-    LDR     t5, t0, 24
-    bne     t4, t5, .Lfast_unlink_fault
-95: ld      t4, 8(a1)
-    LDR     t5, t0, 23
-    bne     t4, t5, .Lfast_unlink_fault
-96: ld      t4, 0(a1)
-    LDR     t5, t0, 22
-    bne     t4, t5, .Lfast_unlink_fault
+94: ld      a0, 16(a1)
+    LDR     a2, t0, 24
+    bne     a0, a2, .Lfast_unlink_fault
+95: ld      a0, 8(a1)
+    LDR     a2, t0, 23
+    bne     a0, a2, .Lfast_unlink_fault
+96: ld      a0, 0(a1)
+    LDR     a2, t0, 22
+    bne     a0, a2, .Lfast_unlink_fault
     .pushsection __ex_table, "a"
     .balign 8
     .quad 94b, .Lfast_unlink_fault
     .quad 95b, .Lfast_unlink_fault
     .quad 96b, .Lfast_unlink_fault
     .popsection
+    addi    t1, a1, \tail_off
     j       .Lfast_unl_last_ptr
 .endm
 
@@ -517,6 +525,7 @@ trap_vector_create:
 trap_vector_fast:
     csrrw sp, sscratch, sp
     bnez sp, .Lexit_user_check
+.Lfast_kernel_trap:
     csrr sp, sscratch
     addi sp, sp, -{trapframe_size}
     SAVE_TRAP_FRAME
@@ -526,33 +535,45 @@ trap_vector_fast:
 
 .Lexit_user_check:
     STR     t0, sp, 5
-    STR     t1, sp, 6
-    STR     t2, sp, 7
+    // Keep t1 and t2 live until a path that needs them. The cached
+    // getppid probe reads only resident kernel data and uses t0 alone.
     csrr    t0, scause
-    addi    t1, t0, -8
-    bnez    t1, .Lexit_user_slow
-    LDR     t1, sp, 0
+    addi    t0, t0, -8
+    bnez    t0, .Lfast_save_slow
 
     // Ultra-fast in-assembly __NR_getppid (173) when ctx[0] >= 0.
     addi    t0, a7, -173
     bnez    t0, .Lfast_check_write
-    LDR     t0, t1, 16
+    LDR     t0, sp, 0
+    LDR     t0, t0, 16
     LDR     t0, t0, 0
-    bltz    t0, .Lfast_call
+    bltz    t0, .Lfast_miss_ppid
     mv      a0, t0
     csrr    t0, sepc
     addi    t0, t0, 4
     csrw    sepc, t0
     LDR     t0, sp, 5
-    LDR     t1, sp, 6
-    LDR     t2, sp, 7
     csrrw   sp, sscratch, sp
     sret
 
+.Lfast_save_slow:
+    STR     t1, sp, 6
+    STR     t2, sp, 7
+    j       .Lexit_user_slow
+.Lfast_miss_ppid:
+    STR     t1, sp, 6
+    STR     t2, sp, 7
+    LDR     t1, sp, 0
+    j       .Lfast_call
 .Lfast_check_write:
+    STR     t1, sp, 6
+    STR     t2, sp, 7
+    LDR     t1, sp, 0
     // Ultra-fast in-assembly __NR_write (64) to /dev/null or /dev/zero (len <= 64).
     addi    t0, a7, -64
     bnez    t0, .Lfast_check_read
+    // An unarmed device slot is -1, never a valid descriptor.
+    bltz    a0, .Lfast_call
     LDR     t0, t1, 16
     LDR     t0, t0, 1
     bne     a0, t0, .Lfast_check_create_write
@@ -567,7 +588,7 @@ trap_vector_fast:
     csrw    sepc, t0
     LDR     t0, sp, 5
     LDR     t1, sp, 6
-    LDR     t2, sp, 7
+    // The discard-device hit never changed t2.
     csrrw   sp, sscratch, sp
     sret
 
@@ -575,6 +596,8 @@ trap_vector_fast:
     // Ultra-fast in-assembly __NR_read (63) from /dev/zero (len == 1).
     addi    t0, a7, -63
     bnez    t0, .Lfast_check_close
+    // An unarmed device slot is -1, never a valid descriptor.
+    bltz    a0, .Lfast_call
     LDR     t0, t1, 16
     LDR     t2, t0, 2
     bne     a0, t2, .Lfast_read_burst
@@ -584,19 +607,18 @@ trap_vector_fast:
     bnez    t0, .Lfast_call
     csrrw   t0, sscratch, zero
     STR     t0, sp, 2
+    // The single store calls no code. The exception fixup changes only
+    // the nested PC, so keep the outer PC/status in t0/t1 until a fault.
     csrr    t0, sepc
-    STR     t0, sp, 32
-    csrr    t0, sstatus
-    STR     t0, sp, 33
     mv      t2, sp
     mv      sp, t1
+    csrr    t1, sstatus
 2:
     sb      zero, 0(a1)
     li      a0, 1
 .Lfast_short_return:
     mv      sp, t2
     csrw    sscratch, sp
-    LDR     t0, sp, 32
     addi    t0, t0, 4
     csrw    sepc, t0
     LDR     t0, sp, 5
@@ -604,6 +626,9 @@ trap_vector_fast:
     LDR     t2, sp, 7
     LDR     sp, sp, 2
     sret
+.Lfast_zero_fault:
+    STR     t0, t2, 32
+    STR     t1, t2, 33
 .Lfast_read_fault:
     mv      sp, t2
     LDR     t0, sp, 32
@@ -616,7 +641,7 @@ trap_vector_fast:
     j       .Lfast_call
 .pushsection __ex_table, "a"
 .balign 8
-.quad 2b, .Lfast_read_fault
+.quad 2b, .Lfast_zero_fault
 .popsection
 
 .Lfast_check_close:
@@ -628,6 +653,8 @@ trap_vector_fast:
     bltz    t0, .Lfast_check_unlink
     LDR     t0, t1, 16
 .Lfast_close_body:
+    // The inactive slot uses -1, which must never match close(-1).
+    bltz    a0, .Lfast_call
     LDR     t2, t0, 3
     bne     a0, t2, .Lfast_call
     li      t2, -1
@@ -734,29 +761,27 @@ trap_vector_fast:
 19: ld      t4, 0(t1)
     LDR     t6, t0, 24
     beqz    t6, .Lfast_crt_leaf
-    addi    t3, t0, 26 * XLENB
-    add     t3, t3, t1
-    sub     t3, t3, a1
-    ld      t5, 0(t3)
+    // A short leaf occupies at most three bytes including NUL. Only
+    // shifts of 48/56 can require a second load. At 48, a one-byte
+    // name may end exactly at a page boundary.
+    LDR     t5, t0, 16
     LDR     t3, t0, 25
     and     t3, t4, t3
     bne     t3, t5, .Lfast_create_fault
-    li      t3, 0x0101010101010101
-    sub     t5, t4, t3
-    slli    t3, t3, 7
-    not     t4, t4
-    and     t5, t5, t4
-    not     t4, t4
-    and     t5, t5, t3
     srl     t4, t4, t6
-    bnez    t5, .Lfast_crt_leaf
-20: ld      t5, 8(t1)
-    li      t1, 64
-    sub     t1, t1, t6
-    sll     t5, t5, t1
-    or      t4, t4, t5
+    LDR     t5, t0, 18
+    beqz    t5, .Lfast_crt_leaf
+    andi    t3, t4, 255
+    beqz    t3, .Lfast_create_fault
+    addi    t3, t5, -16
+    bnez    t3, 20f
+    srli    t3, t4, 8
+    beqz    t3, .Lfast_crt_leaf
+20: ld      t3, 8(t1)
+    sll     t3, t3, t5
+    or      t4, t4, t3
 .Lfast_crt_leaf:
-    // Validate 1-2 byte non-dot, non-slash ASCII leaf (100% of lat_fs).
+    // Validate a one- or two-byte ASCII leaf.
     andi    t3, t4, 0xff
     beqz    t3, .Lfast_create_fault
     sltiu   t1, t3, 128
@@ -819,27 +844,18 @@ trap_vector_fast:
     sd      t4, 0(t1)
     sw      zero, 8(t1)
     LDR     t3, t0, 21
-    not     t3, t3
     and     t3, a3, t3
-    slli    t3, t3, 52
-    srli    t3, t3, 52
     sh      t3, 12(t1)
     sb      zero, 14(t1)
     li      t3, 12
     sb      t3, 15(t1)
-    // Update quota, next_id, created, dir_bytes, active_fd.
+    // Settle the inode and directory counts once on commit.
     LDR     t3, t0, 15
     addi    t3, t3, -1
     STR     t3, t0, 15
-    LDR     t3, t0, 16
-    addi    t3, t3, 1
-    STR     t3, t0, 16
     LDR     t3, t0, 17
     addi    t3, t3, 1
     STR     t3, t0, 17
-    LDR     t3, t0, 18
-    addi    t3, t3, 12
-    STR     t3, t0, 18
     LDR     a0, t0, 19
     STR     a0, t0, 3
     mv      sp, t2
@@ -886,6 +902,8 @@ trap_vector_fast:
     bnez    t0, .Lfast_call
     LDR     t0, t1, 16
     LDR     t2, t0, 4
+    // Zero denotes an inactive snapshot, never a valid signal number.
+    beqz    t2, .Lfast_call
     bne     a0, t2, .Lfast_call
     beqz    a1, .Lfast_sig_chk_a2
     andi    t2, a1, 7
@@ -907,8 +925,6 @@ trap_vector_fast:
     sltiu   t2, t2, 510
     beqz    t2, .Lfast_call
 .Lfast_sig_run:
-    STR     t3, sp, 28
-    STR     t4, sp, 29
     csrrw   t2, sscratch, zero
     STR     t2, sp, 2
     csrr    t2, sepc
@@ -917,24 +933,27 @@ trap_vector_fast:
     STR     t2, sp, 33
     mv      t2, sp
     mv      sp, t1
+    // t1 is already spilled and sp now holds the kernel stack.
+    // a0 matched the complete snapshot signal word. It becomes the
+    // return value on success, and is reconstructed on every miss.
     beqz    a1, .Lfast_sig_write
-3:  ld      t3, 0(a1)
-    LDR     t4, t0, 5
-    bne     t3, t4, .Lfast_sig_fault
-4:  ld      t3, 8(a1)
-    LDR     t4, t0, 6
-    bne     t3, t4, .Lfast_sig_fault
-5:  ld      t3, 16(a1)
-    LDR     t4, t0, 7
-    bne     t3, t4, .Lfast_sig_fault
+3:  ld      t1, 0(a1)
+    LDR     a0, t0, 5
+    bne     t1, a0, .Lfast_sig_fault
+4:  ld      t1, 8(a1)
+    LDR     a0, t0, 6
+    bne     t1, a0, .Lfast_sig_fault
+5:  ld      t1, 16(a1)
+    LDR     a0, t0, 7
+    bne     t1, a0, .Lfast_sig_fault
 .Lfast_sig_write:
     beqz    a2, .Lfast_sig_done
-    LDR     t3, t0, 8
-6:  sd      t3, 0(a2)
-    LDR     t3, t0, 9
-7:  sd      t3, 8(a2)
-    LDR     t3, t0, 10
-8:  sd      t3, 16(a2)
+    LDR     t1, t0, 8
+6:  sd      t1, 0(a2)
+    LDR     t1, t0, 9
+7:  sd      t1, 8(a2)
+    LDR     t1, t0, 10
+8:  sd      t1, 16(a2)
 .Lfast_sig_done:
     mv      sp, t2
     csrw    sscratch, sp
@@ -945,11 +964,10 @@ trap_vector_fast:
     LDR     t0, sp, 5
     LDR     t1, sp, 6
     LDR     t2, sp, 7
-    LDR     t3, sp, 28
-    LDR     t4, sp, 29
     LDR     sp, sp, 2
     sret
 .Lfast_sig_fault:
+    LDR     a0, t0, 4
     mv      sp, t2
     LDR     t0, sp, 32
     csrw    sepc, t0
@@ -957,8 +975,6 @@ trap_vector_fast:
     csrw    sstatus, t0
     LDR     t0, sp, 2
     csrw    sscratch, t0
-    LDR     t3, sp, 28
-    LDR     t4, sp, 29
     LDR     t1, sp, 0
     j       .Lfast_call
 .pushsection __ex_table, "a"
@@ -1090,15 +1106,10 @@ trap_vector_fast:
     bnez    t4, .Lfast_cw_bail
     lbu     t4, 14(t3)
     bnez    t4, .Lfast_cw_bail
-    // Compute new_sectors and extra_blocks; verify budget before scanning.
-    LDR     t4, t0, 35
-    add     t5, a2, t4
-    not     t4, t4
-    and     t5, t5, t4
-    srli    t4, t5, 9
-    li      t5, 255
-    bgtu    t4, t5, .Lfast_cw_bail
-    srl     t6, t4, t2
+    // Slot 40 is valid only for this exact length and an empty file.
+    // Recheck the live block budget before touching any user bytes.
+    andi    t4, t2, 255
+    srli    t6, t2, 8
     LDR     t5, t0, 34
     bgtu    t6, t5, .Lfast_cw_bail
     // Check zero_scan_len (multiple of 128 bytes; 0 = proven RO zero frame).
@@ -1123,16 +1134,12 @@ trap_vector_fast:
     bnez    t5, .Lfast_cw_fault
     addi    t1, t1, 128
     bne     t1, t4, .Lfast_cw_loop
-    // All zero! Restore trapframe sp and sscratch, then recompute sectors/blocks.
+    // All zero! Restore trapframe sp and sscratch, then reload the charge.
     mv      sp, t2
     csrw    sscratch, sp
     LDR     t2, t0, 40
-    LDR     t4, t0, 35
-    add     t5, a2, t4
-    not     t4, t4
-    and     t5, t5, t4
-    srli    t4, t5, 9
-    srl     t6, t4, t2
+    andi    t4, t2, 255
+    srli    t6, t2, 8
     sw      a2, 8(t3)
     sb      t4, 14(t3)
     LDR     t5, t0, 41
@@ -1206,6 +1213,30 @@ trap_vector_fast:
     LDR     t1, sp, 0
     j       .Lfast_call
 
+// A pinned file burst has no active device or signal slots. Share the
+// normal file handlers for permission, buffer, range and fault checks.
+.balign 4
+trap_vector_file:
+    csrrw   sp, sscratch, sp
+    beqz    sp, .Lfast_kernel_trap
+    STR     t0, sp, 5
+    STR     t1, sp, 6
+    STR     t2, sp, 7
+    csrr    t0, scause
+    addi    t1, t0, -8
+    bnez    t1, .Lexit_user_slow
+    LDR     t1, sp, 0
+    LDR     t0, t1, 16
+    LDR     t2, t0, 11
+    bne     a0, t2, .Lfast_call
+    addi    t2, a7, -63
+    beqz    t2, .Lfast_file_is_read
+    addi    t2, a7, -64
+    beqz    t2, .Lfast_file_is_write
+    addi    t2, a7, -62
+    beqz    t2, .Lfast_file_seek
+    j       .Lfast_file_rw
+
 .Lfast_check_file_burst:
     // Ultra-fast in-assembly lseek(62)/pread64(67)/pwrite64(68)
     // and LocalTcp sendto/recvfrom (206/207) for an active burst (ctx[11] == fd).
@@ -1215,6 +1246,7 @@ trap_vector_fast:
     bne     a0, t2, .Lfast_call
     addi    t2, a7, -62
     bnez    t2, .Lfast_file_chk_sendto
+.Lfast_file_seek:
     // lseek(fd, offset, SEEK_SET=0 or SEEK_CUR=1) on file burst
     LDR     t2, t0, 16
     andi    t2, t2, 3
@@ -1350,13 +1382,13 @@ trap_vector_fast:
     // read/write already tested the device slot. Reuse the context
     // and checked syscall number; permissions are still checked below.
 .Lfast_read_burst:
+    // The device dispatch rejected negative descriptors before this branch.
     LDR     t2, t0, 11
-    bltz    a0, .Lfast_call
-    bne     a0, t2, .Lfast_call
-    j       .Lfast_file_is_read
+    beq     a0, t2, .Lfast_file_is_read
+    j       .Lfast_call
 .Lfast_write_burst:
-    bne     a0, t2, .Lfast_call
-    j       .Lfast_file_is_write
+    beq     a0, t2, .Lfast_file_is_write
+    j       .Lfast_call
 
 .Lfast_file_rw:
     // Only positioned I/O still needs dispatch here.
@@ -1370,6 +1402,9 @@ trap_vector_fast:
     LDR     t2, t0, 16
     andi    t2, t2, 2
     beqz    t2, .Lfast_call
+    // Never re-arm an old read proof after an in-burst mutation. The
+    // original cache proof is retired only when the burst is released.
+    STR     zero, t0, 20
     j       .Lfast_file_chk_buf
 .Lfast_file_is_pread:
     bltz    a3, .Lfast_call
@@ -1414,11 +1449,9 @@ trap_vector_fast:
 .Lfast_file_chk_off:
     // P8 read-skip: if read(63)/pread64(67) matches armed RO user page and
     // proven repeated 1 KiB block range, advance pos and return len directly.
-    li      t2, 63
-    beq     a7, t2, .Lfast_rd_skip_chk
-    li      t2, 67
-    bne     a7, t2, .Lfast_file_no_rd_skip
-.Lfast_rd_skip_chk:
+    // The only admitted operations are read/pread64 (odd) and writes (even).
+    andi    t2, a7, 1
+    beqz    t2, .Lfast_file_no_rd_skip
     LDR     t2, t0, 18
     beqz    t2, .Lfast_rd_skip_try_arm
     bne     a1, t2, .Lfast_file_no_rd_skip
@@ -1431,8 +1464,9 @@ trap_vector_fast:
     add     t4, t3, a2
     LDR     t5, t0, 20
     bltu    t5, t4, .Lfast_file_no_rd_skip
+    // No generic copy ran. Keep t1 live so the short return preserves
+    // a1-a7 and t6 instead of reloading uninitialized trap-frame slots.
     mv      t2, sp
-    li      t1, 0
     j       .Lfast_file_commit
 .Lfast_rd_skip_try_arm:
     LDR     t5, t0, 20
@@ -1454,11 +1488,9 @@ trap_vector_fast:
     LDR     t5, t0, 15
     bltu    t4, t5, .Lfast_file_page_ok
     // Private EOF write window: strictly contiguous `write(64)` or `pwrite64(68)` at local EOF.
-    li      t2, 64
-    beq     a7, t2, .Lfast_file_eof_ok
-    li      t2, 68
-    bne     a7, t2, .Lfast_blocks_fault_tf
-.Lfast_file_eof_ok:
+    // Only the two admitted writes (64 and 68) may extend the file.
+    andi    t2, a7, 1
+    bnez    t2, .Lfast_blocks_fault_tf
     LDR     t2, t0, 13
     bne     t3, t2, .Lfast_blocks_fault_tf
     LDR     t5, t0, 17
@@ -1503,8 +1535,23 @@ trap_vector_fast:
     LDR     t2, sp, 17
     j       .Lfast_file_commit
 .Lfast_call_blocks:
+    // Unchecked writes can alter a run already collected by the checked
+    // copy. Reset the tracker before any part of the block is modified.
+    andi    t2, a7, 1
+    bnez    t2, .Lfast_file_copy_read
+    LDR     t2, t0, 22
+    beqz    t2, .Lfast_file_copy_write
+    STR     zero, t2, 6
+.Lfast_file_copy_write:
+    mv      t5, a1
+    j       .Lfast_file_copy_blocks
+.Lfast_file_copy_read:
+    mv      t5, t4
+    mv      t4, a1
+.Lfast_file_copy_blocks:
+    // Keep the syscall arguments intact for the common fault exit.
     mv      sp, t1
-    call    __ax_file_blocks
+    call    __ax_file_blocks_ready
     bnez    t2, .Lfast_blocks_fault
     LDR     t2, sp, 17
     j       .Lfast_file_commit
@@ -1523,6 +1570,10 @@ trap_vector_fast:
     andi    t5, a7, 1
     bnez    t5, .Lfast_file_do_read
     // write (64) or pwrite64 (68): dst = kptr(t4), src = ubuf(a1)
+    LDR     t2, t0, 22
+    beqz    t2, .Lfast_file_generic_store
+    STR     zero, t2, 6
+.Lfast_file_generic_store:
     mv      a0, t4
     j       .Lfast_file_call_copy
 .Lfast_file_do_read:
@@ -1536,36 +1587,37 @@ trap_vector_fast:
     LDR     t2, sp, 17
     LDR     t0, sp, 16
     LDR     a2, t2, 12
+    // user_copy uses a3 as scratch. A positioned write must commit
+    // precisely its original offset, including an unaligned tail at EOF.
+    LDR     a3, t2, 13
     LDR     a7, t2, 17
     li      t1, 0
 .Lfast_file_commit:
+    // Only non-positioned calls advance the shared file cursor. Dispatch
+    // once to the matching access update, with one common write EOF check.
     addi    t3, a7, -67
-    bgez    t3, .Lfast_file_pwrite_eof
+    bgez    t3, .Lfast_file_positioned
     LDR     t3, t0, 12
     ld      t4, 0(t3)
     add     t4, t4, a2
     sd      t4, 0(t3)
-    li      t3, 64
-    bne     a7, t3, .Lfast_file_mark_dirty
-    LDR     t5, t0, 13
-    bgeu    t5, t4, .Lfast_file_mark_dirty
-    STR     t4, t0, 13
-    j       .Lfast_file_mark_dirty
-.Lfast_file_pwrite_eof:
-    li      t3, 68
-    bne     a7, t3, .Lfast_file_mark_dirty
+    andi    t3, a7, 1
+    bnez    t3, .Lfast_file_dirty_rd
+    j       .Lfast_file_write_eof
+.Lfast_file_positioned:
+    beqz    t3, .Lfast_file_dirty_rd
     add     t4, a3, a2
+.Lfast_file_write_eof:
     LDR     t5, t0, 13
-    bgeu    t5, t4, .Lfast_file_mark_dirty
+    bgeu    t5, t4, .Lfast_file_dirty_wr
     STR     t4, t0, 13
-.Lfast_file_mark_dirty:
+.Lfast_file_dirty_wr:
     LDR     t3, t0, 16
-    andi    t4, a7, 1
-    bnez    t4, .Lfast_file_dirty_rd
     ori     t3, t3, 0x300
     STR     zero, t0, 18
     j       .Lfast_file_store_dirty
 .Lfast_file_dirty_rd:
+    LDR     t3, t0, 16
     ori     t3, t3, 0x100
 .Lfast_file_store_dirty:
     STR     t3, t0, 16
@@ -1613,6 +1665,7 @@ trap_vector_fast:
     LDR     t4, t2, 29
     LDR     t5, t2, 30
     mv      a0, a2
+    LDR     t0, t2, 32
     j       .Lfast_short_return
 
 .Lfast_file_fault:
@@ -1784,6 +1837,7 @@ enter_user_fast:
     la      t0, trap_vector_fast
     beqz    a2, 2f
     LDR     t1, a2, 11
+    bgez    t1, .Lpick_file_vector
     addi    t1, t1, 2
     bnez    t1, 3f
     la      t0, trap_vector_unlink
@@ -1806,6 +1860,13 @@ enter_user_fast:
     addi    t1, t1, 1
     bnez    t1, 2f
     la      t0, trap_vector_create
+    j       2f
+.Lpick_file_vector:
+    // A nonnegative fd has flags at slot 16. Socket bursts use bits 2..3.
+    LDR     t1, a2, 16
+    andi    t1, t1, 3
+    beqz    t1, 2f
+    la      t0, trap_vector_file
 2:
     csrw    stvec, t0
 1:

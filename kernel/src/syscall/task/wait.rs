@@ -1,4 +1,3 @@
-use alloc::vec::Vec;
 use core::{future::poll_fn, task::Poll};
 
 use axerrno::{AxError, AxResult, LinuxError};
@@ -10,7 +9,7 @@ use bitflags::bitflags;
 use linux_raw_sys::general::{
     __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
 };
-use starry_process::{Pid, Process};
+use starry_process::Pid;
 use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::task::AsThread;
@@ -50,16 +49,6 @@ enum WaitPid {
     Pgid(Pid),
 }
 
-impl WaitPid {
-    fn apply(&self, child: &Process) -> bool {
-        match self {
-            WaitPid::Any => true,
-            WaitPid::Pid(pid) => child.pid() == *pid,
-            WaitPid::Pgid(pgid) => child.group().pgid() == *pgid,
-        }
-    }
-}
-
 pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isize> {
     let options = WaitOptions::from_bits_truncate(options);
     info!("sys_waitpid <= pid: {pid:?}, options: {options:?}");
@@ -80,11 +69,23 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
 
     // FIXME: add back support for WALL & WCLONE, since ProcessData may drop before
     // Process now.
-    let children = proc
-        .children()
-        .into_iter()
-        .filter(|child| pid.apply(child))
-        .collect::<Vec<_>>();
+    // Keep the snapshot alive across blocking and signal checks, but
+    // avoid allocating a vector for an exact PID or the sole child.
+    let single = match pid {
+        WaitPid::Pid(id) => proc.child(id),
+        WaitPid::Any => proc.only_child(),
+        WaitPid::Pgid(_) => None,
+    };
+    let mut multiple;
+    let children = if single.is_some() || matches!(pid, WaitPid::Pid(_)) {
+        single.as_slice()
+    } else {
+        multiple = proc.children();
+        if let WaitPid::Pgid(pgid) = pid {
+            multiple.retain(|child| child.group().pgid() == pgid);
+        }
+        multiple.as_slice()
+    };
     if children.is_empty() {
         return Err(AxError::from(LinuxError::ECHILD));
     }

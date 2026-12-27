@@ -347,6 +347,44 @@ pub(crate) fn read_resident_top_level(
         && unsafe { copy_irq_off::<true>(dst.as_mut_ptr(), src, dst.len()) }
 }
 
+/// Keep a short mailbox value in a register across the single-instruction
+/// user access. A generic user_copy call would need an addressable array.
+/// Unaligned words and every other length retain the ordinary copy path.
+#[inline(always)]
+pub(crate) fn read_resident_token(
+    src: *const u8, len: usize, guard: &kernel_guard::NoPreemptIrqSave,
+) -> Option<[u8; 8]> {
+    #[inline(never)]
+    fn other(src: *const u8, len: usize, guard: &kernel_guard::NoPreemptIrqSave) -> Option<[u8; 8]> {
+        let mut bytes = [0; 8];
+        read_resident_top_level(src, &mut bytes[..len], guard).then_some(bytes)
+    }
+    let mut bytes = [0; 8];
+    let ok = match len {
+        1 => read_resident_top_level(src, &mut bytes[..1], guard),
+        4 if src.addr() & 3 == 0 => read_resident_top_level(src, &mut bytes[..4], guard),
+        _ => return other(src, len, guard),
+    };
+    ok.then_some(bytes)
+}
+
+/// Store only the delivered prefix. The mailbox owner still handles an
+/// exception-table miss with the original bytes after dropping the guard.
+#[inline(always)]
+pub(crate) fn write_resident_token(
+    dst: *mut u8, bytes: [u8; 8], len: usize, guard: &kernel_guard::NoPreemptIrqSave,
+) -> bool {
+    #[inline(never)]
+    fn other(dst: *mut u8, bytes: [u8; 8], len: usize, guard: &kernel_guard::NoPreemptIrqSave) -> bool {
+        write_resident_top_level(dst, &bytes[..len], guard)
+    }
+    match len {
+        1 => write_resident_top_level(dst, &bytes[..1], guard),
+        4 if dst.addr() & 3 == 0 => write_resident_top_level(dst, &bytes[..4], guard),
+        _ => other(dst, bytes, len, guard),
+    }
+}
+
 /// Initialize an output buffer at a top-level IRQ-off trap boundary.
 /// A partial copy reports failure and leaves the buffer uninitialized.
 #[inline(always)]
@@ -1415,7 +1453,8 @@ pub fn matches_staged_id(batch_id: u64, va: usize, frames: &[usize], rx: bool) -
         return false;
     }
     let curr = current();
-    let mem = curr.as_thread().proc_data.memory();
+    // UP only: borrow through the bounded, nonblocking page check.
+    let mem = curr.as_thread().proc_data.memory.read();
     let Some(mut space) = mem.aspace.try_lock() else { return false };
     space.matches_staged_id(batch_id, VirtAddr::from(va), frames, rx)
 }
@@ -1430,7 +1469,8 @@ pub fn matches_staged(va: usize, frames: &[usize], rx: bool) -> bool {
         return false;
     }
     let curr = current();
-    let mem = curr.as_thread().proc_data.memory();
+    // UP only: borrow through the bounded, nonblocking page check.
+    let mem = curr.as_thread().proc_data.memory.read();
     let Some(mut space) = mem.aspace.try_lock() else { return false };
     space.matches_staged(VirtAddr::from(va), frames, rx)
 }

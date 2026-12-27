@@ -26,47 +26,48 @@ struct SignalFrame {
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-// SAFETY: a successful read must initialize the whole output slice.
+// SAFETY: each successful read must initialize the whole output slice.
+#[inline]
 unsafe fn restore_frame_with(
     uctx: &mut UserContext,
-    read: impl FnOnce(*const u8, &mut [core::mem::MaybeUninit<u8>]) -> bool,
+    mut read: impl FnMut(*const u8, &mut [core::mem::MaybeUninit<u8>]) -> bool,
 ) -> Option<u64> {
-    // One checked read, from uc_sigmask through the last GPR. The reserved
-    // FP area is not part of the task's lazy FP save/restore protocol.
+    // Read the same three editable regions as write_compact_frame. Skip the
+    // ABI reservation between uc_sigmask and mcontext, never any registers.
     const MASK: usize = offset_of!(UContext, sigmask);
     const PC: usize = offset_of!(UContext, mcontext) - MASK;
-    #[repr(C)]
-    struct Restore {
-        mask: SignalSet,
-        reserved: [u8; PC - size_of::<SignalSet>()],
-        pc: usize,
-        regs: axcpu::GeneralRegisters,
-    }
-    const _: () = assert!(offset_of!(Restore, pc) == PC);
-    const _: () = assert!(offset_of!(Restore, regs) == PC + size_of::<usize>());
+    const _: () = assert!(size_of::<SignalSet>() == size_of::<u64>());
 
     let sp = uctx.sp();
     if sp & (align_of::<SignalFrame>() - 1) != 0 {
         return None;
     }
     let addr = sp.checked_add(offset_of!(SignalFrame, ucontext) + MASK)?;
-    let mut block = core::mem::MaybeUninit::<Restore>::uninit();
-    // SAFETY: the scratch area is writable but initially uninitialized.
-    let dst = unsafe {
-        core::slice::from_raw_parts_mut(
-            block.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(), size_of::<Restore>(),
-        )
-    };
-    if !read(addr as *const u8, dst) {
-        return None;
+    let pc_addr = addr.checked_add(PC)?;
+    let regs_addr = pc_addr.checked_add(size_of::<usize>())?;
+    #[inline(always)]
+    fn bytes<T>(value: &mut core::mem::MaybeUninit<T>) -> &mut [core::mem::MaybeUninit<u8>] {
+        // SAFETY: byte-sized MaybeUninit elements can cover the entire object,
+        // including any bytes not yet initialized, for this exclusive borrow.
+        unsafe { core::slice::from_raw_parts_mut(value.as_mut_ptr().cast(), size_of::<T>()) }
     }
-    // SAFETY: all fields contain only integer words or bytes, and the read
-    // initialized the entire block before any trap-frame fields are changed.
-    let saved = unsafe { block.assume_init_ref() };
-    let trap: &mut axcpu::TrapFrame = uctx;
-    trap.set_ip(saved.pc);
-    trap.regs.clone_from(&saved.regs);
-    Some(saved.mask.as_u64())
+    let mut mask = core::mem::MaybeUninit::<u64>::uninit();
+    let mut pc = core::mem::MaybeUninit::<usize>::uninit();
+    let mut regs = core::mem::MaybeUninit::<axcpu::GeneralRegisters>::uninit();
+    // SAFETY: the three reads fill disjoint scratch buffers of integer words.
+    // Do not update the trap frame on a partial read or a userspace fault.
+    unsafe {
+        if !read(addr as *const u8, bytes(&mut mask))
+            || !read(pc_addr as *const u8, bytes(&mut pc))
+            || !read(regs_addr as *const u8, bytes(&mut regs))
+        {
+            return None;
+        }
+        let trap: &mut axcpu::TrapFrame = uctx;
+        trap.set_ip(pc.assume_init());
+        trap.regs = regs.assume_init();
+        Some(mask.assume_init())
+    }
 }
 
 #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
@@ -452,7 +453,7 @@ impl ThreadSignalManager {
     pub unsafe fn restore_irq_off(
         &self,
         uctx: &mut UserContext,
-        read: impl FnOnce(*const u8, &mut [core::mem::MaybeUninit<u8>]) -> bool,
+        read: impl FnMut(*const u8, &mut [core::mem::MaybeUninit<u8>]) -> bool,
     ) -> Option<()> {
         if self.has_pending_local.load(Ordering::Acquire) {
             return None;
@@ -464,19 +465,30 @@ impl ThreadSignalManager {
     }
 
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-    pub fn try_deliver_user_irq_off(
+    /// Deliver a signal directly from a nonblocking single-CPU syscall.
+    ///
+    /// # Safety
+    /// IRQs and preemption must stay disabled on a uniprocessor. The copy
+    /// callback must not sleep, re-enter signal handling or change the mask.
+    #[inline]
+    pub unsafe fn try_deliver_user_irq_off(
         &self,
         uctx: &mut UserContext,
         signo: Signo,
         write: impl FnMut(*mut u8, &[u8]) -> bool,
     ) -> Option<()> {
+        let restore_blocked = self.blocked();
         if self.possibly_has_signal.load(Ordering::Acquire)
             || self.proc.possibly_has_signal.load(Ordering::Acquire)
-            || self.signal_blocked(signo)
+            || restore_blocked.has(signo)
         {
             return None;
         }
-        let action = self.proc.try_action(signo)?;
+        // SAFETY: caller excludes concurrent access. The helper also rejects
+        // either lock already held. Only copy out the action, before user I/O.
+        let action = unsafe {
+            self.proc.try_with_actions_mut_irq_off(|actions| actions[signo].clone())
+        }?;
         let SignalDisposition::Handler(handler) = action.disposition else {
             return None;
         };
@@ -488,7 +500,6 @@ impl ThreadSignalManager {
         let layout = Layout::new::<SignalFrame>();
         let base = uctx.sp().checked_sub(layout.size())?;
         let aligned_sp = base & !(layout.align() - 1);
-        let restore_blocked = SignalSet::from_u64(self.blocked.load(Ordering::Relaxed));
 
         // The saved result is zero. On a miss restore the only modified
         // register before the caller retries via normal signal delivery.
@@ -513,7 +524,8 @@ impl ThreadSignalManager {
         if !action.flags.contains(SignalActionFlags::NODEFER) {
             add_blocked.add(signo);
         }
-        self.blocked.fetch_or(add_blocked.as_u64(), Ordering::AcqRel);
+        // The interrupted task still owns the mask throughout this operation.
+        self.blocked.store((restore_blocked | add_blocked).as_u64(), Ordering::Release);
         Some(())
     }
 
@@ -565,11 +577,14 @@ impl ThreadSignalManager {
     }
 
     /// Raw pointers for the single-CPU in-assembly `rt_sigprocmask` fast path.
+    /// The running thread owns this manager, which pins the process manager
+    /// via Arc. All three pointers stay valid until switch-out or disarm.
     #[inline(always)]
-    pub fn blocked_and_pending_ptrs(&self) -> (*mut u64, *const bool) {
+    pub fn blocked_and_pending_ptrs(&self) -> (*mut u64, *const bool, *const bool) {
         (
             self.blocked.as_ptr(),
             self.has_pending_local.as_ptr() as *const bool,
+            self.proc.possibly_has_signal.as_ptr() as *const bool,
         )
     }
 

@@ -967,12 +967,14 @@ impl AxRunQueue {
     }
 }
 
-// SAFETY: called only by the fixed user-loop driver with one live local
-// ticket. The caller must return the next context directly to that driver.
+// SAFETY: the fixed user-loop driver pins curr, its own running task, and
+// holds one live local ticket. Return the next context directly to the driver.
 #[cfg(all(not(feature = "smp"), any(target_arch = "riscv64", target_arch = "loongarch64")))]
 #[unsafe(link_section = ".text.switch.core.park")]
-pub(crate) unsafe fn park_user(sp: usize, resume: usize) -> Option<*const axhal::context::TaskContext> {
-    let curr = crate::current();
+pub(crate) unsafe fn park_user(
+    curr: &CurrentTask, sp: usize, resume: usize,
+) -> Option<*const axhal::context::TaskContext> {
+    debug_assert!(crate::current().ptr_eq(curr));
     debug_assert!(!axhal::asm::irqs_enabled() && curr.is_running() && !curr.is_idle());
     #[cfg(feature = "preempt")]
     assert!(curr.can_preempt(1));
@@ -984,7 +986,7 @@ pub(crate) unsafe fn park_user(sp: usize, resume: usize) -> Option<*const axhal:
     // SAFETY: UP and the enrollment guard still excludes IRQs/preemption.
     let rq = unsafe { RUN_QUEUE.current_ref_mut_raw() };
     let next = rq.pick_next();
-    let (prev, next) = rq.activate(&curr, next).expect("blocked task selected itself");
+    let (prev, next) = rq.activate(curr, next).expect("blocked task selected itself");
     // No ownership changes, scheduling, or current-task lookups after this.
     unsafe { (*prev).suspend_user(&*next, sp, resume) };
     Some(next)

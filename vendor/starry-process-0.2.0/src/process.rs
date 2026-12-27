@@ -73,6 +73,21 @@ impl Process {
         }
     }
 
+    /// Snapshot one direct child by PID, including a zombie pending reap.
+    pub fn child(&self, pid: Pid) -> Option<Arc<Process>> {
+        self.children.lock().get(&pid).cloned()
+    }
+
+    /// Snapshot the sole child, if there is exactly one.
+    pub fn only_child(&self) -> Option<Arc<Process>> {
+        let children = self.children.lock();
+        if children.len() == 1 {
+            children.first_key_value().map(|(_, child)| child.clone())
+        } else {
+            None
+        }
+    }
+
     /// The child [`Process`]es.
     pub fn children(&self) -> Vec<Arc<Process>> {
         self.children.lock().values().cloned().collect()
@@ -179,7 +194,10 @@ impl Process {
         // Move the window only when both sets are empty. Thus a given ID
         // always has exactly one representation, even across u32 wrap.
         if tg.near == 0 && tg.far.is_empty() {
+            // The first non-leader occupies bit zero by construction.
             tg.first = tid;
+            tg.near = 1;
+            return 1;
         }
         let offset = tid.wrapping_sub(tg.first);
         if offset < u64::BITS {
@@ -210,6 +228,12 @@ impl Process {
             }
         }
         !tg.leader_present && tg.near == 0 && tg.far.is_empty()
+    }
+
+    /// Count members without allocating or sorting a snapshot of their IDs.
+    pub fn thread_count(&self) -> usize {
+        let tg = self.tg.lock();
+        tg.leader_present as usize + tg.near.count_ones() as usize + tg.far.len()
     }
 
     /// Get all threads in this [`Process`].
@@ -271,6 +295,9 @@ impl Process {
 
         let mut children = self.children.lock(); // Acquire the lock first
         self.is_zombie.store(true, Ordering::Release);
+        if children.is_empty() {
+            return;
+        }
 
         let mut reaper_children = reaper.children.lock();
         let reaper_pid = reaper.pid();
