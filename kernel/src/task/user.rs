@@ -145,34 +145,24 @@ fn try_park_worker(curr: &axtask::CurrentTask, thr: &super::Thread) -> bool {
         return false;
     }
     thr.park_state.store(0, core::sync::atomic::Ordering::Relaxed);
-    let parked = axtask::park_with(&WORKER_POOL, |task, pool| {
-        let len = pool.len;
-        if len >= WORKER_POOL_CAP {
-            return false;
-        }
-        pool.slots[len] = Some(task.clone());
-        pool.len = len + 1;
-        true
-    });
-    if !parked {
-        // Remove ourselves if park_with aborted before blocking took effect.
-        let mut pool = WORKER_POOL.lock();
-        let mut i = pool.len;
-        while i > 0 {
-            i -= 1;
-            if pool.slots[i]
-                .as_ref()
-                .is_some_and(|t| t.id() == curr.id())
-            {
-                pool.len -= 1;
-                let last = pool.len;
-                pool.slots[i] = None;
-                if i != last {
-                    pool.slots[i] = pool.slots[last].take();
+    // SAFETY: this is the running worker at the end of its own user
+    // loop. The pool is not already borrowed. The UP guard covers the
+    // bounded slot update, which cannot block or call back into the pool.
+    let parked = unsafe {
+        axtask::park_retiring_worker(curr, |task, guard| {
+            WORKER_POOL.with_irq_guard(guard, |pool| {
+                let len = pool.len;
+                // The last sibling may already have drained this process's slots.
+                if len >= WORKER_POOL_CAP || !thr.proc_data.proc.is_group_live() {
+                    return false;
                 }
-                break;
-            }
-        }
+                pool.slots[len] = Some(task.clone());
+                pool.len = len + 1;
+                true
+            })
+        })
+    };
+    if !parked {
         return false;
     }
     // Pair with the creator/drainer's Release. Reset only before the
@@ -771,6 +761,10 @@ fn run_short_socket_session(
         #[cfg(not(feature = "profile"))]
         let reason = if !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed) {
             let (r, deferred) = {
+                // A callback-only socket never arms a file or ring operation.
+                // Both trap entry paths recognize -4 in slot 11. Slot 16 must
+                // be zero, including when a caller passes -4 as an argument.
+                const CALLBACK_ONLY: usize = usize::MAX - 3;
                 let (bfd, ring_ptr, ring_room, bflags, tx_burst, rx_burst) = if uctx.arg2() >= 512 {
                     let tx = if uctx.sysno() == Sysno::sendto as usize {
                         pin.0.try_begin_tx_burst()
@@ -789,10 +783,10 @@ fn run_short_socket_session(
                         let (p, r) = rx_b.data();
                         (fd as usize, p.cast_mut(), r, 8u64, tx, rx)
                     } else {
-                        (usize::MAX, core::ptr::null_mut(), 0, 0u64, tx, rx)
+                        (CALLBACK_ONLY, core::ptr::null_mut(), 0, 0u64, tx, rx)
                     }
                 } else {
-                    (usize::MAX, core::ptr::null_mut(), 0, 0u64, None, None)
+                    (CALLBACK_ONLY, core::ptr::null_mut(), 0, 0u64, None, None)
                 };
                 let mut burst_ctx = SocketBurstCtx {
                     fast_ppid: usize::MAX,
@@ -1214,6 +1208,12 @@ fn run_create_calls(
     }).flatten()
 }
 
+// Keep the aligned image separate from the fast context. Only its active
+// prefix is exposed, selected once when the snapshot is taken.
+#[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
+#[repr(C, align(8))]
+struct StatStorage([u8; core::mem::size_of::<linux_raw_sys::general::statx>()]);
+
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
 #[repr(C)]
 struct FastSyscallCtx<'a> {
@@ -1230,8 +1230,7 @@ struct FastSyscallCtx<'a> {
     guard: &'a NoPreemptIrqSave,
     uctx: *mut UserContext,
     fstat_fd: i32,
-    // Borrow the exact initialized stat/statx image for just this IRQ-off run.
-    fstat_bytes: &'a [u8],
+    fstat_image: Option<&'a StatStorage>,
     select_cache: *mut crate::syscall::SelectCache,
 }
 
@@ -1239,7 +1238,7 @@ struct FastSyscallCtx<'a> {
 // passing through the full dispatch tree. Other syscall classes retain the
 // same handler and its write restrictions while the snapshot is live.
 #[cfg(all(any(target_arch = "riscv64", target_arch = "loongarch64"), not(feature = "profile")))]
-unsafe extern "C" fn fast_fstat_dispatch(
+unsafe extern "C" fn fast_fstat_dispatch<const LEN: usize>(
     a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, nr: usize, ctx_ptr: usize,
 ) -> axhal::uspace::FastSyscallRet {
     use syscalls::Sysno;
@@ -1253,8 +1252,9 @@ unsafe extern "C" fn fast_fstat_dispatch(
     let ctx = unsafe { &*(ctx_ptr as *const FastSyscallCtx<'_>) };
     if !return_pending(ctx.curr, ctx.thr)
         && !ctx.thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+        && let Some(image) = ctx.fstat_image
         && let Some(res) = crate::syscall::try_write_cached_fstat(
-            nr, a0, a1, a2, a3, a4, ctx.fstat_fd, ctx.fstat_bytes, ctx.guard,
+            nr, a0, a1, a2, a3, a4, ctx.fstat_fd, &image.0[..LEN], ctx.guard,
         )
     {
         return fast_result(res);
@@ -1995,12 +1995,11 @@ fn run_user_fast_trap(
     let mut dev_null_fd = usize::MAX;
     let mut dev_zero_fd = usize::MAX;
     let mut fstat_fd: i32 = -1;
-    // Match the aligned user-copy path without embedding a large byte array
-    // in every fast context, including those with no descriptor snapshot.
-    #[repr(align(8))]
-    struct StatStorage([u8; core::mem::size_of::<linux_raw_sys::general::statx>()]);
+    const STAT_SIZE: usize = core::mem::size_of::<linux_raw_sys::general::stat>();
+    const STATX_SIZE: usize = core::mem::size_of::<linux_raw_sys::general::statx>();
     let mut fstat_storage;
-    let mut fstat_bytes: &[u8] = &[];
+    let mut fstat_image = None;
+    let mut fstat_len = 0;
     let mut sigaction_sig: usize = 0;
     let mut sigaction_in = [0u64; 3];
     let mut sigaction_out = [0u64; 3];
@@ -2025,12 +2024,15 @@ fn run_user_fast_trap(
             || nr == linux_raw_sys::general::__NR_newfstatat as usize
         {
             let extended = nr == Sysno::statx as usize;
-            fstat_storage = StatStorage([0u8; core::mem::size_of::<linux_raw_sys::general::statx>()]);
+            fstat_storage = StatStorage([0u8; STATX_SIZE]);
+            let expected = if extended { STATX_SIZE } else { STAT_SIZE };
             if let Some(len) = unsafe {
                 crate::syscall::snapshot_fstat_irq_off(hint_fd, extended, &mut fstat_storage.0)
-            } {
+            } && len == expected
+            {
                 fstat_fd = hint_fd;
-                fstat_bytes = &fstat_storage.0[..len];
+                fstat_image = Some(&fstat_storage);
+                fstat_len = len;
             }
         } else if nr == Sysno::rt_sigaction as usize
             && let Some((in_b, out_b)) = unsafe {
@@ -2056,12 +2058,17 @@ fn run_user_fast_trap(
         guard,
         uctx: uctx as *mut UserContext,
         fstat_fd,
-        fstat_bytes,
+        fstat_image,
         select_cache: select_cache
             .as_deref_mut()
             .map_or(core::ptr::null_mut(), |c| c as *mut crate::syscall::SelectCache),
     };
-    let dispatch = if fstat_fd >= 0 { fast_fstat_dispatch } else { fast_syscall_dispatch };
+    // A different ABI on a later call still misses in try_write_cached_fstat.
+    let dispatch = match fstat_len {
+        STAT_SIZE => fast_fstat_dispatch::<STAT_SIZE>,
+        STATX_SIZE => fast_fstat_dispatch::<STATX_SIZE>,
+        _ => fast_syscall_dispatch,
+    };
     // SAFETY: the saved guard covers every entry. A user IRQ is
     // delivered normally and exits this loop before scheduling.
     unsafe { uctx.run_irq_off_fast(dispatch, (&raw const fast_ctx) as usize) }
@@ -2110,7 +2117,9 @@ fn run_user(
                 {
                     let accounting = crate::profile::PageFaultGuard::enter();
                     let done = {
-                        let memory = thr.proc_data.memory.read();
+                        // SAFETY: the single-CPU return loop holds its IRQ
+                        // and preemption guard through this nonblocking probe.
+                        let memory = unsafe { thr.proc_data.memory.read_irq_off(guard) };
                         memory.aspace.try_lock().is_some_and(|mut space| {
                             space.try_fault_irq_off(addr, flags, guard)
                         })
@@ -2120,6 +2129,28 @@ fn run_user(
                     continue;
                 }
                 return UserExit::Trap(reason);
+            }
+            // A clock read has no descriptor lifetime, cannot wake a
+            // peer and stores just one timespec. Future RT deadlines do
+            // not require a full dispatch. Recheck before resuming.
+            if uctx.sysno() == Sysno::clock_gettime as usize
+                && (uctx.arg1() & 7) == 0
+                && !thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+                && !curr.bounded_return_pending()
+                && !thr.pending_exit() && !thr.signal.has_signal_work()
+            {
+                let accounting = crate::profile::SyscallGuard::enter(uctx.sysno());
+                let Some(value) = crate::syscall::try_clock_gettime_irq_off(
+                    uctx.arg0() as u32, uctx.arg1(), guard,
+                ) else {
+                    return UserExit::Retry(accounting);
+                };
+                crate::profile::record_syscall_entry(true);
+                crate::syscall::set_result(uctx, value);
+                if curr.bounded_return_pending() || thr.pending_exit() || thr.signal.has_signal_work() {
+                    return UserExit::Pending;
+                }
+                continue;
             }
             if uctx.sysno() == Sysno::sendto as usize || uctx.sysno() == Sysno::recvfrom as usize {
                 // A CLONE_FILES peer can replace this fd and unshare before
@@ -2189,6 +2220,24 @@ fn run_user(
             }
             // run_file_calls may have reached a different syscall.
             let nr = uctx.sysno();
+            // After a file operation, handle synchronous signal frames before
+            // descriptor and process queries. Preserve the pending-event gate
+            // before frame access and again after restoring the signal mask.
+            if nr == Sysno::rt_sigreturn as usize || nr == Sysno::kill as usize {
+                if return_pending(curr, thr)
+                    || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
+                {
+                    return UserExit::Trap(reason);
+                }
+                let accounting = crate::profile::SyscallGuard::enter(nr);
+                if crate::syscall::try_signal_frame_irq_off(uctx, thr, guard).is_none() {
+                    return UserExit::Retry(accounting);
+                }
+                crate::profile::record_syscall_entry(true);
+                // Restoring a mask may have unblocked a pending signal.
+                if return_pending(curr, thr) { return UserExit::Pending; }
+                continue;
+            }
             #[cfg(not(feature = "profile"))]
             let prev_arg0 = uctx.arg0() as i32;
             match try_user_query_irq_off(curr, thr, uctx, guard) {
@@ -2215,16 +2264,6 @@ fn run_user(
                 || thr.timers_armed.load(core::sync::atomic::Ordering::Relaxed)
             {
                 return UserExit::Trap(reason);
-            }
-            if nr == Sysno::rt_sigreturn as usize || nr == Sysno::kill as usize {
-                let accounting = crate::profile::SyscallGuard::enter(nr);
-                if crate::syscall::try_signal_frame_irq_off(uctx, thr, guard).is_none() {
-                    return UserExit::Retry(accounting);
-                }
-                crate::profile::record_syscall_entry(true);
-                // Restoring a mask may have unblocked a pending signal.
-                if return_pending(curr, thr) { return UserExit::Pending; }
-                continue;
             }
             if nr == Sysno::rt_sigprocmask as usize {
                 let accounting = crate::profile::SyscallGuard::enter(nr);
@@ -2301,7 +2340,7 @@ fn run_user(
                 let mut give_turn = false;
                 lone_worker = false;
                 let res = if nr == Sysno::exit as usize {
-                    crate::syscall::sys_exit(uctx.arg0() as _)
+                    crate::syscall::sys_exit_current(curr, thr, uctx.arg0() as _)
                 } else {
                     let child = if nr == Sysno::clone as usize {
                         crate::syscall::sys_clone(

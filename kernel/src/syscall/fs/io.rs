@@ -92,7 +92,16 @@ pub(crate) fn sys_read(
 
 #[inline(never)]
 fn read_file(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
-    let file = get_file_like(fd)?;
+    let pinned = crate::file::get_descriptor(fd)?;
+    if let crate::file::DescriptorFile::Pipe(pipe) = &pinned {
+        return if len >= memory_addr::PAGE_SIZE_4K {
+            pipe.read_user(buf, len).map(|n| n as isize)
+        } else {
+            pipe.read(&mut VmBytesMut::new(buf, len)).map(|n| n as isize)
+        };
+    }
+    // Descriptors installed via an untyped file handle can still be pipes.
+    let file = pinned.into_file();
     if let Some(n) = memory_io(&*file, false, &[IoVec { iov_base: buf, iov_len: len as _ }]) {
         return Ok(n);
     }

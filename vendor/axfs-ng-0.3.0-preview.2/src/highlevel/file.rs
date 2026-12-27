@@ -1069,7 +1069,8 @@ impl ResidentFrames<'_> {
                 return None;
             }
             self.overflow_pn = pn.checked_add(1)?;
-            self.overflow.get_mut(&pn).map(PageCache::mapping_paddr)
+            // Keep the overflow B-tree search off the direct-frame loop.
+            PageMap::overflow_page(self.overflow, pn).map(PageCache::mapping_paddr)
         };
         #[cfg(feature = "profile")]
         if paddr.is_some() {
@@ -1335,10 +1336,20 @@ pub(crate) struct CachedFileShared {
     on_disk_len: AtomicU64,
 }
 
-// The first chunk is one page so tiny files cost one frame. Further
-// sequential I/O uses naturally aligned 64 KiB extents. All allocations
-// are splittable into ordinary page-cache frames without copying bytes.
+// Small tmpfs files start with page-sized runs. Grow through a 2-page
+// run, then keep 4-page runs aligned to their logical file offsets.
 const MEM_CHUNK: usize = 4 * PAGE_SIZE;
+
+#[inline(always)]
+fn memory_run_at(pos: usize) -> (usize, usize, usize) {
+    if pos >= MEM_CHUNK {
+        (2 + pos / MEM_CHUNK, pos % MEM_CHUNK, MEM_CHUNK)
+    } else if pos >= 2 * PAGE_SIZE {
+        (2, pos - 2 * PAGE_SIZE, 2 * PAGE_SIZE)
+    } else {
+        (pos / PAGE_SIZE, pos % PAGE_SIZE, PAGE_SIZE)
+    }
+}
 
 struct MemRun {
     base: usize,
@@ -1364,26 +1375,19 @@ impl DirectMemFile {
     // both the open description position and the inode length unchanged.
     fn copy(&mut self, mut pos: usize, count: usize, write: bool,
             mut transfer: impl FnMut(usize, &mut [u8]) -> bool) -> bool {
-        if pos >= PAGE_SIZE {
-            let off = pos - PAGE_SIZE;
-            let index = 1 + off / MEM_CHUNK;
-            let within = off % MEM_CHUNK;
-            if index < self.runs.len() && count <= MEM_CHUNK - within {
-                // SAFETY: pinned by the inode mutex, single-run fast path.
-                let bytes = unsafe {
-                    core::slice::from_raw_parts_mut((self.runs[index].base + within) as *mut u8, count)
-                };
-                return transfer(0, bytes);
-            }
+        let (first, within, size) = memory_run_at(pos);
+        if let Some(run) = self.runs.get(first)
+            && count <= size - within
+        {
+            // SAFETY: pinned by the inode mutex, single-run fast path.
+            let bytes = unsafe {
+                core::slice::from_raw_parts_mut((run.base + within) as *mut u8, count)
+            };
+            return transfer(0, bytes);
         }
         let mut done = 0;
         while done < count {
-            let (index, within, size) = if pos < PAGE_SIZE {
-                (0, pos, PAGE_SIZE)
-            } else {
-                let off = pos - PAGE_SIZE;
-                (1 + off / MEM_CHUNK, off % MEM_CHUNK, MEM_CHUNK)
-            };
+            let (index, within, size) = memory_run_at(pos);
             if index == self.runs.len() {
                 if !write || self.runs.try_reserve(1).is_err() { return false; }
                 let pages = size / PAGE_SIZE;
@@ -2212,6 +2216,25 @@ impl CachedFile {
             overflow_pn,
         };
         map(&mut frames)
+    }
+
+    /// Visit one complete disk-backed page without blocking or performing I/O.
+    /// The page-map guard spans the entire callback, including PTE installation.
+    #[inline]
+    pub fn try_with_resident_page<R>(
+        &self, pn: u32, visit: impl FnOnce(&mut PageCache) -> R,
+    ) -> Option<R> {
+        if self.in_memory { return None; }
+        let mut guard = self.shared.page_cache.try_lock()?;
+        self.inner.entry().as_file().ok()?;
+        let length = self.shared.cached_len.load(Ordering::Acquire);
+        if length == LEN_UNKNOWN || (u64::from(pn) + 1) * PAGE_SIZE as u64 > length {
+            return None;
+        }
+        let page = guard.get_mut(pn)?;
+        #[cfg(feature = "profile")]
+        crate::profile::inc_page_cache_hit();
+        Some(visit(page))
     }
 
     /// Invokes `f` with the cached page at `pn`, or `None` if it is not cached.
@@ -3218,19 +3241,14 @@ impl DirectMemBurst<'_> {
         } else {
             len.min(data.len.saturating_sub(offset))
         };
-        if count == 0 || offset < PAGE_SIZE {
-            return None;
-        }
+        if count == 0 { return None; }
         let end = offset.checked_add(count)?;
-        let off = offset - PAGE_SIZE;
-        let index = 1 + off / MEM_CHUNK;
-        let within = off % MEM_CHUNK;
-        if index >= data.runs.len() || count > MEM_CHUNK - within {
-            return None;
-        }
+        let (index, within, size) = memory_run_at(offset);
+        let run = data.runs.get(index)?;
+        if count > size - within { return None; }
         // SAFETY: pinned by the inode mutex; single contiguous run.
         let bytes = unsafe {
-            core::slice::from_raw_parts_mut((data.runs[index].base + within) as *mut u8, count)
+            core::slice::from_raw_parts_mut((run.base + within) as *mut u8, count)
         };
         Some((bytes, end))
     }
@@ -3289,8 +3307,8 @@ impl DirectMemBurst<'_> {
             return None;
         }
         if write {
-            let required = 1 + end.saturating_sub(PAGE_SIZE).div_ceil(MEM_CHUNK);
-            if required > data.runs.len() {
+            let (last, _, _) = memory_run_at(end - 1);
+            if last >= data.runs.len() {
                 return None;
             }
         }
@@ -4213,8 +4231,8 @@ impl File {
         let end = offset.checked_add(count)?;
         if end.div_ceil(PAGE_SIZE) > u32::MAX as usize { return None; }
         if RESIDENT && write {
-            let required = 1 + end.saturating_sub(PAGE_SIZE).div_ceil(MEM_CHUNK);
-            if required > data.runs.len() { return None; }
+            let (last, _, _) = memory_run_at(end - 1);
+            if last >= data.runs.len() { return None; }
         }
         if !data.copy(offset, count, write, copy) { return None; }
         if write {

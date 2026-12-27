@@ -609,14 +609,20 @@ impl ProcessMemory {
     }
 }
 
+/// Immutable metadata for a single successful exec. Fork shares a
+/// snapshot. Installing the next image never mutates the parent or
+/// exposes a path from one image paired with arguments from another.
+pub(crate) struct ExecInfo {
+    pub(crate) path: String,
+    pub(crate) args: Vec<String>,
+}
+
 /// [`Process`]-shared data.
 pub struct ProcessData {
     /// The process.
     pub proc: Arc<Process>,
-    /// The executable path
-    pub exe_path: RwLock<String>,
-    /// The command line arguments
-    pub cmdline: RwLock<Arc<Vec<String>>>,
+    /// Executable metadata shared until the next successful exec.
+    pub(crate) image: RwLock<Arc<ExecInfo>>,
     /// Take a snapshot before any blocking operation.
     pub(crate) memory: RwLock<Arc<ProcessMemory>>,
     /// The resource scope
@@ -647,16 +653,14 @@ impl ProcessData {
     /// Create a new [`ProcessData`].
     pub(crate) fn new(
         proc: Arc<Process>,
-        exe_path: String,
-        cmdline: Arc<Vec<String>>,
+        image: Arc<ExecInfo>,
         memory: Arc<ProcessMemory>,
         signal_actions: Arc<SpinNoIrq<SignalActions>>,
         exit_signal: Option<Signo>,
     ) -> Arc<Self> {
         Arc::new(Self {
             proc,
-            exe_path: RwLock::new(exe_path),
-            cmdline: RwLock::new(cmdline),
+            image: RwLock::new(image),
             memory: RwLock::new(memory),
             scope: Scope::new(),
 

@@ -327,7 +327,11 @@ impl DirEntry {
     }
 
     pub fn parent(&self) -> Option<Self> {
-        self.0.reference.parent.clone()
+        self.parent_ref().cloned()
+    }
+
+    pub(crate) fn parent_ref(&self) -> Option<&Self> {
+        self.0.reference.parent.as_ref()
     }
 
     pub fn name(&self) -> &str {

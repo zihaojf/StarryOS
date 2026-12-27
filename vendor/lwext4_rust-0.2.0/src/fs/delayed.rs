@@ -97,14 +97,22 @@ impl FlatArena {
 
     #[inline]
     fn find(&self, key: NameKey<'_>) -> Option<usize> {
-        if self.live == 0 {
+        let bytes = key.text().as_bytes();
+        if self.live == 0 || bytes.is_empty() || bytes.len() >= 8 {
             return None;
+        }
+        // Flat names fit in seven bytes plus NUL. Pack the search key
+        // once to filter collisions before computing each stored length.
+        let mut word = 0u64;
+        for &byte in bytes.iter().rev() {
+            word = (word << 8) | u64::from(byte);
         }
         let mut i = key.hash() as usize & FLAT_INDEX_MASK;
         loop {
             let slot = self.index[i].checked_sub(1)? as usize;
             let file = &self.files[slot];
-            if file.word != 0 && file.name() == key.text() {
+            // Keep the exact string comparison, including the length.
+            if file.word != 0 && file.word == word && file.name() == key.text() {
                 return Some(slot);
             }
             i = (i + 1) & FLAT_INDEX_MASK;
@@ -1398,6 +1406,23 @@ impl<H: SystemHal, D: BlockDevice> Ext4Filesystem<H, D> {
         let arena = dir.arena.as_ref()?;
         let slot = arena.find(key)?;
         Some(arena.base + slot as u32)
+    }
+
+    /// Resolve a name for a VFS node under the same lock as file_node().
+    /// A flat entry has no place to hold pins. Move it before exposing its
+    /// id, so unlink and subsequent publication see the node's actual pin.
+    pub fn pending_key_for_node(
+        &mut self, parent: u32, key: NameKey<'_>,
+    ) -> Ext4Result<Option<u32>> {
+        let Some(id) = self.pending_key(parent, key) else { return Ok(None) };
+        let d = &mut self.delayed;
+        if d.flat_total != 0 && d.nodes.position(id).is_none() {
+            let dir = d.names.get_mut(parent).ok_or_else(|| Ext4Error::new(EIO as _, None))?;
+            let slot = dir.arena.as_ref().and_then(|arena| arena.find_id(id))
+                .ok_or_else(|| Ext4Error::new(EIO as _, None))?;
+            Delayed::promote_flat_in_dir(&mut d.nodes, &mut d.flat_total, dir, slot)?;
+        }
+        Ok(Some(id))
     }
 
     /// Ultra-fast short-name retirement for pinned unlink bursts.

@@ -463,6 +463,18 @@ impl TaskInner {
         self.interrupted.load(Ordering::Relaxed)
     }
 
+    /// One bounded synchronous operation may proceed before a future
+    /// deadline. Its caller must check again after the operation and may
+    /// not retain this result across an interrupt or a scheduling point.
+    #[inline]
+    pub fn bounded_return_pending(&self) -> bool {
+        #[cfg(feature = "preempt")]
+        if self.is_need_resched() {
+            return true;
+        }
+        self.interrupted.load(Ordering::Relaxed) || crate::future::rt_timer_due()
+    }
+
     /// Clears the interrupt state of the task.
     #[inline]
     pub fn clear_interrupt(&self) {

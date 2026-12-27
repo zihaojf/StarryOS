@@ -182,6 +182,16 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
             return false;
         }
 
+        // Skip the range loop for a run wholly inside one subtree.
+        // Keep exactly the same child validity check and hint invalidation.
+        let first = base / T::CAP;
+        if size != 0 && first == (end - 1) / T::CAP {
+            let child = &mut self.sub[first];
+            for bits in &mut self.exhausted { bits.set_bit(first, false); }
+            let ok = child.dealloc_contiguous(base % T::CAP, size);
+            self.bitset.set_bit(first, !child.is_empty());
+            return ok;
+        }
         for i in start / T::CAP..=(end - 1) / T::CAP {
             let begin = if start / T::CAP == i {
                 start % T::CAP
@@ -327,11 +337,17 @@ impl BitAlloc for BitAlloc16 {
     }
 
     fn dealloc_contiguous(&mut self, base: usize, size: usize) -> bool {
-        if self.0.get_bits(base..base + size) == 0 {
-            self.insert(base..base + size);
-            return true;
+        if size == 0 || base >= Self::CAP || size > Self::CAP - base {
+            return false;
         }
-        false
+        // Reuse the same mask for the duplicate check and release. A
+        // wider intermediate also represents one full sixteen-page run.
+        let mask = (((1u32 << size) - 1) << base) as u16;
+        if self.0 & mask != 0 {
+            return false;
+        }
+        self.0 |= mask;
+        true
     }
 
     fn insert(&mut self, range: Range<usize>) {

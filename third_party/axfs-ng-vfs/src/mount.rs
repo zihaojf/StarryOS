@@ -1,6 +1,5 @@
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{
-    iter,
     sync::atomic::{AtomicU64, Ordering},
     task::Context,
 };
@@ -253,15 +252,39 @@ impl Location {
     }
 
     pub fn absolute_path(&self) -> VfsResult<PathBuf> {
-        let mut components = vec![];
-        let mut cur = self.clone();
-        while let Some(parent) = cur.parent() {
-            components.push(String::from(cur.name()));
-            cur = parent;
+        // The entry pins its immutable parent chain only as far as this
+        // mount's root, which may itself be a subdirectory (bind mount).
+        let mut names = smallvec::SmallVec::<[&str; 8]>::new();
+        let mut entry = &self.entry;
+        let mut capacity = 1;
+        while !entry.ptr_eq(&self.mountpoint.root) {
+            let Some(parent) = entry.parent_ref() else { break };
+            let name = entry.name();
+            capacity += name.len() + 1;
+            names.push(name);
+            entry = parent;
         }
-        Ok(iter::once("/")
-            .chain(components.iter().map(String::as_str).rev())
-            .collect())
+
+        // Mount locations can change. Follow them under their usual locks
+        // and keep the snapshots owned, just as in Location::parent.
+        let mut prefix = Vec::new();
+        if entry.ptr_eq(&self.mountpoint.root) {
+            let mut cur = self.mountpoint.root_location();
+            while let Some(parent) = cur.parent() {
+                capacity += cur.name().len() + 1;
+                prefix.push(cur);
+                cur = parent;
+            }
+        }
+        let mut path = PathBuf::from(String::with_capacity(capacity));
+        path.push("/");
+        for loc in prefix.iter().rev() {
+            path.push(loc.name());
+        }
+        for &name in names.iter().rev() {
+            path.push(name);
+        }
+        Ok(path)
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -294,6 +317,19 @@ impl Location {
             self = child.root_location();
         }
         self
+    }
+
+    /// Look up an ordinary component, reusing the owned parent mount.
+    /// A miss, a mount crossing or a link to follow requires full resolution.
+    #[inline]
+    pub fn into_cached_child(self, name: &str, follow: bool) -> VfsResult<Option<Self>> {
+        if let Some(entry) = self.entry.as_dir()?.lookup_cache(name)
+            && (!follow || entry.node_type() != NodeType::Symlink)
+            && !entry.covered()
+        {
+            return Ok(Some(Self::new(self.mountpoint, entry)));
+        }
+        Ok(None)
     }
 
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {

@@ -1100,7 +1100,7 @@ fn select_words(
                 }
                 return Some((read, write, ready));
             }
-            let fixed = u64::from_ne_bytes(table.always_ready().as_bytes()[..8].try_into().unwrap());
+            let fixed = table.always_ready().first_word();
             let mut read = req_r & fixed;
             let mut write = req_w & fixed;
             // Dynamic bits are disjoint from the fixed sets and from one
@@ -1180,7 +1180,7 @@ fn try_pselect6_inner(
         (r, w) if nfds <= 64 && r != 0 && w != 0 => 0,
         _ => return None,
     };
-    let bytes = nfds.div_ceil(64) * 8;
+    let bytes = if nfds > 64 { 16 } else { 8 };
     if (ptr & 4095) + bytes > 4096 {
         return None;
     }
@@ -1215,14 +1215,17 @@ fn try_pselect6_inner(
         if !crate::mm::read_resident_words(ptr as _, &mut set, guard) {
             return None;
         }
-        let bits = u128::from_ne_bytes(set) & (u128::MAX >> (128 - nfds));
+        // 65..=128 descriptors: only the high word can need masking.
+        let high = u64::MAX >> (128 - nfds);
+        let mask = u128::from(u64::MAX) | (u128::from(high) << 64);
+        let bits = u128::from_ne_bytes(set) & mask;
         if bits == 0 {
             return zero_timeout.then_some(Ok(0));
         }
         // SAFETY: UP with interrupts disabled. No table borrow escapes.
         let fixed = unsafe {
             crate::file::with_local_files(thr, |table| {
-                u128::from_ne_bytes(table.always_ready().as_bytes()[..16].try_into().unwrap())
+                table.always_ready().first_pair()
             })
         }?;
         if bits & !fixed != 0 {
@@ -1274,7 +1277,7 @@ fn try_pselect6_inner(
                 }
                 return Some(ready);
             }
-            let fixed = u64::from_ne_bytes(table.always_ready().as_bytes()[..8].try_into().unwrap());
+            let fixed = table.always_ready().first_word();
             let mut ready = bits & fixed;
             let dyn_bits = bits & !fixed;
             if dyn_bits != 0 {

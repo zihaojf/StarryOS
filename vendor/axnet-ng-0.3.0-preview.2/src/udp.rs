@@ -340,7 +340,7 @@ impl UdpSocket {
         if !self.reader.reserve() {
             return None;
         }
-        socket.register_recv_waker(&Waker::from(self.reader.clone()));
+        socket.register_owned_recv_waker(Waker::from(self.reader.clone()));
         Some(crate::LoopbackRead::Park)
     }
 
@@ -628,7 +628,7 @@ impl UdpSocket {
             if !socket.is_open() || socket.can_recv() {
                 return false;
             }
-            socket.register_recv_waker(&waker);
+            socket.register_owned_recv_waker(waker);
             true
         })
     }

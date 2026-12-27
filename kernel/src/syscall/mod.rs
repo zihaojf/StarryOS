@@ -288,6 +288,17 @@ pub(crate) fn handle_syscall(
             uctx.arg3() as _,
         ),
         Sysno::close => sys_close(uctx.arg0() as _),
+        // Do not keep the generic dispatch frame live across a sleep.
+        // The normal signal, CPU accounting and reschedule checks still
+        // run at the common return to userspace.
+        Sysno::nanosleep => sys_nanosleep(uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::clock_nanosleep => sys_clock_nanosleep(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        Sysno::clock_gettime => sys_clock_gettime(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::unlinkat => sys_unlinkat(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         _ => {
             handle_other_syscall(uctx, sysno);
@@ -646,13 +657,6 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
 
         // task sched
         Sysno::sched_yield => sys_sched_yield(),
-        Sysno::nanosleep => sys_nanosleep(uctx.arg0() as _, uctx.arg1() as _),
-        Sysno::clock_nanosleep => sys_clock_nanosleep(
-            uctx.arg0() as _,
-            uctx.arg1() as _,
-            uctx.arg2() as _,
-            uctx.arg3() as _,
-        ),
         Sysno::sched_getaffinity => {
             sys_sched_getaffinity(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _)
         }
@@ -807,7 +811,6 @@ fn handle_other_syscall(uctx: &mut UserContext, sysno: Sysno) {
         // time
         Sysno::gettimeofday => sys_gettimeofday(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::times => sys_times(uctx.arg0() as _),
-        Sysno::clock_gettime => sys_clock_gettime(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::clock_getres => sys_clock_getres(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::getitimer => sys_getitimer(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::setitimer => sys_setitimer(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),

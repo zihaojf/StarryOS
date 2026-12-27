@@ -49,6 +49,7 @@ fn check_region(start: VirtAddr, layout: Layout, access_flags: MappingFlags) -> 
     let memory = curr.as_thread().proc_data.memory();
     let mut aspace = memory.aspace.lock();
 
+    aspace.prepare_checked_range(start, layout.size())?;
     if !aspace.can_access_range(start, layout.size(), access_flags) {
         return Err(AxError::BadAddress);
     }
@@ -846,6 +847,25 @@ fn copy_path_words<const SPLIT: bool, const N: usize, const RESIDENT: bool>(
     };
     // The top-level syscall probe must never resolve a fault with IRQs masked.
     if RESIDENT { load() } else { access_user_memory(load) }
+}
+
+/// Read one argument or environment string as an owned value. Use the
+/// same checked, fault-recovering word scan as a short pathname. Long
+/// values keep the existing growable loader and its maximum length.
+pub(crate) fn vm_load_exec_string(ptr: *const c_char) -> AxResult<String> {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    {
+        let start = ptr.addr() & !7;
+        if check_access(start, 128).is_ok() {
+            let mut words = [MaybeUninit::uninit(); 16];
+            if let Some((value, _)) =
+                copy_path_words::<false, 16, false>(start, ptr.addr() & 7, &mut words)?
+            {
+                return Ok(String::from(value));
+            }
+        }
+    }
+    vm_load_string(ptr)
 }
 
 /// Leave the user-access scope before looking up a directory.

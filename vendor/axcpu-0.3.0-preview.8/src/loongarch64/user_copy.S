@@ -126,6 +126,45 @@ __user_vec_begin:
 	xvst	$xr1, $sp, 32
 	xvst	$xr2, $sp, 64
 	xvst	$xr3, $sp, 96
+	// Amortize loop control for long copies. Each group keeps the same
+	// four loads followed by four stores. On a load fault replay the
+	// group, on a store fault resume at the first uncommitted vector.
+	sltui	$t4, $a2, 1024
+	bnez	$t4, .Llasx_loop
+.Llasx_large:
+	.irp grp,0,128,256,384,512,640,768,896
+.Llasx_large_ld0_\grp:
+	xvld	$xr0, $a1, \grp
+.Llasx_large_ld1_\grp:
+	xvld	$xr1, $a1, (\grp+32)
+.Llasx_large_ld2_\grp:
+	xvld	$xr2, $a1, (\grp+64)
+.Llasx_large_ld3_\grp:
+	xvld	$xr3, $a1, (\grp+96)
+.Llasx_large_st0_\grp:
+	xvst	$xr0, $a0, \grp
+.Llasx_large_st1_\grp:
+	xvst	$xr1, $a0, (\grp+32)
+.Llasx_large_st2_\grp:
+	xvst	$xr2, $a0, (\grp+64)
+.Llasx_large_st3_\grp:
+	xvst	$xr3, $a0, (\grp+96)
+	_asm_extable .Llasx_large_ld0_\grp, .Llasx_large_fault_\grp
+	_asm_extable .Llasx_large_ld1_\grp, .Llasx_large_fault_\grp
+	_asm_extable .Llasx_large_ld2_\grp, .Llasx_large_fault_\grp
+	_asm_extable .Llasx_large_ld3_\grp, .Llasx_large_fault_\grp
+	_asm_extable .Llasx_large_st0_\grp, .Llasx_large_fault_\grp
+	_asm_extable .Llasx_large_st1_\grp, .Llasx_large_one_\grp
+	_asm_extable .Llasx_large_st2_\grp, .Llasx_large_two_\grp
+	_asm_extable .Llasx_large_st3_\grp, .Llasx_large_three_\grp
+	.endr
+	addi.d	$a0, $a0, 1024
+	addi.d	$a1, $a1, 1024
+	addi.d	$a2, $a2, -1024
+	sltui	$t4, $a2, 1024
+	beqz	$t4, .Llasx_large
+	sltui	$t4, $a2, 256
+	bnez	$t4, .Llasx_tail
 .Llasx_loop:
 .Llasx_ld0:
 	xvld	$xr0, $a1, 0
@@ -164,6 +203,7 @@ __user_vec_begin:
 	addi.d	$a2, $a2, -256
 	sltui	$t4, $a2, 256
 	beqz	$t4, .Llasx_loop
+.Llasx_tail:
 	// The complete LASX blocks use the same instructions regardless of
 	// alignment. Finish 128/64/32/16 byte tails before restoring the
 	// borrowed registers, with a fixup at the first uncopied vector.
@@ -285,6 +325,28 @@ __user_vec_begin:
 	b	.Laligned64
 
 	.pushsection .text.unlikely,"ax"
+	.irp grp,0,128,256,384,512,640,768,896
+.Llasx_large_three_\grp:
+	addi.d	$a0, $a0, 32
+	addi.d	$a1, $a1, 32
+	addi.d	$a2, $a2, -32
+.Llasx_large_two_\grp:
+	addi.d	$a0, $a0, 32
+	addi.d	$a1, $a1, 32
+	addi.d	$a2, $a2, -32
+.Llasx_large_one_\grp:
+	addi.d	$a0, $a0, 32
+	addi.d	$a1, $a1, 32
+	addi.d	$a2, $a2, -32
+.Llasx_large_fault_\grp:
+	.if \grp != 0
+	addi.d	$a0, $a0, \grp
+	addi.d	$a1, $a1, \grp
+	addi.d	$a2, $a2, -\grp
+	.endif
+	b	.Llasx_fault_restore
+	.endr
+
 	.irp off,0,32,64,96,128,160,192,224
 .Llasx_fault_\off:
 	.if \off != 0

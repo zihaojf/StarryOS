@@ -677,7 +677,7 @@ impl Endpoint {
         if stream.read_closed || stream.staged_bytes != 0 || channel.writers.has_waiters() {
             return None;
         }
-        let len = stream.bytes.get_allocated(0, stream.bytes.len()).len();
+        let len = stream.bytes.allocated_front(usize::MAX).len();
         if len < 512 { return None; }
         Some(LocalTcpRxBurst { channel, stream, len })
     }
@@ -705,7 +705,7 @@ impl Endpoint {
         if !peek && channel.writers.has_waiters() {
             return None;
         }
-        let data = stream.bytes.get_allocated(0, len);
+        let data = stream.bytes.allocated_front(len);
         let n = data.len();
         // Preserve the regular receive path's handling of a wrapped ring.
         if n < len.min(stream.bytes.len()) {
@@ -852,7 +852,7 @@ impl Endpoint {
         }
         let mut total = 0;
         while dst.remaining_mut() != 0 {
-            let data = stream.bytes.get_allocated(0, dst.remaining_mut());
+            let data = stream.bytes.allocated_front(dst.remaining_mut());
             let data_len = data.len();
             if data_len == 0 {
                 break;
@@ -1074,7 +1074,7 @@ pub struct LocalTcpRxBurst<'a> {
 impl LocalTcpRxBurst<'_> {
     #[inline(always)]
     pub fn data(&self) -> (*const u8, usize) {
-        (self.stream.bytes.get_allocated(0, self.len).as_ptr(), self.len)
+        (self.stream.bytes.allocated_front_ptr(), self.len)
     }
 
     #[inline]

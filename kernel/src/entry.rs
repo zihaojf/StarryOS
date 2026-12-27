@@ -143,8 +143,7 @@ pub fn init(args: &[String], envs: &[String]) {
 
     let proc = ProcessData::new(
         proc,
-        path.to_string(),
-        Arc::new(args.to_vec()),
+        Arc::new(crate::task::ExecInfo { path: path.to_string(), args: args.to_vec() }),
         ProcessMemory::new(Arc::new(Mutex::new(uspace)), crate::config::USER_HEAP_BASE),
         Arc::default(),
         None,

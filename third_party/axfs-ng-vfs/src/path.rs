@@ -292,6 +292,11 @@ pub struct PathBuf {
 }
 
 impl PathBuf {
+    /// Return the owned path without formatting it into another allocation.
+    pub fn into_string(self) -> String {
+        self.inner
+    }
+
     pub const fn new() -> Self {
         Self {
             inner: String::new(),

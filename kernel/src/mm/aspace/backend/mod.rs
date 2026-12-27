@@ -19,7 +19,7 @@ mod linear;
 mod shared;
 
 pub(crate) use self::cow::{
-    ELF_WS_RO_CAP, ELF_WS_RW_CAP, ElfEntryPage, ElfLoadSource, ElfPages, ElfWsPage,
+    ElfEntryPage, ElfLoadSource, ElfPages,
     SharedElfWorkingSet, install_elf_ro_page, install_elf_ro_ws, install_elf_rw_ws,
     shared_ro_file_pages,
 };

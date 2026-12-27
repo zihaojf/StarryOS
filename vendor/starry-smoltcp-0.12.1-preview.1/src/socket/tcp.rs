@@ -677,6 +677,28 @@ impl<'a> Socket<'a> {
         (rx, tx)
     }
 
+    /// Move the buffers of a never-opened socket into a direct local pair.
+    /// The caller holds the socket set exclusively and has not started a
+    /// handshake. Keep the same closed slot for binding and socket options.
+    #[cfg(feature = "alloc")]
+    pub fn take_idle_buffers(&mut self, bound: IpListenEndpoint) -> (SocketBuffer<'a>, SocketBuffer<'a>) {
+        debug_assert!(self.state == State::Closed && self.tuple.is_none());
+        let mut rx = mem::replace(&mut self.rx_buffer, SocketBuffer::new(alloc::vec::Vec::new()));
+        let mut tx = mem::replace(&mut self.tx_buffer, SocketBuffer::new(alloc::vec::Vec::new()));
+        rx.clear();
+        tx.clear();
+        self.bound_endpoint = bound;
+        self.remote_win_shift = 0; // As for a fresh zero-capacity receive ring.
+        self.timer = Timer::new();
+        self.set_keep_alive(self.keep_alive);
+        #[cfg(feature = "async")]
+        {
+            self.rx_waker = WakerRegistration::new();
+            self.tx_waker = WakerRegistration::new();
+        }
+        (rx, tx)
+    }
+
     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
     pub fn new<T>(rx_buffer: T, tx_buffer: T) -> Socket<'a>

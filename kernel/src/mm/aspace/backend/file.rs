@@ -117,7 +117,31 @@ impl FileBackend {
         })
     }
 
-    fn check_flags(&self, flags: MappingFlags) -> AxResult {
+    /// Fault a single shared file page without allocating, evicting or waiting.
+    /// Existing mappings (including write protection) take the regular path.
+    pub(crate) fn try_fault_resident(
+        &self, addr: VirtAddr, flags: MappingFlags, write: bool, pt: &mut PageTableCursor,
+    ) -> bool {
+        if addr < self.0.start || self.check_flags(flags).is_err() {
+            return false;
+        }
+        let Some(pn) = u32::try_from((addr - self.0.start) / PAGE_SIZE_4K)
+            .ok().and_then(|index| self.0.offset_page.checked_add(index)) else { return false };
+        let map_flags = if write { flags } else { flags - MappingFlags::WRITE };
+        self.0.cache.try_with_resident_page(pn, |page| {
+            pt.try_map_existing_4k(addr, map_flags, || {
+                // The supplier runs only for a vacant PTE, with no fallible
+                // work left. An authorized first store can dirty the frame
+                // before publishing it instead of trapping a second time.
+                if write {
+                    page.mark_dirty();
+                }
+                Some(page.mapping_paddr())
+            })
+        }).unwrap_or(false)
+    }
+
+    pub(in crate::mm::aspace) fn check_flags(&self, flags: MappingFlags) -> AxResult {
         let mut required_flags = FileFlags::empty();
         if flags.contains(MappingFlags::READ) {
             required_flags |= FileFlags::READ;
@@ -164,6 +188,20 @@ impl BackendOps for FileBackend {
         _pt: &mut PageTableCursor,
     ) -> AxResult {
         self.check_flags(new_flags)
+    }
+
+    fn protect(
+        &self,
+        range: VirtAddrRange,
+        flags: MappingFlags,
+        pt: &mut PageTableCursor,
+    ) -> AxResult {
+        self.on_protect(range, flags, pt)?;
+        // As on initial population, keep disk-backed PTEs write-protected.
+        // The VMA retains the requested flags. Its next store must first
+        // take the page-cache lock and mark the resident frame dirty.
+        let pte_flags = if self.0.cache.in_memory() { flags } else { flags - MappingFlags::WRITE };
+        Ok(pt.protect_region(range.start, range.size(), pte_flags)?)
     }
 
     fn populate(

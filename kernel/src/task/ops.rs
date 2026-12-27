@@ -385,8 +385,14 @@ fn finish_thread_user_state(thr: &Thread) {
 
 pub fn do_exit(exit_code: i32, group_exit: bool) {
     let curr = current();
-    let thr = curr.as_thread();
+    do_exit_current(&curr, curr.as_thread(), exit_code, group_exit);
+}
 
+// Reuse the live references supplied by the syscall dispatch loop. A task's
+// TID cannot be renewed until after it has returned and entered the pool.
+pub(crate) fn do_exit_current(
+    curr: &axtask::CurrentTask, thr: &Thread, exit_code: i32, group_exit: bool,
+) {
     info!("{} exit with code: {}", curr.id_name(), exit_code);
 
     if !try_finish_resident_join(thr) {
@@ -409,7 +415,33 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     }
 
     let process = &thr.proc_data.proc;
-    let was_last_thread = process.exit_thread(curr.id().as_u64() as Pid, exit_code);
+    let tid = curr.id().as_u64() as Pid;
+    let was_last_thread = process.exit_thread(tid, exit_code);
+    if was_last_thread || group_exit {
+        finish_process_exit(thr, was_last_thread, group_exit);
+    }
+    let had_watch = thr.set_exit();
+    thr.complete_vfork();
+    TASK_TABLE.lock().remove(&tid);
+    if axtask::SINGLE_CPU
+        && !group_exit
+        && !was_last_thread
+        && !had_watch
+        && !thr.has_vfork()
+        && !process.is_group_exited()
+    {
+        let shared_files = Arc::strong_count(&*thr.file_table.read()) > 1;
+        if shared_files {
+            thr.pool_eligible.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+// Keep parent notification and sibling teardown out of the stack frame of
+// ordinary workers. All notifications still precede task-table removal.
+#[inline(never)]
+fn finish_process_exit(thr: &Thread, was_last_thread: bool, group_exit: bool) {
+    let process = &thr.proc_data.proc;
     if was_last_thread {
         super::drain_worker_pool_for_proc(&thr.proc_data);
         process.exit();
@@ -436,21 +468,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         let sig = SignalInfo::new_kernel(Signo::SIGKILL);
         for tid in process.threads() {
             let _ = send_signal_to_thread(None, tid, Some(sig.clone()));
-        }
-    }
-    let had_watch = thr.set_exit();
-    thr.complete_vfork();
-    TASK_TABLE.lock().remove(&(curr.id().as_u64() as Pid));
-    if axtask::SINGLE_CPU
-        && !group_exit
-        && !was_last_thread
-        && !had_watch
-        && !thr.has_vfork()
-        && !process.is_group_exited()
-    {
-        let shared_files = Arc::strong_count(&*thr.file_table.read()) > 1;
-        if shared_files {
-            thr.pool_eligible.store(true, Ordering::Relaxed);
         }
     }
 }

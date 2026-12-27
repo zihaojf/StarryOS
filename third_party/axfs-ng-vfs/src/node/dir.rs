@@ -33,6 +33,8 @@ impl<F: FnMut(&str, u64, NodeType, u64) -> bool> DirEntrySink for F {
 #[derive(Default)]
 struct DirChildren {
     entries: HashTable<(FileName, DirEntry)>,
+    // A bucket number is only a hint. It never pins a name or dentry.
+    recent_bucket: usize,
     complete_at: Option<usize>,
     // At complete_at, count names added since the scan which are in
     // neither listed nor entries. Publication to disk alone does not make
@@ -110,6 +112,24 @@ impl DirChildren {
     fn get(&self, key: NameKey<'_>) -> Option<&DirEntry> {
         if self.entries.is_empty() { return None; }
         self.entries.find(key.hash(), |(n, _)| n.matches(key)).map(|(_, node)| node)
+    }
+
+    #[inline(never)]
+    fn find_bucket(&self, key: NameKey<'_>) -> Option<usize> {
+        self.entries.find_bucket_index(key.hash(), |(name, _)| name.matches(key))
+    }
+
+    #[inline]
+    fn lookup_cached(&mut self, key: NameKey<'_>) -> Option<&DirEntry> {
+        // Keep the same directory lock throughout. Resizes and namespace edits
+        // can invalidate any index, so check occupancy and the full name again.
+        if let Some((name, node)) = self.entries.get_bucket(self.recent_bucket)
+            && name.matches(key)
+        {
+            return Some(node);
+        }
+        self.recent_bucket = self.find_bucket(key)?;
+        self.entries.get_bucket(self.recent_bucket).map(|(_, node)| node)
     }
 
     fn remove(&mut self, key: NameKey<'_>) -> Option<(FileName, DirEntry)> {
@@ -474,7 +494,7 @@ impl DirNode {
     /// Looks up a directory entry by name in cache.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
         if self.ops.is_cacheable() {
-            let hit = self.cache.lock().get(NameKey::new(name)).cloned();
+            let hit = self.cache.lock().lookup_cached(NameKey::new(name)).cloned();
             #[cfg(feature = "profile")]
             if hit.is_some() {
                 crate::profile::inc_dentry_hit();

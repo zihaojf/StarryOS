@@ -224,21 +224,7 @@ pub fn sys_openat(
 
         let curr = current();
         let thread = curr.as_thread();
-        let (uid, gid, groups) = {
-            let cred = thread.credentials.read();
-            let uid = cred.uid.effective;
-            let gid = cred.gid.effective;
-            let groups = if uid == 0 {
-                None
-            } else {
-                match cred.groups.as_ref() {
-                    [] => None,
-                    [group] if *group == gid => None,
-                    _ => Some(cred.groups.clone()),
-                }
-            };
-            (uid, gid, groups)
-        };
+        let (uid, gid, groups) = super::permission::effective_ids(&thread.credentials.read());
         let groups = groups.as_deref().unwrap_or_default();
         let who = AccessIdentity::effective(uid, gid, groups);
         let mut flags = flags as u32;

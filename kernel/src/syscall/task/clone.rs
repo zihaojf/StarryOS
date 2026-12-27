@@ -230,9 +230,17 @@ impl CloneArgs {
                 }
                 thr.signal.reset_for_reuse(tid);
                 let workers = old_proc_data.proc.add_thread_counted(tid);
-                add_thread_to_table(&task);
-                thr.park_state.store(1, core::sync::atomic::Ordering::Release);
-                axtask::unblock_owned_task(task);
+                {
+                    // A signal may find the replacement as soon as its TID
+                    // is visible. Keep it off CPU until its start state and
+                    // the creator's single wake have both been published.
+                    // The reused-worker path is UP only. All faultable user
+                    // accesses and credential setup are already complete.
+                    let _guard = kernel_guard::NoPreempt::new();
+                    add_thread_to_table(&task);
+                    thr.park_state.store(1, core::sync::atomic::Ordering::Release);
+                    axtask::unblock_owned_task(task);
+                }
                 let give_turn = axtask::SINGLE_CPU
                     && workers.is_multiple_of(32) && workers != 0
                     && curr.sched_policy() == axtask::SCHED_OTHER;
@@ -304,8 +312,7 @@ impl CloneArgs {
 
             let mut proc_data = ProcessData::new(
                 proc,
-                old_proc_data.exe_path.read().clone(),
-                old_proc_data.cmdline.read().clone(),
+                old_proc_data.image.read().clone(),
                 memory,
                 signal_actions,
                 exit_signal,

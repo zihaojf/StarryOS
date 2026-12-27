@@ -297,6 +297,8 @@ user_copy:
     or      t1, a0, a1
     andi    t1, t1, XLENB-1
     bnez    t1, .Lcheck_prefix
+    li      t2, 128*XLENB
+    bgeu    a2, t2, .Lword_block
     li      t2, 32*XLENB
     addi    t1, t0, -(32*XLENB)
     bgeu    a2, t2, .Lword_copy256
@@ -418,7 +420,6 @@ user_copy:
     copy_eight 8, 9, 10, 11, 12, 13, 14, 15
     copy_eight 16, 17, 18, 19, 20, 21, 22, 23
     copy_eight 24, 25, 26, 27, 28, 29, 30, 31
-    .purgem copy_eight
     addi    a0, a0, 32*XLENB
     addi    a1, a1, 32*XLENB
     bleu    a0, t1, .Lword_copy256
@@ -582,10 +583,39 @@ user_copy:
     addi    a0, a0, 1   /* dst */
     bltu    a0, t0, 4b  /* t0 - end of dst */
 
+    j .Lout_copy_user
+// Aligned transfers only. Maintain the same eight-word load/store
+// order and precise per-word exception fixups as the short loop.
+.Lword_block:
+    addi    t1, t0, -(128*XLENB)
+.Lword_block_loop:
+    copy_eight 0, 1, 2, 3, 4, 5, 6, 7
+    copy_eight 8, 9, 10, 11, 12, 13, 14, 15
+    copy_eight 16, 17, 18, 19, 20, 21, 22, 23
+    copy_eight 24, 25, 26, 27, 28, 29, 30, 31
+    copy_eight 32, 33, 34, 35, 36, 37, 38, 39
+    copy_eight 40, 41, 42, 43, 44, 45, 46, 47
+    copy_eight 48, 49, 50, 51, 52, 53, 54, 55
+    copy_eight 56, 57, 58, 59, 60, 61, 62, 63
+    copy_eight 64, 65, 66, 67, 68, 69, 70, 71
+    copy_eight 72, 73, 74, 75, 76, 77, 78, 79
+    copy_eight 80, 81, 82, 83, 84, 85, 86, 87
+    copy_eight 88, 89, 90, 91, 92, 93, 94, 95
+    copy_eight 96, 97, 98, 99, 100, 101, 102, 103
+    copy_eight 104, 105, 106, 107, 108, 109, 110, 111
+    copy_eight 112, 113, 114, 115, 116, 117, 118, 119
+    copy_eight 120, 121, 122, 123, 124, 125, 126, 127
+    .purgem copy_eight
+    addi    a0, a0, 128*XLENB
+    addi    a1, a1, 128*XLENB
+    bleu    a0, t1, .Lword_block_loop
+    beq     a0, t0, .Lout_copy_user
+    j       .Lword_copy
+
 .Lout_copy_user:
     li  a0, 0
     ret
-    .irp grp,4,8,12,16,24
+    .irp grp,4,8,12,16,24,32,40,48,56,64,72,80,88,96,104,112,120
 .Lretry_group\grp:
     addi a0, a0, \grp*XLENB
     addi a1, a1, \grp*XLENB
@@ -599,7 +629,7 @@ user_copy:
 .Lerr_copy_user:
     sub a0, t5, a0
     ret
-    .irp word,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    .irp word,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
 .Lword_fault\word:
     addi a0, a0, \word*XLENB
     j .Lerr_copy_user

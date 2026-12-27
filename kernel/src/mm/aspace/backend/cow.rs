@@ -552,8 +552,8 @@ pub(crate) struct ElfWorkingSet {
     pub(crate) exec_count: u32,
     pub(crate) ro_overflow: core::sync::atomic::AtomicBool,
     pub(crate) rw_overflow: bool,
-    pub(crate) ro_pages: Vec<ElfWsPage>,
-    pub(crate) rw_pages: Vec<ElfWsPage>,
+    pub(crate) ro_pages: Arc<Vec<ElfWsPage>>,
+    pub(crate) rw_pages: Arc<Vec<ElfWsPage>>,
 }
 
 impl ElfWorkingSet {
@@ -568,7 +568,7 @@ impl ElfWorkingSet {
             self.ro_overflow.store(true, Ordering::Relaxed);
             return;
         }
-        self.ro_pages.insert(idx, ElfWsPage { vaddr });
+        Arc::make_mut(&mut self.ro_pages).insert(idx, ElfWsPage { vaddr });
     }
 
     pub(crate) fn record_rw(&mut self, vaddr: usize) {
@@ -582,7 +582,7 @@ impl ElfWorkingSet {
             self.rw_overflow = true;
             return;
         }
-        self.rw_pages.insert(idx, ElfWsPage { vaddr });
+        Arc::make_mut(&mut self.rw_pages).insert(idx, ElfWsPage { vaddr });
     }
 }
 

@@ -22,8 +22,8 @@ use uluru::LRUCache;
 use crate::{
     config::{USER_SPACE_BASE, USER_SPACE_SIZE},
     mm::aspace::{
-        AddrSpace, Backend, ELF_WS_RO_CAP, ELF_WS_RW_CAP, ElfEntryPage, ElfLoadSource, ElfPages,
-        ElfWsPage, SharedElfWorkingSet, install_elf_ro_ws, install_elf_rw_ws,
+        AddrSpace, Backend, ElfEntryPage, ElfLoadSource, ElfPages,
+        SharedElfWorkingSet, install_elf_ro_ws, install_elf_rw_ws,
     },
 };
 
@@ -99,9 +99,9 @@ fn map_elf<'a>(
         let mut guard = ws.lock();
         let warm = guard.exec_count >= 1;
         guard.exec_count = guard.exec_count.saturating_add(1);
-        let ro: SmallVec<[ElfWsPage; ELF_WS_RO_CAP]> = SmallVec::from_slice(&guard.ro_pages);
-        let rw: SmallVec<[ElfWsPage; ELF_WS_RW_CAP]> = SmallVec::from_slice(&guard.rw_pages);
-        (warm, ro, rw)
+        // Snapshot the learned offsets, not the file data or frame
+        // identities. A fault recording a new offset will copy on write.
+        (warm, guard.ro_pages.clone(), guard.rw_pages.clone())
     };
 
     struct LoadSeg {

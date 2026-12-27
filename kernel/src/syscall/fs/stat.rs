@@ -307,8 +307,10 @@ fn stat_at(dirfd: i32, path: *const c_char, flags: u32) -> AxResult<Kstat> {
         // Some ABIs use fstatat(fd, "", ..., AT_EMPTY_PATH) for fstat.
         if flags & AT_EMPTY_PATH == 0 || ptr.vm_read()? != 0 {
             return crate::mm::with_vm_path_info::<true, _>(ptr, |path, separator| {
-                let cred = current().as_thread().credentials.read().clone();
-                let loc = AccessIdentity::new(&cred, true).lookup_existing_at(
+                let (uid, gid, groups) =
+                    super::permission::effective_ids(&current().as_thread().credentials.read());
+                let who = AccessIdentity::effective(uid, gid, groups.as_deref().unwrap_or_default());
+                let loc = who.lookup_existing_at(
                     dirfd,
                     path,
                     separator,

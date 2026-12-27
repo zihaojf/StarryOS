@@ -479,10 +479,83 @@ impl AxRunQueue {
     }
 }
 
+/// Publish a retiring local worker only once it can actually block. The
+/// publication and dispatch share one guard. On SMP the caller must retire
+/// the worker normally instead of making it available for reuse.
+///
+/// # Safety
+/// `curr` must be the caller. The callback must not sleep, enable IRQs or
+/// change task state. It must publish an owned reference iff it succeeds
+/// and release all pool borrows before returning.
+#[inline]
+pub unsafe fn park_retiring_worker(
+    curr: &CurrentTask,
+    publish: impl FnOnce(&AxTaskRef, &kernel_guard::NoPreemptIrqSave) -> bool,
+) -> bool {
+    #[cfg(feature = "smp")]
+    {
+        let _ = (curr, publish);
+        false
+    }
+    #[cfg(not(feature = "smp"))]
+    {
+        let guard = kernel_guard::NoPreemptIrqSave::new();
+        debug_assert!(crate::current().ptr_eq(curr));
+        assert!(curr.is_running() && !curr.is_idle());
+        #[cfg(feature = "preempt")]
+        assert!(curr.can_preempt(1));
+        // After TID removal, the active CPU owns one strong reference and
+        // the task keeps one private self-weak. Any additional reference
+        // can outlive this TID (timer, poll waker, proc handle, etc.).
+        // Leave externally reachable tasks to the normal exit/reaper path.
+        // UP exclusion keeps both counts stable until the slot is published.
+        if Arc::strong_count(curr) != 1 || Arc::weak_count(curr) != 1 {
+            return false;
+        }
+        if !curr.begin_local_wait() {
+            drop(guard);
+            reap_exited_tasks();
+            return false;
+        }
+        if !publish(curr, &guard) {
+            curr.set_state(TaskState::Running);
+            curr.end_local_wait();
+            return false;
+        }
+        // The owner may move the pool reference into another queue while
+        // this stack is asleep. Keep an independent pin through dispatch.
+        let pin = curr.clone();
+        // SAFETY: only CPU, IRQs and preemption excluded. Neither the
+        // caller nor its publication closure retains a queue borrow.
+        unsafe { RUN_QUEUE.current_ref_mut_raw() }.dispatch(curr);
+        curr.end_local_wait();
+        drop(pin);
+        drop(guard);
+        reap_exited_tasks();
+        true
+    }
+}
+
 /// Reuse the guard protecting the borrowed fd lookup. No switch here:
 /// the writer may still have work before it blocks on the return pipe.
 #[inline]
 pub fn handoff_pipe_reader(task: AxTaskRef, _guard: &kernel_guard::NoPreemptIrqSave) {
+    // SAFETY: the caller provided the active IRQ/preemption guard.
+    unsafe { handoff_irq_off(task) }
+}
+
+/// A short socket read registration is itself locked with NoPreemptIrqSave.
+/// Keep the lock held until the scheduler has taken ownership of the task.
+#[inline]
+pub fn handoff_locked_reader<T>(task: AxTaskRef, _slot: &kspin::SpinNoIrqGuard<'_, T>) {
+    // SAFETY: this lock guard excludes IRQs and preemption on this CPU.
+    unsafe { handoff_irq_off(task) }
+}
+
+/// # Safety
+/// Local IRQs and preemption must stay disabled until this call returns.
+#[inline]
+unsafe fn handoff_irq_off(task: AxTaskRef) {
     #[cfg(all(not(feature = "smp"), feature = "sched-rr", not(feature = "sched-cfs")))]
     if !task.is_idle() && !task.is_realtime() {
         // SAFETY: the caller holds the UP IRQ/preemption guard and has

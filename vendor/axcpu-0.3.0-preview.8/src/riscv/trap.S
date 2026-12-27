@@ -258,18 +258,21 @@ trap_vector_unlink:
     LDR     t1, sp, 0
     addi    t0, a7, -35
     bnez    t0, .Lfast_call
-    LDR     t0, t1, 16
 .Lfast_unlink_body:
+    // Compare the signed low fd word, the full flags and path alignment.
+    // Both p-1 and p+56 must be below 2^38. The first rejects NULL
+    // and high addresses even if the final word address would wrap.
     addiw   t2, a0, 100
+    or      t2, t2, a2
+    andi    t0, a1, 7
+    or      t2, t2, t0
     bnez    t2, .Lfast_call
-    bnez    a2, .Lfast_call
-    beqz    a1, .Lfast_call
-    andi    t2, a1, 7
-    bnez    t2, .Lfast_call
+    addi    t0, a1, -1
     addi    t2, a1, 56
-    bltu    t2, a1, .Lfast_call
+    or      t2, t2, t0
     srli    t2, t2, 38
     bnez    t2, .Lfast_call
+    LDR     t0, t1, 16
     // From here a0 == -100 and a2 == 0 are guaranteed; reuse a0/a2 as scratch.
     // The next slot lies in the live, pinned arena. Check the limit
     // before any user load. A retired view has next_slot == end_slot.
@@ -326,6 +329,7 @@ trap_vector_unlink:
     add     t1, a1, a0
 .Lfast_unl_last_ptr:
 12: ld      a0, 0(t1)
+.Lfast_unl_last_loaded:
     LDR     a2, t0, 20
     beqz    a2, .Lfast_unl_cmp
     // XOR cancels the expected prefix without changing the leaf bits.
@@ -355,12 +359,12 @@ trap_vector_unlink:
     LDR     t1, t0, 13
     ld      a2, 0(t1)
     beqz    a2, .Lfast_unlink_fault
-    // Never accept a NUL introduced by shifting a partial word.
-    LDR     t1, t0, 18
-    bgeu    a2, t1, .Lfast_unlink_fault
     bne     a2, a0, .Lfast_unl_norm
 .Lfast_unl_seq_hit:
-    LDR     t1, t0, 13
+    // Keep the checked slot in t1. Once equal, a0 is free to verify
+    // that the terminating NUL was observed before clearing this slot.
+    LDR     a0, t0, 18
+    bgeu    a2, a0, .Lfast_unlink_fault
     sd      zero, 0(t1)
     addi    t1, t1, 16
     STR     t1, t0, 13
@@ -389,6 +393,7 @@ trap_vector_unlink:
     slli    a0, a0, 48
     srli    a0, a0, 48
 .Lfast_unl_norm_done:
+    LDR     t1, t0, 13
     beq     a2, a0, .Lfast_unl_seq_hit
 .Lfast_unlink_fault:
     mv      sp, t2
@@ -432,17 +437,18 @@ trap_vector_unlink:
     LDR     t1, sp, 0
     addi    t0, a7, -35
     bnez    t0, .Lfast_call
-    LDR     t0, t1, 16
+    // Same descriptor and full user-word range as .Lfast_unlink_body.
     addiw   t2, a0, 100
+    or      t2, t2, a2
+    andi    t0, a1, 7
+    or      t2, t2, t0
     bnez    t2, .Lfast_call
-    bnez    a2, .Lfast_call
-    beqz    a1, .Lfast_call
-    andi    t2, a1, 7
-    bnez    t2, .Lfast_call
+    addi    t0, a1, -1
     addi    t2, a1, 56
-    bltu    t2, a1, .Lfast_call
+    or      t2, t2, t0
     srli    t2, t2, 38
     bnez    t2, .Lfast_call
+    LDR     t0, t1, 16
     // The next slot lies in the live, pinned arena. Check the limit
     // before any user load. A retired view has next_slot == end_slot.
     LDR     a0, t0, 13
@@ -485,8 +491,14 @@ trap_vector_unlink:
     .quad 95b, .Lfast_unlink_fault
     .quad 96b, .Lfast_unlink_fault
     .popsection
-    addi    t1, a1, \tail_off
-    j       .Lfast_unl_last_ptr
+    // The offset is already constant in this entry. Keep the same
+    // exception fixup on the final user word as the variable-offset path.
+97: ld      a0, \tail_off(a1)
+    .pushsection __ex_table, "a"
+    .balign 8
+    .quad 97b, .Lfast_unlink_fault
+    .popsection
+    j       .Lfast_unl_last_loaded
 .endm
 
 DEFINE_UNLINK_TAIL_VECTOR trap_vector_unlink_p3, 24
@@ -520,6 +532,29 @@ trap_vector_create:
     addi    t2, a7, -57
     beqz    t2, .Lfast_close_body
     j       .Lfast_call
+
+.balign 4
+trap_vector_fast_ppid:
+    // FastSyscallCtx is immutable while in this vector. Its PPID
+    // is already valid; an interrupt still exits through the normal path.
+    csrrw   sp, sscratch, sp
+    beqz    sp, .Lfast_kernel_trap
+    STR     t0, sp, 5
+    csrr    t0, scause
+    addi    t0, t0, -8
+    bnez    t0, .Lfast_save_slow
+
+    addi    t0, a7, -173
+    bnez    t0, .Lfast_check_write
+    LDR     t0, sp, 0
+    LDR     t0, t0, 16
+    LDR     a0, t0, 0
+    csrr    t0, sepc
+    addi    t0, t0, 4
+    csrw    sepc, t0
+    LDR     t0, sp, 5
+    csrrw   sp, sscratch, sp
+    sret
 
 .balign 4
 trap_vector_fast:
@@ -781,29 +816,25 @@ trap_vector_fast:
     sll     t3, t3, t5
     or      t4, t4, t3
 .Lfast_crt_leaf:
-    // Validate a one- or two-byte ASCII leaf.
-    andi    t3, t4, 0xff
-    beqz    t3, .Lfast_create_fault
-    sltiu   t1, t3, 128
-    beqz    t1, .Lfast_create_fault
-    addi    t1, t3, -47
+    // First byte in 1..=127, except the adjacent '.' and '/'.
+    andi    t3, t4, 255
+    addi    t1, t3, -1
+    sltiu   t1, t1, 127
     beqz    t1, .Lfast_create_fault
     addi    t1, t3, -46
-    beqz    t1, .Lfast_create_fault
+    sltiu   t1, t1, 2
+    bnez    t1, .Lfast_create_fault
+    // tail = byte[1] | (byte[2] << 8). A tail below 128 proves
+    // ASCII and a terminator. After an earlier NUL ignore byte[2].
+    slli    t4, t4, 40
+    srli    t4, t4, 40
     srli    t6, t4, 8
-    andi    t6, t6, 0xff
-    beqz    t6, .Lfast_crt_len1
-    sltiu   t1, t6, 128
-    beqz    t1, .Lfast_create_fault
     addi    t1, t6, -47
     beqz    t1, .Lfast_create_fault
-    srli    t1, t4, 16
-    andi    t1, t1, 0xff
+    sltiu   t1, t6, 128
+    bnez    t1, .Lfast_crt_hash
+    andi    t1, t6, 255
     bnez    t1, .Lfast_create_fault
-    slli    t4, t4, 48
-    srli    t4, t4, 48
-    j       .Lfast_crt_hash
-.Lfast_crt_len1:
     mv      t4, t3
 .Lfast_crt_hash:
     // Reject if the single existing bucket entry matches this short name.
@@ -821,11 +852,10 @@ trap_vector_fast:
     add     t1, t1, t6
     lbu     t5, 0(t1)
     beqz    t5, .Lfast_crt_insert
-    addi    t5, t5, -1
     slli    t5, t5, 4
     LDR     t1, t0, 12
     add     t5, t1, t5
-    ld      t5, 0(t5)
+    ld      t5, -16(t5)  // Index entries are one-based.
     beq     t5, t4, .Lfast_create_fault
     addi    t6, t6, 1
     andi    t6, t6, 255
@@ -842,13 +872,13 @@ trap_vector_fast:
     slli    t6, t5, 4
     add     t1, t1, t6
     sd      t4, 0(t1)
-    sw      zero, 8(t1)
+    // FlatFile bytes 8..16: size=0, masked mode, sectors=0, dir_bytes=12.
     LDR     t3, t0, 21
     and     t3, a3, t3
-    sh      t3, 12(t1)
-    sb      zero, 14(t1)
-    li      t3, 12
-    sb      t3, 15(t1)
+    lui     t5, 0xc000
+    or      t3, t3, t5
+    slli    t3, t3, 32
+    sd      t3, 8(t1)
     // Settle the inode and directory counts once on commit.
     LDR     t3, t0, 15
     addi    t3, t3, -1
@@ -905,21 +935,19 @@ trap_vector_fast:
     // Zero denotes an inactive snapshot, never a valid signal number.
     beqz    t2, .Lfast_call
     bne     a0, t2, .Lfast_call
-    beqz    a1, .Lfast_sig_chk_a2
-    andi    t2, a1, 7
+    // OR combines the zero-high-bits and alignment tests for two
+    // optional pointers. Null passes both checks and is never accessed.
+    // Check each start offset separately: both 24-byte objects must fit.
+    or      t2, a1, a2
+    andi    t2, t2, 7
     bnez    t2, .Lfast_call
-    srli    t2, a1, 38
+    or      t2, a1, a2
+    srli    t2, t2, 38
     bnez    t2, .Lfast_call
     slli    t2, a1, 52
     srli    t2, t2, 55
     sltiu   t2, t2, 510
     beqz    t2, .Lfast_call
-.Lfast_sig_chk_a2:
-    beqz    a2, .Lfast_sig_run
-    andi    t2, a2, 7
-    bnez    t2, .Lfast_call
-    srli    t2, a2, 38
-    bnez    t2, .Lfast_call
     slli    t2, a2, 52
     srli    t2, t2, 55
     sltiu   t2, t2, 510
@@ -1121,9 +1149,15 @@ trap_vector_fast:
     mv      sp, t1
     mv      t1, a1
     add     t4, a1, t5
-    li      t5, 0
 .Lfast_cw_loop:
-    .irp off, 0,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120
+    // Each iteration requires the preceding 128-byte block to be zero.
+    // Seed the reduction with the first load, retaining its fault entry.
+30: ld      t5, 0(t1)
+    .pushsection __ex_table, "a"
+    .balign 8
+    .quad 30b, .Lfast_cw_fault
+    .popsection
+    .irp off, 8,16,24,32,40,48,56,64,72,80,88,96,104,112,120
 31\@: ld    t6, \off(t1)
     or      t5, t5, t6
     .pushsection __ex_table, "a"
@@ -1838,6 +1872,14 @@ enter_user_fast:
     beqz    a2, 2f
     LDR     t1, a2, 11
     bgez    t1, .Lpick_file_vector
+    // A callback-only context (-4) has no armed direct operations. The
+    // pinned vector jumps to the Rust handler on any ordinary fd. Even a
+    // matching negative argument fails its zero file-permission mask.
+    addi    t2, t1, 4
+    bnez    t2, .Lpick_regular_tag
+    la      t0, trap_vector_file
+    j       2f
+.Lpick_regular_tag:
     addi    t1, t1, 2
     bnez    t1, 3f
     la      t0, trap_vector_unlink
@@ -1858,8 +1900,16 @@ enter_user_fast:
     j       2f
 3:
     addi    t1, t1, 1
-    bnez    t1, 2f
+    bnez    t1, .Lpick_ppid_vector
     la      t0, trap_vector_create
+    j       2f
+.Lpick_ppid_vector:
+    // Slot 11 was -1 for a normal fast context (now offset by 3).
+    addi    t1, t1, -2
+    bnez    t1, 2f
+    LDR     t1, a2, 0
+    bltz    t1, 2f
+    la      t0, trap_vector_fast_ppid
     j       2f
 .Lpick_file_vector:
     // A nonnegative fd has flags at slot 16. Socket bursts use bits 2..3.

@@ -525,6 +525,9 @@ impl TaskContext {
             include_asm_macros!(),
             // Save the enclosing task_entry/FnOnce ABI frame once, not on
             // each park. Only the anchor and resume PC survive a user park.
+            // General restoration enters label 2 and seeds s1. A switch
+            // between parked drivers keeps this code address across the C
+            // callback and enters label 5 on the incoming task's stack.
             "
             addi sp, sp, -128
             sd a0, 0(sp)
@@ -544,19 +547,19 @@ impl TaskContext {
             sd s11, 104(sp)
 
         2:
+            lla s1, 2b
+        5:
             ld s0, 16(sp)
             ld a0, 0(sp)
             mv a1, sp
-            lla a2, 2b
+            mv a2, s1
             ld t0, 8(sp)
             jalr t0
             beqz a0, 3f
-            mv a1, a0
-            ld ra, 0(a1)
-            lla t0, 2b
-            bne ra, t0, 4f
-            ld sp, 8(a1)
-            j 2b
+            ld ra, 0(a0)
+            bne ra, s1, 4f
+            ld sp, 8(a0)
+            j 5b
         3:
             ld s0, 16(sp)
             ld s1, 24(sp)
@@ -574,6 +577,7 @@ impl TaskContext {
             addi sp, sp, 128
             ret
         4:
+            mv a1, a0
             ",
             restore_context!(),
         );

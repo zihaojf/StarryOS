@@ -68,7 +68,7 @@ impl ShortReader {
         if let ReadSlot::Waiting(task) = core::mem::replace(&mut *slot, ReadSlot::Notified) {
             // The UP scheduler reserves this reader for the next dispatch,
             // behind real-time work. The sender still owns its time slice.
-            axtask::unblock_pipe_reader(task);
+            axtask::handoff_locked_reader(task, &slot);
         }
     }
 

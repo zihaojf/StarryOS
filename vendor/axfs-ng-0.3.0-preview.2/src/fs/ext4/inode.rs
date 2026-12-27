@@ -303,7 +303,7 @@ impl Inode {
 
     fn lookup_locked(&self, fs: &mut LwExt4Filesystem, key: NameKey<'_>) -> VfsResult<DirEntry> {
         let name = key.text();
-        if let Some(id) = fs.pending_key(self.ino, key) {
+        if let Some(id) = fs.pending_key_for_node(self.ino, key).map_err(into_vfs_err)? {
             let reference = Reference::from_file_name(self.this.as_ref().and_then(WeakDirEntry::upgrade), key.owned());
             return Ok(DirEntry::new_file(FileNode::new(self.pinned(fs,id)),NodeType::RegularFile,reference));
         }

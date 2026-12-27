@@ -196,6 +196,13 @@ impl<'a> Socket<'a> {
         self.rx_waker.register(waker)
     }
 
+    /// As for register_recv_waker, taking ownership of the caller's handle.
+    #[cfg(feature = "async")]
+    #[inline]
+    pub fn register_owned_recv_waker(&mut self, waker: Waker) {
+        self.rx_waker.register_owned(waker)
+    }
+
     /// Register a waker for send operations.
     ///
     /// The waker is woken on state changes that might affect the return value

@@ -65,17 +65,6 @@ pub(crate) fn recycle_buffers(buffers: TcpBuffers) {
     }
 }
 
-// Direct connections retain only an idle socket for bind/option bookkeeping.
-// Its former data buffers now belong to the two directions of the local pair.
-fn metadata_socket(bound: IpListenEndpoint) -> smol::Socket<'static> {
-    let mut socket = smol::Socket::new(
-        smol::SocketBuffer::new(Vec::new()),
-        smol::SocketBuffer::new(Vec::new()),
-    );
-    socket.set_bound_endpoint(bound);
-    socket
-}
-
 /// A TCP socket that provides POSIX-like APIs.
 pub struct TcpSocket {
     state: StateLock,
@@ -195,10 +184,10 @@ impl TcpSocket {
             return false;
         }
         LISTEN_TABLE.connect_local(dst, || {
-            let mut idle = metadata_socket(source);
-            idle.set_nagle_enabled(socket.nagle_enabled());
-            idle.set_keep_alive(socket.keep_alive());
-            let buffers = core::mem::replace(socket, idle).into_empty_buffers();
+            // Idle -> Busy serializes against bind/listen/connect. The direct
+            // path runs before smoltcp's first handshake, and only after the
+            // listener accepted the address and reserved backlog capacity.
+            let buffers = socket.take_idle_buffers(source);
             let (client, server) = Endpoint::pair(IpEndpoint::new(dst.addr, source.port), dst, buffers);
             self.local.call_once(|| client);
             server
@@ -229,20 +218,20 @@ impl TcpSocket {
 
     /// Creates a connected loopback TCP socket without allocating a smoltcp metadata slot.
     fn new_local(local: Endpoint, no_delay: bool) -> Self {
-        let result = Self {
+        // accept owns this endpoint exclusively until it returns the socket.
+        // Only the connecting side needs a concurrent call_once publication.
+        Self {
             state: StateLock::new(State::Connected),
             handle: None,
 
-            local: spin::Once::new(),
+            local: spin::Once::initialized(local),
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
             listen_port: AtomicU16::new(0),
             accepted_nodelay: AtomicBool::new(no_delay),
             was_connected: AtomicBool::new(true),
             poll_rx_closed: PollSet::new(),
-        };
-        result.local.call_once(|| local);
-        result
+        }
     }
 }
 

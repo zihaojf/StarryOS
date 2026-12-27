@@ -22,6 +22,22 @@ impl FdBits {
         }
     }
 
+    // Preserve native alignment when querying the first one or two
+    // descriptor words. The byte slice remains available for arbitrary sets.
+    #[inline(always)]
+    pub(crate) fn first_word(&self) -> u64 {
+        self.0[0]
+    }
+
+    #[inline(always)]
+    pub(crate) fn first_pair(&self) -> u128 {
+        #[cfg(target_endian = "little")]
+        let (lo, hi) = (self.0[0], self.0[1]);
+        #[cfg(target_endian = "big")]
+        let (lo, hi) = (self.0[1], self.0[0]);
+        u128::from(lo) | (u128::from(hi) << 64)
+    }
+
     #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: `[u64; WORDS]` has no padding and is valid for any byte read.

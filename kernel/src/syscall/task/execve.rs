@@ -1,4 +1,4 @@
-use alloc::{string::{String, ToString}, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ffi::c_char;
 
 use axerrno::{AxError, AxResult};
@@ -10,7 +10,7 @@ use starry_vm::VmPtr;
 use crate::{
     config::USER_HEAP_BASE,
     file::current_files,
-    mm::{copy_from_kernel, load_user_app_at, new_user_aspace_empty, vm_load_string, with_vm_path},
+    mm::{copy_from_kernel, load_user_app_at, new_user_aspace_empty, vm_load_exec_string, with_vm_path},
     task::{AsThread, ProcessMemory},
 };
 
@@ -24,7 +24,7 @@ fn load_cstr_array(mut ptr: *const *const c_char) -> AxResult<Vec<String>> {
         if elem.is_null() {
             break;
         }
-        out.push(vm_load_string(elem)?);
+        out.push(vm_load_exec_string(elem)?);
         ptr = unsafe { ptr.add(1) };
     }
     Ok(out)
@@ -62,7 +62,7 @@ fn execve_at_path(
     }
 
     let loc = FS_CONTEXT.lock().resolve(path)?;
-    let exe_path = loc.absolute_path()?.to_string();
+    let exe_path = loc.absolute_path()?.into_string();
     // A vfork child must be able to return from a failed exec into the
     // shared image. Never clear a page table that another process uses.
     let shared = curr.as_thread().vfork_active() || Arc::strong_count(&proc_data.memory.read()) > 1;
@@ -101,8 +101,9 @@ fn execve_at_path(
     };
     curr.set_name(loc.name());
 
-    *proc_data.exe_path.write() = exe_path;
-    *proc_data.cmdline.write() = Arc::new(args);
+    let image = Arc::new(crate::task::ExecInfo { path: exe_path, args });
+    let old = core::mem::replace(&mut *proc_data.image.write(), image);
+    drop(old);
 
     proc_data.signal.reset_actions_on_exec();
 

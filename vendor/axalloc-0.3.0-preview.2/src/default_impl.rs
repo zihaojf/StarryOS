@@ -25,7 +25,9 @@ static GLOBAL_ALLOCATOR: GlobalAllocator = GlobalAllocator::new();
 const PAGE_SIZE: usize = 0x1000;
 const MIN_HEAP_SIZE: usize = 0x8000; // 32 K
 #[cfg(not(feature = "level-1"))]
-const PAGE_CACHE_CAP: usize = 16384;
+// Hold up to 128 MiB of immediately reusable frames before spilling to
+// the bitmap. Allocation pressure drains this stack before retrying.
+const PAGE_CACHE_CAP: usize = 32768;
 // Absorb bursts of detached file pages before spilling into the general
 // stack. These frames remain available to other users and allocation retries.
 #[cfg(not(feature = "level-1"))]
@@ -69,6 +71,16 @@ impl PageCache4K {
     }
 
     #[inline]
+    fn pop_dirty_into(&mut self, out: &mut [usize]) -> usize {
+        let n = self.general.pop_into(out);
+        if n == out.len() {
+            n
+        } else {
+            n + self.file.pop_into(&mut out[n..])
+        }
+    }
+
+    #[inline]
     fn try_push(&mut self, addr: usize, kind: UsageKind) -> bool {
         (matches!(kind, UsageKind::PageCache) && self.file.try_push(addr))
             || self.general.try_push(addr)
@@ -81,7 +93,7 @@ impl PageCache4K {
         // file reserve hot. Bound bitmap operations on fragmented returns,
         // but still release a long contiguous run in a single operation.
         const MAX_RUNS: usize = 32;
-        self.general.drain_runs(palloc, PAGE_CACHE_CAP / 2, MAX_RUNS);
+        self.general.drain_runs(palloc, 8192, MAX_RUNS);
     }
 
     fn drain_to(&mut self, palloc: &mut BitmapPageAllocator<PAGE_SIZE>, count: usize) {
@@ -111,6 +123,18 @@ impl<const N: usize> PageStack<N> {
         } else {
             None
         }
+    }
+
+    // Transfer the same LIFO prefix as individual pops under the cache lock.
+    #[inline]
+    fn pop_into(&mut self, out: &mut [usize]) -> usize {
+        let n = self.len.min(out.len());
+        let start = self.len - n;
+        for (slot, &addr) in out[..n].iter_mut().zip(self.pages[start..self.len].iter().rev()) {
+            *slot = addr;
+        }
+        self.len = start;
+        n
     }
 
     // Batched unmap returns frames in virtual address order. An intact
@@ -525,19 +549,13 @@ impl GlobalAllocator {
         #[cfg(not(feature = "level-1"))]
         {
             let Some(mut cache) = self.page_cache_4k.try_lock() else { return (0, 0) };
-            let clean = out.len().min(cache.zero.len);
-            let mut count = clean;
-            if clean != 0 {
-                for slot in &mut out[..clean] {
-                    *slot = cache.zero.pop().unwrap();
-                }
+            let clean = cache.zero.pop_into(out);
+            let count = if clean != 0 {
+                clean
             } else {
-                for slot in out.iter_mut().take(dirty_limit) {
-                    let Some(addr) = cache.general.pop().or_else(|| cache.file.pop()) else { break };
-                    *slot = addr;
-                    count += 1;
-                }
-            }
+                let limit = out.len().min(dirty_limit);
+                cache.pop_dirty_into(&mut out[..limit])
+            };
             drop(cache);
             if count != 0 {
                 self.record_usage_alloc(UsageKind::VirtMem, count * PAGE_SIZE);
@@ -575,7 +593,7 @@ impl GlobalAllocator {
                 n = 4;
                 zero.len = start;
             } else {
-                for slot in &mut out[..n] { *slot = zero.pop().unwrap(); }
+                n = zero.pop_into(out);
             }
             drop(cache);
             if n > 0 {
@@ -596,13 +614,8 @@ impl GlobalAllocator {
         #[cfg(not(feature = "level-1"))]
         {
             let mut cache = self.page_cache_4k.lock();
-            let mut count = 0;
-            while count < out.len() {
-                let Some(addr) = cache.zero.pop() else { break };
-                out[count] = addr;
-                count += 1;
-            }
-            let clean = count;
+            let clean = cache.zero.pop_into(out);
+            let mut count = clean;
             if count == 0 && cache.general.len == 0 && cache.file.len == 0 {
                 // Match the bitmap's cached subtree searches. Segments need
                 // not be adjacent. Keep the cache -> bitmap lock order and
@@ -628,10 +641,8 @@ impl GlobalAllocator {
                     }
                 }
             }
-            while count < out.len() {
-                let Some(addr) = cache.general.pop().or_else(|| cache.file.pop()) else { break };
-                out[count] = addr;
-                count += 1;
+            if count < out.len() {
+                count += cache.pop_dirty_into(&mut out[count..]);
             }
             drop(cache);
             if count != 0 {
@@ -836,12 +847,22 @@ impl GlobalAllocator {
             let mut cache = self.page_cache_4k.lock();
             // Preserve the same LIFO order and reserve policy. Fall back
             // to the per-frame drain path if the entire batch cannot fit.
-            let stack = &mut cache.general;
-            if !matches!(kind, UsageKind::PageCache) && num_pages <= PAGE_CACHE_CAP - stack.len {
-                let end = stack.len + num_pages;
-                stack.pages[stack.len..end].copy_from_slice(addrs);
-                stack.len = end;
-                return;
+            if !matches!(kind, UsageKind::PageCache) {
+                // Preserve push order and the exact overflow boundary. A
+                // fragmented stack can drain fewer than the requested pages.
+                let mut pending = addrs;
+                loop {
+                    let stack = &mut cache.general;
+                    let count = pending.len().min(PAGE_CACHE_CAP - stack.len);
+                    let end = stack.len + count;
+                    stack.pages[stack.len..end].copy_from_slice(&pending[..count]);
+                    stack.len = end;
+                    if count == pending.len() {
+                        return;
+                    }
+                    pending = &pending[count..];
+                    cache.drain_overflow(&mut self.palloc.lock());
+                }
             }
             for &pos in addrs {
                 if !cache.try_push(pos, kind) {

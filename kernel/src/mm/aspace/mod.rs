@@ -269,7 +269,11 @@ impl CompactAnonTable {
 
     #[inline(always)]
     fn gap_disjoint(&self, start: usize, end: usize) -> bool {
-        if self.entries.is_empty() {
+        // Heap growth is commonly below every anonymous reservation.
+        // The compact table stays ordered and disjoint.
+        if self.entries.is_empty() || end <= self.entries[0].start
+            || start >= self.entries[self.entries.len() - 1].end
+        {
             return true;
         }
         let idx = self.entries.partition_point(|e| e.end <= start);
@@ -521,9 +525,9 @@ impl AddrSpace {
         }
         self.compact.invalidate_gap();
         self.compact.last = 0;
-        let drained: alloc::vec::Vec<CompactAnon> =
-            self.compact.entries.drain(first..last).collect();
-        for e in drained {
+        // Only the area tree and page table are populated below. Keep the
+        // compact table's drain in place, including its normal error cleanup.
+        for e in self.compact.entries.drain(first..last) {
             let backend = Backend::new_alloc(VirtAddr::from(e.start), PageSize::Size4K);
             if e.guard_end != 0 {
                 if let Backend::Cow(cow) = &backend {
@@ -1740,6 +1744,27 @@ impl AddrSpace {
                 .protect_meta_only(start, size, |old| (old != flags).then_some(flags))?;
             return Ok(());
         }
+        // The generic mapping adapter cannot return the original file
+        // permission error once it has split an area. Validate every
+        // affected shared file before committing the first VMA change.
+        if size != 0 && flags.intersects(MappingFlags::READ | MappingFlags::WRITE) {
+            let end = start + size;
+            let mut next = start;
+            if let Some(first) = self.areas.find(start) {
+                if let Backend::File(file) = first.backend() {
+                    file.check_flags(flags)?;
+                }
+                next = first.end();
+            }
+            if next < end {
+                for area in self.areas.iter_from(next) {
+                    if area.start() >= end { break; }
+                    if let Backend::File(file) = area.backend() {
+                        file.check_flags(flags)?;
+                    }
+                }
+            }
+        }
         self.invalidate_fresh(start, start + size);
         self.materialize_guards_in_range(start, start + size)?;
 
@@ -1823,6 +1848,27 @@ impl AddrSpace {
             self.last_group_fault = VirtAddr::from(0);
             self.scattered_writes = 0;
         }
+    }
+
+    /// Typed user pointers need both the permission walk and populate_area
+    /// to see the same VMAs. A compact anonymous mapping (e.g. a thread
+    /// stack) may already have resident pages but no ordinary area yet.
+    /// Expand only intersecting metadata, including any PROT_NONE prefix,
+    /// before the caller checks the full range under this address-space lock.
+    #[inline]
+    pub(super) fn prepare_checked_range(&mut self, start: VirtAddr, size: usize) -> AxResult {
+        if size == 0 || (self.compact.is_empty() && self.guard_vma_count == 0) {
+            return Ok(());
+        }
+        if !self.contains_range(start, size) {
+            return Err(AxError::BadAddress);
+        }
+        let end = start + size;
+        if !self.compact.gap_disjoint(start.as_usize(), end.as_usize()) {
+            anon_fault_disarm();
+            self.materialize_compact_in_range(start, end)?;
+        }
+        self.materialize_guards_in_range(start, end)
     }
 
     /// Checks whether an access to the specified memory region is valid.
@@ -2012,6 +2058,26 @@ impl AddrSpace {
         let Some(area) = self.areas.find(vaddr) else { return false };
         let flags = area.flags();
         if !flags.contains(access) { return false; }
+        if let Backend::File(file) = area.backend() {
+            let page = vaddr.align_down_4k();
+            let write = access == (MappingFlags::USER | MappingFlags::WRITE);
+            // Keep execute faults and sequential read-ahead on the normal path.
+            if !write && (access != (MappingFlags::USER | MappingFlags::READ)
+                || self.next_file_fault == Some(page))
+            {
+                return false;
+            }
+            anon_fault_disarm();
+            if !file.try_fault_resident(page, flags, write, &mut self.pt.cursor()) {
+                return false;
+            }
+            if !write {
+                self.file_window = 4;
+                self.next_file_fault = Some(page + PAGE_SIZE_4K);
+            }
+            crate::profile::inc_pf_file();
+            return true;
+        }
         let (vma_start, vma_end) = (area.start(), area.end());
         let Backend::Cow(cow) = area.backend() else { return false };
         let guard_end = cow.guard_end();
@@ -2416,7 +2482,6 @@ impl AddrSpace {
         let _ = self.materialize_compact_all();
         let _ = self.materialize_guards_in_range(self.va_range.start, self.va_range.end);
         let new_aspace = Arc::new(Mutex::new(Self::new_empty(self.base(), self.size())?));
-        let new_aspace_clone = new_aspace.clone();
 
         let mut guard = new_aspace.lock();
 
@@ -2433,7 +2498,7 @@ impl AddrSpace {
                 area.flags(),
                 &mut self_modify,
                 &mut child_cursor,
-                &new_aspace_clone,
+                &new_aspace,
             )?;
 
             let new_area = MemoryArea::new(area.start(), area.size(), area.flags(), new_backend);

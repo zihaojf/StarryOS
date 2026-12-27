@@ -380,6 +380,21 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.length += count;
     }
 
+    /// Contiguous bytes or elements from the current read head, capped by
+    /// the caller's buffer. The maintained head is already a storage index.
+    #[inline]
+    pub fn allocated_front(&self, limit: usize) -> &[T] {
+        let tail = &self.storage[self.read_at..];
+        &tail[..self.length.min(tail.len()).min(limit)]
+    }
+
+    /// Starting pointer for a previously checked front span. A caller
+    /// retaining a pointer across operations must pin the ring storage.
+    #[inline]
+    pub fn allocated_front_ptr(&self) -> *const T {
+        self.storage[self.read_at..].as_ptr()
+    }
+
     /// Return the largest contiguous slice of allocated buffer elements starting
     /// at the given offset past the first allocated element, and up to the given size.
     #[must_use]

@@ -30,6 +30,14 @@ impl WakerRegistration {
         }
     }
 
+    /// Transfer an already owned handle to the one-shot slot.
+    #[inline]
+    pub(crate) fn register_owned(&mut self, w: Waker) {
+        if !self.waker.as_ref().is_some_and(|old| old.will_wake(&w)) {
+            self.waker = Some(w);
+        }
+    }
+
     /// Wake the registered waker, if any.
     pub fn wake(&mut self) {
         self.waker.take().map(|w| w.wake());

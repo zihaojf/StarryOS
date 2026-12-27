@@ -7,7 +7,7 @@ use alloc::{
 
 use kernel_guard::NoPreemptIrqSave;
 
-pub use crate::run_queue::handoff_pipe_reader;
+pub use crate::run_queue::{handoff_locked_reader, handoff_pipe_reader, park_retiring_worker};
 pub(crate) use crate::run_queue::{current_run_queue, select_run_queue};
 #[doc(cfg(all(feature = "multitask", feature = "task-ext")))]
 #[cfg(feature = "task-ext")]

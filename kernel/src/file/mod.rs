@@ -249,7 +249,7 @@ impl DescriptorFile {
     // must never happen under a spin guard or in the local pipe section.
     pub(crate) fn pin(&self) -> Self {
         match self {
-            Self::Pipe(pipe) => Self::Other(pipe.endpoint.clone()),
+            Self::Pipe(pipe) => Self::Pipe(pipe.clone()),
             // The pinned slow path also serves direct-memory writes.
             Self::Fs(file) => Self::Other(file.clone()),
             other => other.clone(),

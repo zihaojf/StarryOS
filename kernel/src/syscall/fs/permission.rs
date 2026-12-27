@@ -4,6 +4,24 @@ use linux_raw_sys::general::X_OK;
 
 use crate::task::Credentials;
 
+// Pin the supplementary groups only when they may affect an access check.
+// Root does not consult them and the effective gid is checked separately.
+#[inline]
+pub(super) fn effective_ids(cred: &Credentials) -> (u32, u32, Option<alloc::sync::Arc<[u32]>>) {
+    let uid = cred.uid.effective;
+    let gid = cred.gid.effective;
+    let groups = if uid == 0 {
+        None
+    } else {
+        match cred.groups.as_ref() {
+            [] => None,
+            [group] if *group == gid => None,
+            _ => Some(cred.groups.clone()),
+        }
+    };
+    (uid, gid, groups)
+}
+
 pub(super) struct AccessIdentity<'a> {
     uid: u32,
     gid: u32,
@@ -127,13 +145,8 @@ impl<'a> AccessIdentity<'a> {
             // Consult the live directory cache on every call. Dynamic
             // entries, mount crossings and symlinks that need following
             // go through the ordinary resolver with its full fs snapshot.
-            if let Some(entry) = parent.entry().as_dir()?.lookup_cache(name)
-                && (!follow || entry.node_type() != NodeType::Symlink)
-            {
-                let loc = Location::new(parent.mountpoint().clone(), entry);
-                if !loc.may_be_mountpoint() {
-                    return Ok(loc);
-                }
+            if let Some(loc) = parent.into_cached_child(name, follow)? {
+                return Ok(loc);
             }
         }
         crate::file::with_fs(base, |fs| {

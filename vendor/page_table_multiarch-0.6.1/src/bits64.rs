@@ -11,7 +11,10 @@ use crate::{
 const ENTRY_COUNT: usize = 512;
 // Bounded, allocation-free working set for repeated zero-copy I/O. A run
 // describes a complete vector of frame numbers, never a probabilistic tag.
-const VERIFIED_RUNS: usize = 8;
+// Keep the inline working set small: the entire table travels with
+// short-lived address spaces. An evicted stream is revalidated by walking
+// the leaf on its next access. No entry is accepted on address alone.
+const VERIFIED_RUNS: usize = 2;
 
 const fn p4_index(vaddr: usize) -> usize {
     (vaddr >> (12 + 27)) & (ENTRY_COUNT - 1)
@@ -1186,15 +1189,19 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         let avail = (ENTRY_COUNT - idx).min(max_pages);
         let mut mapped = 0;
         let mut template = PTE::new_page(PhysAddr::from(0), flags, false);
-        for (i, entry) in p1[idx..idx + avail].iter_mut().enumerate() {
+        // Use one counter for the PTE offset, flush address and prefix
+        // length. Neither a hole nor an occupied slot consumes a frame.
+        let slots = &mut p1[idx..idx + avail];
+        while mapped < slots.len() {
+            let entry = &mut slots[mapped];
             if !entry.is_unused() {
-                if i == 0 {
+                if mapped == 0 {
                     return Err(PagingError::AlreadyMapped);
                 }
                 break;
             }
             let Some(frame) = alloc_zeroed_frame() else {
-                if i == 0 {
+                if mapped == 0 {
                     return Err(PagingError::NoMemory);
                 }
                 break;
@@ -1202,7 +1209,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             template.set_paddr(frame.align_down(PageSize::Size4K));
             *entry = template;
             if M::FLUSH_ON_MAP {
-                Self::queue_flush(&mut self.flusher, (vaddr_usize + i * PAGE_SIZE_4K).into());
+                Self::queue_flush(&mut self.flusher, (vaddr_usize + mapped * PAGE_SIZE_4K).into());
             }
             mapped += 1;
         }
@@ -1266,16 +1273,38 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             }
             // An untouched VMA can share a leaf table with another mapping.
             // Allocate the child's table only after seeing a resident page.
-            let Some(first) = src.iter().position(|pte| pte.is_present()) else {
+            // Large sparse stacks and ELF segments often have whole runs
+            // of empty slots at either edge. Inspect the PTEs themselves,
+            // without relying on table ownership or a cached occupancy map.
+            let mut first = 0;
+            let mut last = src.len();
+            if last >= 16 {
+                while let Some(line) = src[first..].first_chunk::<8>() {
+                    if line.iter().fold(0, |bits, e| bits | e.bits()) != 0 {
+                        break;
+                    }
+                    first += 8;
+                }
+                while let Some(line) = src[first..last].last_chunk::<8>() {
+                    if line.iter().fold(0, |bits, e| bits | e.bits()) != 0 {
+                        break;
+                    }
+                    last -= 8;
+                }
+            }
+            let Some(offset) = src[first..last].iter().position(|pte| pte.is_present()) else {
                 continue;
             };
-            let index = p1_index(base);
-            let dst = child.inner.leaf_4k_mut(base, src.len())
-                .map_err(|err| (base.into(), err))?;
-            let count = src.len() - first;
+            first += offset;
+            // Only the child slots in this window can be written. The outer
+            // cursor still advances across the complete original leaf.
             let base_va = base + first * PAGE_SIZE_4K;
-            let dst_slice = &mut dst[index + first..index + first + count];
-            for (i, (entry, slot)) in src[first..].iter_mut().zip(dst_slice.iter_mut()).enumerate() {
+            let count = last - first;
+            let index = p1_index(base_va);
+            let dst = child.inner.leaf_4k_mut(base_va, count)
+                .map_err(|err| (base.into(), err))?;
+            let dst_slice = &mut dst[index..index + count];
+            for (i, (entry, slot)) in src[first..last].iter_mut().zip(dst_slice.iter_mut()).enumerate() {
                 if !entry.is_present() {
                     continue;
                 }

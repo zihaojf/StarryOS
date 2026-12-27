@@ -26,6 +26,22 @@ pub(crate) struct ThreadGroup {
     pub(crate) group_exited: bool,
 }
 
+impl ThreadGroup {
+    // Keep allocation and tree rebalancing out of the register save set
+    // for workers in the current bitmap. Both paths still run under tg.
+    #[cold]
+    #[inline(never)]
+    fn insert_far(&mut self, tid: Pid) {
+        self.far.insert(tid);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_far(&mut self, tid: Pid) {
+        self.far.remove(&tid);
+    }
+}
+
 /// A process.
 pub struct Process {
     pid: Pid,
@@ -203,7 +219,7 @@ impl Process {
         if offset < u64::BITS {
             tg.near |= 1u64 << offset;
         } else {
-            tg.far.insert(tid);
+            tg.insert_far(tid);
         }
         tg.near.count_ones() as usize + tg.far.len()
     }
@@ -224,10 +240,16 @@ impl Process {
             if offset < u64::BITS {
                 tg.near &= !(1u64 << offset);
             } else {
-                tg.far.remove(&tid);
+                tg.remove_far(tid);
             }
         }
         !tg.leader_present && tg.near == 0 && tg.far.is_empty()
+    }
+
+    /// Whether a member remains and group exit has not been requested.
+    pub fn is_group_live(&self) -> bool {
+        let tg = self.tg.lock();
+        !tg.group_exited && (tg.leader_present || tg.near != 0 || !tg.far.is_empty())
     }
 
     /// Count members without allocating or sorting a snapshot of their IDs.

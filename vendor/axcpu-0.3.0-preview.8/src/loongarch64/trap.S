@@ -251,18 +251,21 @@ exception_entry_unlink:
     LDD     $t1, $sp, 0
     addi.d  $t0, $a7, -35
     bnez    $t0, .Lfast_call
-    LDD     $t0, $t1, 14
 .Lfast_unlink_body:
+    // Compare the signed low fd word, the full flags and path alignment.
+    // Both p-1 and p+56 must be below 2^38. The first rejects NULL
+    // and high addresses even if the final word address would wrap.
     addi.w  $t2, $a0, 100
+    or      $t2, $t2, $a2
+    andi    $t0, $a1, 7
+    or      $t2, $t2, $t0
     bnez    $t2, .Lfast_call
-    bnez    $a2, .Lfast_call
-    beqz    $a1, .Lfast_call
-    andi    $t2, $a1, 7
-    bnez    $t2, .Lfast_call
+    addi.d  $t0, $a1, -1
     addi.d  $t2, $a1, 56
-    bltu    $t2, $a1, .Lfast_call
+    or      $t2, $t2, $t0
     srli.d  $t2, $t2, 38
     bnez    $t2, .Lfast_call
+    LDD     $t0, $t1, 14
     // From here a0 == -100 and a2 == 0 are guaranteed; reuse a0/a2 as scratch.
     // The next slot lies in the live, pinned arena. Check the limit
     // before any user load. A retired view has next_slot == end_slot.
@@ -320,6 +323,7 @@ exception_entry_unlink:
     add.d   $t1, $a1, $a0
 .Lfast_unl_last_ptr:
 12: ld.d    $a0, $t1, 0
+.Lfast_unl_last_loaded:
     LDD     $a2, $t0, 20
     beqz    $a2, .Lfast_unl_cmp
     // XOR cancels the expected prefix without changing the leaf bits.
@@ -349,12 +353,12 @@ exception_entry_unlink:
     LDD     $t1, $t0, 13
     ld.d    $a2, $t1, 0
     beqz    $a2, .Lfast_unlink_fault
-    // Never accept a NUL introduced by shifting a partial word.
-    LDD     $t1, $t0, 18
-    bgeu    $a2, $t1, .Lfast_unlink_fault
     bne     $a2, $a0, .Lfast_unl_norm
 .Lfast_unl_seq_hit:
-    LDD     $t1, $t0, 13
+    // Keep the checked slot in t1. Once equal, a0 is free to verify
+    // that the terminating NUL was observed before clearing this slot.
+    LDD     $a0, $t0, 18
+    bgeu    $a2, $a0, .Lfast_unlink_fault
     st.d    $zero, $t1, 0
     addi.d  $t1, $t1, 16
     STD     $t1, $t0, 13
@@ -381,6 +385,7 @@ exception_entry_unlink:
 .Lfast_unl_norm1:
     bstrpick.d $a0, $a0, 15, 0
 .Lfast_unl_norm_done:
+    LDD     $t1, $t0, 13
     beq     $a2, $a0, .Lfast_unl_seq_hit
 .Lfast_unlink_fault:
     move    $sp, $t2
@@ -422,17 +427,18 @@ exception_entry_unlink:
     LDD     $t1, $sp, 0
     addi.d  $t0, $a7, -35
     bnez    $t0, .Lfast_call
-    LDD     $t0, $t1, 14
+    // Same descriptor and full user-word range as .Lfast_unlink_body.
     addi.w  $t2, $a0, 100
+    or      $t2, $t2, $a2
+    andi    $t0, $a1, 7
+    or      $t2, $t2, $t0
     bnez    $t2, .Lfast_call
-    bnez    $a2, .Lfast_call
-    beqz    $a1, .Lfast_call
-    andi    $t2, $a1, 7
-    bnez    $t2, .Lfast_call
+    addi.d  $t0, $a1, -1
     addi.d  $t2, $a1, 56
-    bltu    $t2, $a1, .Lfast_call
+    or      $t2, $t2, $t0
     srli.d  $t2, $t2, 38
     bnez    $t2, .Lfast_call
+    LDD     $t0, $t1, 14
     // The next slot lies in the live, pinned arena. Check the limit
     // before any user load. A retired view has next_slot == end_slot.
     LDD     $a0, $t0, 13
@@ -476,8 +482,14 @@ exception_entry_unlink:
     .quad 95b, .Lfast_unlink_fault
     .quad 96b, .Lfast_unlink_fault
     .popsection
-    addi.d  $t1, $a1, \tail_off
-    b       .Lfast_unl_last_ptr
+    // The offset is already constant in this entry. Keep the same
+    // exception fixup on the final user word as the variable-offset path.
+97: ld.d    $a0, $a1, \tail_off
+    .pushsection __ex_table, "a"
+    .balign 8
+    .quad 97b, .Lfast_unlink_fault
+    .popsection
+    b       .Lfast_unl_last_loaded
 .endm
 
 DEFINE_UNLINK_TAIL_VECTOR exception_entry_unlink_p3, 24
@@ -510,6 +522,30 @@ exception_entry_create:
     addi.d  $t2, $a7, -57
     beqz    $t2, .Lfast_close_body
     b       .Lfast_call
+
+.balign 4096
+exception_entry_fast_ppid:
+    // FastSyscallCtx is immutable while in this vector. Its PPID
+    // is already valid; an interrupt still exits through the normal path.
+    csrwr   $sp, KSAVE_KSP
+    beqz    $sp, .Lfast_kernel_trap
+    STD     $t0, $sp, 12
+    csrrd   $t0, 0x5
+    bstrpick.d $t0, $t0, 21, 16
+    addi.d  $t0, $t0, -11
+    bnez    $t0, .Lfast_save_slow
+
+    addi.d  $t0, $a7, -173
+    bnez    $t0, .Lfast_check_write
+    LDD     $t0, $sp, 0
+    LDD     $t0, $t0, 14
+    LDD     $a0, $t0, 0
+    csrrd   $t0, LA_CSR_ERA
+    addi.d  $t0, $t0, 4
+    csrwr   $t0, LA_CSR_ERA
+    LDD     $t0, $sp, 12
+    csrwr   $sp, KSAVE_KSP
+    ertn
 
 .balign 4096
 exception_entry_fast:
@@ -772,25 +808,24 @@ exception_entry_fast:
     sll.d   $t3, $t3, $t5
     or      $t4, $t4, $t3
 .Lfast_crt_leaf:
-    andi    $t3, $t4, 0xff
-    beqz    $t3, .Lfast_create_fault
-    sltui   $t1, $t3, 128
-    beqz    $t1, .Lfast_create_fault
-    addi.d  $t1, $t3, -47
+    // First byte in 1..=127, except the adjacent '.' and '/'.
+    andi    $t3, $t4, 255
+    addi.d  $t1, $t3, -1
+    sltui   $t1, $t1, 127
     beqz    $t1, .Lfast_create_fault
     addi.d  $t1, $t3, -46
-    beqz    $t1, .Lfast_create_fault
-    bstrpick.d $t6, $t4, 15, 8
-    beqz    $t6, .Lfast_crt_len1
-    sltui   $t1, $t6, 128
-    beqz    $t1, .Lfast_create_fault
+    sltui   $t1, $t1, 2
+    bnez    $t1, .Lfast_create_fault
+    // tail = byte[1] | (byte[2] << 8). A tail below 128 proves
+    // ASCII and a terminator. After an earlier NUL ignore byte[2].
+    bstrpick.d $t4, $t4, 23, 0
+    srli.d  $t6, $t4, 8
     addi.d  $t1, $t6, -47
     beqz    $t1, .Lfast_create_fault
-    bstrpick.d $t1, $t4, 23, 16
+    sltui   $t1, $t6, 128
+    bnez    $t1, .Lfast_crt_hash
+    andi    $t1, $t6, 255
     bnez    $t1, .Lfast_create_fault
-    bstrpick.d $t4, $t4, 15, 0
-    b       .Lfast_crt_hash
-.Lfast_crt_len1:
     move    $t4, $t3
 .Lfast_crt_hash:
     LDD     $t1, $t0, 32
@@ -806,11 +841,10 @@ exception_entry_fast:
     add.d   $t1, $t1, $t6
     ld.bu   $t5, $t1, 0
     beqz    $t5, .Lfast_crt_insert
-    addi.d  $t5, $t5, -1
     slli.d  $t5, $t5, 4
     LDD     $t1, $t0, 12
     add.d   $t5, $t1, $t5
-    ld.d    $t5, $t5, 0
+    ld.d    $t5, $t5, -16  // Index entries are one-based.
     beq     $t5, $t4, .Lfast_create_fault
     addi.d  $t6, $t6, 1
     andi    $t6, $t6, 255
@@ -826,13 +860,13 @@ exception_entry_fast:
     slli.d  $t6, $t5, 4
     add.d   $t1, $t1, $t6
     st.d    $t4, $t1, 0
-    st.w    $zero, $t1, 8
+    // FlatFile bytes 8..16: size=0, masked mode, sectors=0, dir_bytes=12.
     LDD     $t3, $t0, 21
     and     $t3, $a3, $t3
-    st.h    $t3, $t1, 12
-    st.b    $zero, $t1, 14
-    addi.d  $t3, $zero, 12
-    st.b    $t3, $t1, 15
+    lu12i.w $t5, 0xc000
+    or      $t3, $t3, $t5
+    slli.d  $t3, $t3, 32
+    st.d    $t3, $t1, 8
     // Settle the inode and directory counts once on commit.
     LDD     $t3, $t0, 15
     addi.d  $t3, $t3, -1
@@ -890,20 +924,16 @@ exception_entry_fast:
     // Zero denotes an inactive snapshot, never a valid signal number.
     beqz    $t2, .Lfast_call
     bne     $a0, $t2, .Lfast_call
-    beqz    $a1, .Lfast_sig_chk_a2
-    andi    $t2, $a1, 7
-    bnez    $t2, .Lfast_call
-    srli.d  $t2, $a1, 38
+    // OR combines the zero-high-bits and alignment tests for two
+    // optional pointers. Null passes both checks and is never accessed.
+    // Check each start offset separately: both 24-byte objects must fit.
+    or      $t2, $a1, $a2
+    rotri.d $t2, $t2, 3
+    srli.d  $t2, $t2, 35
     bnez    $t2, .Lfast_call
     bstrpick.d $t2, $a1, 11, 3
     sltui   $t2, $t2, 510
     beqz    $t2, .Lfast_call
-.Lfast_sig_chk_a2:
-    beqz    $a2, .Lfast_sig_run
-    andi    $t2, $a2, 7
-    bnez    $t2, .Lfast_call
-    srli.d  $t2, $a2, 38
-    bnez    $t2, .Lfast_call
     bstrpick.d $t2, $a2, 11, 3
     sltui   $t2, $t2, 510
     beqz    $t2, .Lfast_call
@@ -1863,6 +1893,14 @@ enter_user_fast:
     beqz    $a2, 2f
     LDD     $t1, $a2, 11
     bge     $t1, $zero, .Lpick_file_vector
+    // A callback-only context (-4) has no armed direct operations. The
+    // pinned vector jumps to the Rust handler on any ordinary fd. Even a
+    // matching negative argument fails its zero file-permission mask.
+    addi.d  $t2, $t1, 4
+    bnez    $t2, .Lpick_regular_tag
+    la.abs  $t0, exception_entry_file
+    b       2f
+.Lpick_regular_tag:
     addi.d  $t1, $t1, 2
     bnez    $t1, 3f
     la.abs  $t0, exception_entry_unlink
@@ -1883,8 +1921,16 @@ enter_user_fast:
     b       2f
 3:
     addi.d  $t1, $t1, 1
-    bnez    $t1, 2f
+    bnez    $t1, .Lpick_ppid_vector
     la.abs  $t0, exception_entry_create
+    b       2f
+.Lpick_ppid_vector:
+    // Slot 11 was -1 for a normal fast context (now offset by 3).
+    addi.d  $t1, $t1, -2
+    bnez    $t1, 2f
+    LDD     $t1, $a2, 0
+    blt     $t1, $zero, 2f
+    la.abs  $t0, exception_entry_fast_ppid
     b       2f
 .Lpick_file_vector:
     // A nonnegative fd has flags at slot 16. Socket bursts use bits 2..3.

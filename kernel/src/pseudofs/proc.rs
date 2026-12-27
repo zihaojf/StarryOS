@@ -310,9 +310,9 @@ impl SimpleDirOps for ThreadDir {
             })
             .into(),
             "cmdline" => SimpleFile::new_regular(fs, move || {
-                let cmdline = task.as_thread().proc_data.cmdline.read();
+                let image = task.as_thread().proc_data.image.read().clone();
                 let mut buf = Vec::new();
-                for arg in cmdline.iter() {
+                for arg in &image.args {
                     buf.extend_from_slice(arg.as_bytes());
                     buf.push(0);
                 }
@@ -348,7 +348,7 @@ impl SimpleDirOps for ThreadDir {
             )
             .into(),
             "exe" => SimpleFile::new(fs, NodeType::Symlink, move || {
-                Ok(task.as_thread().proc_data.exe_path.read().clone())
+                Ok(task.as_thread().proc_data.image.read().path.clone())
             })
             .into(),
             "fd" => SimpleDir::new_maker(

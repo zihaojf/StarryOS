@@ -418,6 +418,8 @@ pub struct ReadDirEntry {
 struct Prefix {
     base: Location,
     path: String,
+    // Retain the complete set hash as a negative filter for sibling paths.
+    tag: u32,
     epoch: usize,
     ancestors: Vec<Location>,
     dir: Location,
@@ -1194,17 +1196,18 @@ impl Default for PrefixCache {
 
 impl PrefixCache {
     #[inline]
-    fn index_bytes(bytes: &[u8]) -> usize {
+    fn tag(bytes: &[u8]) -> u32 {
         let mut key = bytes.len() as u32;
-        for &b in &bytes[bytes.len().saturating_sub(4)..] {
-            key = key.rotate_left(8) ^ u32::from(b);
+        if let Some(tail) = bytes.last_chunk::<4>() {
+            // Four successive rotate-left-by-eight operations restore the
+            // original length and put the tail bytes in big-endian order.
+            key ^= u32::from_be_bytes(*tail);
+        } else {
+            for &b in bytes {
+                key = key.rotate_left(8) ^ u32::from(b);
+            }
         }
-        (key.wrapping_mul(0x9e37_79b1) >> 26) as usize
-    }
-
-    #[inline]
-    fn index(path: &str) -> usize {
-        Self::index_bytes(path.as_bytes())
+        key.wrapping_mul(0x9e37_79b1)
     }
 
     fn find(&mut self, base: &Location, path: &str, epoch: usize) -> Option<Arc<Prefix>> {
@@ -1218,10 +1221,11 @@ impl PrefixCache {
 
     #[inline]
     fn find_ref(&mut self, base: &Location, path: &[u8], epoch: usize) -> Option<&Arc<Prefix>> {
-        let set = &mut self.sets[Self::index_bytes(path)];
+        let tag = Self::tag(path);
+        let set = &mut self.sets[(tag >> 26) as usize];
         for i in 0..PREFIX_WAYS {
             let hit = set[i].as_ref().is_some_and(|e| {
-                e.epoch == epoch && e.base.ptr_eq(base) && e.same_bytes(path)
+                e.tag == tag && e.epoch == epoch && e.base.ptr_eq(base) && e.same_bytes(path)
             });
             if hit {
                 if i != 0 {
@@ -1234,11 +1238,11 @@ impl PrefixCache {
     }
 
     fn insert(&mut self, new: Arc<Prefix>) -> Option<Arc<Prefix>> {
-        let set = &mut self.sets[Self::index(&new.path)];
+        let set = &mut self.sets[(new.tag >> 26) as usize];
         for i in 0..PREFIX_WAYS {
             let same = set[i]
                 .as_ref()
-                .is_some_and(|e| e.matches(&new.base, &new.path, new.epoch));
+                .is_some_and(|e| e.tag == new.tag && e.matches(&new.base, &new.path, new.epoch));
             if same {
                 let old = set[i].replace(new);
                 if i != 0 {
@@ -1407,6 +1411,7 @@ impl FsContext {
                 ancestors,
                 base: base.clone(),
                 path: prefix.into(),
+                tag: PrefixCache::tag(prefix.as_bytes()),
                 epoch,
                 dir,
                 ext4_fast,
@@ -1463,6 +1468,7 @@ impl FsContext {
                 ancestors: ancestors[..ancestors.len() - 1].to_vec(),
                 base: base.clone(),
                 path: parent_prefix.into(),
+                tag: PrefixCache::tag(parent_prefix.as_bytes()),
                 epoch,
                 dir: pdir,
                 ext4_fast: false,
@@ -1472,7 +1478,8 @@ impl FsContext {
             None
         };
         let new = Arc::new(Prefix {
-            ancestors, base: base.clone(), path: prefix.into(), epoch, dir, ext4_fast, words,
+            ancestors, base: base.clone(), path: prefix.into(),
+            tag: PrefixCache::tag(prefix.as_bytes()), epoch, dir, ext4_fast, words,
         });
         let (old1, old2) = {
             let mut cache = self.prefixes.lock();
