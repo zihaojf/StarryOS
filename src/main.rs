@@ -45,24 +45,8 @@ fn install_rootfs_blob(path: &str, bytes: &[u8]) {
     }
 }
 
-/// Install native hello helpers for test images that only provide shell wrappers.
-fn install_lmbench_helper(libc: &str, bytes: &[u8]) {
-    if bytes.is_empty() || !rootfs_contains(&alloc::format!("/{libc}/lmbench_testcode.sh")) {
-        return;
-    }
-    install_rootfs_blob(&alloc::format!("/starry-lmbench-hello-{libc}"), bytes);
-}
-
 #[unsafe(no_mangle)]
 fn main() {
-    install_lmbench_helper(
-        "glibc",
-        include_bytes!(concat!(env!("OUT_DIR"), "/lmbench-hello-glibc")),
-    );
-    install_lmbench_helper(
-        "musl",
-        include_bytes!(concat!(env!("OUT_DIR"), "/lmbench-hello-musl")),
-    );
     if rootfs_contains("/musl/cyclictest_testcode.sh") {
         install_rootfs_blob(
             "/starry-musl-sched-preload.so",

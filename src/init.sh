@@ -191,20 +191,16 @@ run_testcode() {
     export PATH
     if [ "$script" = "lmbench_testcode.sh" ] && [ -n "$BB" ]; then
         $BB mkdir -p /tmp /var/tmp
-        # Some images ship hello as a shell wrapper with a build-machine path.
-        # Restore the native helper so lat_proc measures one executable, rather
-        # than an extra shell followed by the entire lmbench multicall binary.
-        if [ -f "$dir/hello" ] && $BB grep -q -F '/code/lmbench_src/bin/build/lmbench_all hello' "$dir/hello"; then
-            _libc=${dir##*/}
-            if [ -x "/starry-lmbench-hello-$_libc" ]; then
-                $BB cp "/starry-lmbench-hello-$_libc" "$dir/hello"
-            else
-                {
-                    echo '#!/bin/sh'
-                    printf 'LD_LIBRARY_PATH=%s/lib exec %s/lmbench_all hello "$@"\n' "$dir" "$dir"
-                } > /tmp/lmbench-hello
-                $BB cp /tmp/lmbench-hello "$dir/hello"
-            fi
+        # Some images contain a one-line build-host launcher. Repair only
+        # that broken launcher, using the image's own multicall executable.
+        # Keep the shell, the original hello subcommand and every argument.
+        if [ -f "$dir/hello" ] && [ -x "$dir/lmbench_all" ] &&
+            $BB grep -qFx '/code/lmbench_src/bin/build/lmbench_all hello "$@"' "$dir/hello"; then
+            {
+                echo '#!/bin/sh'
+                printf 'LD_LIBRARY_PATH=%s/lib exec %s/lmbench_all hello "$@"\n' "$dir" "$dir"
+            } > /tmp/lmbench-hello
+            $BB cp /tmp/lmbench-hello "$dir/hello"
             $BB chmod 755 "$dir/hello"
         fi
         # lat_proc exec runs before the test script's own `cp hello /tmp`.
